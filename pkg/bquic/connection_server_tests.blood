@@ -645,8 +645,8 @@ priv fn run_with_app(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut 
         while c.event() is .Some(e) { if !app_takes(mut app, mut c, e) { done.events.push(e) } }
 
         c.sent(mut unsent, 0, now)
-        c.transmit(mut unsent, now)
-        if !unsent.items.is_empty() && blocked_until <= ms {
+        // Until nothing is left or the socket is blocked. No deadline covers what can go already.
+        while c.transmit(mut unsent, now) && blocked_until <= ms {
             let count = unsent.items.len()
             if happens(mut t, weather.block) {
                 count = t.pick(count)
