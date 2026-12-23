@@ -55,9 +55,10 @@ priv enum SentKind {
     Eliciting
     /// In flight only because it has PADDING, including any that `seal_packet` added.
     Padded
-    /// Nothing but ACK and CONNECTION_CLOSE frames, or sent to an address no longer in use. Not in
-    /// flight.
+    /// Nothing but ACK and CONNECTION_CLOSE frames, or one that `is_spare`. Not in flight.
     Passive
+    /// One for another address than the path's. It isn't remembered, so it says nothing about the path.
+    Elsewhere
 }
 
 /// A packet that is neither acknowledged nor lost.
@@ -136,6 +137,7 @@ priv struct SentPackets {
 priv fn add_built(mut s: SentPackets, kind: SentKind, bytes: u64, frames: [SentFrame]) {
     let number = s.next_number
     s.next_number += 1
+    if kind is .Elsewhere { return }
     if !(kind is .Eliciting) {
         if s.passive == MAX_PASSIVE_PACKETS { return }
         s.passive += 1

@@ -525,6 +525,34 @@ test "only what went to the new address counts on a new path" {
     assert r.window.size >= INITIAL_WINDOW && bytes_in_flight(r) == 0
 }
 
+test "a new path doesn't wait for a loss on the old one" {
+    for first in [1u64, 4] {
+        let r = steady()?
+        for i in 0..3 { send_at(mut r, .Application, .Eliciting, 100 + i) }
+        ack_at(mut r, .Application, only(2), 0, 181)?
+        // Packet 1 will be lost 90 ms after it was sent.
+        assert r.timer == .Some(at_ms(190))
+        change_path(mut r, first, at_ms(186))
+        send_at(mut r, .Application, .Eliciting, 187)
+        if first == 4 {
+            // Three RTTs of 333 ms, and max_ack_delay.
+            assert r.spaces[2].loss_at is .None && r.timer == .Some(at_ms(187 + 999 + 25))
+        } else {
+            // It went to the new address, whose RTT isn't known yet.
+            assert r.timer == .Some(after(100, 374_625_000))
+        }
+    }
+}
+
+test "a packet for another address doesn't measure this path" {
+    let r = steady()?
+    send_at(mut r, .Application, .Eliciting, 100)
+    send_at(mut r, .Application, .Elsewhere, 100)
+    let before = r.rtt
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 2 }], 0, 105)?
+    assert numbers_of(r.acked) == [1] && r.rtt == before && bytes_in_flight(r) == 0
+}
+
 test "a loss from before a cut doesn't undo it, though found at the same time" {
     let r = overtaken()?
     assert r.window.size == 50_000

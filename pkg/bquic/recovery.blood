@@ -123,7 +123,7 @@ priv fn packet_built(mut r: Recovery, space: Space, kind: SentKind, bytes: u64, 
     r.datagram_open = !last
     r.unsent[r.unsent.len() - 1].numbers[i] = .Some(r.spaces[i].next_number)
     add_built(mut r.spaces[i], kind, bytes, frames)
-    if kind is .Passive { return }
+    if kind is .Passive | .Elsewhere { return }
     spend_paced(mut r.pacer, bytes)
     r.is_recovering = false
 }
@@ -386,6 +386,8 @@ priv fn change_path(mut r: Recovery, first: u64, now: std.time.Instant) {
     forget_before(mut r.spaces[2], first, mut r.resend)
     r.sampled_at = .None
     r.pto_count = 0
+    // The time of the next loss may have been that of a packet that is gone.
+    find_losses(mut r, 2, now)
     arm_timer(mut r, now)
 }
 
