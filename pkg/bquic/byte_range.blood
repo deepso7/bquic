@@ -1,0 +1,93 @@
+/// Sets of byte ranges, and a ring that holds the bytes. CRYPTO data uses them, and streams will.
+///
+/// A set is a `Vec` of ranges, lowest first, that neither overlap nor touch.
+namespace bquic
+
+/// Bytes of a stream, from offset `start` up to but not including `end`.
+@derive(Copy, Eq, Show)
+priv struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Adds the bytes of `r`.
+priv fn add_range(mut set: Vec<ByteRange>, r: ByteRange) {
+    if r.start >= r.end { return }
+    // It joins the ranges in `from..to`, which overlap or touch it.
+    let to = set.len()
+    while to > 0 && set[to - 1].start > r.end { to -= 1 }
+    let from = to
+    while from > 0 && set[from - 1].end >= r.start { from -= 1 }
+    if from == to {
+        set.insert_copy(from, r) ?? ()
+        return
+    }
+    set[from] = ByteRange { start: std.num.min<u64>(set[from].start, r.start), end: std.num.max<u64>(set[to - 1].end, r.end) }
+    set.copy_within(from + 1, to, set.len() - to)
+    set.truncate(set.len() - (to - from - 1))
+}
+
+/// Removes the bytes of `r`.
+priv fn remove_range(mut set: Vec<ByteRange>, r: ByteRange) {
+    if r.start >= r.end { return }
+    // It overlaps the ranges in `from..to`.
+    let to = set.len()
+    while to > 0 && set[to - 1].start >= r.end { to -= 1 }
+    let from = to
+    while from > 0 && set[from - 1].end > r.start { from -= 1 }
+    if from == to { return }
+    let below = ByteRange { start: set[from].start, end: r.start }
+    let above = ByteRange { start: r.end, end: set[to - 1].end }
+    set.copy_within(from, to, set.len() - to)
+    set.truncate(set.len() - (to - from))
+    if above.start < above.end { set.insert_copy(from, above) ?? () }
+    if below.start < below.end { set.insert_copy(from, below) ?? () }
+}
+
+/// The smallest ring that is allocated.
+priv const MIN_RING: u64 = 4096
+
+/// The bytes of a stream from offset `start` to `end`. Offset `o` is stored at `o` modulo the size,
+/// a power of two.
+priv struct ByteRing {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// Moves the end up to `end`, if it is lower, and makes room. The caller limits how far.
+priv fn extend_ring(mut r: ByteRing, end: u64) {
+    if end <= r.end { return }
+    if end - r.start > r.bytes.len() {
+        let size = MIN_RING
+        while size < end - r.start { size *= 2 }
+        let grown = ByteRing { bytes: std.bytes.Bytes.zeroed(size), start: r.start, end: r.end }
+        let at = r.start
+        while at < r.end {
+            let run = ring_run(r, ByteRange { start: at, end: r.end })
+            write_ring(mut grown, at, run)
+            at += run.len()
+        }
+        r = move grown
+    }
+    r.end = end
+}
+
+/// Stores bytes that lie between `start` and `end`.
+priv fn write_ring(mut r: ByteRing, offset: u64, data: [u8]) {
+    let done: u64 = 0
+    while done < data.len() {
+        let at = (offset + done) & (r.bytes.len() - 1)
+        let count = std.num.min<u64>(data.len() - done, r.bytes.len() - at)
+        r.bytes.copy_from_slice(at, data, done, count)
+        done += count
+    }
+}
+
+/// The first bytes of `range`, which must lie between `start` and `end`. There may be a second run
+/// after them, but never a third.
+priv fn ring_run(r: ByteRing, range: ByteRange) -> [u8] {
+    if range.start >= range.end { return r.bytes.view_of()[..0] }
+    let at = range.start & (r.bytes.len() - 1)
+    r.bytes.view_of()[at..at + std.num.min<u64>(range.end - range.start, r.bytes.len() - at)]
+}

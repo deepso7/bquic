@@ -1,0 +1,29 @@
+namespace bquic
+
+test "a set of ranges matches an array of flags" {
+    verify.property(seed: 220, trials: 1500) { mut t =>
+        let base = if t.bool() { MAX_VARINT - 64 } else { 0 }
+        let set: Vec<ByteRange> = []
+        let model: [bool; 64] = [false; 64]
+        for _ in 0..t.uint_span(1, 40) {
+            let start = t.pick(64)
+            let end = t.uint_span(start, 64)
+            let add = t.pick(3) > 0
+            let r = ByteRange { start: base + start, end: base + end }
+            if add { add_range(mut set, r) } else { remove_range(mut set, r) }
+            for i in start..end { model[i] = add }
+            let expected: Vec<ByteRange> = []
+            for i in 0..64 {
+                if !model[i] { continue }
+                if i > 0 && model[i - 1] {
+                    let last = expected.len() - 1
+                    expected[last].end += 1
+                } else {
+                    expected.push(ByteRange { start: base + i, end: base + i + 1 })
+                }
+            }
+            if set != expected { return false }
+        }
+        true
+    }
+}
