@@ -1,0 +1,324 @@
+/// A scripted TLS 1.3 server for the handshake tests. It works out its secrets with plain HKDF over
+/// the message bytes, not with the key schedule and running hash the client uses.
+namespace bquic.tls
+
+priv const NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000 * 1_000_000_000 }
+priv const YEAR_NS: i64 = 365 * 86_400 * 1_000_000_000
+priv const SEED: [u8; 32] = [7; 32]
+priv const ROOT_KEY: [u8; 32] = [1; 32]
+priv const LEAF_KEY: [u8; 32] = [2; 32]
+priv const SERVER_SCALAR: [u8; 32] = [3; 32]
+priv const NAME: str = "example.test"
+
+/// Which key signs the handshake.
+@derive(Copy)
+priv enum Signer { Leaf, Ed25519, P384, Rsa }
+
+/// What the server does. A test changes one thing.
+priv struct Script {
+    priv suite: tls.CipherSuite = .Aes128GcmSha256
+    /// Anything but X25519 takes a HelloRetryRequest.
+    priv group: tls.Group = .X25519
+    /// A cookie takes a HelloRetryRequest too.
+    priv cookie: Vec<u8> = []
+    /// The extensions of EncryptedExtensions.
+    priv extensions: Vec<u8>
+    /// A CertificateRequest, whole.
+    priv request: Vec<u8> = []
+    priv chain: Vec<Vec<u8>>
+    priv signer: Signer = .Leaf
+    priv scheme: tls.SigScheme = .EcdsaP256Sha256
+    /// The scheme code to claim, when it isn't `scheme`'s.
+    priv claimed: Option<u16> = .None
+    /// Flips a bit in the last byte of the first message of this type.
+    priv tampered: u8 = 0
+    /// Leaves this message out, with everything after it still consistent.
+    priv omitted: u8 = 0
+}
+
+/// What the server sent, and what it worked out for both sides.
+priv struct Served {
+    priv hello: Vec<u8>
+    /// EncryptedExtensions to Finished.
+    priv flight: Vec<u8>
+    /// Where each message of `flight` starts, and its end.
+    priv starts: Vec<u64>
+    priv client_handshake: Vec<u8>
+    priv server_handshake: Vec<u8>
+    priv client_one_rtt: Vec<u8>
+    priv server_one_rtt: Vec<u8>
+    /// What the client must answer.
+    priv reply: Vec<u8>
+}
+
+priv fn message(ty: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [ty]
+    out.push_u24_be(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+priv fn extension(ty: u16, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(ty)
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+    out
+}
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// A vector led by its 16-bit length.
+priv fn vec16(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+    out
+}
+
+priv fn alpn_extension(name: str) -> Vec<u8> {
+    let list: Vec<u8> = [name.len().to_u8()]
+    list.push_str(name)
+    extension(EXT_ALPN, vec16(list))
+}
+
+priv fn parameters_extension() -> Vec<u8> fails { SetupFailed } {
+    extension(EXT_QUIC_TRANSPORT_PARAMETERS, encoded(server_parameters(), .Server)?)
+}
+
+priv fn validity(from: i64, to: i64) -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: from }, not_after: std.time.Timestamp { ns: to } }
+}
+
+priv fn root_certificate(name: str) -> Vec<u8> fails { SetupFailed } {
+    let authority = tls.CertAuthority {
+        common_name: name.clone(), key: ROOT_KEY, serial: [1; 16], validity: validity(NOW.ns - YEAR_NS, NOW.ns + YEAR_NS),
+    }
+    try { tls.cert_ca_p256(move authority)? } catch { _ => fail SetupFailed {} }
+}
+
+/// A certificate for `host` from the usual root, valid for a year up to `not_after`.
+priv fn leaf_certificate(host: str, not_after: i64) -> Vec<u8> fails { SetupFailed } {
+    let root = root_certificate("root")?
+    try {
+        tls.cert_leaf_p256(host, validity(not_after - YEAR_NS, not_after), root, ROOT_KEY, LEAF_KEY, [2; 16])?
+    } catch {
+        _ => fail SetupFailed {}
+    }
+}
+
+priv fn usual_script() -> Script fails { SetupFailed } {
+    Script {
+        extensions: join([alpn_extension("echo"), parameters_extension()?]),
+        chain: [leaf_certificate(NAME, NOW.ns + YEAR_NS / 2)?],
+    }
+}
+
+/// A store that trusts one certificate.
+priv fn trusting(der: [u8]) -> tls.TrustStore fails { SetupFailed } {
+    let roots = tls.TrustStore.new()
+    try { roots.insert_der(der)? } catch { _ => fail SetupFailed {} }
+    roots
+}
+
+/// Trusts the usual root and offers "first" and "echo".
+priv fn usual_config() -> ClientConfig fails { SetupFailed } {
+    let roots = trusting(root_certificate("root")?)?
+    ClientConfig {
+        server_name: .Dns(NAME),
+        roots,
+        alpn: ["first", "echo"],
+        transport_parameters: TransportParameters { initial_source_connection_id: cid(b"\x01\x02\x03"), initial_max_data: 5000 },
+    }
+}
+
+/// The body of an extension in a ClientHello, read without the client's own reader.
+priv fn hello_extension(hello: [u8], ty: u16) -> Option<Vec<u8>> {
+    // Type, length, version, random, then an empty session ID.
+    let at: u64 = 4 + 2 + 32 + 1
+    at += 2 + std.bytes.load_u16_be(hello, at).to_u64()
+    at += 1 + hello[at].to_u64()
+    at += 2
+    while at < hello.len() {
+        let len = std.bytes.load_u16_be(hello, at + 2).to_u64()
+        if std.bytes.load_u16_be(hello, at) == ty { return .Some(std.slice.to_vec(hello[at + 4..at + 4 + len])) }
+        at += 4 + len
+    }
+    .None
+}
+
+/// A ServerHello, or a HelloRetryRequest when `random` says so.
+priv fn server_hello(random: [u8; 32], suite: u16, extensions: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = [3, 3]
+    body.push_bytes(random)
+    body.push(0)
+    body.push_u16_be(suite)
+    body.push(0)
+    body.push_bytes(vec16(extensions))
+    message(SERVER_HELLO, body)
+}
+
+priv fn tls13_extension() -> Vec<u8> { extension(EXT_SUPPORTED_VERSIONS, [3, 4]) }
+
+priv fn retry_request(script: Script) -> Vec<u8> {
+    let extensions = tls13_extension()
+    if script.group != .X25519 {
+        let code: Vec<u8> = []
+        code.push_u16_be(script.group.code())
+        extensions.push_bytes(extension(EXT_KEY_SHARE, code))
+    }
+    if !script.cookie.is_empty() { extensions.push_bytes(extension(EXT_COOKIE, vec16(script.cookie))) }
+    server_hello(RETRY_RANDOM, script.suite.code(), extensions)
+}
+
+/// The server's KeyShareEntry for `group`.
+priv fn share_entry(group: tls.Group) -> Vec<u8> {
+    let share = std.bytes.Bytes.new()
+    if group is .X25519 { share.push_bytes(std.crypto.x25519_public(SERVER_SCALAR)) } else { tls.p256_public(SERVER_SCALAR, mut share) }
+    let out: Vec<u8> = []
+    out.push_u16_be(group.code())
+    out.push_bytes(vec16(share))
+    out
+}
+
+priv fn digest_of(hash: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(hash.len(), 0)
+    tls.hash_into(hash, data, mut out.slice_mut(0, hash.len()))
+    out
+}
+
+priv fn extract(hash: tls.HashAlg, salt: [u8], ikm: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(hash.len(), 0)
+    tls.hkdf_extract(hash, salt, ikm, mut out.slice_mut(0, hash.len()))
+    out
+}
+
+/// Derive-Secret over `messages` (RFC 8446 section 7.1).
+priv fn derive(hash: tls.HashAlg, secret: [u8], label: str, messages: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(hash.len(), 0)
+    tls.derive_secret(hash, secret, label, digest_of(hash, messages), mut out.slice_mut(0, hash.len()))
+    out
+}
+
+priv fn finished(hash: tls.HashAlg, secret: [u8], messages: [u8]) -> Vec<u8> {
+    let key: Vec<u8> = Vec.filled(hash.len(), 0)
+    tls.hkdf_expand_label(hash, secret, "finished", b"", mut key.slice_mut(0, hash.len()))
+    let mac: Vec<u8> = Vec.filled(hash.len(), 0)
+    tls.hmac_into(hash, key, digest_of(hash, messages), mut mac.slice_mut(0, hash.len()))
+    message(FINISHED, mac)
+}
+
+priv fn sign(script: Script, content: [u8]) -> Vec<u8> fails { SetupFailed } {
+    try { sign_as(script, content)? } catch { _ => fail SetupFailed {} }
+}
+
+priv fn sign_as(script: Script, content: [u8]) -> Vec<u8> fails { tls.ServerConfigError, tls.BadSignature } {
+    let key = match script.signer {
+        .Leaf => tls.ServerKey.p256(LEAF_KEY)?
+        .Ed25519 => tls.ServerKey.from_pem(ED25519_KEY)?
+        .P384 => tls.ServerKey.from_pem(P384_KEY)?
+        .Rsa => tls.ServerKey.from_pem(RSA_KEY)?
+    }
+    defer key.wipe()
+    // The two PSS families differ only in which certificates they go with.
+    let scheme: tls.SigScheme = match script.scheme {
+        .RsaPssPssSha256 => .RsaPssRsaeSha256
+        .RsaPssPssSha384 => .RsaPssRsaeSha384
+        .RsaPssPssSha512 => .RsaPssRsaeSha512
+        other => other
+    }
+    key.sign_scheme(scheme, content, [9; 32])?
+}
+
+/// The server's (EC)DHE secret.
+priv fn server_shared(group: tls.Group, peer: [u8]) -> Vec<u8> fails { SetupFailed } {
+    try {
+        if group is .X25519 { return std.slice.to_vec(std.crypto.x25519_shared(SERVER_SCALAR, tls.array32(peer))?) }
+        let secret = tls.p256_shared(SERVER_SCALAR, peer)?
+        let bytes = std.slice.to_vec(secret.expose())
+        secret.wipe()
+        bytes
+    } catch {
+        _ => fail SetupFailed {}
+    }
+}
+
+/// Everything the server sends after a ClientHello. `prefix` holds the messages before it.
+priv fn serve(script: Script, prefix: [u8], client_hello: [u8]) -> Served fails { SetupFailed } {
+    let hash = script.suite.hash()
+    let offered = hello_extension(client_hello, EXT_KEY_SHARE) ?? []
+    let share_len = script.group.share_len()
+    // One entry: list length, group, key length, key.
+    if offered.len() != 6 + share_len || std.bytes.load_u16_be(offered, 2) != script.group.code() { fail SetupFailed {} }
+    let peer = offered.view_of()[6..]
+    let shared = server_shared(script.group, peer)?
+
+    let all = std.slice.to_vec(prefix)
+    all.push_bytes(client_hello)
+    let hello = server_hello([0x5a; 32], script.suite.code(), join([extension(EXT_KEY_SHARE, share_entry(script.group)), tls13_extension()]))
+    all.push_bytes(hello)
+    let zeros: Vec<u8> = Vec.filled(hash.len(), 0)
+    let early = extract(hash, b"", zeros)
+    let handshake = extract(hash, derive(hash, early, "derived", b""), shared)
+    let client_handshake = derive(hash, handshake, "c hs traffic", all)
+    let server_handshake = derive(hash, handshake, "s hs traffic", all)
+    let master = extract(hash, derive(hash, handshake, "derived", b""), zeros)
+
+    let flight: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let send_from = all.len()
+    let add = [ENCRYPTED_EXTENSIONS, CERTIFICATE_REQUEST, CERTIFICATE, CERTIFICATE_VERIFY, FINISHED]
+    for ty in add {
+        let msg: Vec<u8> = match ty {
+            ENCRYPTED_EXTENSIONS => message(ty, vec16(script.extensions))
+            CERTIFICATE_REQUEST => script.request.clone()
+            CERTIFICATE => certificate_message(script.chain)
+            CERTIFICATE_VERIFY => {
+                let content: Vec<u8> = Vec.filled(64, 0x20)
+                content.push_str("TLS 1.3, server CertificateVerify")
+                content.push(0)
+                content.push_bytes(digest_of(hash, all))
+                let body: Vec<u8> = []
+                body.push_u16_be(script.claimed ?? script.scheme.code())
+                body.push_bytes(vec16(sign(script, content)?))
+                message(ty, body)
+            }
+            _ => finished(hash, server_handshake, all)
+        }
+        if msg.is_empty() || ty == script.omitted { continue }
+        if ty == script.tampered {
+            let last = msg.len() - 1
+            msg[last] = msg[last] ^ 1
+        }
+        starts.push(all.len() - send_from)
+        all.push_bytes(msg)
+    }
+    flight.push_bytes(all.view_of()[send_from..])
+    starts.push(flight.len())
+    let client_one_rtt = derive(hash, master, "c ap traffic", all)
+    let server_one_rtt = derive(hash, master, "s ap traffic", all)
+    let reply: Vec<u8> = []
+    if !script.request.is_empty() {
+        reply.push_bytes(message(CERTIFICATE, [0, 0, 0, 0]))
+        all.push_bytes(reply)
+    }
+    reply.push_bytes(finished(hash, client_handshake, all))
+    Served { hello, flight, starts, client_handshake, server_handshake, client_one_rtt, server_one_rtt, reply }
+}
+
+priv fn certificate_message(chain: Vec<Vec<u8>>) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for der in chain {
+        list.push_u24_be(der.len().to_u32())
+        list.push_bytes(der)
+        list.push_u16_be(0)
+    }
+    let body: Vec<u8> = [0]
+    body.push_u24_be(list.len().to_u32())
+    body.push_bytes(list)
+    message(CERTIFICATE, body)
+}
