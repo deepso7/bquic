@@ -129,7 +129,10 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64) -> bool fails { 
     c.sent_frames.clear()
     // During the handshake every packet repeats what arrived, in case an ACK was lost.
     if c.seen[s].ack_at is .Some(_) || !(space is .Application) {
-        if write_received_ack(mut c.seen[s], mut c.frames, c.clock, room)? is .Some(largest) { c.sent_frames.push(.Ack(largest)) }
+        // Beside a long token, a long ACK would leave no room for the data, and `transmit` would never
+        // be done.
+        let ack_room = if has_data_to_send(c.output[s]) { room / 2 } else { room }
+        if write_received_ack(mut c.seen[s], mut c.frames, c.clock, ack_room)? is .Some(largest) { c.sent_frames.push(.Ack(largest)) }
     }
     let quiet = c.frames.len()
     if space is .Application { fill_control_frames(mut c, room)? }
