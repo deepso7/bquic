@@ -1,0 +1,219 @@
+/// Traffic secrets and the keys derived from them (RFC 9001 sections 5.1, 5.2 and 6.1).
+///
+/// Every type here is linear and keeps its secret bytes in one heap slot. The compiler refuses to
+/// copy or drop one, moving one leaves no copy behind, and `wipe` is the only way to be rid of it.
+/// Creating a key allocates; using it doesn't.
+namespace bquic
+
+/// The salt for Initial secrets (RFC 9001 section 5.2).
+priv const INITIAL_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+    0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+]
+
+/// A traffic secret whose length doesn't match its suite's hash.
+@derive(Copy, Eq, Show)
+pub struct BadSecretLength {
+    pub len: u64
+}
+
+/// The secret one side sends with at one encryption level (RFC 9001 section 5.1).
+pub linear struct TrafficSecret {
+    priv suite: tls.CipherSuite
+    /// SHA-256 suites use the first 32 bytes.
+    priv bytes: std.crypto.Secret<[u8; 48]>
+}
+
+/// Both sides' Initial secrets (RFC 9001 section 5.2).
+pub linear struct InitialSecrets {
+    pub client: TrafficSecret
+    pub server: TrafficSecret
+}
+
+/// The key and IV that seal and open packet payloads (RFC 9001 section 5.3). A key update
+/// replaces it.
+pub linear struct PacketKey {
+    priv suite: tls.CipherSuite
+    priv body: std.crypto.Secret<PacketKeyBody>
+}
+
+/// The key that hides packet numbers and header bits (RFC 9001 section 5.4). It outlives key
+/// updates (RFC 9001 section 6.1).
+pub linear struct HeaderKey {
+    priv suite: tls.CipherSuite
+    priv body: std.crypto.Secret<HeaderKeyBody>
+}
+
+/// `aes` is blank for ChaCha20-Poly1305 and `chacha` is zero for AES.
+priv struct PacketKeyBody {
+    priv aes: std.crypto.AesGcmKey
+    priv chacha: [u8; 32]
+    priv iv: [u8; 12]
+}
+
+/// `round_keys` and `rounds` are for AES, `chacha` for ChaCha20.
+priv struct HeaderKeyBody {
+    priv round_keys: [u8; 240]
+    priv rounds: u64
+    priv chacha: [u8; 32]
+}
+
+impl std.crypto.SecretStruct for PacketKeyBody {}
+
+impl std.crypto.Wipe for PacketKeyBody {
+    fn wipe_in_place(mut x: Self) {
+        x.aes.wipe()
+        std.mem.volatile_zero(mut x.chacha)
+        std.mem.volatile_zero(mut x.iv)
+    }
+    fn wipe_blank() -> Self {
+        PacketKeyBody { aes: std.crypto.Wipe.wipe_blank(), chacha: [0; 32], iv: [0; 12] }
+    }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_transfer(mut src.aes, mut dst.aes)
+        std.crypto.Wipe.wipe_transfer(mut src.chacha, mut dst.chacha)
+        std.crypto.Wipe.wipe_transfer(mut src.iv, mut dst.iv)
+    }
+}
+
+impl std.crypto.SecretStruct for HeaderKeyBody {}
+
+impl std.crypto.Wipe for HeaderKeyBody {
+    fn wipe_in_place(mut x: Self) {
+        std.mem.volatile_zero(mut x.round_keys)
+        std.mem.volatile_zero(mut x.chacha)
+        x.rounds = 0
+    }
+    fn wipe_blank() -> Self {
+        HeaderKeyBody { round_keys: [0; 240], rounds: 0, chacha: [0; 32] }
+    }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.round_keys, src.round_keys)
+        dst.rounds = src.rounds
+        std.crypto.Wipe.wipe_transfer(mut src.chacha, mut dst.chacha)
+        std.crypto.Wipe.wipe_in_place(mut src)
+    }
+}
+
+/// Takes a secret from the TLS key schedule. `secret` must be as long as the suite's hash: 32
+/// bytes, or 48 for AES-256-GCM. The caller still has to wipe its own copy.
+pub fn TrafficSecret.new(suite: tls.CipherSuite, secret: [u8]) -> TrafficSecret fails { BadSecretLength } {
+    if secret.len() != suite.hash().len() { fail BadSecretLength { len: secret.len() } }
+    let bytes = std.crypto.Secret.init_with<[u8; 48]>([0; 48]) { mut slot =>
+        let _ = std.slice.copy_bytes(mut slot[..secret.len()], secret)
+    }
+    TrafficSecret { suite, bytes }
+}
+
+/// The cipher suite this secret belongs to.
+pub fn TrafficSecret.suite(s: TrafficSecret) -> tls.CipherSuite { s.suite }
+
+/// HKDF-Expand-Label with an empty context, filling `out` (RFC 9001 section 5.1).
+priv fn expand_secret(s: TrafficSecret, label: str, mut out: [u8]) requires label.len() <= 16 && label.len() >= 1 && out.len() <= 48 {
+    let hash = s.suite.hash()
+    tls.hkdf_expand_label(hash, s.bytes.expose_bytes()[..hash.len()], label, b"", mut out)
+}
+
+/// The secret for the next key phase (RFC 9001 section 6.1). Derive a new `PacketKey` from it and
+/// keep the `HeaderKey`. Both secrets still have to be wiped.
+pub fn TrafficSecret.next(s: TrafficSecret) -> TrafficSecret {
+    let bytes = std.crypto.Secret.init_with<[u8; 48]>([0; 48]) { mut slot =>
+        expand_secret(s, "quic ku", mut slot[..s.suite.hash().len()])
+    }
+    TrafficSecret { suite: s.suite, bytes }
+}
+
+/// The payload key and IV: labels "quic key" and "quic iv" (RFC 9001 section 5.1).
+pub fn TrafficSecret.packet_key(s: TrafficSecret) -> PacketKey {
+    let body = std.crypto.Secret.init_with<PacketKeyBody>(std.crypto.Wipe.wipe_blank()) { mut slot =>
+        fill_packet_key(s, mut slot)
+    }
+    PacketKey { suite: s.suite, body }
+}
+
+priv fn fill_packet_key(s: TrafficSecret, mut body: PacketKeyBody) {
+    expand_secret(s, "quic iv", mut body.iv)
+    match s.suite {
+        .ChaCha20Poly1305Sha256 => expand_secret(s, "quic key", mut body.chacha)
+        .Aes128GcmSha256 | .Aes256GcmSha384 => {
+            let key: [u8; 32] = [0; 32]
+            let len = s.suite.aead().key_len()
+            expand_secret(s, "quic key", mut key[..len])
+            let made = try body.aes.init_in_place(key[..len])
+            std.mem.volatile_zero(mut key)
+            assert made.is_ok()
+        }
+    }
+}
+
+/// The header protection key: label "quic hp" (RFC 9001 sections 5.1 and 5.4). Derive it once per
+/// encryption level, never from a `next` secret.
+pub fn TrafficSecret.header_key(s: TrafficSecret) -> HeaderKey {
+    let body = std.crypto.Secret.init_with<HeaderKeyBody>(std.crypto.Wipe.wipe_blank()) { mut slot =>
+        fill_header_key(s, mut slot)
+    }
+    HeaderKey { suite: s.suite, body }
+}
+
+priv fn fill_header_key(s: TrafficSecret, mut body: HeaderKeyBody) {
+    match s.suite {
+        .ChaCha20Poly1305Sha256 => expand_secret(s, "quic hp", mut body.chacha)
+        .Aes128GcmSha256 | .Aes256GcmSha384 => {
+            let key: [u8; 32] = [0; 32]
+            let len = s.suite.aead().key_len()
+            expand_secret(s, "quic hp", mut key[..len])
+            body.rounds = aes_expand_rk(key[..len], mut body.round_keys)
+            std.mem.volatile_zero(mut key)
+        }
+    }
+}
+
+/// Zeroes the secret and frees it.
+pub fn TrafficSecret.wipe(move s: TrafficSecret) {
+    let TrafficSecret { suite: _, bytes } = s
+    bytes.wipe()
+}
+
+/// Zeroes the key and frees it.
+pub fn PacketKey.wipe(move k: PacketKey) {
+    let PacketKey { suite: _, body } = k
+    body.wipe()
+}
+
+/// Zeroes the key and frees it.
+pub fn HeaderKey.wipe(move k: HeaderKey) {
+    let HeaderKey { suite: _, body } = k
+    body.wipe()
+}
+
+/// Both sides' Initial secrets, from the Destination Connection ID of the client's first Initial
+/// (RFC 9001 section 5.2). After a Retry, call it again with the ID the server chose. Anyone who
+/// sees that packet can derive these too, so they authenticate nobody.
+pub fn InitialSecrets.new(client_dcid: [u8]) -> InitialSecrets {
+    let initial: [u8; 32] = [0; 32]
+    tls.hkdf_extract(.Sha256, INITIAL_SALT, client_dcid, mut initial)
+    let client = initial_secret(initial, "client in")
+    let server = initial_secret(initial, "server in")
+    std.mem.volatile_zero(mut initial)
+    InitialSecrets { client, server }
+}
+
+priv fn initial_secret(initial: [u8; 32], label: str) -> TrafficSecret requires label.len() == 9 {
+    let bytes = std.crypto.Secret.init_with<[u8; 48]>([0; 48]) { mut slot =>
+        tls.hkdf_expand_label(.Sha256, initial, label, b"", mut slot[..32])
+    }
+    TrafficSecret { suite: .Aes128GcmSha256, bytes }
+}
+
+/// Zeroes both secrets and frees them.
+pub fn InitialSecrets.wipe(move s: InitialSecrets) {
+    let InitialSecrets { client, server } = s
+    client.wipe()
+    server.wipe()
+}
+
+/// Splits the pair into `(client, server)`, each to be wiped on its own.
+pub fn InitialSecrets.into_parts(move s: InitialSecrets) -> (TrafficSecret, TrafficSecret) {
+    let InitialSecrets { client, server } = s
+    (move client, move server)
+}
