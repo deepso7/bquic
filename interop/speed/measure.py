@@ -9,25 +9,34 @@ import json
 import os
 import pathlib
 import resource
+import signal
 import subprocess
 import sys
+import threading
 
 LIMIT_S = 60
+START_LIMIT_S = 10
 
 
 def start(command):
     """Starts a server or the relay, and waits until it listens."""
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    line = process.stdout.readline()
-    if line != "listening\n":
-        stop(process)
-        raise RuntimeError(f"{command[0]}: {line.strip()}")
-    return process
+    limit = threading.Timer(START_LIMIT_S, os.kill, (process.pid, signal.SIGKILL))
+    limit.start()
+    said = []  # Such as a warning about the size of a buffer.
+    for line in process.stdout:
+        if line == "listening\n":
+            limit.cancel()
+            return process
+        said.append(line.strip())
+    limit.cancel()
+    stop(process)
+    raise RuntimeError(f"{command[0]} didn't start: {' '.join(said)}")
 
 
 def stop(process):
     """Returns the CPU time it took, in seconds."""
-    process.kill()
+    os.kill(process.pid, signal.SIGKILL)  # `Popen.kill` might reap it, and its CPU time would be gone.
     _, status, usage = os.wait4(process.pid, 0)
     process.returncode = os.waitstatus_to_exitcode(status)
     process.stdout.close()
@@ -36,7 +45,7 @@ def stop(process):
 
 def transfer(folder, run):
     server, relay = f"127.0.0.1:{run['port']}", f"127.0.0.1:{run['port'] + 1}"
-    started = []
+    started, cpu = [], []
     try:
         started.append(start([*run["program"], "server", server, f"{folder}/cert.pem", f"{folder}/key.pem"]))
         if run["relay"] is not None:
@@ -47,9 +56,10 @@ def transfer(folder, run):
         result = {"us": int(done.stdout)} if done.returncode == 0 else {"error": done.stderr.strip()}
     except subprocess.TimeoutExpired:
         result = {"error": f"took over {LIMIT_S} s"}
-    except RuntimeError as error:
+    except (OSError, RuntimeError, ValueError) as error:
         result = {"error": str(error)}
-    cpu = [stop(process) for process in started]
+    finally:
+        cpu = [stop(process) for process in started]
     return result | {"server_cpu": cpu[0] if cpu else 0}
 
 

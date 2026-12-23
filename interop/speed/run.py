@@ -6,6 +6,7 @@
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 import pathlib
@@ -16,6 +17,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.parse
 
 import psutil
 
@@ -75,7 +77,7 @@ def build(args, folder, inside):
     programs = {}
     for revision in args.bquic if "bquic" in args.libraries else []:
         name = "bquic" if revision == "." else f"bquic@{revision}"
-        source = folder / name.replace("/", "-")
+        source = folder / urllib.parse.quote(name, safe="@")
         copy_source(revision, source)
         quietly([*inside, "sh", "-c", 'cd "$0" && blood pkg fetch && blood build bquic_speed.main -o speed-bquic', source])
         programs[name] = [str(source / "speed-bquic")]
@@ -158,7 +160,8 @@ class Meter:
             if not counts:
                 return output["results"], output["dropped"]
             share = max(0, busy - output["cpu"]) / passed / self.cores
-            if share < QUIET or self.patience <= 0:
+            if share < QUIET or self.patience <= passed:
+                self.patience -= passed if share >= QUIET else 0
                 self.shares.append(share)
                 return output["results"], output["dropped"]
             self.patience -= passed
@@ -238,14 +241,20 @@ def compare(args, folder, inside):
     meter.report()
 
 
+def positive(text):
+    if int(text) < 1:
+        raise ValueError
+    return int(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*", help=f"some of: {' '.join(CASES)}; all if none is named")
     parser.add_argument("--linux", action="store_true", help="run in a container, which also has ngtcp2")
     parser.add_argument("--libraries", type=lambda text: text.split(","), help=f"such as bquic,quinn; all are bquic,{','.join(OTHERS)}")
     parser.add_argument("--bquic", action="append", help="a commit or branch to build bquic from, or . for this checkout, which is the default; can be repeated")
-    parser.add_argument("--rounds", type=int, default=5, help="how many runs count of each, with other seeds")
-    parser.add_argument("--parallel", type=int, default=6, help="how many runs through the relay go side by side")
+    parser.add_argument("--rounds", type=positive, default=5, help="how many runs count of each, with other seeds")
+    parser.add_argument("--parallel", type=positive, default=6, help="how many runs through the relay go side by side")
     parser.add_argument("--patience", type=float, default=60, help="how many seconds to spend on waiting for a quiet machine and on rounds that others disturbed")
     # Below the ports that Linux gives out, which OrbStack also takes on this side for what its containers send.
     parser.add_argument("--port", type=int, default=25000, help="the first of the ports to use")
@@ -260,6 +269,11 @@ def main():
         parser.error("ngtcp2 needs --linux")
     folder = args.folder.resolve() / ("linux" if args.linux else "host")
     folder.mkdir(parents=True, exist_ok=True)
+    in_use = open(folder / "in-use", "w")
+    try:
+        fcntl.flock(in_use, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"Something else runs in {folder}. Name another with --folder.")
     with container(folder) if args.linux else contextlib.nullcontext([]) as inside:
         compare(args, folder, inside)
 
