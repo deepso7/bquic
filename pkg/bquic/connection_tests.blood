@@ -478,11 +478,11 @@ test "frames a server may send after the handshake, and those it may not" {
     assert reaction(b"\x01\x07\x01\xaa\x10\x05\x12\x05\x13\x05\x14\x00\x16\x00\x1b12345678\x1e")? is .None
 
     let refused: [(Vec<u8>, TransportError); 12] = [
-        // A stream of the server's, which we allow none: with data, reset, blocked, or both ways.
-        (b"\x0a\x03\x01a", .StreamLimitError),
-        (b"\x04\x01\x00\x00", .StreamLimitError),
-        (b"\x15\x03\x00", .StreamLimitError),
-        (b"\x05\x01\x00", .StreamLimitError),
+        // The first stream of the server's over the limit of 100: with data, reset, blocked, or stopped.
+        (b"\x0a\x41\x93\x01a", .StreamLimitError),
+        (b"\x04\x41\x91\x00\x00", .StreamLimitError),
+        (b"\x15\x41\x93\x00", .StreamLimitError),
+        (b"\x05\x41\x91\x00", .StreamLimitError),
         // It can't ask about a stream only it sends on, or about ours, which we never opened.
         (b"\x05\x03\x00", .StreamStateError),
         (b"\x11\x00\x05", .StreamStateError),

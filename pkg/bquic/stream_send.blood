@@ -1,0 +1,71 @@
+/// The sending part of a stream (RFC 9000 section 3.1).
+namespace bquic
+
+/// What we send on one stream, or `over` from the start if only the peer sends on it.
+priv struct SendPart {
+    /// What was written and isn't acknowledged. New data goes out up to the peer's MAX_STREAM_DATA.
+    pub data: SendBuffer = SendBuffer {}
+    /// Whether the application called `finish`.
+    pub finished: bool = false
+    /// Whether the end of the stream has to be sent, or sent again.
+    pub fin_due: bool = false
+    pub fin_acked: bool = false
+    /// The code of our RESET_STREAM. No data goes out after that.
+    pub reset: Option<u64> = .None
+    pub reset_due: bool = false
+    pub reset_acked: bool = false
+    /// What the RESET_STREAM gives as the final size.
+    pub final_size: u64 = 0
+    /// The code of the peer's STOP_SENDING, if the application still wanted to write.
+    pub stopped: Option<u64> = .None
+    /// Whether the application knows that nothing more is sent.
+    pub told: bool = false
+    /// Whether `Writable` is owed once there is room.
+    pub wants_room: bool = false
+    /// The limit named in the last STREAM_DATA_BLOCKED.
+    pub blocked_at: Option<u64> = .None
+    /// Nothing is left to do, for us or the application.
+    pub over: bool = false
+}
+
+/// Whether the application can still write.
+priv fn is_writing(s: SendPart) -> bool { !s.over && !s.finished && s.reset is .None }
+
+/// How much more fits in a buffer of `size` bytes.
+priv fn send_room(s: SendPart, size: u64) -> u64 { size.saturating_sub(s.data.ring.end - s.data.ring.start) }
+
+/// Whether there is new data that the stream's own limit lets out.
+priv fn has_new_data(s: SendPart) -> bool { s.data.next < std.num.min<u64>(s.data.ring.end, s.data.limit) }
+
+/// Whether a STREAM frame can go out, with `credit` bytes left for new data on the connection. Data
+/// that is sent again, and the end alone, take none (RFC 9000 section 4.1).
+priv fn has_stream_frame(s: SendPart, credit: u64) -> bool {
+    if s.over || s.reset is .Some(_) { return false }
+    !s.data.again.is_empty() || (credit > 0 && has_new_data(s)) || (s.fin_due && s.data.next == s.data.ring.end)
+}
+
+/// Whether to say that the peer's limit for the stream holds back data, once for each limit (RFC 9000
+/// section 4.1).
+priv fn is_blocked_unsaid(s: SendPart) -> bool {
+    s.reset is .None && s.data.next == s.data.limit && s.data.next < s.data.ring.end && s.blocked_at != .Some(s.data.limit)
+}
+
+/// Gives up sending, with a RESET_STREAM (RFC 9000 section 3.1).
+priv fn reset_sending(mut s: SendPart, code: u64) {
+    s.reset = .Some(code)
+    s.reset_due = true
+    // Only what was sent counts, not what was written (RFC 9000 section 4.5).
+    s.final_size = s.data.next
+    s.data = SendBuffer {}
+    s.wants_room = false
+}
+
+/// Sees whether the peer has everything, or knows of the reset, and the application is done too.
+priv fn check_sending_over(mut s: SendPart) {
+    if s.reset is .Some(_) {
+        if s.reset_acked && s.told { s.over = true }
+    } else if s.fin_acked && s.data.ring.start == s.data.ring.end {
+        s.over = true
+        s.data = SendBuffer {}
+    }
+}

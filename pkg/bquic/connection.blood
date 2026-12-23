@@ -1,18 +1,18 @@
-/// A QUIC connection. So far it is only a client's, and carries no streams.
+/// A QUIC connection. So far it is only a client's.
 ///
 /// `Connection` reads no socket, clock or random source. Whoever drives it does this in a loop:
 ///
 /// 1. Pass datagrams that arrived to `receive`.
 /// 2. When `deadline` has come, call `expire`.
-/// 3. Take what `event` returns.
+/// 3. Take what `event` returns, and use the streams: see `connection_streams`.
 /// 4. Call `transmit`, send the batch, and say how much of it went with `sent`. If the socket took
 ///    only some, wait until it takes more, call `sent` with 0 to drop what may no longer go, and
 ///    send the rest. `transmit` adds nothing until the batch is empty.
 ///
 /// It is over when `deadline` returns `.None`.
 ///
-/// The work is split up by file: `connection_receive`, `connection_handshake`, `connection_send` and
-/// `connection_close`.
+/// The work is split up by file: `connection_receive`, `connection_handshake`, `connection_streams`,
+/// `connection_send` and `connection_close`.
 namespace bquic
 
 /// The length of the connection IDs we issue. A short header doesn't say, so it is always the same.
@@ -33,6 +33,8 @@ pub struct ClientConfig {
     /// How long nothing may arrive before the connection ends, at least 1 ms. The server can shorten
     /// it, and it is never less than three probe timeouts (RFC 9000 section 10.1).
     pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// What the server may send and open.
+    pub limits: Limits = Limits {}
 }
 
 /// Why a connection ended.
@@ -59,6 +61,15 @@ pub enum CloseCause {
 pub enum Event {
     /// The handshake is complete, and `Connection.peer` says what it agreed.
     Connected
+    /// The peer opened a stream.
+    Opened { stream: Stream }
+    /// More can be read from a stream, or it ended, or the peer reset it, which `read` then says.
+    Readable { stream: Stream }
+    /// `write` or `writable` found a stream full, and now there is room. Or the peer asked us to stop
+    /// sending on it, which they then say.
+    Writable { stream: Stream }
+    /// `open` failed, and now the peer allows another stream.
+    StreamsAvailable { dir: Dir }
     /// Nothing more will be exchanged. `deadline` may still ask for time, to deal with late packets.
     Closed { cause: CloseCause }
 }
@@ -118,6 +129,7 @@ pub linear struct Connection {
     /// Whether to send something ack-eliciting, whatever it is.
     priv probe: [bool; 3] = [false, false, false]
     priv recovery: Recovery
+    priv streams: Streams
     /// Whether a probe has yet to go out. Until it does, the recovery timer has nothing to add.
     priv probing: bool = false
     /// How many packets couldn't be opened, with any key (RFC 9001 section 6.6).
@@ -129,6 +141,8 @@ pub linear struct Connection {
 
     /// PATH_CHALLENGE data to send back.
     priv challenges: Vec<[u8; 8]> = []
+    /// The numbers of the packets with answers that the peer may not have.
+    priv answers: Vec<u64> = []
     priv ping: bool = false
 
     priv idle_timeout: std.time.Duration
@@ -145,6 +159,8 @@ pub linear struct Connection {
     priv payload: std.bytes.Bytes = std.bytes.Bytes.new()
     priv frames: std.bytes.Bytes = std.bytes.Bytes.new()
     priv sent_frames: Vec<SentFrame> = []
+    /// What follows `frames` in the packet being built.
+    priv tail: Option<StreamTail> = .None
 }
 
 /// Starts connecting to the server at `address`: the first datagram is ready to `transmit`.
@@ -158,11 +174,14 @@ pub fn Connection.client(
     now: std.time.Instant,
     wall: std.time.Timestamp,
 ) -> Connection fails { bquic.tls.BadConfig } {
-    let ClientConfig { server_name, roots, alpn, idle_timeout } = config
+    let ClientConfig { server_name, roots, alpn, idle_timeout, limits } = config
     let idle_ms = std.num.max<i64>(idle_timeout.ns / 1_000_000, 0).to_u64()
     // Zero would mean that there is no timeout, and an unanswered connection would never end. This is
     // the ID of max_idle_timeout.
     if idle_ms == 0 { fail .BadTransportParameters(.Invalid { id: 0x01 }) }
+    // The IDs of initial_max_streams_bidi and initial_max_streams_uni.
+    if limits.bidi_streams > MAX_OPEN_STREAMS { fail .BadTransportParameters(.Invalid { id: 0x08 }) }
+    if limits.uni_streams > MAX_OPEN_STREAMS { fail .BadTransportParameters(.Invalid { id: 0x09 }) }
     let local_id = made_up_id(seed, "local connection id", LOCAL_ID_LEN)
     let original_id = made_up_id(seed, "first destination id", FIRST_ID_LEN)
     let tls_seed: [u8; 32] = [0; 32]
@@ -172,9 +191,14 @@ pub fn Connection.client(
         server_name,
         roots,
         alpn,
-        // Streams: until there are any, the peer gets no credit to open or fill one.
         transport_parameters: bquic.tls.TransportParameters {
             max_idle_timeout_ms: idle_ms,
+            initial_max_data: limits.connection_window,
+            initial_max_stream_data_bidi_local: limits.stream_window,
+            initial_max_stream_data_bidi_remote: limits.stream_window,
+            initial_max_stream_data_uni: limits.stream_window,
+            initial_max_streams_bidi: limits.bidi_streams,
+            initial_max_streams_uni: limits.uni_streams,
             initial_source_connection_id: local_id,
         },
     }, tls_seed, wall)?
@@ -207,6 +231,7 @@ pub fn Connection.client(
             Reassembly { limit: MAX_CRYPTO_BUFFER },
         ],
         recovery: Recovery { role: .Client },
+        streams: new_streams(.Client, limits),
         idle_timeout: std.time.Duration { ns: idle_ms.to_i64() * 1_000_000 },
         active_at: now,
     }
@@ -222,7 +247,14 @@ priv fn made_up_id(seed: [u8; 32], label: str, len: u64) -> ConnectionId require
 }
 
 /// The next event, or `.None` if nothing more has happened.
-pub fn Connection.event(mut c: Connection) -> Option<Event> { c.events.try_remove(0) }
+///
+/// `Readable` and `Writable` come once for each change, and not at all if they are no longer true.
+pub fn Connection.event(mut c: Connection) -> Option<Event> {
+    let e = c.events.try_remove(0)
+    if e is .Some(.Readable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].readable_queued = false }
+    if e is .Some(.Writable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].writable_queued = false }
+    e
+}
 
 /// What the handshake agreed and proved about the server, from `Connected` on.
 pub fn Connection.peer(c: Connection) -> Option<view bquic.tls.Peer> {
@@ -321,6 +353,7 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
             .Ack(largest) => forget_received(mut c.seen[s], largest)
             .Crypto(range) => data_acked(mut c.output[s], range)
             .RetireConnectionId(sequence) => id_retired(mut c.peer_ids, sequence)
+            _ => stream_frame_acked(mut c.streams, mut c.events, f)
         }
     }
     for f in c.recovery.resend {
@@ -328,6 +361,7 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
             .Ack(_) => {}
             .Crypto(range) => send_again(mut c.output[s], range)
             .RetireConnectionId(sequence) => retire_again(mut c.peer_ids, sequence)
+            _ => stream_frame_lost(mut c.streams, f)
         }
     }
 }

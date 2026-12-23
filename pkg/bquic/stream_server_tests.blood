@@ -1,0 +1,552 @@
+/// Streams for the scripted server, and an application for the client. The server shares only
+/// `SendBuffer` and `Reassembly` with the engine, and judges the client by its own count of the
+/// limits.
+namespace bquic
+
+/// The byte at `offset` of a stream, in either direction.
+priv fn flow_byte(stream: Stream, offset: u64) -> u8 { stream_byte(offset) ^ (stream.id * 37).to_u8() }
+
+priv fn flow_bytes(stream: Stream, offset: u64, len: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(len)
+    let mask = (stream.id * 37).to_u8()
+    for i in offset..offset + len { b.push_byte(stream_byte(i) ^ mask) }
+    b
+}
+
+/// A stream as the server sees it.
+priv struct ServerStream {
+    pub id: Stream
+    priv input: Reassembly
+    /// The MAX_STREAM_DATA it gave.
+    pub allowed: u64
+    pub highest: u64 = 0
+    /// How much came in order. It is always what `flow_byte` says.
+    pub got: u64 = 0
+    pub final_size: Option<u64> = .None
+    /// The client's RESET_STREAM and STOP_SENDING.
+    pub reset: Option<u64> = .None
+    pub stop: Option<u64> = .None
+    /// What it still has to put in `output`.
+    pub to_send: u64 = 0
+    pub ends: bool = false
+    pub output: SendBuffer
+    pub fin_due: bool = false
+    pub fin_acked: bool = false
+    /// Whether it counted towards MAX_STREAMS.
+    priv closed: bool = false
+}
+
+priv struct ServerStreams {
+    pub all: Vec<ServerStream> = []
+    /// How much more than was read it allows.
+    priv windows: bquic.tls.TransportParameters
+    /// Its MAX_DATA, and what the client used of it.
+    pub allowed: u64
+    pub received: u64 = 0
+    /// Its MAX_STREAMS, by direction.
+    pub allowed_streams: [u64; 2]
+    /// The client's transport parameters.
+    priv client: Option<bquic.tls.TransportParameters> = .None
+    /// The client's MAX_DATA, and what the server used of it.
+    pub limit: u64 = 0
+    pub sent: u64 = 0
+    /// Whether it sends back what it gets. Otherwise it sends `download` bytes once a stream ended.
+    pub echoes: bool = true
+    pub download: u64 = 0
+    /// Whether it stops reading, and so gives no more credit.
+    pub is_slow: bool = false
+    /// Whose turn it is.
+    priv turn: u64 = 0
+}
+
+priv fn new_server_streams(p: bquic.tls.TransportParameters) -> ServerStreams {
+    ServerStreams { windows: p.clone(), allowed: p.initial_max_data, allowed_streams: [p.initial_max_streams_bidi, p.initial_max_streams_uni] }
+}
+
+/// A server that allows this much.
+priv fn stream_server(stream_window: u64, connection_window: u64, streams: u64) -> ServerScript {
+    let script = usual_server()
+    script.plan.parameters.initial_max_data = connection_window
+    script.plan.parameters.initial_max_stream_data_bidi_local = stream_window
+    script.plan.parameters.initial_max_stream_data_bidi_remote = stream_window
+    script.plan.parameters.initial_max_stream_data_uni = stream_window
+    script.plan.parameters.initial_max_streams_bidi = streams
+    script.plan.parameters.initial_max_streams_uni = streams
+    script
+}
+
+/// Sends a frame until the client has it.
+priv fn server_says(mut s: TestServer, frame: Frame) {
+    let out = std.bytes.Bytes.new()
+    write_frame(mut out, frame, b"") ?? ()
+    s.extras.push(out.into_vec())
+    s.due.push(true)
+}
+
+priv fn server_window(st: ServerStreams, id: Stream) -> u64 {
+    if id.dir() is .Uni { return st.windows.initial_max_stream_data_uni }
+    if id.initiator() is .Client { st.windows.initial_max_stream_data_bidi_remote } else { st.windows.initial_max_stream_data_bidi_local }
+}
+
+/// The MAX_STREAM_DATA that a stream has from the client at first.
+priv fn first_client_limit(st: ServerStreams, id: Stream) -> u64 {
+    let .Some(p) = st.client else { return 0 }
+    if id.dir() is .Uni { return p.initial_max_stream_data_uni }
+    if id.initiator() is .Server { p.initial_max_stream_data_bidi_remote } else { p.initial_max_stream_data_bidi_local }
+}
+
+priv fn server_reads_parameters(mut st: ServerStreams, p: bquic.tls.TransportParameters) {
+    st.limit = p.initial_max_data
+    st.client = .Some(p.clone())
+    for n in 0..st.all.len() { st.all[n].output.limit = first_client_limit(st, st.all[n].id) }
+}
+
+priv fn add_server_stream(mut st: ServerStreams, id: Stream) -> u64 {
+    let window = server_window(st, id)
+    let limit = first_client_limit(st, id)
+    st.all.push(ServerStream { id, input: Reassembly { limit: std.u64.MAX }, allowed: window, output: SendBuffer { limit } })
+    st.all.len() - 1
+}
+
+/// The stream a frame is about, opened if need be.
+priv fn server_stream(mut s: TestServer, id: Stream) -> u64 {
+    let n = s.streams.all.len()
+    while n > 0 {
+        n -= 1
+        if s.streams.all[n].id == id { return n }
+    }
+    let dir: u64 = if id.dir() is .Uni { 1 } else { 0 }
+    if id.initiator() is .Server { s.faults.push("a frame for ${id.id()}, which isn't open") }
+    if id.id >> 2 >= s.streams.allowed_streams[dir] { s.faults.push("stream ${id.id()} is over the limit") }
+    add_server_stream(mut s.streams, id)
+}
+
+/// Opens a stream of the server's and sends `len` bytes on it.
+priv fn server_opens(mut s: TestServer, dir: Dir, index: u64, len: u64) {
+    let id = nth_stream(.Server, dir, index) ?? Stream { id: 1 }
+    let n = add_server_stream(mut s.streams, id)
+    s.streams.all[n].to_send = len
+    s.streams.all[n].ends = true
+    s.streams.all[n].fin_due = true
+}
+
+/// Counts what the client sent, and ends its half at `size` if there is one.
+priv fn server_counts(mut s: TestServer, n: u64, end: u64, size: Option<u64>) {
+    let id = s.streams.all[n].id.id()
+    if s.streams.all[n].final_size is .Some(known) {
+        if end > known || (size is .Some(new) && new != known) { s.faults.push("stream $id changed its size") }
+    }
+    if s.streams.all[n].reset is .Some(_) && size is .None { s.faults.push("data after the reset of stream $id, or late") }
+    if end > s.streams.all[n].allowed { s.faults.push("stream $id is over its limit") }
+    if end > s.streams.all[n].highest {
+        s.streams.received += end - s.streams.all[n].highest
+        s.streams.all[n].highest = end
+    }
+    if s.streams.received > s.streams.allowed { s.faults.push("the connection is over its limit") }
+    if size is .Some(_) { s.streams.all[n].final_size = size }
+}
+
+priv fn server_takes_data(mut s: TestServer, id: Stream, offset: u64, data: [u8], fin: bool) fails { TransportError } {
+    if data.is_empty() && !fin { s.faults.push("an empty STREAM frame") }
+    let n = server_stream(mut s, id)
+    let end = offset + data.len()
+    // A packet from before a reset can come after it.
+    if s.streams.all[n].reset is .Some(_) { return }
+    server_counts(mut s, n, end, if fin { .Some(end) } else { .None })
+    add_received_data(mut s.streams.all[n].input, offset, data) ?? fail .FlowControlError
+    if !s.streams.is_slow { server_reads(mut s, n) }
+}
+
+/// Reads everything there is, answers it, and gives credit for more.
+priv fn server_reads(mut s: TestServer, n: u64) {
+    let id = s.streams.all[n].id
+    let out = std.bytes.Bytes.new()
+    let len = read_in_order(mut s.streams.all[n].input, mut out, std.u64.MAX)
+    if !out.view_of().eq(flow_bytes(id, s.streams.all[n].got, len)) { s.faults.push("wrong bytes on stream ${id.id()}") }
+    s.streams.all[n].got += len
+    let ended = s.streams.all[n].final_size == .Some(s.streams.all[n].got)
+    let answers = id.dir() is .Bidi && id.initiator() is .Client && !s.streams.all[n].ends && s.streams.all[n].stop is .None
+    if answers {
+        if s.streams.echoes { s.streams.all[n].to_send += len } else if ended { s.streams.all[n].to_send = s.streams.download }
+        if ended {
+            s.streams.all[n].ends = true
+            s.streams.all[n].fin_due = true
+        }
+    }
+    server_gives(mut s, n)
+}
+
+/// MAX_STREAM_DATA, MAX_DATA and MAX_STREAMS, in large steps where the windows are large.
+priv fn server_gives(mut s: TestServer, n: u64) {
+    let id = s.streams.all[n].id
+    let window = server_window(s.streams, id)
+    let max = s.streams.all[n].got + window
+    if s.streams.all[n].final_size is .None && max > s.streams.all[n].allowed && max - s.streams.all[n].allowed >= window / 4 {
+        s.streams.all[n].allowed = max
+        server_says(mut s, .MaxStreamData { stream: id, max })
+    }
+    // What is unread still counts.
+    let unread: u64 = 0
+    for one in s.streams.all { if one.reset is .None { unread += one.highest - one.got } }
+    let max = s.streams.received - unread + s.streams.windows.initial_max_data
+    if max > s.streams.allowed && max - s.streams.allowed >= s.streams.windows.initial_max_data / 4 {
+        s.streams.allowed = max
+        server_says(mut s, .MaxData { max })
+    }
+    server_closes(mut s, n)
+}
+
+/// Allows another stream for one that is over.
+priv fn server_closes(mut s: TestServer, n: u64) {
+    let over = is_server_done(s.streams.all[n])
+    if !over || s.streams.all[n].closed { return }
+    s.streams.all[n].closed = true
+    if s.streams.all[n].id.initiator() is .Server { return }
+    let dir = s.streams.all[n].id.dir()
+    let i: u64 = if dir is .Uni { 1 } else { 0 }
+    s.streams.allowed_streams[i] += 1
+    server_says(mut s, .MaxStreams { dir, max: s.streams.allowed_streams[i] })
+}
+
+priv fn is_server_done(one: ServerStream) -> bool {
+    let reads = one.id.dir() is .Bidi || one.id.initiator() is .Client
+    let writes = one.id.dir() is .Bidi || one.id.initiator() is .Server
+    let has_all = one.reset is .Some(_) || one.final_size == .Some(one.got)
+    (!reads || has_all) && (!writes || one.stop is .Some(_) || (one.ends && one.fin_acked && one.output.ring.start == one.output.ring.end && one.to_send == 0))
+}
+
+/// The other frames about streams.
+priv fn server_takes_control(mut s: TestServer, frame: Frame) {
+    match frame {
+        .ResetStream { stream, code, final_size } => {
+            let n = server_stream(mut s, stream)
+            if s.streams.all[n].reset is .Some(before) && before != code { s.faults.push("a reset with another code") }
+            if final_size < s.streams.all[n].highest { s.faults.push("a reset below what was sent") }
+            s.streams.all[n].reset = .Some(code)
+            server_counts(mut s, n, final_size, .Some(final_size))
+            // It ends its half with what it has.
+            if stream.dir() is .Bidi && !s.streams.all[n].ends && s.streams.all[n].stop is .None {
+                s.streams.all[n].ends = true
+                s.streams.all[n].fin_due = true
+            }
+            server_gives(mut s, n)
+        }
+        .StopSending { stream, code } => {
+            let n = server_stream(mut s, stream)
+            if s.streams.all[n].stop is .Some(_) { return }
+            s.streams.all[n].stop = .Some(code)
+            s.streams.all[n].to_send = 0
+            // As the peer it has to answer with a reset, unless all was sent and acknowledged.
+            let one_size = s.streams.all[n].output.next
+            if !s.streams.all[n].fin_acked { server_says(mut s, .ResetStream { stream, code, final_size: one_size }) }
+            s.streams.all[n].output = SendBuffer {}
+            s.streams.all[n].fin_due = false
+            server_gives(mut s, n)
+        }
+        .MaxData(max) => s.streams.limit = std.num.max<u64>(s.streams.limit, max)
+        .MaxStreamData { stream, max } => {
+            let n = server_stream(mut s, stream)
+            if s.streams.all[n].stop is .None { s.streams.all[n].output.limit = std.num.max<u64>(s.streams.all[n].output.limit, max) }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a stream has something to send with this much credit.
+priv fn server_can_send(one: ServerStream, credit: u64) -> bool {
+    if one.stop is .Some(_) { return false }
+    let written = one.output.ring.end + one.to_send
+    let is_new = one.output.next < std.num.min<u64>(written, one.output.limit) && credit > 0
+    !one.output.again.is_empty() || is_new || (one.fin_due && one.output.next == written)
+}
+
+/// The next stream with something to send, while 64 KiB may be in flight.
+priv fn server_stream_to_send(s: TestServer) -> Option<u64> {
+    if bytes_in_flight(s.recovery) > 65536 { return .None }
+    let count = s.streams.all.len()
+    for step in 0..count {
+        let n = (s.streams.turn + step) % count
+        if server_can_send(s.streams.all[n], s.streams.limit - s.streams.sent) { return .Some(n) }
+    }
+    .None
+}
+
+/// Fills the rest of a packet with STREAM frames. Returns whether there were any.
+priv fn server_fills(mut s: TestServer, mut frames: std.bytes.Bytes, mut carried: Vec<SentFrame>, room: u64) -> bool fails { Unencodable } {
+    let any = false
+    while frames.len() + 40 < room {
+        let .Some(n) = server_stream_to_send(s) else { return any }
+        s.streams.turn = n + 1
+        let id = s.streams.all[n].id
+        // Written just in time.
+        let more = std.num.min<u64>(s.streams.all[n].to_send, 2000)
+        let at = s.streams.all[n].output.ring.end
+        queue_data(mut s.streams.all[n].output, flow_bytes(id, at, more))
+        s.streams.all[n].to_send -= more
+        let is_new = s.streams.all[n].output.again.is_empty()
+        let max = room - frames.len() - 30
+        if is_new { max = std.num.min<u64>(max, s.streams.limit - s.streams.sent) }
+        let start = next_to_send(s.streams.all[n].output)
+        let range = take_to_send(mut s.streams.all[n].output, max) ?? ByteRange { start, end: start }
+        if is_new { s.streams.sent += range.end - range.start }
+        let fin = s.streams.all[n].ends && s.streams.all[n].to_send == 0 && range.end == s.streams.all[n].output.ring.end
+        if fin { s.streams.all[n].fin_due = false }
+        write_stream_header(mut frames, id, start, range.end - range.start, fin, false)?
+        frames.push_bytes(range_bytes(s.streams.all[n].output, range))
+        carried.push(.Stream { stream: id, range, fin })
+        any = true
+    }
+    any
+}
+
+priv fn server_frame_acked(mut st: ServerStreams, f: SentFrame) {
+    let .Stream { stream, range, fin } = f else { return }
+    for one in mut st.all {
+        if one.id != stream || one.stop is .Some(_) { continue }
+        data_acked(mut one.output, range)
+        if fin { one.fin_acked = true }
+    }
+}
+
+priv fn server_frame_lost(mut st: ServerStreams, f: SentFrame) {
+    let .Stream { stream, range, fin } = f else { return }
+    for one in mut st.all {
+        if one.id != stream || one.stop is .Some(_) { continue }
+        send_again(mut one.output, range)
+        if fin && !one.fin_acked { one.fin_due = true }
+    }
+}
+
+/// A stream that the application opened.
+@derive(Copy)
+priv struct AppStream {
+    pub id: Stream
+    /// How much it writes, and whether it finished.
+    pub up: u64
+    pub written: u64 = 0
+    pub finished: bool = false
+    /// How much it wants to read, and whether that came.
+    pub down: u64
+    pub read: u64 = 0
+    pub ended: bool = false
+    /// Whether either side gave up, so that anything up to `down` will do.
+    pub is_cut: bool = false
+}
+
+/// The codes a server uses to cut a stream short. No others are expected.
+priv const SERVER_STOPS: u64 = 77
+priv const SERVER_RESETS: u64 = 78
+
+/// The server gives up reading a stream, or sending on it.
+priv fn server_cuts(mut s: TestServer, n: u64, stops: bool) {
+    let stream = s.streams.all[n].id
+    if stops {
+        let reads = stream.dir() is .Bidi || stream.initiator() is .Client
+        if reads { server_says(mut s, .StopSending { stream, code: SERVER_STOPS }) }
+        return
+    }
+    let writes = stream.dir() is .Bidi || stream.initiator() is .Server
+    if !writes || s.streams.all[n].fin_acked || s.streams.all[n].stop is .Some(_) { return }
+    server_says(mut s, .ResetStream { stream, code: SERVER_RESETS, final_size: s.streams.all[n].output.next })
+    // From here on it is as if the client had asked.
+    s.streams.all[n].stop = .Some(SERVER_RESETS)
+    s.streams.all[n].to_send = 0
+    s.streams.all[n].output = SendBuffer {}
+    s.streams.all[n].fin_due = false
+    server_closes(mut s, n)
+}
+
+/// An application that opens `count` streams, writes `up` bytes on each and expects `down` back. It
+/// echoes the server's bidirectional streams and reads the others. It acts on events alone, so one
+/// that is missing leaves it waiting.
+priv struct App {
+    pub count: u64 = 0
+    pub dir: Dir = .Bidi
+    pub up: u64 = 0
+    pub down: u64 = 0
+    /// How many of the server's streams it expects.
+    pub served: u64 = 0
+    pub served_len: u64 = 0
+    pub faults: Vec<str> = []
+    pub open: Vec<AppStream> = []
+    pub closed: u64 = 0
+    pub echoed: u64 = 0
+    /// How many slots the client needed, in the end.
+    pub slots: u64 = 0
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn app_is_done(a: App) -> bool { a.count == 0 && a.open.is_empty() && a.echoed >= a.served }
+
+/// Handles an event about streams. Returns whether it was one.
+priv fn app_takes(mut a: App, mut c: Connection, e: Event) -> bool {
+    match e {
+        .Connected => {
+            app_opens(mut a, mut c)
+            false
+        }
+        .StreamsAvailable(_) => {
+            app_opens(mut a, mut c)
+            true
+        }
+        .Opened(_) => true
+        .Readable(s) | .Writable(s) => {
+            if s.initiator() is .Server {
+                echo_or_read(mut a, mut c, s) catch {
+                    StreamReset { code } | StreamStopped { code } => {
+                        if code != SERVER_STOPS && code != SERVER_RESETS { a.faults.push("an echo failed with $code") }
+                        c.abandon(s, 1)
+                        a.echoed += 1
+                    }
+                }
+            } else {
+                for n in 0..a.open.len() {
+                    if a.open[n].id != s { continue }
+                    if !app_pumps(mut a, mut c, n) { break }
+                    let _ = a.open.swap_remove(n) ?? break
+                    a.closed += 1
+                    break
+                }
+            }
+            true
+        }
+        .Closed(_) => false
+    }
+}
+
+priv fn app_opens(mut a: App, mut c: Connection) {
+    while a.count > 0 {
+        let opened: Option<Stream> = try c.open(a.dir)
+        let .Some(id) = opened else { return }
+        a.count -= 1
+        a.open.push(AppStream { id, up: a.up, down: a.down, ended: id.dir() is .Uni })
+        if app_pumps(mut a, mut c, a.open.len() - 1) {
+            a.open.truncate(a.open.len() - 1)
+            a.closed += 1
+        }
+    }
+}
+
+/// Writes and reads all it can. Returns whether the stream is done.
+priv fn app_pumps(mut a: App, mut c: Connection, n: u64) -> bool {
+    let id = a.open[n].id
+    while a.open[n].written < a.open[n].up && !a.open[n].finished {
+        let len = std.num.min<u64>(a.open[n].up - a.open[n].written, 20_000)
+        let took = c.write(id, flow_bytes(id, a.open[n].written, len)) catch { StreamStopped { code } => {
+            if code != SERVER_STOPS { a.faults.push("a write failed with $code") }
+            a.open[n].finished = true
+            a.open[n].is_cut = true
+            break
+        } }
+        a.open[n].written += took
+        if took < len { break }
+    }
+    if a.open[n].written == a.open[n].up && !a.open[n].finished {
+        a.open[n].finished = true
+        c.finish(id)
+    }
+    while !a.open[n].ended {
+        a.buf.clear()
+        let r = c.read(id, mut a.buf, 50_000) catch { StreamReset { code } => {
+            if code != SERVER_RESETS { a.faults.push("a read failed with $code") }
+            a.open[n].ended = true
+            break
+        } }
+        if r.len != a.buf.len() || !a.buf.view_of().eq(flow_bytes(id, a.open[n].read, r.len)) { a.faults.push("wrong bytes read") }
+        a.open[n].read += r.len
+        if r.fin {
+            a.open[n].ended = true
+            if a.open[n].read != a.open[n].down && !(a.open[n].is_cut && a.open[n].read < a.open[n].down) { a.faults.push("${a.open[n].read} bytes instead of ${a.open[n].down}") }
+        }
+        if r.len == 0 { break }
+    }
+    a.open[n].ended && a.open[n].finished
+}
+
+priv fn echo_or_read(mut a: App, mut c: Connection, s: Stream) fails { StreamReset, StreamStopped } {
+    if s.dir() is .Bidi {
+        if echo(mut c, s, mut a.buf)? { a.echoed += 1 }
+        return
+    }
+    loop {
+        a.buf.clear()
+        let r = c.read(s, mut a.buf, 50_000)?
+        if r.fin {
+            a.echoed += 1
+            return
+        }
+        if r.len == 0 { return }
+    }
+}
+
+/// The handler in PLAN.md, but for saying whether it finished.
+priv fn echo(mut c: Connection, s: Stream, mut buf: std.bytes.Bytes) -> bool fails { StreamReset, StreamStopped } {
+    loop {
+        buf.clear()
+        let room = c.writable(s)?
+        let r = c.read(s, mut buf, room)?
+        c.write(s, buf)?
+        if r.fin {
+            c.finish(s)
+            return true
+        }
+        if r.len == 0 { return false }
+    }
+}
+
+/// One thing an application might do at any moment, whatever events say.
+priv fn app_acts(mut t: std.Tape, mut a: App, mut c: Connection) {
+    let n = if a.open.is_empty() { 0 } else { t.pick(a.open.len()) }
+    let action = t.pick(8)
+    if action == 0 || a.open.is_empty() {
+        let id: Option<Stream> = try c.open(if t.pick(3) == 2 { .Uni } else { .Bidi })
+        let len = [0u64, 10, 3000, 20_000][t.pick(4)]
+        if id is .Some(id) { a.open.push(AppStream { id, up: len, down: len, ended: id.dir() is .Uni }) }
+        return
+    }
+    let id = a.open[n].id
+    match action {
+        1 | 2 => if !a.open[n].finished {
+            let len = t.pick(a.open[n].up - a.open[n].written + 1)
+            a.open[n].written += c.write(id, flow_bytes(id, a.open[n].written, len)) catch { StreamStopped { .. } => {
+                a.open[n].finished = true
+                a.open[n].is_cut = true
+                0
+            } }
+        }
+        3 | 4 => {
+            // As `app_pumps` reads, but only some.
+            if a.open[n].ended { return }
+            a.buf.clear()
+            let r: Option<Read> = try c.read(id, mut a.buf, t.pick(3000))
+            let r = r ?? Read { len: 0, fin: true }
+            if !a.buf.view_of().eq(flow_bytes(id, a.open[n].read, r.len)) { a.faults.push("wrong bytes read") }
+            a.open[n].read += r.len
+            a.open[n].ended = r.fin
+        }
+        5 => if !a.open[n].finished {
+            // It ends here instead.
+            a.open[n].up = a.open[n].written
+            a.open[n].down = a.open[n].written
+            a.open[n].finished = true
+            c.finish(id)
+        }
+        6 => {
+            c.reset(id, 5)
+            a.open[n].finished = true
+            a.open[n].is_cut = true
+        }
+        _ => {
+            c.stop(id, 6)
+            a.open[n].ended = true
+        }
+    }
+}
+
+/// Handles the streams that random actions left halfway, for which no event may be owed.
+priv fn app_catches_up(mut a: App, mut c: Connection) {
+    let n: u64 = 0
+    while n < a.open.len() {
+        if app_pumps(mut a, mut c, n) { let _ = a.open.swap_remove(n) ?? return } else { n += 1 }
+    }
+}

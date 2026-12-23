@@ -41,6 +41,7 @@ priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fa
     queue_crypto(mut c, .Handshake)
     c.connected = true
     c.events.push(.Connected)
+    announce_streams(mut c.streams, mut c.events)
 }
 
 priv fn install_keys(mut c: Connection, space: Space, move secrets: bquic.tls.LevelSecrets) {
@@ -73,7 +74,13 @@ priv fn accept_parameters(mut c: Connection) fails { TransportError } {
     if p.preferred_address is .Some(a) {
         add_peer_id(mut c.peer_ids, PeerId { sequence: 1, id: a.connection_id, reset_token: .Some(a.stateless_reset_token) }, 0)?
     }
-    // Streams: the peer's limits.
+    // Local and remote are as the server sees it (RFC 9000 section 18.2).
+    c.streams.first_limits = [
+        p.initial_max_stream_data_bidi_remote, p.initial_max_stream_data_bidi_local, p.initial_max_stream_data_uni, 0,
+    ]
+    c.streams.send_limit = p.initial_max_data
+    c.streams.kinds[0].limit = p.initial_max_streams_bidi
+    c.streams.kinds[2].limit = p.initial_max_streams_uni
 }
 
 /// The server has confirmed the handshake (RFC 9001 sections 4.1.2 and 4.9.2).

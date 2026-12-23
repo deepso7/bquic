@@ -10,9 +10,9 @@ priv const MAX_EARLY_LEN: u64 = 2048
 /// The most PATH_CHALLENGE frames answered in one go.
 priv const MAX_CHALLENGES: u64 = 4
 
-/// How many ack-eliciting 1-RTT packets may await acknowledgment before PATH_CHALLENGE frames are
-/// ignored. Each answer is one more packet to remember, for as long as the peer likes.
-// Streams: packets with their data must not count, or a busy sender stops answering.
+/// How many packets that answer PATH_CHALLENGE frames may await acknowledgment before more of those
+/// are ignored. Each is one more packet to remember, for as long as the peer likes. Others don't
+/// count, or a busy sender would stop answering.
 priv const MAX_UNACKED_FOR_CHALLENGES: u64 = 64
 
 /// A packet that came before its keys, alone in a batch.
@@ -187,13 +187,17 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         .Crypto { offset, data } => take_crypto(mut c, space, offset, chunk_bytes(payload, data))?
         // Tokens for later connections. We don't keep any, and need not (RFC 9000 section 8.1.3).
         .NewToken(_) => {}
-        // Streams: these say what the peer allows, or would like to be allowed.
-        .MaxData(_) | .MaxStreams { .. } | .DataBlocked(_) | .StreamsBlocked { .. } => {}
-        .Stream { stream, .. } | .ResetStream { stream, .. } | .StreamDataBlocked { stream, .. } => {
-            fail FrameError { error: refused_stream(stream, false), frame_type }
+        // Lower limits than before mean nothing (RFC 9000 sections 4.1 and 4.6).
+        .MaxData(max) => c.streams.send_limit = std.num.max<u64>(c.streams.send_limit, max)
+        .MaxStreams { dir, max } => {
+            let kind: u64 = if dir is .Bidi { 0 } else { 2 }
+            c.streams.kinds[kind].limit = std.num.max<u64>(c.streams.kinds[kind].limit, max)
+            announce_streams(mut c.streams, mut c.events)
         }
-        .StopSending { stream, .. } | .MaxStreamData { stream, .. } => {
-            fail FrameError { error: refused_stream(stream, true), frame_type }
+        // The limits follow what is read, not what the peer would like (RFC 9000 section 4.2).
+        .DataBlocked(_) | .StreamsBlocked { .. } => {}
+        .Stream { .. } | .ResetStream { .. } | .StopSending { .. } | .MaxStreamData { .. } | .StreamDataBlocked { .. } => {
+            take_stream_frame(mut c, payload, frame) catch { error => fail FrameError { error, frame_type } }
         }
         .NewConnectionId { sequence, retire_prior_to, id, reset_token } => {
             add_peer_id(mut c.peer_ids, PeerId { sequence, id, reset_token: .Some(reset_token) }, retire_prior_to) catch {
@@ -204,7 +208,10 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         .RetireConnectionId(_) => fail FrameError { error: .ProtocolViolation, frame_type }
         // One that is left out can be asked again (RFC 9000 section 8.2.2).
         .PathChallenge(data) => {
-            let is_flood = c.challenges.len() == MAX_CHALLENGES || c.recovery.spaces[2].eliciting >= MAX_UNACKED_FOR_CHALLENGES
+            // Any older ones are acknowledged or lost by now, or soon will be.
+            let known = c.recovery.spaces[2].largest_acked
+            c.answers.retain { number => !(known is .Some(top) && number <= top) }
+            let is_flood = c.challenges.len() == MAX_CHALLENGES || c.answers.len() >= MAX_UNACKED_FOR_CHALLENGES
             if !is_flood { c.challenges.push(data) }
         }
         // We never ask, so it answers nothing (RFC 9000 section 19.18).
@@ -219,12 +226,17 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
     }
 }
 
-/// What is wrong with a frame about `stream`, when we have opened none and allow the peer none (RFC
-/// 9000 sections 4.6 and 19.4 to 19.13). `to_sender` is for frames that only the receiver of a stream
-/// sends.
-priv fn refused_stream(stream: Stream, to_sender: bool) -> TransportError {
-    if stream.initiator() is .Client || (to_sender && stream.dir() is .Uni) { return .StreamStateError }
-    .StreamLimitError
+/// Processes a frame about one stream.
+priv fn take_stream_frame(mut c: Connection, payload: [u8], frame: Frame) fails { TransportError } {
+    match frame {
+        .Stream { stream, offset, data, fin } => take_stream_data(mut c.streams, mut c.events, stream, offset, chunk_bytes(payload, data), fin)?
+        .ResetStream { stream, code, final_size } => take_stream_reset(mut c.streams, mut c.events, stream, code, final_size)?
+        .StopSending { stream, code } => take_stop(mut c.streams, mut c.events, stream, code)?
+        .MaxStreamData { stream, max } => take_stream_limit(mut c.streams, mut c.events, stream, max)?
+        // It can be the first word of a stream (RFC 9000 section 3.2).
+        .StreamDataBlocked { stream, .. } => { let _ = stream_for_frame(mut c.streams, mut c.events, stream, false)? }
+        _ => {}
+    }
 }
 
 /// Ends the connection if this datagram, in which nothing could be read, is a Stateless Reset (RFC

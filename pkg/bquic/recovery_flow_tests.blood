@@ -118,7 +118,7 @@ priv fn apply_results(mut p: Peer, i: u64) {
         match f {
             .Ack(largest) => forget_received(mut p.seen[i], largest)
             .Crypto(range) => data_acked(mut p.output[i], range)
-            .RetireConnectionId(_) => {}
+            _ => {}
         }
     }
     for f in p.recovery.resend { if f is .Crypto(range) { send_again(mut p.output[i], range) } }
