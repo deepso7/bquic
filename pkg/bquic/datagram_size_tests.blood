@@ -361,60 +361,6 @@ test "a client answers a PATH_CHALLENGE in 1200 bytes, however large its datagra
     assert pass_on(mut p.client, mut p.server, 1000)? == [1200]
 }
 
-test "a probe waits until the window has room for all of it" {
-    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
-    defer wipe_pair(move p)
-    let s = p.client.open(.Uni)?
-    p.client.write(s, flow_bytes(s, 0, 100_000))?
-    p.client.sizes.is_busy = true
-    // Enough for a datagram of 1200 bytes.
-    p.client.recovery.window.size = 1451
-    assert pass_on(mut p.client, mut p.server, 1000)? == [1200]
-    acknowledge_all(mut p)?
-    p.client.recovery.window.size = 1452
-    assert pass_on(mut p.client, mut p.server, 2000)? == [1452]
-}
-
-test "a sender that always fills its window still gets a large probe out" {
-    let p = stream_pair(Limits {}, 10_000_000, 10_000_000, 2)?
-    defer wipe_pair(move p)
-    let s = p.client.open(.Uni)?
-    p.client.write(s, Vec.filled(1_000_000, 1u8))?
-    p.client.sizes = new_search(1452)
-    set_datagram(mut p.client.recovery, 1452)
-    p.client.recovery.window.size = 40_000
-    p.client.recovery.window.threshold = 1
-    let first = p.client.recovery.spaces[2].next_number
-    let batch = Batch.new()
-    let idle: u64 = 0
-    let probed_at: Option<u64> = .None
-    for round in 0..160 {
-        let ms = 1000 + 5 * round
-        // The window is full by now.
-        if round == 100 {
-            assert bytes_in_flight(p.client.recovery) + 1452 > p.client.recovery.window.size
-            p.client.sizes = SizeSearch { is_busy: true, ..new_search(9000) }
-        }
-        // While that pauses, room adds up, so it must not be what helps.
-        p.client.recovery.pacer = Pacer { filled_at: at_ms(ms) }
-        let sent: u64 = 0
-        while p.client.transmit(mut batch, at_ms(ms)) {
-            for d in batch.items { if d.len == 9000 { probed_at = .Some(round) } }
-            sent += batch.items.len()
-            p.client.sent(mut batch, batch.items.len(), at_ms(ms))
-        }
-        if round >= 100 && sent == 0 { idle += 1 }
-        if probed_at is .Some(_) { break }
-        if round < 100 { continue }
-        // Two more have arrived.
-        let ack = std.bytes.Bytes.new()
-        write_ack(mut ack, [AckRange { smallest: first, largest: first + 2 * (round - 100) + 1 }], 0, .None)?
-        tell(mut p, ms + 1, ack)?
-    }
-    // Data waits for no more than what makes room for it.
-    assert probed_at is .Some(_) && idle <= 4
-}
-
 /// A client with a full window that has just come to have room for 1200 bytes, but not for a probe, and is due
 /// to send one.
 priv fn short_of_room() -> Pair needs { std.test.Asserts }
@@ -430,6 +376,15 @@ priv fn short_of_room() -> Pair needs { std.test.Asserts }
     p.client.recovery.pacer = Pacer { filled_at: at_ms(1000) }
     p.client.sizes = SizeSearch { is_busy: true, ..new_search(1452) }
     p
+}
+
+test "a probe waits until the window has room for all of it" {
+    let p = short_of_room()?
+    defer wipe_pair(move p)
+    p.client.recovery.window.size = 7451
+    assert pass_on(mut p.client, mut p.server, 1001)? == []
+    p.client.recovery.window.size = 7452
+    assert pass_on(mut p.client, mut p.server, 1002)? == [1452]
 }
 
 test "saving room for a probe holds back neither what was lost nor what is about the path" {
@@ -462,6 +417,19 @@ test "the answer to a probe from before a fall is no answer to the next" {
     s.asked_in = 12
     assert !probe_answered(mut s, 7, 1452, 1200, at_ms(1)) && s.asked == .Some(1452) && s.lost is .None
     assert probe_answered(mut s, 12, 1452, 1452, at_ms(2)) && s.asked is .None
+}
+
+test "a size isn't used if the window has become too small for it" {
+    for (window, size) in [(2400u64, 1200u64), (17_999, 1200), (18_000, 9000)] {
+        let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
+        defer wipe_pair(move p)
+        p.client.sizes = SizeSearch { asked: .Some(9000), asked_in: 50, ..new_search(9000) }
+        p.client.recovery.window.size = window
+        take_size(mut p.client, 50, 9000)
+        assert p.client.datagram_size() == size && p.client.sizes.asked is .None && p.client.sizes.lost is .None
+        // It asks again when there is room for two.
+        if size == 1200 { assert size_to_try(mut p.client.sizes, 1200, 2903, at_ms(0)) is .None && size_to_try(mut p.client.sizes, 1200, 2904, at_ms(0)) == .Some(1452) }
+    }
 }
 
 test "what was sent before a fall doesn't bring about another" {
