@@ -413,6 +413,9 @@ test "a payload as long as the room given fills the datagram exactly" {
     // A header and tag take 22 bytes here. Two bytes of payload would be padded to three.
     let w = PacketWriter {}
     let batch = Batch.new()
+    // An Initial datagram is padded to 1200 bytes, so a smaller limit leaves no room.
+    assert packet_room(w, batch, plain_header(.Initial, 0), 0, 1199)? == 0
+    assert packet_room(w, batch, plain_header(.Initial, 0), 0, 1200)? > 1000
     let rooms = [packet_room(w, batch, plain_header(.OneRtt, 0), 0, limit)? for limit in [0u64, 22, 24, 25, 65_535]]
     assert rooms == [0, 0, 0, 3, 65_513]
     // The Length field stops at 16383.
@@ -434,6 +437,7 @@ test "a packet that can't be sealed changes nothing" {
     assert (try send(mut w, mut batch, keys, .ZeroRtt, 1, b"data", true)).is_err()
     assert (try send(mut w, mut batch, keys, .Initial, MAX_VARINT + 1, b"data", true)).is_err()
     assert (try seal_packet(mut w, mut batch, h, b"token", keys.at(2).packet, b"data", b"", b"", .Some(peer()))).is_err()
+    assert (try seal_packet(mut w, mut batch, h, b"", keys.at(2).packet, b"data", b"", b"", .None)).is_err()
     assert (try seal_packet(mut w, mut batch, PacketHeader { number_len: 5, ..h }, b"", keys.at(2).packet, b"data", b"", b"", .Some(peer()))).is_err()
     assert batch.bytes.view_of().eq(before) && batch.items.is_empty()
     // The failed Initial must not make this datagram 1200 bytes.

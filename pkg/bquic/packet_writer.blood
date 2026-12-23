@@ -45,8 +45,10 @@ priv fn sending_index(kind: PacketKind) -> Option<u64> {
 }
 
 /// How many bytes of frames fit in a packet with this header, added to the unfinished datagram or
-/// to a new one, if the datagram may hold `limit` bytes. 0 means it isn't worth sending.
+/// to a new one, if the datagram may hold `limit` bytes. 0 means it isn't worth sending, or that
+/// the datagram would be padded past `limit`.
 priv fn packet_room(w: PacketWriter, batch: Batch, h: PacketHeader, token_len: u64, limit: u64) -> u64 fails { Unencodable } {
+    if limit < MIN_INITIAL_DATAGRAM && (w.has_initial || h.kind is .Initial) { return 0 }
     let used = batch.bytes.len() - (w.open_at ?? batch.bytes.len())
     let header_len = if h.kind is .OneRtt {
         1 + h.dcid.len() + h.number_len
@@ -68,7 +70,8 @@ priv fn packet_room(w: PacketWriter, batch: Batch, h: PacketHeader, token_len: u
 /// `last` ends the datagram and says where to send it. A datagram with an Initial packet is then
 /// padded to 1200 bytes (RFC 9000 section 14.1), and any packet is padded enough to be sampled (RFC
 /// 9001 section 5.4.2). Padding goes before the frames, since a final STREAM frame without a length
-/// would swallow anything after it.
+/// would swallow anything after it. A `OneRtt` packet must be last, because nothing says where it
+/// ends (RFC 9000 section 12.2).
 ///
 /// `h.number` must be new to `key`. On failure nothing has changed.
 priv fn seal_packet(
@@ -83,6 +86,7 @@ priv fn seal_packet(
     last: Option<std.sys.SocketAddr>,
 ) fails { Unencodable } {
     let index = sending_index(h.kind) ?? fail Unencodable {}
+    if h.kind is .OneRtt && last is .None { fail Unencodable {} }
     let len = frames.len() + a.len() + b.len()
     // A packet must hold at least one frame (RFC 9000 section 12.4).
     if len == 0 { fail Unencodable {} }
