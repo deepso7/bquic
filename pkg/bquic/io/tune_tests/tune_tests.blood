@@ -25,6 +25,21 @@ priv layer NoBatches(code: i32): std.sys.Net needs { std.sys.Net } {
     ..
 }
 
+/// Whether this system splits what is written to a socket into datagrams. Not every Linux does.
+priv fn can_batch() -> bool needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if std.os.UDP_SEGMENT == 0 { return false }
+    let to = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move to)
+    let from = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move from)
+    let is_set: Option<()> = try std.os.set_option(from, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 1200)
+    if is_set is .None { return false }
+    let port = std.sys.Net.local_port(to)?
+    let sent: Option<u64> = try std.sys.Net.send_to(from, std.sys.SocketAddr.localhost(port), Vec.filled(2400, 1u8))
+    let buf = std.bytes.Bytes.new()
+    sent is .Some(_) && std.sys.Net.recv_from(to, mut buf, 65_535)?.len == 1200
+}
+
 /// How many batches were sent.
 @derive(Copy)
 priv struct Counts {
@@ -115,7 +130,7 @@ test "tuning gets what the system has, and gets it once" {
         let before = std.os.get_option(server.socket(), std.os.SOL_SOCKET, std.os.SO_RCVBUF)?.to_u64()
         let t = bquic.io.tune.server(mut server)
         assert t.receive_buffer >= before && t.send_buffer > 0 && t.is_unsplit
-        assert t.batches == std.os.linux()
+        if can_batch()? { assert t.batches }
         let sockets = server.batch_socket_count()
         assert bquic.io.tune.server(mut server) == t && server.batch_socket_count() == sockets
         // Nobody else gets onto the port, even by the same means.
@@ -181,7 +196,7 @@ test "both sides send batches where the system can, of the largest datagrams" {
         assert size == 1452
         // 3 MB are over 2000 datagrams each way.
         let batches = Tally.total()
-        assert if std.os.linux() { batches.by_client > 50 && batches.by_server > 50 } else { batches.by_client + batches.by_server == 0 }
+        assert if can_batch()? { batches.by_client > 50 && batches.by_server > 50 } else { batches.by_client + batches.by_server == 0 }
     } } }
 }
 
