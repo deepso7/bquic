@@ -9,7 +9,7 @@
 /// We tell clients not to move on purpose, so one that only probes another path gets no answer there.
 namespace bquic
 
-/// The most PATH_CHALLENGE frames sent to an address. By then the wait has doubled as often.
+/// The most PATH_CHALLENGE frames sent to an address.
 priv const MAX_ASKED: u64 = 8
 
 /// Finding out whether the client is where its packets now come from (RFC 9000 section 8.2).
@@ -20,9 +20,11 @@ priv struct Validation {
     priv before_due: bool = true
     /// When to give up.
     priv until: std.time.Instant
-    /// When to ask again, and how long after that.
+    /// When to ask again, how long to wait after that, and the most this grows to. That is a third of the
+    /// time there is, so that there are three questions at least.
     priv again_at: std.time.Instant
     priv wait: std.time.Duration
+    priv longest_wait: std.time.Duration
     priv due: bool = true
     /// The number of the first PATH_CHALLENGE, how many there were, and one bit for each that went in a
     /// full-sized datagram.
@@ -35,12 +37,13 @@ priv fn begin_validation(c: Connection, before: std.sys.SocketAddr) -> Validatio
     let wait = pto_interval(c.recovery, .Application)
     // The new path may be slower, so it gets as much as one of which nothing is known (RFC 9000 section
     // 8.2.4).
-    let longest = std.num.max<i64>(wait.ns, base_pto(RttEstimator {}).ns)
+    let longest_wait = std.num.max<std.time.Duration>(wait, base_pto(RttEstimator {}))
     Validation {
         before,
-        until: later(c.clock, std.time.nanos(longest.to_u64().saturating_mul(3))),
+        until: later(c.clock, std.time.nanos(longest_wait.ns.to_u64().saturating_mul(3))),
         again_at: later(c.clock, wait),
         wait,
+        longest_wait,
         first: c.challenge_count,
     }
 }
@@ -104,7 +107,7 @@ priv fn check_validation(mut c: Connection) {
     }
     if v.again_at > c.clock { return }
     while v.again_at <= c.clock {
-        v.wait = std.time.nanos(v.wait.ns.to_u64().saturating_mul(2))
+        v.wait = std.num.min<std.time.Duration>(std.time.nanos(v.wait.ns.to_u64().saturating_mul(2)), v.longest_wait)
         v.again_at = later(v.again_at, v.wait)
     }
     if v.asked < MAX_ASKED {

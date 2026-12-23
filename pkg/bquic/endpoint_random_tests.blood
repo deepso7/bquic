@@ -103,9 +103,10 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
         if !n.faults.is_empty() { return n.faults.clone() }
     }
     n.weather = Weather {}
-    for k in 0..clients { n.guests[k].c.ping() }
-    for _ in 0..200 {
+    for _ in 0..2000 {
+        act(mut t, mut n)
         if is_settled(n) { break }
+        if next_time(n) > n.ms + 1000 { for k in 0..clients { n.guests[k].c.ping() } }
         step(mut t, mut n)
         check_endpoint(mut n)
     }
