@@ -397,13 +397,22 @@ pub fn Connection.expire(mut c: Connection, now: std.time.Instant) {
         match event {
             .Lost(space) => apply_recovery(mut c, space)
             .Probe(space) => {
-                resend_oldest(mut c.recovery, space)
-                apply_recovery(mut c, space)
-                c.probe[space_index(space)] = true
+                probe_space(mut c, space)
+                // The peer may only have keys for one of the others (RFC 9002 section 6.2.4).
+                for other in SPACES {
+                    if other != space && c.recovery.spaces[space_index(other)].eliciting > 0 { probe_space(mut c, other) }
+                }
                 c.probing = true
             }
         }
     }
+}
+
+/// Has the next packet in `space` be a probe, with the oldest data in flight.
+priv fn probe_space(mut c: Connection, space: Space) {
+    resend_oldest(mut c.recovery, space)
+    apply_recovery(mut c, space)
+    c.probe[space_index(space)] = true
 }
 
 /// When the connection ends if nothing happens (RFC 9000 section 10.1).

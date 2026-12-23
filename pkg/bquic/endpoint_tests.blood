@@ -209,6 +209,31 @@ test "a server blocked by the amplification limit has no timer but the last, and
     assert n.server.event() is .None && n.server.connection_count() == 0 && n.server.deadline() is .None
 }
 
+/// Whether a client can read both the Initial and the Handshake packets of a server whose flight was lost, and
+/// so were its probes before number `nth`.
+priv fn is_probe_enough(nth: u64) -> bool fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let c = guest_connection(n, 0, Limits {}, 0)?
+    defer c.wipe()
+    let hello = Batch.new()
+    c.transmit(mut hello, at_ms(0))
+    answer_to(mut n, datagram_bytes(hello, 0), client_address(0))
+    c.sent(mut hello, 1, at_ms(0))
+    let probe: Vec<Vec<u8>> = []
+    for _ in 0..=nth {
+        n.ms = ms_until(n.server.deadline() ?? at_ms(0))
+        n.server.expire(at_ms(n.ms))
+        probe = server_says_now(mut n)
+    }
+    for d in probe { c.receive(mut one_datagram(d), at_ms(n.ms)) }
+    c.seen[0].largest is .Some(_) && c.seen[1].largest is .Some(_)
+}
+
+test "each probe of a server in the handshake is of use to a client that has nothing yet" {
+    for nth in 0..2 { assert is_probe_enough(nth)? }
+}
+
 test "a close waits for the amplification limit too" {
     let n = new_net(long_server_config()?)?
     defer wipe_net(move n)
