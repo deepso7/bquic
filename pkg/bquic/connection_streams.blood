@@ -75,7 +75,7 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
     check_stopped(mut c, i)?
     if !(c.phase is .Open) || !is_writing(c.streams.slots[i].send) { return 0 }
     let len: u64 = 0
-    // A buffer that is full now has a reason to grow, and by the next call it may be empty.
+    // A buffer that is full now has a reason to grow. By the next call it may be empty, and small again.
     loop {
         make_room(mut c, i)
         let more = std.num.min<u64>(data.len() - len, send_room(c.streams.slots[i].send))

@@ -482,9 +482,8 @@ priv fn stream_frame_acked(mut st: Streams, mut events: EventQueue, f: SentFrame
                 trim_ring(mut st.slots[i].send.data.ring, KEPT_RING)
                 if st.slots[i].send.wants_room { queue_writable(mut st.slots[i], mut events) }
             }
-            // Not if the application has more, and only hasn't had its turn yet.
-            let is_awaited = st.slots[i].send.wants_room || st.slots[i].writable_at is .Some(_)
-            if st.slots[i].send.data.ring.start == st.slots[i].send.data.ring.end && !is_awaited { shrink_send_buffer(mut st, i) }
+            // The next write makes it grow again if there is a reason to.
+            if st.slots[i].send.data.ring.start == st.slots[i].send.data.ring.end { shrink_send_buffer(mut st, i) }
             check_sending_over(mut st.slots[i].send)
             settle_stream(mut st, mut events, i)
         }
