@@ -112,8 +112,11 @@ priv struct SentPackets {
     pub next_number: u64 = 0
     /// The largest number whose datagram really went out.
     pub largest_sent: Option<u64> = .None
-    /// The largest number the peer has acknowledged, for `packet_number_len`.
+    /// The largest number the peer has acknowledged, but for `elsewhere`.
     pub largest_acked: Option<u64> = .None
+    /// The last packet that went to another address. It may have overtaken those before it just because its
+    /// way was shorter, so they aren't lost once it is acknowledged.
+    priv elsewhere: Option<u64> = .None
     /// The size of the packets in flight, counting those built but not sent yet.
     pub bytes_in_flight: u64 = 0
     /// When the next packet will be lost by the time threshold.
@@ -137,7 +140,10 @@ priv struct SentPackets {
 priv fn add_built(mut s: SentPackets, kind: SentKind, bytes: u64, frames: [SentFrame]) {
     let number = s.next_number
     s.next_number += 1
-    if kind is .Elsewhere { return }
+    if kind is .Elsewhere {
+        s.elsewhere = .Some(number)
+        return
+    }
     if !(kind is .Eliciting) {
         if s.passive == MAX_PASSIVE_PACKETS { return }
         s.passive += 1
@@ -184,8 +190,11 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
     if !(s.largest_sent is .Some(top) && largest <= top) { fail .ProtocolViolation }
     // A new largest number counts even if its packet was over MAX_PASSIVE_PACKETS: older ones may be
     // lost now.
-    let result = NewlyAcked { any: !(s.largest_acked is .Some(before) && largest <= before) }
-    s.largest_acked = .Some(std.num.max<u64>(s.largest_acked ?? 0, largest))
+    let result = NewlyAcked {}
+    if largest_here(s, payload, largest, ranges) is .Some(top) && !(s.largest_acked is .Some(before) && top <= before) {
+        s.largest_acked = .Some(top)
+        result.any = true
+    }
     let eliciting = false
     let largest_at: Option<std.time.Instant> = .None
     // Both the ranges and this walk go down. It is short: `detect_lost` leaves no more below the largest
@@ -209,6 +218,16 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
     }
     if eliciting { result.rtt_from = largest_at }
     result
+}
+
+/// The largest number that an ACK frame acknowledges, but for `elsewhere`.
+priv fn largest_here(s: SentPackets, payload: [u8], largest: u64, ranges: AckRanges) -> Option<u64> {
+    if s.elsewhere != .Some(largest) { return .Some(largest) }
+    let walk = ranges
+    let first = next_ack_range(payload, mut walk)?
+    if first.smallest < largest { return .Some(largest - 1) }
+    let second = next_ack_range(payload, mut walk)?
+    .Some(second.largest)
 }
 
 /// Moves the packets that an ACK frame acknowledges, though they were taken for lost, to `late`.
