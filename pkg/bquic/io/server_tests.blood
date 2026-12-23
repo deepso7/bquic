@@ -46,11 +46,20 @@ priv fn echo(mut server: Server, s: Stream, mut buf: std.bytes.Bytes) fails { Er
     }
 }
 
+/// Closes a client, and answers late packets until the closing state ends (RFC 9000 section 10.2.1). The one
+/// datagram that says it closes can be lost, as when others have filled the server's buffer. Without another
+/// the server would believe in the client until its idle timeout.
+priv fn leave(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer c.close()
+    c.disconnect(0, "")
+    while c.driver.engine.wakes_at() is .Some(until) { wait_until(mut c.driver, until) ?? return }
+}
+
 /// Has `len` bytes echoed, `times` times.
 priv fn ask_for_echoes(address: std.sys.SocketAddr, len: u64, times: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let c = client_of(address)?
-    defer c.close()
+    defer leave(move c)
     let data = bquic.remote_bytes(0, 0, len)
     for _ in 0..times { if !c.request(data, len)?.view_of().eq(data) { return false } }
     c.alpn() == "echo"
@@ -83,7 +92,7 @@ priv fn read_slowly(address: std.sys.SocketAddr) -> bool
     let config = client_config()?
     config.limits = bquic.Limits { stream_window: 5000, connection_window: 5000 }
     let c = connect_addr(address, "example.test", move config)?
-    defer c.close()
+    defer leave(move c)
     let data = bquic.remote_bytes(0, 0, 200_000)
     let s = c.open(.Bidi)?
     let sent: u64 = 0
@@ -104,7 +113,7 @@ priv fn read_slowly(address: std.sys.SocketAddr) -> bool
 priv fn longest_wait(address: std.sys.SocketAddr) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let c = client_of(address)?
-    defer c.close()
+    defer leave(move c)
     let longest: u64 = 0
     for _ in 0..50 {
         let start = now_ms()
