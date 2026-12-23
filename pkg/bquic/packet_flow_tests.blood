@@ -535,3 +535,26 @@ test "sending and reading packets don't allocate once warm" {
     let data: [u8; 1000] = [7; 1000]
     for _ in 0..3 { assert exchange(mut w, mut r, mut batch, mut payload, keys, data)? == 50 }
 }
+
+test "a payload is the same however it is cut, with every suite" {
+    let data = stream_bytes(0, 1100)
+    for suite in tls.SUITES {
+        let k = level_keys(suite)?
+        defer wipe_level(move k)
+        // The last one has to be padded.
+        for (from, to, end) in [(0u64, 0u64, 1100u64), (8, 600, 1100), (8, 1100, 1100), (1100, 1100, 1100), (1, 2, 3)] {
+            let w = PacketWriter {}
+            let batch = Batch.new()
+            let h = PacketHeader { number_len: 1, ..plain_header(.OneRtt, 7) }
+            seal_packet(mut w, mut batch, h, b"", k.packet, data.view_of()[..from], data.view_of()[from..to], data.view_of()[to..end], .Some(peer()))?
+            protect_packets(mut w, mut batch, .OneRtt, k.header)?
+            let r = PacketReader {}
+            find_packets(mut r, batch, 0, 4)
+            let bare = uncover_packet(mut r, mut batch, 0, k.header, .Some(6)) ?? fail OpenFailed {}
+            let payload = std.bytes.Bytes.new()
+            open_packet(r, batch, 0, bare, k.packet, mut payload)?
+            let pad = payload.len() - end
+            assert payload.view_of()[pad..].eq(data.view_of()[..end]) && payload.view_of()[..pad].eq(std.bytes.Bytes.zeroed(pad))
+        }
+    }
+}
