@@ -42,7 +42,8 @@ priv enum TimerEvent {
     /// Packets in `space` were lost. Their frames are in `resend`.
     Lost { space: Space }
     /// Send one or two ack-eliciting packets in `space`, whatever the congestion window. Nothing is
-    /// lost yet: see `resend_oldest` (RFC 9002 section 6.2.4).
+    /// lost yet: see `resend_oldest` (RFC 9002 section 6.2.4). Other spaces with something in flight should
+    /// send one too.
     Probe { space: Space }
 }
 
