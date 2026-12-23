@@ -68,7 +68,7 @@ fn serve(address: str, chain: str, key: str)
     let data = block()
     let buf = std.bytes.Bytes.with_capacity(BLOCK)
     let jobs: Vec<Job> = []
-    loop {
+    while true {
         server.drive_once(100)?
         while server.next_event() is .Some(e) {
             match e {

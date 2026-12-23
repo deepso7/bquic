@@ -1,6 +1,6 @@
 # Interop
 
-Runs small programs on `bquic.io` against other implementations on this machine.
+Runs small programs on `bquic.io` against other implementations on this machine. [speed/](speed/README.md) compares how fast they are.
 
 ## Our client
 

@@ -171,17 +171,19 @@ def compare(args, folder, inside):
     )
     results = {case: {name: [] for name in programs} for case in args.cases}
     direct = [(case, name) for case in args.cases if CASES[case][2] is None for name in programs]
-    for nth in range(args.rounds + 1 if direct else 0):
-        batch = {"folder": str(folder), "parallel": 1, "runs": [run(name, case, args.port) for case, name in direct]}
-        for (case, name), result in zip(direct, load.measure(batch, inside)):
-            if nth > 0:  # The first round only warms up.
+    relayed = [(case, name) for case in args.cases if CASES[case][2] is not None for name in programs]
+    for nth in range(args.rounds + 1):
+        if direct:
+            batch = {"folder": str(folder), "parallel": 1, "runs": [run(name, case, args.port) for case, name in direct]}
+            for (case, name), result in zip(direct, load.measure(batch, inside)):
+                if nth > 0:  # The first round only warms up.
+                    results[case][name].append(result)
+        if relayed and nth > 0:
+            runs = [run(name, case, args.port + 2 * i, ("-seed", str(nth))) for i, (case, name) in enumerate(relayed)]
+            batch = {"folder": str(folder), "parallel": args.parallel, "runs": runs}
+            for (case, name), result in zip(relayed, load.measure(batch, inside)):
                 results[case][name].append(result)
     for case in args.cases:
-        if CASES[case][2] is not None:
-            keys = [(name, seed) for seed in range(1, args.rounds + 1) for name in programs]
-            runs = [run(name, case, args.port + 2 * i, ("-seed", str(seed))) for i, (name, seed) in enumerate(keys)]
-            for (name, _), result in zip(keys, load.measure({"folder": str(folder), "parallel": args.parallel, "runs": runs}, inside)):
-                results[case][name].append(result)
         show(case, results[case])
     load.report()
 
@@ -193,7 +195,7 @@ def main():
     parser.add_argument("--libraries", type=lambda text: text.split(","), help=f"such as bquic,quinn; all are bquic,{','.join(OTHERS)}")
     parser.add_argument("--bquic", action="append", help="a commit or branch to build bquic from, or . for this checkout, which is the default; can be repeated")
     parser.add_argument("--rounds", type=int, default=5, help="how many runs count of each, with other seeds")
-    parser.add_argument("--parallel", type=int, default=5, help="how many runs through the relay go side by side")
+    parser.add_argument("--parallel", type=int, default=6, help="how many runs through the relay go side by side")
     # Below the ports that Linux gives out, which OrbStack also takes on this side for what its containers send.
     parser.add_argument("--port", type=int, default=25000, help="the first of the ports to use")
     parser.add_argument("--folder", type=pathlib.Path, default=pathlib.Path("/tmp/bquic-speed") / ROOT.name, help="where to build")
