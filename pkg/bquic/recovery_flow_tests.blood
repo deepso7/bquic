@@ -1,0 +1,312 @@
+/// Two peers that shake hands and swap data over a bad link, using the reliability parts as a
+/// connection would. There is no encryption: a level's "keys" only say whether it can be used.
+namespace bquic
+
+/// A packet on the link.
+priv struct PlainPacket {
+    space: Space
+    number: u64
+    payload: std.bytes.Bytes
+}
+
+priv struct PlainDatagram {
+    packets: Vec<PlainPacket> = []
+}
+
+priv struct Flight {
+    at: u64
+    to: u64
+    datagram: PlainDatagram
+}
+
+/// How the link treats each datagram, in percent.
+@derive(Copy)
+priv struct Link {
+    drop: u64 = 0
+    duplicate: u64 = 0
+    /// How often the socket takes nothing for a while.
+    block: u64 = 0
+    /// The most delay added to the usual 20 ms.
+    jitter_ms: u64 = 0
+    /// The one datagram to drop, counting from 0.
+    drop_nth: Option<u64> = .None
+}
+
+priv struct Peer {
+    recovery: Recovery
+    seen: [ReceivedNumbers; 3]
+    output: [SendBuffer; 3] = [SendBuffer {}, SendBuffer {}, SendBuffer {}]
+    input: [Reassembly; 3] = [Reassembly { limit: 65536 }, Reassembly { limit: 65536 }, Reassembly { limit: 65536 }]
+    got: [std.bytes.Bytes; 3] = [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    keys: [bool; 3] = [true, false, false]
+    probe: [bool; 3] = [false, false, false]
+    /// Built, but not taken by the socket.
+    unsent: Vec<PlainDatagram> = []
+    blocked_until: u64 = 0
+    confirmed: bool = false
+    /// Bytes to send in the Application space.
+    size: u64
+    queued: [bool; 3] = [false, false, false]
+    /// Numbers processed, to catch any processed twice.
+    processed: Set<(u64, u64)> = Set.new()
+    repeated: bool = false
+}
+
+priv fn new_peer(role: Role, size: u64) -> Peer {
+    Peer { recovery: Recovery { role }, seen: [received(0), received(0), received(25)], size }
+}
+
+/// What a peer sends in each space.
+priv fn flight_size(p: Peer, i: u64) -> u64 {
+    match i {
+        0 => if p.recovery.role is .Client { 300 } else { 100 }
+        1 => if p.recovery.role is .Client { 50 } else { 3000 }
+        _ => p.size
+    }
+}
+
+priv fn queue_flight(mut p: Peer, i: u64) {
+    if p.queued[i] { return }
+    p.queued[i] = true
+    p.keys[i] = true
+    let size = flight_size(p, i)
+    queue_data(mut p.output[i], stream_bytes(0, size))
+}
+
+priv fn drop_keys(mut p: Peer, space: Space, now: std.time.Instant) {
+    let i = space_index(space)
+    if !p.keys[i] { return }
+    p.keys[i] = false
+    p.output[i] = SendBuffer {}
+    p.probe[i] = false
+    p.seen[i].ack_at = .None
+    discard_space(mut p.recovery, space, now)
+    while take_stale_datagram(mut p.recovery) is .Some(d) { let _ = p.unsent.try_remove(d) }
+}
+
+/// Plays the part of TLS.
+priv fn advance(mut p: Peer, now: std.time.Instant) {
+    if p.recovery.role is .Client {
+        queue_flight(mut p, 0)
+        if p.got[0].len() == 100 {
+            // Only once, since they are dropped later.
+            if !p.recovery.has_handshake_keys { p.keys[1] = true }
+            p.recovery.has_handshake_keys = true
+        }
+        if p.got[1].len() == 3000 && !p.queued[1] {
+            queue_flight(mut p, 1)
+            queue_flight(mut p, 2)
+        }
+        // Anything in a 1-RTT packet stands for HANDSHAKE_DONE.
+        if p.got[2].is_empty() || p.confirmed { return }
+    } else {
+        if p.got[0].len() == 300 && !p.queued[0] {
+            queue_flight(mut p, 0)
+            queue_flight(mut p, 1)
+        }
+        if p.got[1].len() < 50 || p.confirmed { return }
+        queue_flight(mut p, 2)
+    }
+    p.confirmed = true
+    confirm_handshake(mut p.recovery, now)
+    drop_keys(mut p, .Handshake, now)
+}
+
+/// Deals with what `Recovery` found out about `space`.
+priv fn apply_results(mut p: Peer, i: u64) {
+    for f in p.recovery.acked {
+        match f {
+            .Ack(largest) => forget_received(mut p.seen[i], largest)
+            .Crypto(range) => data_acked(mut p.output[i], range)
+        }
+    }
+    for f in p.recovery.resend { if f is .Crypto(range) { send_again(mut p.output[i], range) } }
+}
+
+priv fn take_datagram(mut p: Peer, d: PlainDatagram, now: std.time.Instant)
+    fails { FrameError, TransportError, ReassemblyFull } {
+    for packet in d.packets {
+        let i = space_index(packet.space)
+        if !p.keys[i] || !is_new_number(p.seen[i], packet.number) { continue }
+        if !p.processed.insert((i, packet.number)) { p.repeated = true }
+        let at: u64 = 0
+        let eliciting = false
+        while next_frame(packet.payload, mut at, .Initial)? is .Some(frame) {
+            match frame {
+                .Ack { largest, delay, ranges, .. } => {
+                    ack_received(mut p.recovery, packet.space, packet.payload, largest, delay, ranges, now)?
+                    apply_results(mut p, i)
+                }
+                .Crypto { offset, data } => {
+                    eliciting = true
+                    add_received_data(mut p.input[i], offset, chunk_bytes(packet.payload, data))?
+                    read_in_order(mut p.input[i], mut p.got[i], std.u64.MAX)
+                }
+                _ => eliciting = true
+            }
+        }
+        record_received(mut p.seen[i], packet.number, eliciting, now)
+        // A server drops Initial keys when it first processes a Handshake packet.
+        if p.recovery.role is .Server && packet.space is .Handshake { drop_keys(mut p, .Initial, now) }
+        advance(mut p, now)
+    }
+}
+
+/// Builds one packet, or returns `.None` if there is no reason to.
+priv fn build_packet(mut p: Peer, space: Space, room: u64, now: std.time.Instant, mut kind: SentKind, mut frames: Vec<SentFrame>) -> Option<PlainPacket> fails { Unencodable } {
+    let i = space_index(space)
+    if !p.keys[i] || room < 100 { return .None }
+    let number = next_number(p.recovery, space)?
+    // A fixed window, which must not hold back handshake data: see `Recovery`.
+    let allowed = p.probe[i] || !(space is .Application) || bytes_in_flight(p.recovery) < 24_000
+    let has_data = allowed && has_data_to_send(p.output[i])
+    let ack_due = p.seen[i].ack_at is .Some(at) && at <= now
+    if !has_data && !ack_due && !p.probe[i] { return .None }
+    let payload = std.bytes.Bytes.new()
+    if write_received_ack(mut p.seen[i], mut payload, now, room / 2)? is .Some(largest) { frames.push(.Ack(largest)) }
+    if has_data && take_to_send(mut p.output[i], room - payload.len() - 20) is .Some(range) {
+        write_crypto_header(mut payload, range.start, range.end - range.start)?
+        payload.push_bytes(range_bytes(p.output[i], range))
+        frames.push(.Crypto(range))
+        kind = .Eliciting
+    } else if p.probe[i] {
+        payload.push_byte(0x01)
+        kind = .Eliciting
+    }
+    p.probe[i] = false
+    .Some(PlainPacket { space, number, payload: move payload })
+}
+
+/// Builds every datagram there is a reason for. Like `transmit`, only once the last ones are gone.
+priv fn build_datagrams(mut p: Peer, now: std.time.Instant) fails { Unencodable } {
+    if !p.unsent.is_empty() { return }
+    loop {
+        let d = PlainDatagram {}
+        let room: u64 = 1200
+        let kinds: Vec<SentKind> = []
+        let carried: Vec<Vec<SentFrame>> = []
+        for space in SPACES {
+            let kind: SentKind = .Passive
+            let frames: Vec<SentFrame> = []
+            if build_packet(mut p, space, room, now, mut kind, mut frames)? is .Some(packet) {
+                room -= packet.payload.len()
+                kinds.push(kind)
+                carried.push(move frames)
+                d.packets.push(packet.clone())
+            }
+        }
+        if d.packets.is_empty() { return }
+        let handshake = false
+        for k in 0..d.packets.len() {
+            if d.packets[k].space is .Handshake { handshake = true }
+            packet_built(mut p.recovery, d.packets[k].space, kinds[k], d.packets[k].payload.len(), carried[k], k + 1 == d.packets.len())
+        }
+        p.unsent.push(move d)
+        // A client drops Initial keys when it first sends a Handshake packet.
+        if handshake && p.recovery.role is .Client { drop_keys(mut p, .Initial, now) }
+    }
+}
+
+/// True `percent` of the time. A tape that has run out draws 0, which must not mean that every
+/// datagram is lost from then on.
+priv fn happens(mut t: std.Tape, percent: u64) -> bool { t.pick(100) >= 100 - percent }
+
+/// Runs both peers until nothing is left to do. Returns how many milliseconds that took, or
+/// `.None` if they went wrong or never finished. `sent` counts datagrams.
+priv fn run_link(mut t: std.Tape, link: Link, size: u64, mut sent: u64) -> Option<u64> {
+    let peers: [Peer; 2] = [new_peer(.Client, size), new_peer(.Server, size)]
+    let flights: Vec<Flight> = []
+    let ms: u64 = 0
+    advance(mut peers[0], at_ms(0))
+    for _ in 0..20_000 {
+        let now = at_ms(ms)
+        for me in 0..2 {
+            // Late timers are normal, and one call must be enough.
+            if timer_fired(mut peers[me].recovery, now) is .Some(event) {
+                match event {
+                    .Lost(space) => apply_results(mut peers[me], space_index(space))
+                    .Probe(space) => {
+                        resend_oldest(mut peers[me].recovery, space)
+                        apply_results(mut peers[me], space_index(space))
+                        peers[me].probe[space_index(space)] = true
+                    }
+                }
+            }
+            let built: Option<()> = try build_datagrams(mut peers[me], now)
+            if built is .None { return .None }
+            if peers[me].unsent.is_empty() || peers[me].blocked_until > ms { continue }
+            // The socket takes some of them, or none.
+            let count = peers[me].unsent.len()
+            if happens(mut t, link.block) {
+                count = t.pick(count)
+                peers[me].blocked_until = ms + 1 + t.pick(2000)
+            }
+            datagrams_sent(mut peers[me].recovery, count, now)
+            for k in 0..count {
+                let nth = sent
+                sent += 1
+                if link.drop_nth == .Some(nth) || happens(mut t, link.drop) { continue }
+                let copies: u64 = if happens(mut t, link.duplicate) { 2 } else { 1 }
+                for _ in 0..copies {
+                    flights.push(Flight { at: ms + 20 + t.pick(link.jitter_ms + 1), to: 1 - me, datagram: peers[me].unsent[k].clone() })
+                }
+            }
+            peers[me].unsent.drop_front(count)
+        }
+
+        // Jump to the next thing that happens.
+        let next = std.u64.MAX
+        for f in flights { next = std.num.min<u64>(next, f.at) }
+        for p in peers {
+            if !p.unsent.is_empty() { next = std.num.min<u64>(next, p.blocked_until) }
+            if p.recovery.timer is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+            for s in p.seen { if s.ack_at is .Some(at) && p.unsent.is_empty() { next = std.num.min<u64>(next, ms_until(at)) } }
+        }
+        if next == std.u64.MAX {
+            for p in peers {
+                if !p.confirmed || p.repeated || bytes_in_flight(p.recovery) != 0 { return .None }
+                if !p.got[2].view_of().eq(stream_bytes(0, size)) { return .None }
+            }
+            return .Some(ms)
+        }
+        ms = std.num.max<u64>(ms, next)
+        let k: u64 = 0
+        while k < flights.len() {
+            if flights[k].at > ms {
+                k += 1
+                continue
+            }
+            let f = flights.try_remove(k)?
+            let ok: Option<()> = try take_datagram(mut peers[f.to], f.datagram, at_ms(ms))
+            if ok is .None { return .None }
+        }
+    }
+    .None
+}
+
+/// The first whole millisecond of the tests' clock that isn't before `at`.
+priv fn ms_until(at: std.time.Instant) -> u64 { (at.ns.saturating_sub(at_ms(0).ns)).saturating_add(999_999) / 1_000_000 }
+
+test "the handshake survives the loss of any one datagram" {
+    let t = std.Tape.replaying([])
+    let count: u64 = 0
+    // Without loss it takes two round trips, then the ACK of the last data 25 ms late.
+    let .Some(best) = run_link(mut t, Link {}, 100, mut count) else { fail NotFound {} }
+    assert best <= 200
+    assert count >= 6
+    for n in 0..count {
+        let sent: u64 = 0
+        let took = run_link(mut t, Link { drop_nth: .Some(n) }, 100, mut sent)
+        // One initial PTO, and the rest.
+        assert took is .Some(ms) && ms < 1500
+    }
+}
+
+test "everything arrives over a link that loses, reorders, repeats and blocks" {
+    verify.property(seed: 1050, trials: 60) { mut t =>
+        let link = Link { drop: t.pick(35), duplicate: t.pick(30), block: t.pick(20), jitter_ms: t.pick(80) }
+        let size = t.uint_span(1, 60_000)
+        let sent: u64 = 0
+        run_link(mut t, link, size, mut sent) is .Some(_)
+    }
+}
