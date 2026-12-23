@@ -6,17 +6,17 @@
 namespace bquic
 
 /// kInitialWindow: ten datagrams (RFC 9002 section 7.2).
-priv const INITIAL_WINDOW: u64 = 10 * MAX_DATAGRAM
+priv const INITIAL_WINDOW: u64 = 10 * BASE_DATAGRAM
 
 /// kMinimumWindow (RFC 9002 section 7.2).
-priv const MIN_WINDOW: u64 = 2 * MAX_DATAGRAM
+priv const MIN_WINDOW: u64 = 2 * BASE_DATAGRAM
 
 /// C in bytes per second cubed: 0.4 datagrams (RFC 9438 section 5.1).
-priv const CUBIC_SCALE: f64 = 0.4 * MAX_DATAGRAM.to_f64()
+priv const CUBIC_SCALE: f64 = 0.4 * BASE_DATAGRAM.to_f64()
 
 /// The bytes that `Window.friendly` grows by for each window acknowledged: alpha, 3 * (1 - 0.7) / (1 + 0.7)
 /// datagrams (RFC 9438 section 4.3).
-priv const FRIENDLY_GAIN: f64 = 9.0 / 17.0 * MAX_DATAGRAM.to_f64()
+priv const FRIENDLY_GAIN: f64 = 9.0 / 17.0 * BASE_DATAGRAM.to_f64()
 
 /// The congestion window, which starts in slow start. What follows a cut is a stage of congestion avoidance.
 @derive(Eq, Show)
@@ -65,7 +65,7 @@ priv fn grow_window(mut w: Window, bytes: u64, rtt: std.time.Duration, now: std.
 
     let size = w.size.to_f64()
     let share = bytes.to_f64() / size
-    let gain = if w.friendly >= w.prior.to_f64() { MAX_DATAGRAM.to_f64() } else { FRIENDLY_GAIN }
+    let gain = if w.friendly >= w.prior.to_f64() { BASE_DATAGRAM.to_f64() } else { FRIENDLY_GAIN }
     w.friendly += gain * share
     let age = w.age_ns.to_f64() / 1.0e9
     if cubic_size(w, age) < w.friendly {
@@ -182,7 +182,7 @@ priv fn watch_delay(mut w: Window, sent_at: std.time.Instant, rtt: std.time.Dura
 
 /// What a pause of the pacer is worth at most, unless a millisecond is worth more. Sixteen packets share
 /// one round of header protection.
-priv const PACED_BATCH: u64 = 16 * MAX_DATAGRAM
+priv const PACED_BATCH: u64 = 16 * BASE_DATAGRAM
 
 /// The shortest pause on all but short paths, and how late a driver may wake up without losing any speed.
 priv const TIMER_SLACK_NS: u64 = 1_000_000
@@ -212,7 +212,7 @@ priv fn paced_bytes(window: u64, rtt: std.time.Duration, ns: u64) -> u64 {
 /// more if it isn't worth a datagram, or shorter than `TIMER_SLACK_NS`. But that alone never makes it
 /// longer than an eighth of an RTT: on a path of 200 us, a millisecond would be most of the time.
 priv fn pause_ns(window: u64, rtt: std.time.Duration) -> u64 {
-    let batch = std.num.clamp<u64>(window / 64 * 5, MAX_DATAGRAM, PACED_BATCH)
+    let batch = std.num.clamp<u64>(window / 64 * 5, BASE_DATAGRAM, PACED_BATCH)
     let rate = window.saturating_mul(5)
     // Rounded up, so that the pause is worth the batch.
     let ns = rtt.ns.to_u64().saturating_mul(4 * batch).saturating_add(rate - 1) / rate
@@ -245,5 +245,5 @@ priv fn fill_pacer(mut p: Pacer, window: u64, rtt: std.time.Duration, now: std.t
 priv fn spend_paced(mut p: Pacer, bytes: u64) {
     p.budget = p.budget.saturating_sub(bytes)
     p.used = true
-    if p.budget < MAX_DATAGRAM { p.paused = true }
+    if p.budget < BASE_DATAGRAM { p.paused = true }
 }

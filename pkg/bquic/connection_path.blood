@@ -174,7 +174,7 @@ priv fn ask_before(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     let before = v.before
     c.validation = .Some(v)
     let h = next_header(c, .Application)?
-    let room = packet_room(c.work.writer, batch, h, 0, MAX_DATAGRAM)?
+    let room = packet_room(c.work.writer, batch, h, 0, BASE_DATAGRAM)?
     c.work.frames.clear()
     // The answer changes nothing by itself. A number of its own keeps it from passing for one from the new
     // address.

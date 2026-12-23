@@ -623,7 +623,7 @@ test "path challenges from a server that acknowledges nothing can't fill memory"
     let p = confirmed_pair()?
     defer wipe_pair(move p)
     // Room for more answers than are allowed.
-    p.client.recovery.window.size = 200 * MAX_DATAGRAM
+    p.client.recovery.window.size = 200 * BASE_DATAGRAM
     let batch = Batch.new()
     for ms in 1000..1200 {
         tell(mut p, ms, b"\x1a12345678")?

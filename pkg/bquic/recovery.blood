@@ -47,7 +47,7 @@ priv enum TimerEvent {
 }
 
 /// What 1-RTT packets leave of the window for Handshake data until the handshake is confirmed.
-priv const HANDSHAKE_ROOM: u64 = 2 * MAX_DATAGRAM
+priv const HANDSHAKE_ROOM: u64 = 2 * BASE_DATAGRAM
 
 /// kPersistentCongestionThreshold (RFC 9002 section 7.6.1).
 priv const PERSISTENT_CONGESTION_THRESHOLD: u64 = 3
@@ -138,8 +138,8 @@ priv fn begin_sending(mut r: Recovery, now: std.time.Instant) { fill_pacer(mut r
 /// 7, 7.5 and 7.7).
 priv fn send_allowance(r: Recovery, space: Space) -> u64 {
     let bytes = if r.pacer.paused { 0 } else { std.num.min<u64>(window_room(r, space), r.pacer.budget) }
-    if bytes >= MAX_DATAGRAM { return bytes }
-    if holds_up_handshake(r, space) { MAX_DATAGRAM } else { 0 }
+    if bytes >= BASE_DATAGRAM { return bytes }
+    if holds_up_handshake(r, space) { BASE_DATAGRAM } else { 0 }
 }
 
 /// Whether handshake data must go whatever the window says. No timer covers 1-RTT packets until the
@@ -152,12 +152,12 @@ priv fn holds_up_handshake(r: Recovery, space: Space) -> bool {
 priv fn window_room(r: Recovery, space: Space) -> u64 {
     let kept = if space is .Application && !r.confirmed { HANDSHAKE_ROOM } else { 0 }
     let room = r.window.size.saturating_sub(bytes_in_flight(r) + kept)
-    if r.is_recovering { std.num.max<u64>(room, MAX_DATAGRAM) } else { room }
+    if r.is_recovering { std.num.max<u64>(room, BASE_DATAGRAM) } else { room }
 }
 
 /// When `send_allowance` stops being 0, if only the pacer is in the way.
 priv fn pacer_opens(r: Recovery, space: Space) -> Option<std.time.Instant> {
-    if !r.pacer.paused || window_room(r, space) < MAX_DATAGRAM { return .None }
+    if !r.pacer.paused || window_room(r, space) < BASE_DATAGRAM { return .None }
     .Some(pause_end(r.pacer, r.window.size, r.rtt.smoothed))
 }
 
@@ -166,7 +166,7 @@ priv fn pacer_opens(r: Recovery, space: Space) -> Option<std.time.Instant> {
 /// is more to send doesn't count.
 priv fn end_sending(mut r: Recovery, is_waiting: bool, now: std.time.Instant) {
     let was_held = r.is_held
-    r.is_held = is_waiting || bytes_in_flight(r) + MAX_DATAGRAM > r.window.size
+    r.is_held = is_waiting || bytes_in_flight(r) + BASE_DATAGRAM > r.window.size
     if r.is_held && !was_held { skip_growth(mut r.window, now) }
     if is_waiting && r.pacer.used { r.pacer.paused = true }
 }
