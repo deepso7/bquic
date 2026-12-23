@@ -19,14 +19,15 @@
 /// while c.next()? is .Some(e) {
 ///     match e {
 ///         .Writable(_) => {
-///             sent += c.write(s, data.view_of()[sent..])?
+///             sent += c.write(s, data[sent..])?
 ///             if sent == data.len() { c.finish(s) }
 ///         }
-///         .Readable(_) => {
+///         .Readable(_) => loop {
 ///             buf.clear()
 ///             let r = c.read(s, mut buf, 65536)?
 ///             handle(buf)
-///             if r.fin { break }
+///             if r.fin { return }
+///             if r.len == 0 { break }
 ///         }
 ///         _ => {}
 ///     }
