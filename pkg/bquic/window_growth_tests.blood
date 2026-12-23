@@ -114,7 +114,7 @@ test "a stream's window grows within that of the connection without an allowance
     assert st.slots[i].receive.data.limit == 60_000 && st.window == 90_000 && growth(st) == 0
 }
 
-test "a write that is larger than the buffer makes it grow, and it stays so while there is more" {
+test "a write that is larger than the buffer makes it grow, each time that it is needed" {
     let p = stream_pair(Limits { send_buffer: 1000, max_window: 1_000_000 }, 1_000_000, 1_000_000, 5)?
     defer wipe_pair(move p)
     let s = p.client.open(.Uni)?
@@ -129,14 +129,10 @@ test "a write that is larger than the buffer makes it grow, and it stays so whil
         stream_frame_acked(mut p.client.streams, mut p.client.events, .Stream { stream: s, range, fin: false })
         sent += 1000
     }
-    // All of it arrived before the application had its turn.
-    assert p.client.streams.slots[0].send.size == 24_000 && p.client.write(s, data)? >= 24_000
-    // Once there is no more, the room goes back.
-    let end = p.client.streams.slots[0].send.data.ring.end
-    p.client.streams.slots[0].send.data.next = end
-    p.client.finish(s)
-    stream_frame_acked(mut p.client.streams, mut p.client.events, .Stream { stream: s, range: ByteRange { start: sent, end }, fin: false })
-    assert growth(p.client.streams) == 0
+    // All of it arrived before the application had its turn. It may have nothing to write now, so it keeps
+    // no room from others.
+    assert queued_events(p.client).contains(.Writable(s)) && growth(p.client.streams) == 0
+    assert p.client.write(s, data)? >= 24_000
 }
 
 test "a send buffer doesn't grow for what the peer has no room for" {
