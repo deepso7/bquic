@@ -418,3 +418,12 @@ test "sending and acknowledging packets don't allocate once warm" {
     // Two frames of one packet each time.
     for i in 0..50 { assert exchange_acks(mut r, mut seen, mut frame, 100 * i)? == 2 }
 }
+
+test "an ACK for a packet that wasn't remembered still finds older losses" {
+    let r = steady()?
+    send_at(mut r, .Application, .Eliciting, 100)
+    for _ in 0..70 { send_at(mut r, .Application, .Passive, 101) }
+    // Packet 71 is over MAX_PASSIVE_PACKETS. Packet 1 is far below it.
+    ack_at(mut r, .Application, only(71), 0, 110)?
+    assert numbers_of(r.resend) == [1]
+}
