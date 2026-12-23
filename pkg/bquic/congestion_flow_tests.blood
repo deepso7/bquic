@@ -8,6 +8,8 @@ priv struct Bottleneck {
     pub speed: u64
     /// How long a datagram travels after the queue, and an ACK on its way back.
     pub delay_ms: u64
+    /// And this much more.
+    pub delay_us: u64 = 0
     /// How many bytes may wait.
     pub queue: u64
     /// How many of a million datagrams are lost for no reason.
@@ -48,7 +50,7 @@ priv fn run_bottleneck(link: Bottleneck, starts: [u64], from_ms: u64, end_ms: u6
         senders.push(Sender { recovery: r, seen: received(25), starts_at: at_ms(ms) })
     }
     let air: Vec<OnLink> = []
-    let travel = std.time.millis(link.delay_ms.to_i64())
+    let travel = std.time.nanos(link.delay_ms * 1_000_000 + link.delay_us * 1000)
     // When the link has sent all that waits.
     let busy_until = at_ms(0)
     let dice: u64 = 1
@@ -148,4 +150,11 @@ test "random loss slows a sender down as far as it must, and no further" {
     // 417 that fit. That is 34.8 MB in 30 s.
     let s = run_bottleneck(Bottleneck { speed: 12_500, delay_ms: 20, queue: 500_000, loss: 1000 }, [0], 3000, 33_000)?
     assert s[0].received > 28_000_000 && s[0].received < 44_000_000
+}
+
+test "pauses don't cost speed on a short path" {
+    // With one in 100 lost the window is about 12 datagrams. Once per 200 us that is 72 MB/s, and once per
+    // millisecond 14.
+    let s = run_bottleneck(Bottleneck { speed: 100_000, delay_ms: 0, delay_us: 100, queue: 200_000, loss: 10_000 }, [0], 500, 2500)?
+    assert s[0].received > 45_000 * 2000 && s[0].received < 80_000 * 2000
 }
