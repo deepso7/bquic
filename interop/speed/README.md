@@ -29,6 +29,6 @@ It prints the median and the range of `--rounds` runs, and the CPU time of the s
 - `/tmp/bquic-bench.lock` exists during each round, so that copies of this take turns. If one was killed with `kill -9`, remove it with `rmdir`.
 - Nothing that arrives is checked but its length. `interop/run.py` does that.
 - On Linux it also says how many datagrams were dropped because a socket's buffer was full. With the relay, some of those sockets are the relay's.
-- A bquic commit is built with the program from this checkout, so its API has to fit.
+- A bquic commit is built with the program from this checkout, so its API has to fit. Blood refuses commits that pin an older version than it allows, unless `BLOOD_TOOLCHAIN` names that version.
 
 `bquic/`, `ngtcp2/`, `go/` and `rust/` are the programs, and `go/` has the relay. `run.py` builds and compares, and `measure.py` runs one round. CI doesn't run any of this.
