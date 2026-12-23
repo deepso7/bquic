@@ -70,8 +70,7 @@ pub fn PacketKey.seal(
     mut out: std.bytes.Bytes,
 ) fails { SealError } {
     if number > MAX_VARINT { fail .BadPacketNumber }
-    let sealed = k.body.with_secret { body => try seal_with(k.suite, body, number, header, a, b, c, mut out) }
-    sealed?
+    seal_with(k.suite, k.body[0], number, header, a, b, c, mut out)?
 }
 
 priv fn seal_with(
@@ -107,8 +106,7 @@ pub fn PacketKey.open(
     mut out: std.bytes.Bytes,
 ) fails { OpenFailed } {
     if number > MAX_VARINT { fail OpenFailed {} }
-    let opened = k.body.with_secret { body => try open_with(k.suite, body, number, header, sealed, mut out) }
-    opened?
+    open_with(k.suite, k.body[0], number, header, sealed, mut out)?
 }
 
 priv fn open_with(

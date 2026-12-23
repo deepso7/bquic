@@ -12,14 +12,12 @@ priv fn check_keys(s: TrafficSecret, secret: str, key: str, iv: str, hp: str, ne
     assert std.enc.hex_str(raw[..len]) == key
 
     let packet = s.packet_key()
-    assert packet.body.with_secret { body => std.enc.hex_str(body.iv) } == iv
+    assert std.enc.hex_str(packet.body[0].iv) == iv
     packet.wipe()
 
     let header = s.header_key()
     // An AES schedule starts with the key itself (FIPS 197 section 5.2).
-    let got = header.body.with_secret { body =>
-        if suite is .ChaCha20Poly1305Sha256 { std.enc.hex_str(body.chacha) } else { std.enc.hex_str(body.round_keys[..len]) }
-    }
+    let got = if suite is .ChaCha20Poly1305Sha256 { std.enc.hex_str(header.body[0].chacha) } else { std.enc.hex_str(header.body[0].round_keys[..len]) }
     assert got == hp
     header.wipe()
 
@@ -99,12 +97,12 @@ test "wiping a key clears every byte" {
     for suite in tls.SUITES {
         let s = TrafficSecret.new(suite, raw[..suite.hash().len()])?
         let packet = s.packet_key()
-        packet.body.zeroize()
-        assert packet.body.with_secret { b => b.aes.is_wiped() && b.chacha.eq([0u8; 32]) && b.iv.eq([0u8; 12]) }
+        zero_packet_key(mut packet.body[0])
+        assert packet.body[0].aes.is_wiped() && packet.body[0].chacha.eq([0u8; 32]) && packet.body[0].iv.eq([0u8; 12])
         packet.wipe()
         let header = s.header_key()
-        header.body.zeroize()
-        assert header.body.with_secret { b => b.rounds == 0 && b.round_keys.eq([0u8; 240]) && b.chacha.eq([0u8; 32]) }
+        zero_header_key(mut header.body[0])
+        assert header.body[0].round_keys.eq([0u8; 240]) && header.body[0].chacha.eq([0u8; 32])
         header.wipe()
         s.wipe()
     }
