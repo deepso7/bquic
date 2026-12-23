@@ -578,6 +578,22 @@ test "limits are raised in steps, but at once for a server that has run out" {
     }
 }
 
+test "a server that says it has run out of streams gets the few there are" {
+    let p = stream_pair(Limits { uni_streams: 100 }, 100, 100, 1)?
+    defer wipe_pair(move p)
+    let buf = std.bytes.Bytes.new()
+    tell_frames(mut p, [data_frame(THEIR_UNI, 0, 1, true)])?
+    assert p.client.read(THEIR_UNI, mut buf, 10)?.fin
+    // One stream isn't worth a frame of its own, until the server asks. An old limit is no question.
+    tell_frames(mut p, [.StreamsBlocked { dir: .Uni, limit: 99 }])?
+    assert control_frames(mut p)?.is_empty()
+    tell_frames(mut p, [.StreamsBlocked { dir: .Uni, limit: 100 }])?
+    assert control_frames(mut p)? == [Frame.MaxStreams { dir: .Uni, max: 101 }]
+    // There are no more now.
+    tell_frames(mut p, [.StreamsBlocked { dir: .Uni, limit: 101 }])?
+    assert control_frames(mut p)?.is_empty()
+}
+
 test "streams take turns, also with the credit of the connection" {
     let p = stream_pair(Limits {}, 1_000_000, 0, 10)?
     defer wipe_pair(move p)
@@ -710,9 +726,9 @@ test "a stream whose data was read doesn't keep a large buffer" {
     for n in 0..200 { tell_frames(mut p, [data_frame(THEIRS, n * 1000, 1000, false)])? }
     let buf = std.bytes.Bytes.new()
     assert p.client.read(THEIRS, mut buf, 199_999)?.len == 199_999
-    let size = p.client.streams.slots[0].receive.data.ring.bytes.len()
-    assert size > KEPT_RING && p.client.read(THEIRS, mut buf, 1)?.len == 1
-    assert p.client.streams.slots[0].receive.data.ring.bytes.len() == 0
+    // Even with a byte left.
+    assert p.client.streams.slots[0].receive.data.ring.bytes.len() == KEPT_RING
+    assert p.client.read(THEIRS, mut buf, 1)?.len == 1
     // It works as before.
     tell_frames(mut p, [data_frame(THEIRS, 200_000, 1000, true)])?
     assert p.client.read(THEIRS, mut buf, 5000)? == Read { len: 1000, fin: true }

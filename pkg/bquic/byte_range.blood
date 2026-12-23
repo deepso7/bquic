@@ -61,21 +61,28 @@ priv fn extend_ring(mut r: ByteRing, end: u64) {
     if end - r.start > r.bytes.len() {
         let size = MIN_RING
         while size < end - r.start { size *= 2 }
-        let grown = ByteRing { bytes: std.bytes.Bytes.zeroed(size), start: r.start, end: r.end }
-        let at = r.start
-        while at < r.end {
-            let run = ring_run(r, ByteRange { start: at, end: r.end })
-            write_ring(mut grown, at, run)
-            at += run.len()
-        }
-        r = move grown
+        resize_ring(mut r, size)
     }
     r.end = end
 }
 
-/// Frees the buffer if it is empty and larger than `kept`, so that idle streams hold little memory.
+/// Moves the bytes to a buffer of `size`, a power of two that they fit in.
+priv fn resize_ring(mut r: ByteRing, size: u64) {
+    let resized = ByteRing { bytes: std.bytes.Bytes.zeroed(size), start: r.start, end: r.end }
+    let at = r.start
+    while at < r.end {
+        let run = ring_run(r, ByteRange { start: at, end: r.end })
+        write_ring(mut resized, at, run)
+        at += run.len()
+    }
+    r = move resized
+}
+
+/// Gives back a buffer larger than `kept`, a power of two, once what is in it would fit in that. So a
+/// stream holds little memory while little is waiting, even if the peer leaves gaps in it.
 priv fn trim_ring(mut r: ByteRing, kept: u64) {
-    if r.start == r.end && r.bytes.len() > kept { r.bytes = std.bytes.Bytes.new() }
+    if r.bytes.len() <= kept { return }
+    if r.start == r.end { r.bytes = std.bytes.Bytes.new() } else if r.end - r.start <= kept { resize_ring(mut r, kept) }
 }
 
 /// Stores bytes that lie between `start` and `end`.

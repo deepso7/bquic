@@ -27,3 +27,26 @@ test "a set of ranges matches an array of flags" {
         true
     }
 }
+
+test "a large ring shrinks once little is left in it, and keeps that" {
+    for base in [0u64, 1_000_003, MAX_VARINT - 1_000_000] {
+        let r = ByteRing { start: base, end: base }
+        extend_ring(mut r, base + 1_000_000)
+        let data = std.bytes.Bytes.new()
+        for i in 0..100_000 { data.push_byte((i % 251).to_u8()) }
+        write_ring(mut r, base + 900_000, data)
+        trim_ring(mut r, 131_072)
+        assert r.bytes.len() == 1 << 20
+        r.start = base + 900_000
+        trim_ring(mut r, 131_072)
+        assert r.bytes.len() == 131_072 && r.end == base + 1_000_000
+        let kept = std.bytes.Bytes.new()
+        let run = ring_run(r, ByteRange { start: r.start, end: r.end })
+        kept.push_bytes(run)
+        kept.push_bytes(ring_run(r, ByteRange { start: r.start + run.len(), end: r.end }))
+        assert kept.view_of().eq(data)
+        r.start = r.end
+        trim_ring(mut r, 131_071)
+        assert r.bytes.len() == 0
+    }
+}

@@ -56,7 +56,7 @@ priv struct StreamKind {
     pub opened: u64 = 0
     /// How many there may ever be: the peer's MAX_STREAMS for our streams, and ours for the peer's.
     pub limit: u64 = 0
-    /// Whether the MAX_STREAMS that said so was lost.
+    /// Whether the MAX_STREAMS that said so was lost, or a new one is needed at once.
     pub limit_lost: bool = false
     /// Those still open, lowest first.
     priv open: Vec<OpenStream> = []
@@ -295,6 +295,14 @@ priv fn is_stream_limit_due(st: Streams, kind: u64) -> bool {
     let wanted = wanted_stream_limit(st, kind)
     st.kinds[kind].limit_lost || is_worth_raising(st.kinds[kind].limit, wanted, open_limit(st, kind))
         || (wanted > st.kinds[kind].limit && st.kinds[kind].opened == st.kinds[kind].limit)
+}
+
+/// The peer can't open a stream because of this limit. It gets what there is, however few they are. It
+/// may count streams as open that we haven't heard of.
+priv fn offer_streams(mut st: Streams, dir: Dir, limit: u64) {
+    let first: u64 = if dir is .Bidi { 0 } else { 2 }
+    let kind = if st.role is .Client { first + 1 } else { first }
+    if limit == st.kinds[kind].limit && wanted_stream_limit(st, kind) > limit { st.kinds[kind].limit_lost = true }
 }
 
 /// Whether to say that the peer's limit keeps us from opening a stream, once for each limit.
