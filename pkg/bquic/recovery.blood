@@ -237,7 +237,11 @@ priv fn learn_patience(mut r: Recovery, i: u64, now: std.time.Instant) {
     if r.still_lost > 0 { return }
     let .Some(before) = std.mem.replace(mut r.window_before, .None) else { return }
     // Unless it has grown further since (RFC 9438 section 4.9.2).
-    if r.window.size <= before.size { r.window = move before }
+    if r.window.size <= before.size {
+        r.window = move before
+        // There may not have been enough to send since the cut.
+        skip_growth(mut r.window, now)
+    }
     r.is_recovering = false
 }
 
