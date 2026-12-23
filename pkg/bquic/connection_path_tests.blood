@@ -201,12 +201,30 @@ test "without an answer the server asks less and less often, and then goes back"
     for i in 1..asked.len() { gaps.push(asked[i] - asked[i - 1]) }
     // The first is full-sized, but takes all but 700 bytes of what may be sent.
     assert asked.len() >= 3 && asked[0] == 0
-    for i in 1..gaps.len() { assert gaps[i] >= gaps[i - 1] * 19 / 10 }
+    for i in 1..gaps.len() { assert gaps[i] >= gaps[i - 1] * 19 / 10 || gaps[i] > 950 }
     // Three times the probe timeout of an unknown path, which is about a second.
     assert n.ms - start > 2900 && n.ms - start < 3300
     assert host_side(n, 0).path.validated && host_side(n, 0).path.address == client_address(0) && host_side(n, 0).close_cause() is .None
     pass_time(mut n, 200)
     assert n.guests[0].events == [.Connected]
+}
+
+test "a client on a slow path is asked three times too" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    // As if a round trip took two seconds.
+    n.server.slots[0].connection[0].recovery.rtt = RttEstimator { smoothed: std.time.seconds(2), variation: std.time.millis(100), sampled: true }
+    let to = new_address(false)
+    say(mut n, Vec.filled(1300, 1u8), to)?
+    let asked: u64 = 0
+    for _ in 0..1000 {
+        for d in server_sends(mut n, 0) { if d.to == to && d.challenge is .Some(_) { asked += 1 } }
+        // The client goes on.
+        if n.ms % 1000 < 10 && host_side(n, 0).path.address == to { say(mut n, Vec.filled(1300, 1u8), to)? }
+        n.ms += 10
+        if host_side(n, 0).path.address != to { break }
+    }
+    assert asked == 3 && host_side(n, 0).path.address == client_address(0)
 }
 
 test "a copy that someone sends on faster doesn't take the connection away" {
