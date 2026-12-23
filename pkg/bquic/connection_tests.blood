@@ -609,6 +609,26 @@ test "a path challenge is answered at once, in a full datagram" {
     assert answers == want
 }
 
+test "path challenges from a server that acknowledges nothing can't fill memory" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    for ms in 1000..1200 {
+        tell(mut p, ms, b"\x1a12345678")?
+        p.client.transmit(mut batch, at_ms(ms))
+        p.client.sent(mut batch, batch.items.len(), at_ms(ms))
+    }
+    assert p.client.event() is .None && p.client.recovery.spaces[2].eliciting == MAX_UNACKED_FOR_CHALLENGES
+    // Once it does, they are answered again.
+    pass_on(mut p.client, mut p.server, 1200)?
+    let top = p.client.recovery.spaces[2].next_number - 1
+    let ack = std.bytes.Bytes.new()
+    write_ack(mut ack, [AckRange { smallest: top, largest: top }], 0, .None)?
+    ack.push_bytes(b"\x1a12345678")
+    tell(mut p, 1200, ack)?
+    assert p.client.transmit(mut batch, at_ms(1200))
+}
+
 test "a PING reaches the server and is acknowledged" {
     let p = confirmed_pair()?
     defer wipe_pair(move p)
