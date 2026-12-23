@@ -640,32 +640,6 @@ test "a PING reaches the server and is acknowledged" {
     assert p.client.in_flight() == 0 && done.events.is_empty()
 }
 
-test "a key update by the server is ignored" {
-    let p = confirmed_pair()?
-    defer wipe_pair(move p)
-    let batch = Batch.new()
-    let writer = PacketWriter {}
-    let h = PacketHeader {
-        kind: .OneRtt, dcid: p.server.client_id, scid: id_of(b""), number: p.server.recovery.spaces[2].next_number, number_len: 2, key_phase: true,
-    }
-    {
-        let .Some(keys) = p.server.keys[2] else { fail NotFound {} }
-        let secret = sample_secret(.Aes128GcmSha256)?
-        defer secret.wipe()
-        let next = secret.packet_key()
-        defer next.wipe()
-        // A PING in a packet we have no key for.
-        seal_packet(mut writer, mut batch, h, b"", next, b"\x01", b"", b"", .Some(server_address()))?
-        protect_packets(mut writer, mut batch, .OneRtt, keys.seal_header)?
-    }
-    let before = p.client.seen[2].largest
-    p.client.receive(mut batch, at_ms(1000))
-    assert p.client.event() is .None && p.client.seen[2].largest == before && p.client.forged == 1
-    // The old keys still work.
-    tell(mut p, 1000, b"\x01")?
-    assert p.client.seen[2].largest != before
-}
-
 /// What a Stateless Reset looks like.
 priv fn stateless_reset(token: [u8; 16], len: u64) -> Batch {
     let out = std.bytes.Bytes.new()

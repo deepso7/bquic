@@ -23,9 +23,6 @@ priv struct EarlyPacket {
 
 /// Takes in datagrams, wherever they came from. Header protection is removed in place, so `batch` is
 /// of no use afterwards.
-///
-/// Until milestone 3 a key update by the peer isn't followed: its packets can't be opened, and are
-/// dropped as forged ones are.
 pub fn Connection.receive(mut c: Connection, mut batch: Batch, now: std.time.Instant) {
     advance_clock(mut c, now)
     read_batch(mut c, mut batch, c.clock)
@@ -80,7 +77,7 @@ priv fn read_packet(mut c: Connection, mut reader: PacketReader, mut batch: Batc
         keep_early(mut c, space, datagram_bytes(batch, d)[p.start..p.end], at)
         return false
     }
-    let .Some(number) = open_received(mut c, mut reader, mut batch, i, s) else { return false }
+    let .Some(number) = open_received(mut c, mut reader, mut batch, i, s, at) else { return false }
 
     if c.phase is .Closing(_) {
         answer_while_closing(mut c, p.kind)
@@ -128,13 +125,19 @@ priv fn keep_early(mut c: Connection, space: Space, bytes: [u8], at: std.time.In
 }
 
 /// Decrypts packet `i` into `c.payload` and returns its number. `.None` means drop it.
-priv fn open_received(mut c: Connection, mut reader: PacketReader, mut batch: Batch, i: u64, s: u64) -> Option<u64> {
+priv fn open_received(mut c: Connection, mut reader: PacketReader, mut batch: Batch, i: u64, s: u64, at: std.time.Instant) -> Option<u64> {
     let .Some(keys) = c.keys[s] else { return .None }
     let limit = integrity_limit(keys.suite)
     if c.forged > limit { return .None }
     let h = uncover_packet(mut reader, mut batch, i, keys.open_header, c.seen[s].largest)?
+    let choice: KeyChoice = if s == 2 { choose_key(c.updates, h.key_phase, h.number) } else { .Current }
     try {
-        open_packet(reader, batch, i, h, keys.open, mut c.payload)?
+        open_with_choice(c.updates, keys.open, choice, reader, batch, i, h, mut c.payload)?
+        if choice is .Next {
+            follow_peer(mut c, h.number, at)?
+        } else if s == 2 {
+            packet_opened(mut c.updates, choice, h.number)?
+        }
         return .Some(h.number)
     } catch {
         OpenFailed {} => {
@@ -144,6 +147,16 @@ priv fn open_received(mut c: Connection, mut reader: PacketReader, mut batch: Ba
         error => close_for(mut c, error, 0)
     }
     .None
+}
+
+/// Follows a key update, given the number of its first packet to arrive.
+priv fn follow_peer(mut c: Connection, number: u64, at: std.time.Instant) fails { TransportError } {
+    let .Some(keys) = std.mem.replace(mut c.keys[2], .None) else { return }
+    let before = c.updates.sealing
+    let followed = try follow_update(mut keys, mut c.updates, number, c.recovery.spaces[2].next_number, at, three_ptos(c))
+    wipe_keys(std.mem.replace(mut c.keys[2], .Some(move keys)))
+    if c.updates.sealing != before { restart_seal_count(mut c) }
+    followed?
 }
 
 /// Processes the frames of a packet, and returns whether it is ack-eliciting (RFC 9002 section 2).
@@ -169,6 +182,7 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         .Ack { largest, delay, ranges, .. } => {
             ack_received(mut c.recovery, space, payload, largest, delay, ranges, at) catch { error => fail FrameError { error, frame_type } }
             apply_recovery(mut c, space)
+            if space is .Application { ack_taken(mut c.updates, largest, at) catch { error => fail FrameError { error, frame_type } } }
         }
         .Crypto { offset, data } => take_crypto(mut c, space, offset, chunk_bytes(payload, data))?
         // Tokens for later connections. We don't keep any, and need not (RFC 9000 section 8.1.3).

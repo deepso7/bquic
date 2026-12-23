@@ -103,6 +103,10 @@ pub linear struct Connection {
 
     /// Everything from here to `probe` is indexed by `space_index`.
     priv keys: Vec<Option<SpaceKeys>>
+    /// The 1-RTT keys before and after those in `keys`.
+    priv updates: KeyUpdates
+    /// Whether to update the 1-RTT keys as soon as that is allowed.
+    priv update_asked: bool = false
     /// How many packets each space's key has sealed.
     priv sealed: [u64; 3] = [0, 0, 0]
     priv seen: [ReceivedNumbers; 3]
@@ -186,6 +190,7 @@ pub fn Connection.client(
         original_id,
         peer_ids: PeerIds { active: [PeerId { sequence: 0, id: original_id }] },
         keys,
+        updates: no_updates(),
         seen: [
             ReceivedNumbers { max_delay: at_once },
             ReceivedNumbers { max_delay: at_once },
@@ -230,6 +235,16 @@ pub fn Connection.in_flight(c: Connection) -> u64 { bytes_in_flight(c.recovery) 
 /// idle timeout on both sides (RFC 9000 section 10.1.2).
 pub fn Connection.ping(mut c: Connection) { c.ping = true }
 
+/// Changes to new 1-RTT keys with the next packet that may have them (RFC 9001 section 6.1). That is
+/// after the handshake is confirmed, the server has acknowledged a packet with the current keys, and any
+/// update before is three probe timeouts old.
+///
+/// There is no need to call this: keys are changed in time, and when the server does it.
+pub fn Connection.update_keys(mut c: Connection) { c.update_asked = true }
+
+/// How often both sides have changed to new 1-RTT keys.
+pub fn Connection.key_updates(c: Connection) -> u64 { c.updates.opening }
+
 /// When to call `expire`, if nothing else happens first. `.None` means the connection is over.
 ///
 /// It doesn't cover what `transmit` could send already, so call that first.
@@ -244,6 +259,7 @@ pub fn Connection.deadline(c: Connection) -> Option<std.time.Instant> {
     for s in c.seen {
         if s.ack_at is .Some(due) && due > c.clock { at = std.num.min<std.time.Instant>(at, due) }
     }
+    if c.updates.old_until is .Some(due) { at = std.num.min<std.time.Instant>(at, due) }
     if pacing_deadline(c) is .Some(due) && due > c.clock { at = std.num.min<std.time.Instant>(at, due) }
     .Some(at)
 }
@@ -263,6 +279,8 @@ pub fn Connection.expire(mut c: Connection, now: std.time.Instant) {
         .Open => {}
     }
     if idle_deadline(c) <= c.clock { return end_silently(mut c, .IdleTimeout) }
+    if c.updates.old_until is .Some(due) { if due <= c.clock { wipe_old_key(mut c.updates) } }
+    prepare_keys(mut c.updates)
     while !c.probing && timer_fired(mut c.recovery, c.clock) is .Some(event) {
         match event {
             .Lost(space) => apply_recovery(mut c, space)
@@ -312,7 +330,8 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
 /// Zeroes every key and secret, and frees the connection. Nothing is sent: `close` it first and
 /// `transmit` once, or the peer has to wait for its idle timeout.
 pub fn Connection.wipe(move c: Connection) {
-    let Connection { handshake, keys, .. } = c
+    let Connection { handshake, keys, updates, .. } = c
     handshake.wipe()
+    wipe_updates(move updates)
     keys.drain_with { move k => wipe_keys(move k) }
 }
