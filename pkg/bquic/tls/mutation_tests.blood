@@ -1,0 +1,97 @@
+/// Random damage to what the server sends: the client must fail, never trap.
+namespace bquic.tls
+
+/// Changes, drops, adds or repeats a few bytes.
+priv fn damage(mut t: std.Tape, bytes: [u8]) -> Vec<u8> {
+    let out = std.slice.to_vec(bytes)
+    for _ in 0..t.uint_span(1, 4) {
+        if out.is_empty() { return out }
+        let at = t.pick(out.len())
+        match t.pick(6) {
+            0 => out[at] = t.draw<u8>()
+            1 => out[at] = out[at] ^ (1 << t.pick(8).to_u8())
+            // Values that make lengths interesting.
+            2 => out[at] = if t.draw<bool>() { 0xff } else { 0 }
+            3 => out.truncate(at)
+            4 => out.push_bytes(std.slice.to_vec(out.view_of()[at..]))
+            _ => out.push(t.draw<u8>())
+        }
+    }
+    out
+}
+
+/// Runs a client against these bytes, split at random. True if it completed.
+priv fn completes(mut t: std.Tape, hello: [u8], flight: [u8]) -> bool fails { BadConfig, SetupFailed } {
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    defer h.wipe()
+    let cut = t.pick(flight.len() + 1)
+    if received(mut h, .Initial, hello) is .Some(_) { return false }
+    if received(mut h, .Handshake, flight[..cut]) is .Some(_) { return false }
+    received(mut h, .Handshake, flight[cut..]) is .None && h.is_complete()
+}
+
+test "no damaged byte is ever accepted" {
+    let served = usual_flight()?
+    verify.property(seed: 9001, trials: 1500) { mut t =>
+        let hello = served.hello.clone()
+        let flight = served.flight.clone()
+        if t.pick(3) == 0 { hello = damage(mut t, hello) } else { flight = damage(mut t, flight) }
+        let same = hello == served.hello && flight.len() >= served.flight.len() && flight.view_of()[..served.flight.len()].eq(served.flight)
+        let done: Option<bool> = try completes(mut t, hello, flight)
+        done is .Some(completed) && (!completed || same)
+    }
+}
+
+test "readers survive damaged messages" {
+    let served = usual_flight()?
+    let offered: Vec<str> = ["first", "echo"]
+    let hello = served.hello.clone()
+    let retry = retry_request(Script { group: .Secp256r1, cookie: b"cookie", ..usual_script()? })
+    let request = certificate_request(join([extension(EXT_SIGNATURE_ALGORITHMS, b"\x00\x02\x04\x03"), extension(0xfafa, b"")]))
+    let new_ticket = ticket(extension(EXT_EARLY_DATA, b"\xff\xff\xff\xff"))
+    let at = served.starts
+    verify.property(seed: 9002, trials: 30_000) { mut t =>
+        // Whole messages, so the header's length is right; only the body is damaged.
+        match t.pick(6) {
+            0 => {
+                let msg = damaged_body(mut t, hello)
+                if (try read_server_hello(msg, true)) is .Ok(said) { let _ = try read_share(msg, said.key_share, .X25519) }
+            }
+            1 => {
+                let msg = damaged_body(mut t, retry)
+                if (try read_server_hello(msg, true)) is .Ok(said) && said.cookie is .Some(body) { let _ = try read_cookie(msg, body) }
+            }
+            2 => { let _ = try read_encrypted_extensions(damaged_body(mut t, served.flight.view_of()[at[0]..at[1]]), offered, true) }
+            3 => { let _ = try read_certificates(damaged_body(mut t, served.flight.view_of()[at[1]..at[2]])) }
+            4 => { let _ = try read_certificate_request(damaged_body(mut t, request)) }
+            _ => { let _ = try read_ticket(damaged_body(mut t, new_ticket)) }
+        }
+        true
+    }
+}
+
+priv fn damaged_body(mut t: std.Tape, msg: [u8]) -> Vec<u8> { message(msg[0], damage(mut t, msg[4..])) }
+
+test "a server that signs damaged extensions or certificates never makes the client trap" {
+    let script = usual_script()?
+    verify.property(seed: 9003, trials: 1000) { mut t =>
+        let extensions = script.extensions.clone()
+        let chain = script.chain.clone()
+        let hurt = t.draw<bool>()
+        if hurt { chain = [damage(mut t, chain[0])] } else { extensions = damage(mut t, extensions) }
+        let intact = chain == script.chain
+        let changed = Script { extensions, chain, ..script.clone() }
+        let done: Option<bool> = try finishes(changed)
+        // The certificate's own signature covers every byte of it.
+        done is .Some(completed) && (!completed || intact)
+    }
+}
+
+/// Whether a handshake with this server completes. Fails only if the test's own setup does.
+priv fn finishes(script: Script) -> bool fails { BadConfig, SetupFailed } {
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    defer h.wipe()
+    let served = serve(script, b"", output(mut h, .Initial))?
+    if received(mut h, .Initial, served.hello) is .Some(_) { return false }
+    received(mut h, .Handshake, served.flight) is .None && h.is_complete()
+}
