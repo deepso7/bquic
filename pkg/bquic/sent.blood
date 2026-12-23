@@ -133,8 +133,10 @@ priv struct NewlyAcked {
 /// 13.1). Nothing has changed then.
 priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRanges, mut acked: Vec<SentFrame>) -> NewlyAcked fails { TransportError } {
     if !(s.largest_sent is .Some(top) && largest <= top) { fail .ProtocolViolation }
+    // A new largest number counts even if its packet was over MAX_PASSIVE_PACKETS: older ones may be
+    // lost now.
+    let result = NewlyAcked { any: !(s.largest_acked is .Some(before) && largest <= before) }
     s.largest_acked = .Some(std.num.max<u64>(s.largest_acked ?? 0, largest))
-    let result = NewlyAcked {}
     let eliciting = false
     let largest_at: Option<std.time.Instant> = .None
     // Both the ranges and this walk go down. It is short: `detect_lost` leaves almost nothing below
