@@ -17,6 +17,9 @@ priv const MAX_PACKET_THRESHOLD: u64 = 1000
 /// The most that `Patience.eighths` grows to: two RTTs in all.
 priv const MAX_EIGHTHS: u64 = 8
 
+/// The most packets remembered that went to another address. There is one for each move.
+priv const MAX_ELSEWHERE: u64 = 8
+
 /// The most packets remembered that were lost.
 priv const MAX_LOST_PACKETS: u64 = 256
 
@@ -114,9 +117,9 @@ priv struct SentPackets {
     pub largest_sent: Option<u64> = .None
     /// The largest number the peer has acknowledged, but for `elsewhere`.
     pub largest_acked: Option<u64> = .None
-    /// The last packet that went to another address. It may have overtaken those before it just because its
-    /// way was shorter, so they aren't lost once it is acknowledged.
-    priv elsewhere: Option<u64> = .None
+    /// The last packets above `largest_acked` that went to another address. They may have overtaken those
+    /// before them just because their way was shorter, so an ACK for one doesn't make those lost.
+    priv elsewhere: Vec<u64> = []
     /// The size of the packets in flight, counting those built but not sent yet.
     pub bytes_in_flight: u64 = 0
     /// When the next packet will be lost by the time threshold.
@@ -141,7 +144,10 @@ priv fn add_built(mut s: SentPackets, kind: SentKind, bytes: u64, frames: [SentF
     let number = s.next_number
     s.next_number += 1
     if kind is .Elsewhere {
-        s.elsewhere = .Some(number)
+        let top = s.largest_acked ?? 0
+        s.elsewhere.retain { n => n > top }
+        if s.elsewhere.len() == MAX_ELSEWHERE { s.elsewhere.drop_front(1) }
+        s.elsewhere.push(number)
         return
     }
     if !(kind is .Eliciting) {
@@ -222,12 +228,14 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
 
 /// The largest number that an ACK frame acknowledges, but for `elsewhere`.
 priv fn largest_here(s: SentPackets, payload: [u8], largest: u64, ranges: AckRanges) -> Option<u64> {
-    if s.elsewhere != .Some(largest) { return .Some(largest) }
+    if !s.elsewhere.contains(largest) { return .Some(largest) }
     let walk = ranges
-    let first = next_ack_range(payload, mut walk)?
-    if first.smallest < largest { return .Some(largest - 1) }
-    let second = next_ack_range(payload, mut walk)?
-    .Some(second.largest)
+    while next_ack_range(payload, mut walk) is .Some(r) {
+        let number = r.largest
+        while number > r.smallest && s.elsewhere.contains(number) { number -= 1 }
+        if !s.elsewhere.contains(number) { return .Some(number) }
+    }
+    .None
 }
 
 /// Moves the packets that an ACK frame acknowledges, though they were taken for lost, to `late`.
