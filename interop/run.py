@@ -288,7 +288,8 @@ async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("client", help="the built interop client")
     parser.add_argument("servers", nargs="*", help="which checks to run; all if none is named")
-    parser.add_argument("--port", type=int, default=44330, help="the first of the ports the servers use")
+    # Below the ports that Linux gives out, which OrbStack also takes on this side for what its containers send.
+    parser.add_argument("--port", type=int, default=24330, help="the first of the ports the servers use")
     parser.add_argument("--image", default="bquic-interop-ngtcp2", help="the image built from ngtcp2/")
     parser.add_argument("--quinn", type=pathlib.Path, help="the folder with what was built from quinn/; without it, quinn isn't checked")
     parser.add_argument("--example", help="the built example client; without it, it isn't checked")
