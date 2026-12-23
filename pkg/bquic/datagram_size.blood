@@ -65,8 +65,8 @@ priv fn smaller_size(lost: u64) -> u64 {
     if lost > TUNNEL_DATAGRAM { TUNNEL_DATAGRAM } else { BASE_DATAGRAM }
 }
 
-/// The size of the probe to send now, if one is due. At first none takes more than half of a window of
-/// `window` bytes, or it might wait for ever.
+/// The size of the probe to send now, if one is due. None takes more than half of a window of `window` bytes,
+/// since the window has to hold two datagrams (RFC 9002 section 7.2).
 priv fn size_to_try(mut s: SizeSearch, size: u64, window: u64, now: std.time.Instant) -> Option<u64> {
     if s.asked is .Some(_) { return .None }
     if s.rest_until is .Some(at) {
@@ -74,8 +74,11 @@ priv fn size_to_try(mut s: SizeSearch, size: u64, window: u64, now: std.time.Ins
         s.rest_until = .None
         s.lost = .None
     }
-    let next = std.num.min<u64>(next_size(s, size)?, std.num.max<u64>(window / 2, ETHERNET_DATAGRAM))
-    if next > size { .Some(next) } else { .None }
+    let next = next_size(s, size)?
+    // Up to there it is worth waiting for the window to grow. Beyond, what fits will do for now.
+    if window < 2 * std.num.min<u64>(next, ETHERNET_DATAGRAM) { return .None }
+    let fits = std.num.min<u64>(next, window / 2)
+    if fits > size { .Some(fits) } else { .None }
 }
 
 /// Probe `number` of `size` bytes was acknowledged or lost, and now datagrams of `works` bytes get through.
@@ -173,6 +176,11 @@ priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
 
 /// Uses datagrams of `size` bytes, of which one got through.
 priv fn take_size(mut c: Connection, number: u64, size: u64) {
+    if c.sizes.asked_in == number && c.recovery.window.size < min_window(size) {
+        // The window has shrunk since. Such a datagram might never fit in it, so ask again once it has grown.
+        c.sizes.asked = .None
+        return
+    }
     if probe_answered(mut c.sizes, number, size, size, c.clock) { set_datagram(mut c.recovery, size) }
 }
 
