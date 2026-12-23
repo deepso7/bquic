@@ -300,11 +300,20 @@ priv fn open_idle(mut l: BenchLink, count: u64) {
     }
 }
 
-/// A PING there and an ACK back, while `open` streams do nothing.
-priv fn ping_bench(mut b: std.perf.Bencher, open: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+/// A PING there and an ACK back, while `open` streams do nothing. If they are `waiting`, the server has
+/// something to send on each, and no credit.
+priv fn ping_bench(mut b: std.perf.Bencher, open: u64, waiting: bool) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
     let l = bench_link(1, BENCH_LIMITS)?
     defer wipe_link(move l)
     open_idle(mut l, open)
+    if waiting {
+        let used = l.n.server.slots[l.id.slot].connection[0].streams.sent
+        l.n.server.slots[l.id.slot].connection[0].streams.send_limit = used
+        for i in 0..open {
+            let _ = l.n.server.with(l.id) { mut c => c.write(nth_stream(.Client, .Bidi, i) ?? Stream { id: 0 }, b"x") ?? 0 }
+        }
+        to_clients(mut l)
+    }
     let count: u64 = 0
     while b.step() {
         l.n.guests[0].c.ping()
@@ -357,8 +366,9 @@ pub fn bench_engine_request_x1(mut b: std.perf.Bencher) -> u64 { request_bench(m
 pub fn bench_engine_request_x100(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 100) ?? 0 }
 pub fn bench_engine_request_1000_clients(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1000, 0, 1) ?? 0 }
 pub fn bench_engine_request_10000_idle_streams(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 10_000, 1) ?? 0 }
-pub fn bench_engine_ping_1_idle_stream(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 1) ?? 0 }
-pub fn bench_engine_ping_10000_idle_streams(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 10_000) ?? 0 }
+pub fn bench_engine_ping_1_idle_stream(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 1, false) ?? 0 }
+pub fn bench_engine_ping_10000_idle_streams(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 10_000, false) ?? 0 }
+pub fn bench_engine_ping_10000_waiting_streams(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 10_000, true) ?? 0 }
 
 /// Runs a benchmark a few times.
 priv fn tries(run: (mut std.perf.Bencher) -> u64) -> u64 {
@@ -375,5 +385,6 @@ test "the engine's benchmarks do what they say" {
     assert tries({ mut b => bench_engine_request_x1(mut b) }) == 1
     assert tries({ mut b => bench_engine_request_x100(mut b) }) == 100
     assert tries({ mut b => request_bench(mut b, 20, 100, 1) ?? 0 }) == 1
-    assert tries({ mut b => ping_bench(mut b, 100) ?? 0 }) > 3
+    assert tries({ mut b => ping_bench(mut b, 100, false) ?? 0 }) > 3
+    assert tries({ mut b => ping_bench(mut b, 100, true) ?? 0 }) > 3
 }

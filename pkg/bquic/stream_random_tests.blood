@@ -609,7 +609,7 @@ priv fn odd_ends(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestSe
     let since: u64 = 0
     for round in 0..100_000 {
         let now = c.streams.sent + c.streams.consumed
-        for kind in c.streams.kinds { now += kind.opened - kind.open.len() }
+        for kind in c.streams.kinds { now += kind.opened - open_count(kind) }
         if now > progress {
             progress = now
             since = round
@@ -649,7 +649,7 @@ priv fn odd_ends(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestSe
         check_sizes(mut w, c)
         if !w.faults.is_empty() { return }
         let open: u64 = 0
-        for kind in c.streams.kinds { open += kind.open.len() }
+        for kind in c.streams.kinds { open += open_count(kind) }
         if open == 0 && c.in_flight() == 0 && !has_eliciting_to_send(c, 2) && unsent.items.is_empty() { return odd_judges(mut w, c, s, f, a) }
         ms += 5
         if round % 8 == 7 && c.deadline() is .Some(at) { ms = std.num.max<u64>(ms, std.num.min<u64>(ms_until(at), ms + 20_000)) }
@@ -672,7 +672,7 @@ priv fn odd_closes(mut t: std.Tape, mut w: Watch, mut c: Connection, f: Foe, mut
 /// What was written has arrived, unless someone gave up, and nothing is left behind.
 priv fn odd_judges(mut w: Watch, c: Connection, s: TestServer, f: Foe, a: OddApp) {
     if c.streams.received != c.streams.consumed || c.streams.received != f.used { blame(mut w, "credit was lost") }
-    if c.streams.ready.len() > 0 || queued_events(c).any({ e => !(e is .StreamsAvailable(_)) }) { blame(mut w, "something is left behind") }
+    if ready_stream(c.streams) is .Some(_) || queued_events(c).any({ e => !(e is .StreamsAvailable(_)) }) { blame(mut w, "something is left behind") }
     for one in a.streams {
         if !writes(one.id) || one.cut { continue }
         let .Some(n) = s.streams.all.find_index({ x => x.id == one.id }) else {

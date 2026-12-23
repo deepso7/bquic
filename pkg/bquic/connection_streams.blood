@@ -77,7 +77,7 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
     let len = std.num.min<u64>(data.len(), send_room(c.streams.slots[i].send, c.streams.limits.send_buffer))
     if len > 0 {
         queue_data(mut c.streams.slots[i].send.data, data[..len])
-        mark_ready(mut c.streams, i)
+        settle_line(mut c.streams, i)
     }
     // A `Writable` that is still queued isn't true of a full buffer, but stays owed.
     let is_stale = c.streams.slots[i].writable_at is .Some(_) && send_room(c.streams.slots[i].send, c.streams.limits.send_buffer) == 0
@@ -148,7 +148,7 @@ pub fn Connection.read(mut c: Connection, s: Stream, mut out: std.bytes.Bytes, m
     c.streams.consumed += len
     if len > 0 {
         trim_ring(mut c.streams.slots[i].receive.data.ring, KEPT_RING)
-        if is_limit_due(c.streams.slots[i].receive) { mark_ready(mut c.streams, i) }
+        settle_line(mut c.streams, i)
     }
     let left = readable_len(c.streams.slots[i].receive.data)
     let fin = left == 0 && has_everything(c.streams.slots[i].receive)
@@ -172,7 +172,7 @@ pub fn Connection.finish(mut c: Connection, s: Stream) {
         c.streams.slots[i].send.fin_due = true
         c.streams.slots[i].send.wants_room = false
         drop_writable(mut c.streams.slots[i], mut c.events)
-        mark_ready(mut c.streams, i)
+        settle_line(mut c.streams, i)
     } else if c.streams.slots[i].send.stopped is .Some(_) {
         accept_stop(mut c, i)
     }
@@ -186,7 +186,6 @@ pub fn Connection.reset(mut c: Connection, s: Stream, code: u64) requires code <
     if c.streams.slots[i].send.over { return }
     if c.streams.slots[i].send.reset is .None {
         reset_sending(mut c.streams.slots[i].send, code)
-        mark_ready(mut c.streams, i)
     }
     accept_stop(mut c, i)
 }
@@ -204,7 +203,7 @@ pub fn Connection.stop(mut c: Connection, s: Stream, code: u64) requires code <=
     if has_ended { return end_reading(mut c, i) }
     c.streams.slots[i].receive.stop_due = true
     drop_readable(mut c.streams.slots[i], mut c.events)
-    mark_ready(mut c.streams, i)
+    settle_line(mut c.streams, i)
 }
 
 /// Gives up both directions: `reset` and `stop`.
@@ -285,8 +284,7 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
         c.work.sent_frames.push(.StreamDataBlocked { stream, limit })
     }
     if !has_stream_frame(c.streams.slots[i].send, send_credit(c.streams)) || c.work.frames.len() + STREAM_FRAME_ROOM > room {
-        if has_frame(c.streams, i) || waits_for_connection(c.streams, i) { mark_ready(mut c.streams, i) }
-        return
+        return settle_line(mut c.streams, i)
     }
 
     let start = next_to_send(c.streams.slots[i].send.data)
@@ -301,11 +299,11 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
     let fin = c.streams.slots[i].send.finished && range.end == c.streams.slots[i].send.data.ring.end
     if fin { c.streams.slots[i].send.fin_due = false }
     c.work.sent_frames.push(.Stream { stream, range, fin })
-    if has_frame(c.streams, i) || waits_for_connection(c.streams, i) { mark_ready(mut c.streams, i) }
+    settle_line(mut c.streams, i)
 
     // Another frame can follow if there is room for it and the length of this one.
     let left = room - c.work.frames.len() - header - len
-    let last = left < STREAM_FRAME_ROOM + 2 || !has_ready_stream(c.streams)
+    let last = left < STREAM_FRAME_ROOM + 2 || ready_stream(c.streams) is .None
     write_stream_header(mut c.work.frames, stream, start, len, fin, last)?
     if last {
         c.tail = .Some(StreamTail { slot: i, range })
