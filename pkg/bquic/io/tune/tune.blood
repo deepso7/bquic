@@ -89,7 +89,7 @@ pub fn client(mut c: bquic.io.Client) -> Tuning needs { std.sys.Net, std.sys.Pol
 }
 
 /// What can be set on the socket that there is.
-priv fn tune_first(fd: std.os.Fd, is_v4: bool) -> Tuning needs { std.os.Libc } {
+priv fn tune_first(fd: std.os.Fd, is_v4: bool) -> Tuning needs { std.sys.Net, std.os.Libc } {
     Tuning {
         is_unsplit: forbid_splitting(fd, is_v4),
         receive_buffer: enlarge_buffer(fd, std.os.SO_RCVBUF),
@@ -140,14 +140,27 @@ priv fn set_option(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool nee
 }
 
 /// Asks for as large a buffer as there is, but never makes it smaller. Returns its size now.
-priv fn enlarge_buffer(fd: std.os.Fd, name: i32) -> u64 needs { std.os.Libc } {
-    let had = std.os.get_option(fd, std.os.SOL_SOCKET, name) ?? 0
+priv fn enlarge_buffer(fd: std.os.Fd, name: i32) -> u64 needs { std.sys.Net, std.os.Libc } {
+    if largest_buffer(name) > buffer_size(fd, name) { request_buffer(fd, name) }
+    buffer_size(fd, name)
+}
+
+/// What a socket gets when it asks. Linux doesn't fail if that is too much, but gives what it allows, which can
+/// be less than sockets have from the start.
+priv fn largest_buffer(name: i32) -> u64 needs { std.sys.Net, std.os.Libc } {
+    let fd = std.sys.Net.socket(.V4, .Datagram) ?? return 0
+    defer std.sys.Net.close_quiet(move fd)
+    request_buffer(fd, name)
+    buffer_size(fd, name)
+}
+
+priv fn request_buffer(fd: std.os.Fd, name: i32) needs { std.os.Libc } {
     let size = LARGE_BUFFER
-    while size >= SMALL_BUFFER && size > had {
-        if set_option(fd, std.os.SOL_SOCKET, name, size) { break }
-        size = size / 2
-    }
-    std.num.max<i32>(std.os.get_option(fd, std.os.SOL_SOCKET, name) ?? had, 0).to_u64()
+    while size >= SMALL_BUFFER && !set_option(fd, std.os.SOL_SOCKET, name, size) { size = size / 2 }
+}
+
+priv fn buffer_size(fd: std.os.Fd, name: i32) -> u64 needs { std.os.Libc } {
+    std.num.max<i32>(std.os.get_option(fd, std.os.SOL_SOCKET, name) ?? 0, 0).to_u64()
 }
 
 /// Has the system drop what is too large for a link. An IPv6 socket can also have peers with IPv4 addresses.
