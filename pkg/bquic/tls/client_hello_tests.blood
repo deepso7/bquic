@@ -1,0 +1,394 @@
+/// ClientHellos our own client would never send, and what a server makes of them.
+namespace bquic.tls
+
+/// A ClientHello in parts. A test changes one.
+priv struct Draft {
+    priv version: u16 = 0x0303
+    priv session_id: Vec<u8> = []
+    priv suites: Vec<u8> = b"\x13\x01"
+    priv compression: Vec<u8> = b"\x00"
+    /// Whole extensions, by type.
+    priv extensions: Vec<(u16, Vec<u8>)>
+}
+
+priv fn usual_draft() -> Draft fails { SetupFailed } {
+    let parameters = TransportParameters { initial_source_connection_id: cid(b"\x01"), initial_max_data: 77 }
+    Draft {
+        extensions: [
+            (EXT_SERVER_NAME, host_name(NAME)),
+            (EXT_SUPPORTED_VERSIONS, b"\x02\x03\x04"),
+            (EXT_SUPPORTED_GROUPS, b"\x00\x04\x00\x1d\x00\x17"),
+            (EXT_SIGNATURE_ALGORITHMS, b"\x00\x08\x08\x07\x04\x03\x05\x03\x08\x04"),
+            (EXT_KEY_SHARE, vec16(share_entry(.X25519))),
+            (EXT_ALPN, b"\x00\x05\x04echo"),
+            (EXT_QUIC_TRANSPORT_PARAMETERS, encoded(parameters, .Client)?),
+        ],
+    }
+}
+
+/// The body of a server_name extension for one host.
+priv fn host_name(host: str) -> Vec<u8> {
+    let entry: Vec<u8> = [0]
+    entry.push_bytes(vec16(host))
+    vec16(entry)
+}
+
+/// The draft with the extension of this type replaced, or added at the end.
+priv fn with(draft: Draft, ty: u16, body: [u8]) -> Draft {
+    let out = draft.clone()
+    for i in 0..out.extensions.len() {
+        if out.extensions[i].0 == ty {
+            out.extensions[i] = (ty, std.slice.to_vec(body))
+            return out
+        }
+    }
+    out.extensions.push((ty, std.slice.to_vec(body)))
+    out
+}
+
+priv fn without(draft: Draft, ty: u16) -> Draft {
+    Draft { extensions: [e.clone() for e in draft.extensions if e.0 != ty], ..draft.clone() }
+}
+
+/// The same extension once more, at the end.
+priv fn repeated(draft: Draft, ty: u16, body: [u8]) -> Draft {
+    let out = draft.clone()
+    out.extensions.push((ty, std.slice.to_vec(body)))
+    out
+}
+
+priv fn write_draft(draft: Draft) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_be(draft.version)
+    body.push_bytes([0x42u8; 32])
+    body.push(draft.session_id.len().to_u8())
+    body.push_bytes(draft.session_id)
+    body.push_bytes(vec16(draft.suites))
+    body.push(draft.compression.len().to_u8())
+    body.push_bytes(draft.compression)
+    let extensions: Vec<u8> = []
+    for (ty, bytes) in draft.extensions { extensions.push_bytes(extension(ty, bytes)) }
+    body.push_bytes(vec16(extensions))
+    message(CLIENT_HELLO, body)
+}
+
+/// What a server with an Ed25519 key says to these messages: how it failed, or who it met.
+priv enum Verdict {
+    Refused { error: HandshakeError }
+    /// It wants another ClientHello.
+    Asked
+    Met { suite: tls.CipherSuite, group: tls.Group, name: Option<str> }
+}
+
+priv fn verdict(config: SharedServerConfig, hellos: Vec<Vec<u8>>) -> Verdict needs { std.test.Asserts } fails { SetupFailed } {
+    let h = start_server(config)?
+    defer h.wipe()
+    for hello in hellos {
+        if server_received(mut h, .Initial, hello) is .Some(error) {
+            check_server_failed(mut h, error)
+            return .Refused(error)
+        }
+    }
+    if h.client() is .Some(c) { .Met { suite: c.suite, group: c.group, name: c.server_name.clone() } } else { .Asked }
+}
+
+priv fn check_refused(cases: Vec<(Draft, HandshakeError, u64)>) needs { std.test.Asserts } fails { SetupFailed } {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    for (draft, error, code) in cases {
+        let said = verdict(config, [write_draft(draft)])?
+        assert said is .Refused(e) && e == error
+        assert error.transport_error().code() == code
+    }
+}
+
+priv fn check_welcome(draft: Draft) needs { std.test.Asserts } fails { SetupFailed } {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    assert verdict(config, [write_draft(draft)])? is .Met { .. }
+}
+
+test "a ClientHello must have what QUIC and TLS 1.3 need" {
+    let usual = usual_draft()?
+    check_welcome(usual)?
+    check_refused([
+        (without(usual, EXT_SUPPORTED_VERSIONS), .Protocol(.VersionDowngrade), 0x0146),
+        (with(usual, EXT_SUPPORTED_VERSIONS, b"\x04\x03\x03\x03\x02"), .Protocol(.VersionDowngrade), 0x0146),
+        (without(usual, EXT_SUPPORTED_GROUPS), .Protocol(.MissingExtension), 0x016d),
+        (without(usual, EXT_SIGNATURE_ALGORITHMS), .Protocol(.MissingExtension), 0x016d),
+        (without(usual, EXT_KEY_SHARE), .Protocol(.MissingExtension), 0x016d),
+        (without(usual, EXT_QUIC_TRANSPORT_PARAMETERS), .Protocol(.MissingExtension), 0x016d),
+        (without(usual, EXT_ALPN), .Protocol(.NoApplicationProtocol), 0x0178),
+        (with(usual, EXT_ALPN, b"\x00\x06\x05other"), .Protocol(.NoApplicationProtocol), 0x0178),
+        // TLS_AES_128_CCM_SHA256, a group and a scheme we don't have.
+        (Draft { suites: b"\x13\x04", ..usual.clone() }, .Protocol(.NoCommonSuite), 0x0128),
+        (with(with(usual, EXT_SUPPORTED_GROUPS, b"\x00\x02\x00\x18"), EXT_KEY_SHARE, b"\x00\x00"), .Protocol(.NoCommonGroup), 0x0128),
+        (with(usual, EXT_SIGNATURE_ALGORITHMS, b"\x00\x04\x04\x03\x04\x01"), .Protocol(.NoCommonSignature), 0x0128),
+    ])?
+}
+
+test "legacy fields must have their TLS 1.3 values" {
+    let usual = usual_draft()?
+    check_refused([
+        (Draft { version: 0x0304, ..usual.clone() }, .Protocol(.IllegalParameter), 0x012f),
+        // RFC 9001 section 8.4: PROTOCOL_VIOLATION.
+        (Draft { session_id: Vec.filled(32, 1), ..usual.clone() }, .CompatibilityMode, 0x0a),
+        (Draft { session_id: [1], ..usual.clone() }, .CompatibilityMode, 0x0a),
+        (Draft { session_id: Vec.filled(33, 1), ..usual.clone() }, .Protocol(.Decode), 0x0132),
+        (Draft { compression: b"\x01", ..usual.clone() }, .Protocol(.IllegalParameter), 0x012f),
+        (Draft { compression: b"\x00\x01", ..usual.clone() }, .Protocol(.IllegalParameter), 0x012f),
+        (Draft { compression: [], ..usual.clone() }, .Protocol(.Decode), 0x0132),
+        (Draft { suites: [], ..usual.clone() }, .Protocol(.Decode), 0x0132),
+        (Draft { suites: b"\x13\x01\x13", ..usual.clone() }, .Protocol(.Decode), 0x0132),
+    ])?
+}
+
+test "malformed and repeated extensions" {
+    let usual = usual_draft()?
+    let share = share_entry(.X25519)
+    let cases: Vec<(Draft, HandshakeError, u64)> = [
+        (repeated(usual, EXT_ALPN, b"\x00\x05\x04echo"), .Protocol(.IllegalParameter), 0x012f),
+        (repeated(repeated(usual, 0xfafa, b""), 0xfafa, b"?"), .Protocol(.IllegalParameter), 0x012f),
+        // We never sent a cookie.
+        (with(usual, EXT_COOKIE, b"\x00\x01c"), .Protocol(.IllegalParameter), 0x012f),
+        // Empty lists, odd lists, and lists that don't fill their extension.
+        (with(usual, EXT_SUPPORTED_VERSIONS, b"\x00"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_SUPPORTED_VERSIONS, b"\x03\x03\x04\x03"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_SUPPORTED_GROUPS, b"\x00\x02\x00\x1d\x00"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_SIGNATURE_ALGORITHMS, b"\x00\x00"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_ALPN, b"\x00\x00"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_ALPN, b"\x00\x06\x04echo\x00"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_ALPN, b"\x00\x05\x05echo"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_KEY_SHARE, b"\x00\x04\x00\x1d\x00\x00"), .Protocol(.Decode), 0x0132),
+        // Two shares for one group, one for a group it doesn't support, and one out of order.
+        (with(usual, EXT_KEY_SHARE, vec16(join([share.clone(), share.clone()]))), .Protocol(.IllegalParameter), 0x012f),
+        (with(usual, EXT_SUPPORTED_GROUPS, b"\x00\x02\x00\x17"), .Protocol(.IllegalParameter), 0x012f),
+        (with(usual, EXT_KEY_SHARE, vec16(join([share_entry(.Secp256r1), share.clone()]))), .Protocol(.IllegalParameter), 0x012f),
+        // A short key, and one that gives an all-zero secret.
+        (with(usual, EXT_KEY_SHARE, b"\x00\x05\x00\x1d\x00\x01\x09"), .Protocol(.BadKeyShare), 0x012f),
+        (with(usual, EXT_KEY_SHARE, vec16(join([b"\x00\x1d\x00\x20", Vec.filled(32, 0)]))), .Protocol(.BadKeyShare), 0x012f),
+        // Not a point on the curve.
+        (with(usual, EXT_KEY_SHARE, vec16(join([b"\x00\x17\x00\x41\x04", Vec.filled(64, 5)]))), .Protocol(.BadKeyShare), 0x012f),
+        // TRANSPORT_PARAMETER_ERROR.
+        (with(usual, EXT_QUIC_TRANSPORT_PARAMETERS, b"\x04\x01\x05"), .TransportParameters(.Missing { id: INITIAL_SOURCE_CONNECTION_ID }), 0x08),
+        (with(usual, EXT_QUIC_TRANSPORT_PARAMETERS, join([b"\x0f\x00\x02\x10", Vec.filled(16, 1)])), .TransportParameters(.ServerOnly { id: STATELESS_RESET_TOKEN }), 0x08),
+    ]
+    check_refused(cases)?
+
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let whole = write_draft(usual)
+    let longer = message(CLIENT_HELLO, join([std.slice.to_vec(whole.view_of()[4..]), [0]]))
+    assert verdict(config, [longer])? is .Refused(e) && e == .Protocol(.Decode)
+}
+
+test "server_name" {
+    let usual = usual_draft()?
+    check_refused([
+        (with(usual, EXT_SERVER_NAME, b""), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_SERVER_NAME, b"\x00\x00"), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_SERVER_NAME, host_name("")), .Protocol(.Decode), 0x0132),
+        (with(usual, EXT_SERVER_NAME, vec16(join([[0], vec16("a.test"), [0], vec16("b.test")]))), .Protocol(.IllegalParameter), 0x012f),
+        (with(usual, EXT_SERVER_NAME, host_name("a b.test")), .Protocol(.IllegalParameter), 0x012f),
+        (with(usual, EXT_SERVER_NAME, vec16(join([[0], vec16(b"\xff.test")]))), .Protocol(.IllegalParameter), 0x012f),
+    ])?
+    // One identity serves whatever name is asked for.
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let cases: Vec<(Draft, Option<str>)> = [
+        (with(usual, EXT_SERVER_NAME, host_name("Other.Test")), .Some("other.test")),
+        (with(usual, EXT_SERVER_NAME, vec16(join([[7], vec16("??"), [0], vec16("a.test")]))), .Some("a.test")),
+        (with(usual, EXT_SERVER_NAME, host_name("192.0.2.7")), .None),
+        (without(usual, EXT_SERVER_NAME), .None),
+    ]
+    for (draft, expected) in cases {
+        let said = verdict(config, [write_draft(draft)])?
+        assert said is .Met { name, .. } && name == expected
+    }
+}
+
+test "what we don't support is ignored" {
+    let usual = usual_draft()?
+    let modes = with(usual, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x01")
+    let resuming = with(with(modes, EXT_EARLY_DATA, b""), EXT_PRE_SHARED_KEY, b"\x00\x07\x00\x01t\x00\x00\x00\x00\x00\x21\x20")
+    check_welcome(resuming)?
+    // post_handshake_auth, client_certificate_type and padding.
+    check_welcome(with(with(with(usual, 49, b""), 19, b"\x01\x00"), EXT_PADDING, [0u8; 900]))?
+    // Reserved values everywhere (RFC 8701).
+    let greased = Draft { suites: b"\x2a\x2a\x13\x01", ..with(usual, 0x5a5a, b"") }
+    greased = with(greased, EXT_SUPPORTED_VERSIONS, b"\x04\x3a\x3a\x03\x04")
+    greased = with(greased, EXT_SUPPORTED_GROUPS, b"\x00\x04\x4a\x4a\x00\x1d")
+    greased = with(greased, EXT_KEY_SHARE, vec16(join([b"\x4a\x4a\x00\x01\x00", share_entry(.X25519)])))
+    greased = with(greased, EXT_ALPN, b"\x00\x08\x02\x6a\x6a\x04echo")
+    check_welcome(greased)?
+    check_refused([
+        // A ticket must come last, and with a mode (RFC 8446 sections 4.2.9 and 4.2.11).
+        (repeated(resuming, 0xfafa, b""), .Protocol(.IllegalParameter), 0x012f),
+        (without(resuming, EXT_PSK_KEY_EXCHANGE_MODES), .Protocol(.MissingExtension), 0x016d),
+    ])?
+}
+
+test "the server's preferences decide" {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let usual = usual_draft()?
+    let both = with(usual, EXT_SUPPORTED_GROUPS, b"\x00\x04\x00\x17\x00\x1d")
+    both = with(both, EXT_KEY_SHARE, vec16(join([share_entry(.Secp256r1), share_entry(.X25519)])))
+    let said = verdict(config, [write_draft(Draft { suites: b"\x13\x03\x13\x02\x13\x01", ..both })])?
+    assert said is .Met { suite, group, .. } && suite == .Aes128GcmSha256 && group == .X25519
+    // A share at hand beats a favourite that takes a retry.
+    let only = with(usual, EXT_KEY_SHARE, vec16(share_entry(.Secp256r1)))
+    let kept = verdict(config, [write_draft(Draft { suites: b"\x13\x03\x13\x02", ..only })])?
+    assert kept is .Met { suite, group, .. } && suite == .Aes256GcmSha384 && group == .Secp256r1
+    // Our order for protocols too: "echo" before "first".
+    let h = start_server(config)?
+    defer h.wipe()
+    h.receive(.Initial, write_draft(with(usual, EXT_ALPN, b"\x00\x0b\x05first\x04echo")))?
+    assert h.client() is .Some(c) && c.alpn == "echo"
+}
+
+test "a second ClientHello changes only what it may" {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    // No share, so any group we have would do, and ours is X25519.
+    let first = with(with(usual_draft()?, EXT_KEY_SHARE, b"\x00\x00"), EXT_ENCRYPTED_CLIENT_HELLO, b"one")
+    first = with(with(first, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x01"), EXT_EARLY_DATA, b"")
+    assert verdict(config, [write_draft(first)])? is .Asked
+    let answered = with(without(first, EXT_EARLY_DATA), EXT_KEY_SHARE, vec16(share_entry(.X25519)))
+    let welcome: Vec<Draft> = [
+        answered.clone(),
+        with(answered, EXT_PADDING, b"\x00\x00"),
+        with(answered, EXT_ENCRYPTED_CLIENT_HELLO, b"two"),
+        with(answered, EXT_PRE_SHARED_KEY, b"\x00\x07\x00\x01t\x00\x00\x00\x00\x00\x21\x20"),
+    ]
+    for second in welcome { assert verdict(config, [write_draft(first), write_draft(second)])? is .Met { .. } }
+    let refused: Vec<Draft> = [
+        // Early data, no share, the wrong share, and one too many.
+        with(answered, EXT_EARLY_DATA, b""),
+        with(answered, EXT_KEY_SHARE, b"\x00\x00"),
+        with(answered, EXT_KEY_SHARE, vec16(share_entry(.Secp256r1))),
+        with(answered, EXT_KEY_SHARE, vec16(join([share_entry(.X25519), share_entry(.Secp256r1)]))),
+        with(answered, EXT_SERVER_NAME, host_name("other.test")),
+        with(answered, EXT_ALPN, b"\x00\x0b\x05first\x04echo"),
+        with(answered, EXT_SUPPORTED_GROUPS, b"\x00\x02\x00\x1d"),
+        with(answered, 0xfafa, b""),
+        without(answered, EXT_ENCRYPTED_CLIENT_HELLO),
+        without(answered, EXT_SERVER_NAME),
+        Draft { suites: b"\x13\x01\x13\x02", ..answered.clone() },
+    ]
+    for i in 0..refused.len() {
+        let said = verdict(config, [write_draft(first), write_draft(refused[i])])?
+        // Whether Encrypted Client Hello is there at all isn't ours to judge.
+        if i == 8 { assert said is .Met { .. } } else { assert said is .Refused(e) && e == .Protocol(.IllegalParameter) }
+    }
+    // Another random.
+    let other = write_draft(answered)
+    other[10] = 0
+    assert verdict(config, [write_draft(first), other])? is .Refused(e) && e == .Protocol(.IllegalParameter)
+}
+
+/// Four identities, told apart by their keys.
+priv fn several() -> SharedServerConfig needs { std.test.Asserts } fails { BadServerConfig } {
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+    let wanted: Vec<(Signer, Vec<str>)> = [
+        (.P384, ["*.example.test"]), (.Ed25519, ["example.test", "Other.test"]), (.Rsa, ["a.example.test"]), (.Leaf, ["example.test"]),
+    ]
+    for (signer, names) in wanted {
+        let made = try identity_of(signer, names)
+        match move made {
+            .Ok(identity) => identities.push_linear(move identity)
+            .Err(_) => assert false
+        }
+    }
+    ServerConfig { identities, alpn: ["echo"] }.share()?
+}
+
+test "several identities are chosen by name" {
+    let config = several()?
+    defer config.release()
+    let usual = usual_draft()?
+    let p256_only = with(usual, EXT_SIGNATURE_ALGORITHMS, b"\x00\x02\x04\x03")
+    let served: Vec<(Draft, str, tls.SigScheme)> = [
+        (usual.clone(), "example.test", .Ed25519),
+        (usual.clone(), "EXAMPLE.test", .Ed25519),
+        (usual.clone(), "other.test", .Ed25519),
+        (usual.clone(), "b.example.test", .EcdsaP384Sha384),
+        // Its own name beats a wildcard that comes first.
+        (usual.clone(), "a.example.test", .RsaPssRsaeSha256),
+        // The same name, for a client that can't check the first key.
+        (p256_only.clone(), "example.test", .EcdsaP256Sha256),
+    ]
+    for (draft, name, scheme) in served {
+        let h = start_server(config)?
+        defer h.wipe()
+        h.receive(.Initial, write_draft(with(draft, EXT_SERVER_NAME, host_name(name))))?
+        assert h.client() is .Some(c) && c.scheme == scheme
+        // An empty server_name says the name was used (RFC 6066 section 3).
+        assert server_output(mut h, .Handshake).view_of()[6..10].eq(b"\x00\x00\x00\x00")
+    }
+    let refused: Vec<(Draft, HandshakeError)> = [
+        (with(usual, EXT_SERVER_NAME, host_name("stranger.test")), .Protocol(.UnrecognizedName)),
+        (with(usual, EXT_SERVER_NAME, host_name("x.b.example.test")), .Protocol(.UnrecognizedName)),
+        (with(p256_only, EXT_SERVER_NAME, host_name("b.example.test")), .Protocol(.NoCommonSignature)),
+        (without(usual, EXT_SERVER_NAME), .Protocol(.MissingExtension)),
+        (with(usual, EXT_SERVER_NAME, host_name("192.0.2.7")), .Protocol(.MissingExtension)),
+    ]
+    for (draft, error) in refused {
+        let said = verdict(config, [write_draft(draft)])?
+        assert said is .Refused(e) && e == error
+    }
+    assert HandshakeError.Protocol(.UnrecognizedName).transport_error().code() == 0x0170
+}
+
+/// Whether a server completes with a client that said this. `retry` comes first, if there is one.
+priv fn server_completes(config: SharedServerConfig, mut t: std.Tape, hello: [u8], finished: [u8]) -> bool fails { SetupFailed } {
+    let h = start_server(config)?
+    defer h.wipe()
+    let cut = t.pick(hello.len() + 1)
+    if server_received(mut h, .Initial, hello[..cut]) is .Some(_) { return false }
+    if server_received(mut h, .Initial, hello[cut..]) is .Some(_) { return false }
+    server_received(mut h, .Handshake, finished) is .None && h.is_complete()
+}
+
+test "no damaged client byte is ever accepted" {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let said = usual_client(config)?
+    verify.property(seed: 9011, trials: 1000) { mut t =>
+        let hello = said.hello.clone()
+        let finished = said.finished.clone()
+        if t.pick(4) == 0 { finished = damage(mut t, finished) } else { hello = message(CLIENT_HELLO, damage(mut t, hello.view_of()[4..])) }
+        let same = hello == said.hello && finished == said.finished
+        let done: Option<bool> = try server_completes(config, mut t, hello, finished)
+        done is .Some(completed) && completed == same
+    }
+}
+
+test "the ClientHello readers survive damage" {
+    let first = with(usual_draft()?, EXT_KEY_SHARE, b"\x00\x00")
+    let drafts: Vec<Vec<u8>> = [
+        write_draft(first),
+        write_draft(with(with(usual_draft()?, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x01"), EXT_PRE_SHARED_KEY, b"\x00\x00\x00\x00")),
+    ]
+    verify.property(seed: 9012, trials: 30_000) { mut t =>
+        let msg = drafts[t.pick(2)].clone()
+        // Damage near one extension at a time gets further than damage anywhere.
+        let from = 4 + t.pick(msg.len() - 4)
+        let to = std.num.min(from + 12, msg.len())
+        let body = std.slice.to_vec(msg.view_of()[4..from])
+        body.push_bytes(damage(mut t, msg.view_of()[from..to]))
+        body.push_bytes(msg.view_of()[to..])
+        let hurt = message(CLIENT_HELLO, body)
+        let retried = t.draw<bool>()
+        if (try read_client_hello(hurt, retried)) is .Ok(hello) {
+            let asked: Option<tls.Group> = if retried { .Some(.X25519) } else { .None }
+            let _ = try choose_group(hurt, hello, asked)
+            let _ = try choose_suite(hurt, hello.suites)
+            let _ = try choose_alpn(["echo"], hurt, hello.alpn)
+            let _ = scheme_for(.Rsa, hurt, hello.signatures)
+            let _ = try hello_fingerprint(hurt, hello)
+            if hello.server_name is .Some(name) { let _ = try read_server_name(hurt, name) }
+        }
+        true
+    }
+}
