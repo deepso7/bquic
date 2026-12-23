@@ -337,13 +337,15 @@ priv fn server_refusal(address: std.sys.SocketAddr, move config: bquic.ServerCon
     }
 }
 
-/// A server's network. In one of every `every` milliseconds datagrams to clients fail with an error, and in the
-/// last ten of every 47 the socket takes nothing. Neither fits into the seconds after which clients try again.
-priv layer ServerFaults(code: i32, every: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+/// A server's network. In the last ten of every 47 milliseconds the socket takes nothing. Of what it does take,
+/// every datagram whose number is a multiple of `every` fails with an error. `count` starts at 0.
+///
+/// It goes by number and not by time, or chance could take the server's answer to each of a client's first
+/// tries. Those are 1, 2 and 4 seconds apart (RFC 9002 section 6.2), and the client gives up after 5.
+priv layer ServerFaults(code: i32, every: u64, move count: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        let ms = std.sys.Clock.now() / 1_000_000
-        if ms % 47 >= 37 { fail std.sys.io_of(std.os.EAGAIN, "") }
-        if ms % every == 0 { fail std.sys.io_of(code, "") }
+        if std.sys.Clock.now() / 1_000_000 % 47 >= 37 { fail std.sys.io_of(std.os.EAGAIN, "") }
+        if (count.fetch_add(1, .Relaxed) + 1) % every == 0 { fail std.sys.io_of(code, "") }
         std.sys.Net.send_to(fd, addr, bytes)?
     }
     ..
@@ -353,7 +355,7 @@ test "a server gets over errors that are about one client, and a socket that is 
     provide { Real } { provide { CertificateClock } {
         // Such as that the client gave port 0 for its own.
         for code in [std.os.EHOSTUNREACH, std.os.EINVAL, std.os.EADDRNOTAVAIL, std.os.EPERM] {
-            provide { ServerFaults(code, 7) } {
+            provide { ServerFaults(code, 7, std.sync.Atomic.new(0)) } {
                 let server = local_server()?
                 defer server.close()
                 let at = server.address()
@@ -364,7 +366,7 @@ test "a server gets over errors that are about one client, and a socket that is 
                 }
             }
         }
-        provide { ServerFaults(std.os.EBADF, 1) } {
+        provide { ServerFaults(std.os.EBADF, 1, std.sync.Atomic.new(0)) } {
             let server = local_server()?
             defer server.close()
             let at = server.address()
