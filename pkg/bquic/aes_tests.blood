@@ -1,0 +1,42 @@
+namespace bquic
+
+/// Encrypts `plain` in every slot of a batch, among different neighbours, and compares.
+priv fn check_aes(key: str, plain: str, cipher: str) needs { std.test.Asserts } fails { std.Malformed } {
+    let round_keys: [u8; 240] = [0; 240]
+    let rounds = aes_expand_rk(std.enc.hex_decode_vec(key)?, mut round_keys)
+    let block = std.enc.hex_decode_vec(plain)?
+    let want = std.enc.hex_decode_vec(cipher)?
+    for slot in 0..16 {
+        let batch: [u8; 256] = [0; 256]
+        for i in 0..256 { batch[i] = (i * 7 + slot).to_u8() }
+        let _ = std.slice.copy_bytes(mut batch[16 * slot..16 * slot + 16], block)
+        aes_encrypt_blocks(round_keys, rounds, mut batch)
+        assert batch[16 * slot..16 * slot + 16].eq(want)
+    }
+}
+
+test "FIPS 197 appendix C blocks in every slot" {
+    let plain = "00112233445566778899aabbccddeeff"
+    check_aes("000102030405060708090a0b0c0d0e0f", plain, "69c4e0d86a7b0430d8cdb78070b4c55a")?
+    check_aes(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        plain,
+        "8ea2b7ca516745bfeafc49904b496089",
+    )?
+}
+
+test "SP 800-38A F.1.1 AES-128 blocks in every slot" {
+    let key = "2b7e151628aed2a6abf7158809cf4f3c"
+    check_aes(key, "6bc1bee22e409f96e93d7e117393172a", "3ad77bb40d7a3660a89ecaf32466ef97")?
+    check_aes(key, "ae2d8a571e03ac9c9eb76fac45af8e51", "f5d3d58503b9699de785895a96fdbaaf")?
+    check_aes(key, "30c81c46a35ce411e5fbc1191a0a52ef", "43b1cd7f598ece23881b00e3ed030688")?
+    check_aes(key, "f69f2445df4f9b17ad2b417be66c3710", "7b0c785e27e8ad3f8223207104725dd4")?
+}
+
+test "SP 800-38A F.1.5 AES-256 blocks in every slot" {
+    let key = "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"
+    check_aes(key, "6bc1bee22e409f96e93d7e117393172a", "f3eed1bdb5d2a03c064b5a7e3db181f8")?
+    check_aes(key, "ae2d8a571e03ac9c9eb76fac45af8e51", "591ccb10d410ed26dc5ba74a31362870")?
+    check_aes(key, "30c81c46a35ce411e5fbc1191a0a52ef", "b6ed21b99ca6f4f9f153e7b1beafed1d")?
+    check_aes(key, "f69f2445df4f9b17ad2b417be66c3710", "23304b7a39f9f3ff067d8d8f9e24ecc7")?
+}
