@@ -825,7 +825,7 @@ test "a steady transfer allocates nothing once warm, and copies no data into pac
         if n >= 100 { spent += std.perf.heap_allocs() - before }
         assert r.len == 1000 && took == 4000
         // Only what goes around the data was copied: it is sealed from the stream's buffer.
-        assert p.client.frames.len() < 50
+        assert p.client.work.frames.len() < 50
     }
     assert spent == 0
 }

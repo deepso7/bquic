@@ -38,7 +38,9 @@ pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant
             e.group.items.push(batch.items[e.arrived[k].datagram])
             k += 1
         }
+        std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
         e.slots[i].connection[0].receive(mut e.group, now)
+        std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
         // There was nothing in it that only a client could have made.
         if !is_begun(e.slots[i].connection[0]) {
             remove_connection(mut e, i)

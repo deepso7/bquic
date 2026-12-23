@@ -214,10 +214,10 @@ pub fn Connection.abandon(mut c: Connection, s: Stream, code: u64) requires code
 }
 
 /// Adds the frames about streams that fit in `room` bytes. The data of the last one stays out of
-/// `c.frames`, in `c.tail`.
+/// `c.work.frames`, in `c.tail`.
 priv fn fill_stream_frames(mut c: Connection, room: u64) fails { Unencodable } {
     fill_limits(mut c, room)?
-    while c.frames.len() + STREAM_FRAME_ROOM <= room {
+    while c.work.frames.len() + STREAM_FRAME_ROOM <= room {
         let i = take_ready_stream(mut c.streams) ?? return
         fill_from_stream(mut c, i, room)?
         if c.tail is .Some(_) { return }
@@ -226,32 +226,32 @@ priv fn fill_stream_frames(mut c: Connection, room: u64) fails { Unencodable } {
 
 /// Adds the frames about all streams, or all of a kind. None takes more than 9 bytes.
 priv fn fill_limits(mut c: Connection, room: u64) fails { Unencodable } {
-    if is_data_limit_due(c.streams) && c.frames.len() + 9 <= room {
+    if is_data_limit_due(c.streams) && c.work.frames.len() + 9 <= room {
         let max = wanted_data_limit(c.streams)
         c.streams.limit = max
         c.streams.limit_lost = false
-        write_frame(mut c.frames, .MaxData { max }, b"")?
-        c.sent_frames.push(.MaxData { max })
+        write_frame(mut c.work.frames, .MaxData { max }, b"")?
+        c.work.sent_frames.push(.MaxData { max })
     }
-    if is_data_block_unsaid(c.streams) && c.frames.len() + 9 <= room {
+    if is_data_block_unsaid(c.streams) && c.work.frames.len() + 9 <= room {
         let limit = c.streams.send_limit
         c.streams.blocked_at = .Some(limit)
-        write_frame(mut c.frames, .DataBlocked { limit }, b"")?
-        c.sent_frames.push(.DataBlocked { limit })
+        write_frame(mut c.work.frames, .DataBlocked { limit }, b"")?
+        c.work.sent_frames.push(.DataBlocked { limit })
     }
     for kind in 0..4 {
-        if is_stream_limit_due(c.streams, kind) && c.frames.len() + 9 <= room {
+        if is_stream_limit_due(c.streams, kind) && c.work.frames.len() + 9 <= room {
             let max = wanted_stream_limit(c.streams, kind)
             c.streams.kinds[kind].limit = max
             c.streams.kinds[kind].limit_lost = false
-            write_frame(mut c.frames, .MaxStreams { dir: kind_dir(kind), max }, b"")?
-            c.sent_frames.push(.MaxStreams { kind, max })
+            write_frame(mut c.work.frames, .MaxStreams { dir: kind_dir(kind), max }, b"")?
+            c.work.sent_frames.push(.MaxStreams { kind, max })
         }
-        if is_stream_block_unsaid(c.streams, kind) && c.frames.len() + 9 <= room {
+        if is_stream_block_unsaid(c.streams, kind) && c.work.frames.len() + 9 <= room {
             let limit = c.streams.kinds[kind].limit
             c.streams.kinds[kind].blocked_at = .Some(limit)
-            write_frame(mut c.frames, .StreamsBlocked { dir: kind_dir(kind), limit }, b"")?
-            c.sent_frames.push(.StreamsBlocked { kind, limit })
+            write_frame(mut c.work.frames, .StreamsBlocked { dir: kind_dir(kind), limit }, b"")?
+            c.work.sent_frames.push(.StreamsBlocked { kind, limit })
         }
     }
 }
@@ -263,28 +263,28 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
     if c.streams.slots[i].send.reset_due {
         c.streams.slots[i].send.reset_due = false
         let code = c.streams.slots[i].send.reset ?? 0
-        write_frame(mut c.frames, .ResetStream { stream, code, final_size: c.streams.slots[i].send.final_size }, b"")?
-        c.sent_frames.push(.ResetStream { stream })
+        write_frame(mut c.work.frames, .ResetStream { stream, code, final_size: c.streams.slots[i].send.final_size }, b"")?
+        c.work.sent_frames.push(.ResetStream { stream })
     }
-    if c.streams.slots[i].receive.stop_due && c.frames.len() + STREAM_FRAME_ROOM <= room {
+    if c.streams.slots[i].receive.stop_due && c.work.frames.len() + STREAM_FRAME_ROOM <= room {
         c.streams.slots[i].receive.stop_due = false
-        write_frame(mut c.frames, .StopSending { stream, code: c.streams.slots[i].receive.stopped ?? 0 }, b"")?
-        c.sent_frames.push(.StopSending { stream })
+        write_frame(mut c.work.frames, .StopSending { stream, code: c.streams.slots[i].receive.stopped ?? 0 }, b"")?
+        c.work.sent_frames.push(.StopSending { stream })
     }
-    if is_limit_due(c.streams.slots[i].receive) && c.frames.len() + STREAM_FRAME_ROOM <= room {
+    if is_limit_due(c.streams.slots[i].receive) && c.work.frames.len() + STREAM_FRAME_ROOM <= room {
         let max = wanted_limit(c.streams.slots[i].receive)
         c.streams.slots[i].receive.limit = max
         c.streams.slots[i].receive.limit_lost = false
-        write_frame(mut c.frames, .MaxStreamData { stream, max }, b"")?
-        c.sent_frames.push(.MaxStreamData { stream, max })
+        write_frame(mut c.work.frames, .MaxStreamData { stream, max }, b"")?
+        c.work.sent_frames.push(.MaxStreamData { stream, max })
     }
-    if is_blocked_unsaid(c.streams.slots[i].send) && c.frames.len() + STREAM_FRAME_ROOM <= room {
+    if is_blocked_unsaid(c.streams.slots[i].send) && c.work.frames.len() + STREAM_FRAME_ROOM <= room {
         let limit = c.streams.slots[i].send.data.limit
         c.streams.slots[i].send.blocked_at = .Some(limit)
-        write_frame(mut c.frames, .StreamDataBlocked { stream, limit }, b"")?
-        c.sent_frames.push(.StreamDataBlocked { stream, limit })
+        write_frame(mut c.work.frames, .StreamDataBlocked { stream, limit }, b"")?
+        c.work.sent_frames.push(.StreamDataBlocked { stream, limit })
     }
-    if !has_stream_frame(c.streams.slots[i].send, send_credit(c.streams)) || c.frames.len() + STREAM_FRAME_ROOM > room {
+    if !has_stream_frame(c.streams.slots[i].send, send_credit(c.streams)) || c.work.frames.len() + STREAM_FRAME_ROOM > room {
         if has_frame(c.streams, i) || waits_for_connection(c.streams, i) { mark_ready(mut c.streams, i) }
         return
     }
@@ -292,7 +292,7 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
     let start = next_to_send(c.streams.slots[i].send.data)
     // Without a length, which only the last frame of a packet can do without.
     let header = 1 + varint_field_len(stream.id) + (if start > 0 { varint_field_len(start) } else { 0 })
-    let max = room - c.frames.len() - header
+    let max = room - c.work.frames.len() - header
     let is_new = c.streams.slots[i].send.data.again.is_empty()
     if is_new { max = std.num.min<u64>(max, send_credit(c.streams)) }
     let range = take_to_send(mut c.streams.slots[i].send.data, max) ?? ByteRange { start, end: start }
@@ -300,21 +300,21 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
     if is_new { c.streams.sent += len }
     let fin = c.streams.slots[i].send.finished && range.end == c.streams.slots[i].send.data.ring.end
     if fin { c.streams.slots[i].send.fin_due = false }
-    c.sent_frames.push(.Stream { stream, range, fin })
+    c.work.sent_frames.push(.Stream { stream, range, fin })
     if has_frame(c.streams, i) || waits_for_connection(c.streams, i) { mark_ready(mut c.streams, i) }
 
     // Another frame can follow if there is room for it and the length of this one.
-    let left = room - c.frames.len() - header - len
+    let left = room - c.work.frames.len() - header - len
     let last = left < STREAM_FRAME_ROOM + 2 || !has_ready_stream(c.streams)
-    write_stream_header(mut c.frames, stream, start, len, fin, last)?
+    write_stream_header(mut c.work.frames, stream, start, len, fin, last)?
     if last {
         c.tail = .Some(StreamTail { slot: i, range })
         return
     }
     let run = ring_run(c.streams.slots[i].send.data.ring, range)
     let second = range.start + run.len()
-    c.frames.push_bytes(run)
-    c.frames.push_bytes(ring_run(c.streams.slots[i].send.data.ring, ByteRange { start: second, end: range.end }))
+    c.work.frames.push_bytes(run)
+    c.work.frames.push_bytes(ring_run(c.streams.slots[i].send.data.ring, ByteRange { start: second, end: range.end }))
 }
 
 priv fn varint_field_len(value: u64) -> u64 { varint_len(value) ?? 8 }

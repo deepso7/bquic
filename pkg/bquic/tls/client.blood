@@ -134,7 +134,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     let random: [u8; 32] = [0; 32]
     expand_seed(seed, "client random", mut random)
     let hello = HelloParts { random, server_name, alpn, transport_parameters: move encoded }
-    let slot: Vec<State> = Vec.new_linear()
+    let slot: Vec<State> = Vec.with_capacity(1)
     slot.push_linear(State {
         phase: .ServerHello,
         now,

@@ -86,11 +86,25 @@ priv enum Phase {
     Over
 }
 
+/// What a connection needs only while it reads or builds packets. An `Endpoint` lends all of its
+/// connections the same one.
+priv struct Workspace {
+    priv reader: PacketReader = PacketReader {}
+    priv writer: PacketWriter = PacketWriter {}
+    /// The frames of the packet being read, and of the one being built.
+    priv payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv frames: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sent_frames: Vec<SentFrame> = []
+}
+
 /// One QUIC connection. The compiler refuses to copy or drop one: `wipe` is the only way to be rid
 /// of it.
 pub linear struct Connection {
     /// Where the peer is. A client reads nothing from anywhere else (RFC 9000 section 9).
     priv path: Path
+    /// How many datagrams went out, or failed for good, and how many came in.
+    priv datagrams_sent: u64 = 0
+    priv datagrams_received: u64 = 0
     /// Set while a server finds out whether its client is really at `path`.
     priv validation: Option<Validation> = .None
     /// How many PATH_CHALLENGE frames there were, and what makes their data hard to guess.
@@ -167,13 +181,8 @@ pub linear struct Connection {
 
     priv closing: CloseMessage = CloseMessage {}
 
-    priv reader: PacketReader = PacketReader {}
-    priv writer: PacketWriter = PacketWriter {}
-    /// The frames of the packet being read, and of the one being built.
-    priv payload: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv frames: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv sent_frames: Vec<SentFrame> = []
-    /// What follows `frames` in the packet being built.
+    priv work: Workspace = Workspace {}
+    /// What follows `Workspace.frames` in the packet being built.
     priv tail: Option<StreamTail> = .None
 }
 
@@ -239,7 +248,7 @@ priv fn new_connection(
     idle_timeout: std.time.Duration,
     now: std.time.Instant,
 ) -> Connection {
-    let keys: Vec<Option<SpaceKeys>> = Vec.new_linear()
+    let keys: Vec<Option<SpaceKeys>> = Vec.with_capacity(3)
     keys.push_linear(.Some(initial_keys(role, original_id)))
     keys.push_linear(.None)
     keys.push_linear(.None)
@@ -315,6 +324,9 @@ pub fn Connection.is_confirmed(c: Connection) -> bool { c.confirmed }
 
 /// How many bytes were sent and are neither acknowledged nor lost.
 pub fn Connection.in_flight(c: Connection) -> u64 { bytes_in_flight(c.recovery) }
+
+/// How many datagrams were sent, and how many came in, readable or not.
+pub fn Connection.datagrams(c: Connection) -> (u64, u64) { (c.datagrams_sent, c.datagrams_received) }
 
 /// Sends a PING once the handshake is complete, which the peer must acknowledge. It puts off the
 /// idle timeout on both sides (RFC 9000 section 10.1.2).

@@ -46,9 +46,9 @@ priv fn begin_validation(c: Connection, before: std.sys.SocketAddr) -> Validatio
 }
 
 /// Deals with an authentic, new 1-RTT packet that came from somewhere else. Its frames are in
-/// `c.payload`. Returns whether to go on with it.
+/// `c.work.payload`. Returns whether to go on with it.
 priv fn heed_stray(mut c: Connection, number: u64, from: Datagram) -> bool {
-    let probes = is_probing(c.payload)
+    let probes = is_probing(c.work.payload)
     let is_newest = !(c.seen[2].largest is .Some(top) && number < top)
     // Only the newest packet says where the client is (RFC 9000 section 9.3).
     if !probes && is_newest {
@@ -116,10 +116,10 @@ priv fn check_validation(mut c: Connection) {
 
 priv fn is_challenge_due(c: Connection) -> bool { c.validation is .Some(v) && v.due }
 
-/// Adds the next PATH_CHALLENGE to `c.frames`.
+/// Adds the next PATH_CHALLENGE to `c.work.frames`.
 priv fn write_challenge(mut c: Connection, is_full: bool) fails { Unencodable } {
     let .Some(v) = c.validation.clone() else { return }
-    write_frame(mut c.frames, .PathChallenge { data: challenge_data(c, v.first + v.asked) }, b"")?
+    write_frame(mut c.work.frames, .PathChallenge { data: challenge_data(c, v.first + v.asked) }, b"")?
     if is_full { v.full = v.full | (1 << v.asked) }
     v.asked += 1
     v.due = false
@@ -165,16 +165,16 @@ priv fn ask_before(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     let before = v.before
     c.validation = .Some(v)
     let h = next_header(c, .Application)?
-    let room = packet_room(c.writer, batch, h, 0, MAX_DATAGRAM)?
-    c.frames.clear()
+    let room = packet_room(c.work.writer, batch, h, 0, MAX_DATAGRAM)?
+    c.work.frames.clear()
     // The answer changes nothing by itself. A number of its own keeps it from passing for one from the new
     // address.
-    write_frame(mut c.frames, .PathChallenge { data: challenge_data(c, std.u64.MAX - c.challenge_count) }, b"")?
-    c.frames.resize(room, 0)
+    write_frame(mut c.work.frames, .PathChallenge { data: challenge_data(c, std.u64.MAX - c.challenge_count) }, b"")?
+    c.work.frames.resize(room, 0)
     let start = batch.bytes.len()
     {
         let .Some(keys) = c.keys[2] else { return }
-        seal_packet(mut c.writer, mut batch, h, b"", keys.seal, c.frames, b"", b"", .Some(before))?
+        seal_packet(mut c.work.writer, mut batch, h, b"", keys.seal, c.work.frames, b"", b"", .Some(before))?
     }
     c.sealed[2] += 1
     packet_built(mut c.recovery, .Application, .Passive, batch.bytes.len() - start, [], true)
