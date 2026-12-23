@@ -1,0 +1,581 @@
+/// The TLS half of the scripted QUIC server below.
+namespace bquic.tls
+
+/// What the server presents.
+pub struct ServerPlan {
+    pub host: str = NAME
+    pub alpn: str = "echo"
+    pub parameters: TransportParameters
+    /// More transport parameters, encoded.
+    pub more_parameters: Vec<u8> = []
+    /// Anything but X25519 takes a HelloRetryRequest.
+    pub group: tls.Group = .X25519
+}
+
+/// What the server says, and the secrets that come of it.
+pub struct ServerAnswer {
+    pub hello: Vec<u8>
+    pub flight: Vec<u8>
+    pub client_handshake: Vec<u8>
+    pub server_handshake: Vec<u8>
+    pub client_one_rtt: Vec<u8>
+    pub server_one_rtt: Vec<u8>
+    /// The Finished it expects.
+    pub reply: Vec<u8>
+}
+
+/// A mistake in a test's own setup.
+@derive(Copy, Eq, Show)
+pub struct PlanFailed {}
+
+pub fn wall_time() -> std.time.Timestamp { NOW }
+
+/// A NewSessionTicket.
+pub fn ticket_message() -> Vec<u8> { ticket(b"") }
+
+pub fn trusted_roots() -> tls.TrustStore fails { PlanFailed } {
+    try { trusting(root_certificate("root")?)? } catch { SetupFailed {} => fail PlanFailed {} }
+}
+
+pub fn hello_retry(plan: ServerPlan) -> Vec<u8> fails { PlanFailed } {
+    try { retry_request(Script { group: plan.group, ..usual_script()? }) } catch { SetupFailed {} => fail PlanFailed {} }
+}
+
+/// The answer to a ClientHello. `first` is the one before it, if there was a HelloRetryRequest.
+pub fn answer_hello(plan: ServerPlan, first: [u8], hello: [u8]) -> ServerAnswer fails { PlanFailed } {
+    try { answer_plan(plan, first, hello)? } catch { _ => fail PlanFailed {} }
+}
+
+priv fn answer_plan(plan: ServerPlan, first: [u8], hello: [u8]) -> ServerAnswer fails { SetupFailed, PlanFailed } {
+    let prefix: Vec<u8> = []
+    if !first.is_empty() {
+        prefix.push_bytes(message(MESSAGE_HASH, digest_of(.Sha256, first)))
+        prefix.push_bytes(hello_retry(plan)?)
+    }
+    let parameters = encoded(plan.parameters, .Server)?
+    parameters.push_bytes(plan.more_parameters)
+    let script = Script {
+        group: plan.group,
+        extensions: join([alpn_extension(plan.alpn), extension(EXT_QUIC_TRANSPORT_PARAMETERS, parameters)]),
+        chain: [leaf_certificate(plan.host, NOW.ns + YEAR_NS / 2)?],
+        ..usual_script()?
+    }
+    let s = serve(script, prefix, hello)?
+    ServerAnswer {
+        hello: s.hello.clone(),
+        flight: s.flight.clone(),
+        client_handshake: s.client_handshake.clone(),
+        server_handshake: s.server_handshake.clone(),
+        client_one_rtt: s.client_one_rtt.clone(),
+        server_one_rtt: s.server_one_rtt.clone(),
+        reply: s.reply.clone(),
+    }
+}
+
+/// A scripted QUIC server, and a network between it and a `Connection`.
+///
+/// The server uses the packet, TLS and reliability parts but none of `Connection`, and notes what
+/// the client does wrong in `faults`.
+namespace bquic
+
+/// Something in the server's setup that can't happen.
+@derive(Copy, Eq, Show)
+priv struct ServerBroken {}
+
+/// What the server does out of the ordinary.
+priv struct ServerScript {
+    pub plan: bquic.tls.ServerPlan
+    /// Its connection ID.
+    pub id: ConnectionId
+    /// Asks for a Retry with this token.
+    pub retry_token: Vec<u8> = []
+    /// The connection IDs it claims in its transport parameters, when not the true ones.
+    pub claimed_original: Option<ConnectionId> = .None
+    pub claimed_source: Option<ConnectionId> = .None
+    pub claimed_retry: Option<Option<ConnectionId>> = .None
+}
+
+priv fn usual_server() -> ServerScript {
+    let id = id_of(b"server-1")
+    // Unknown parameters are ignored. This one makes the first flight take four datagrams.
+    let filler: Vec<u8> = [0x7f, 0xff, 0x48, 0x00]
+    for _ in 0..0x800 { filler.push(7) }
+    let parameters = bquic.tls.TransportParameters { initial_source_connection_id: id, stateless_reset_token: .Some(RESET_TOKEN) }
+    ServerScript { plan: bquic.tls.ServerPlan { parameters, more_parameters: filler }, id }
+}
+
+priv const RESET_TOKEN: [u8; 16] = [0x7e; 16]
+
+/// A frame the client sent, with the text of a CONNECTION_CLOSE.
+@derive(Eq, Show)
+priv struct SeenFrame {
+    pub space: Space
+    pub frame: Frame
+    pub reason: str
+}
+
+priv const RETRY_ID: [u8; 7] = b"retry-1"
+
+priv linear struct TestServer {
+    pub script: ServerScript
+    pub faults: Vec<str> = []
+    /// Every frame of the client's but PADDING, ACK and CRYPTO.
+    pub frames: Vec<SeenFrame> = []
+    pub confirmed: bool = false
+    pub client_id: ConnectionId
+    /// The destination of the first Initial.
+    pub original: Option<ConnectionId> = .None
+    priv retried: bool = false
+    priv keys: Vec<Option<SpaceKeys>>
+    priv recovery: Recovery = Recovery { role: .Server }
+    priv seen: [ReceivedNumbers; 3]
+    priv output: [SendBuffer; 3] = [SendBuffer {}, SendBuffer {}, SendBuffer {}]
+    priv input: [Reassembly; 3] = [Reassembly { limit: 65536 }, Reassembly { limit: 65536 }, Reassembly { limit: 65536 }]
+    priv got: [std.bytes.Bytes; 3] = [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    /// The first ClientHello, once a HelloRetryRequest answered it.
+    priv first_hello: Vec<u8> = []
+    priv reply: Vec<u8> = []
+    priv probe: [bool; 3] = [false, false, false]
+    /// Frames for 1-RTT packets, and whether each has yet to be sent. The first is HANDSHAKE_DONE.
+    priv extras: Vec<Vec<u8>> = []
+    priv due: Vec<bool> = []
+    /// For the amplification limit, until the client's address is validated.
+    priv bytes_in: u64 = 0
+    priv bytes_out: u64 = 0
+    priv validated: bool = false
+    /// Datagrams that stand on their own: a Retry.
+    priv loose: Vec<Vec<u8>> = []
+}
+
+priv fn new_server(script: ServerScript) -> TestServer {
+    let keys: Vec<Option<SpaceKeys>> = Vec.new_linear()
+    for _ in 0..3 { keys.push_linear(.None) }
+    TestServer { script: script.clone(), client_id: id_of(b""), seen: [received(0), received(0), received(25)], keys }
+}
+
+priv fn wipe_server(move s: TestServer) {
+    let TestServer { keys, .. } = s
+    keys.drain_with { move k => wipe_keys(move k) }
+}
+
+priv fn server_address() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4433) }
+
+/// The server's keys, given secrets as `ServerAnswer` has them.
+priv fn server_keys(client: [u8], server: [u8]) -> SpaceKeys fails { ServerBroken } {
+    let ours = TrafficSecret.new(.Aes128GcmSha256, server) ?? fail ServerBroken {}
+    defer ours.wipe()
+    let theirs = TrafficSecret.new(.Aes128GcmSha256, client) ?? fail ServerBroken {}
+    defer theirs.wipe()
+    client_keys(ours, theirs)
+}
+
+priv fn set_server_keys(mut s: TestServer, i: u64, move keys: Option<SpaceKeys>) {
+    wipe_keys(std.mem.replace(mut s.keys[i], move keys))
+}
+
+priv fn server_initial_keys(dcid: ConnectionId) -> SpaceKeys {
+    let (client, server) = InitialSecrets.new(dcid.view_of()).into_parts()
+    let keys = client_keys(server, client)
+    client.wipe()
+    server.wipe()
+    keys
+}
+
+priv fn drop_server_keys(mut s: TestServer, space: Space, now: std.time.Instant) {
+    let i = space_index(space)
+    if s.keys[i] is .None { return }
+    set_server_keys(mut s, i, .None)
+    s.output[i] = SendBuffer {}
+    s.probe[i] = false
+    s.seen[i].ack_at = .None
+    discard_space(mut s.recovery, space, now)
+}
+
+/// A batch as the server's or client's socket would deliver it.
+priv fn one_datagram(bytes: [u8]) -> Batch {
+    let batch = Batch.new()
+    batch.bytes.push_bytes(bytes)
+    batch.items.push(Datagram { at: 0, len: bytes.len(), peer: server_address() })
+    batch
+}
+
+priv fn server_receive(mut s: TestServer, datagram: [u8], now: std.time.Instant) fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed } {
+    s.bytes_in += datagram.len()
+    let batch = one_datagram(datagram)
+    let reader = PacketReader {}
+    // The first packets go to an ID of the client's choice, but those are all Initials.
+    find_packets(mut reader, batch, 0, s.script.id.len())
+    for i in 0..reader.packets.len() {
+        let .Protected(p) = reader.packets[i].packet.clone() else { continue }
+        let .Some(space) = received_space(p.kind) else { continue }
+        let n = space_index(space)
+        // A new client's keys follow from where it sends.
+        let is_new = space is .Initial && s.keys[0] is .None && s.reply.is_empty()
+        if is_new { set_server_keys(mut s, 0, .Some(server_initial_keys(p.dcid))) }
+        let payload = std.bytes.Bytes.new()
+        let .Some(number) = server_open(s, mut reader, mut batch, i, mut payload) else {
+            if is_new { set_server_keys(mut s, 0, .None) }
+            continue
+        }
+        if space is .Initial {
+            if datagram.len() < 1200 { s.faults.push("a datagram of ${datagram.len()} bytes with an Initial") }
+            s.client_id = p.scid
+            if is_new && !greet_client(mut s, p, chunk_bytes(datagram, p.token))? {
+                set_server_keys(mut s, 0, .None)
+                continue
+            }
+            if !chunk_bytes(datagram, p.token).eq(s.script.retry_token) { s.faults.push("the wrong token") }
+        } else if p.dcid != s.script.id {
+            s.faults.push("a packet to ${p.dcid}")
+        }
+        if !is_new_number(s.seen[n], number) { continue }
+        if space is .Handshake {
+            s.validated = true
+            drop_server_keys(mut s, .Initial, now)
+        }
+        let eliciting = server_frames_in(mut s, payload, p.kind, space, now)?
+        record_received(mut s.seen[n], number, eliciting, now)
+        server_tls(mut s, now)?
+    }
+}
+
+/// Decrypts packet `i` of a one-datagram batch.
+priv fn server_open(s: TestServer, mut reader: PacketReader, mut batch: Batch, i: u64, mut payload: std.bytes.Bytes) -> Option<u64> {
+    let .Protected(p) = reader.packets[i].packet else { return .None }
+    let n = space_index(received_space(p.kind)?)
+    let .Some(keys) = s.keys[n] else { return .None }
+    let h = uncover_packet(mut reader, mut batch, i, keys.open_header, s.seen[n].largest)?
+    let opened: Option<()> = try open_packet(reader, batch, i, h, keys.open, mut payload)
+    if opened is .Some(_) { .Some(h.number) } else { .None }
+}
+
+/// Answers the first Initial of a client, or the first since a Retry. Returns whether to go on.
+priv fn greet_client(mut s: TestServer, p: ProtectedPacket, token: [u8]) -> bool fails { ServerBroken } {
+    if !token.is_empty() {
+        if p.dcid != id_of(RETRY_ID) { s.faults.push("the first destination after a Retry was ${p.dcid}") }
+        s.retried = true
+        s.validated = true
+        return true
+    }
+    s.original = .Some(p.dcid)
+    if p.dcid.len() < 8 { s.faults.push("a first destination of ${p.dcid.len()} bytes") }
+    if s.script.retry_token.is_empty() { return true }
+    let out = std.bytes.Bytes.new()
+    write_retry(mut out, p.scid, id_of(RETRY_ID), s.script.retry_token) ?? fail ServerBroken {}
+    out.push_bytes(retry_tag(p.dcid.view_of(), out) ?? fail ServerBroken {})
+    s.loose.push(out.view_of().to_vec())
+    false
+}
+
+priv fn server_frames_in(mut s: TestServer, payload: [u8], kind: PacketKind, space: Space, now: std.time.Instant) -> bool fails { FrameError, TransportError } {
+    let i = space_index(space)
+    let at: u64 = 0
+    let eliciting = false
+    while next_frame(payload, mut at, kind)? is .Some(frame) {
+        match frame {
+            .Padding(_) => {}
+            .Ack { largest, delay, ranges, .. } => {
+                ack_received(mut s.recovery, space, payload, largest, delay, ranges, now)?
+                apply_server_results(mut s, i)
+            }
+            .Crypto { offset, data } => {
+                eliciting = true
+                add_received_data(mut s.input[i], offset, chunk_bytes(payload, data)) ?? fail .CryptoBufferExceeded
+                read_in_order(mut s.input[i], mut s.got[i], std.u64.MAX)
+            }
+            other => {
+                let reason = Chunk {}
+                if other is .Close { reason: r, .. } { reason = r }
+                if other is .ApplicationClose { reason: r, .. } { reason = r }
+                if !(other is .Close { .. } | .ApplicationClose { .. }) { eliciting = true }
+                s.frames.push(SeenFrame { space, frame: other, reason: std.text.from_utf8_lossy(chunk_bytes(payload, reason)) })
+            }
+        }
+    }
+    eliciting
+}
+
+priv fn apply_server_results(mut s: TestServer, i: u64) {
+    for f in s.recovery.acked {
+        match f {
+            .Ack(largest) => forget_received(mut s.seen[i], largest)
+            .Crypto(range) => data_acked(mut s.output[i], range)
+            .RetireConnectionId(_) => {}
+        }
+    }
+    for f in s.recovery.resend {
+        match f {
+            .Ack(_) => {}
+            .Crypto(range) => send_again(mut s.output[i], range)
+            // Stands for one of `extras`, since a server never retires anything here.
+            .RetireConnectionId(n) => s.due[n] = true
+        }
+    }
+}
+
+/// Plays TLS.
+priv fn server_tls(mut s: TestServer, now: std.time.Instant) fails { ServerBroken, bquic.tls.PlanFailed } {
+    if s.keys[1] is .None && s.reply.is_empty() && s.got[0].len() >= 4 {
+        let hello = s.got[0].view_of().to_vec()
+        if hello.len() < 4 + std.bytes.load_u24_be(hello, 1).to_u64() { return }
+        if !(s.script.plan.group is .X25519) && s.first_hello.is_empty() {
+            s.first_hello = move hello
+            s.got[0].clear()
+            queue_data(mut s.output[0], bquic.tls.hello_retry(s.script.plan)?)
+            return
+        }
+        let plan = s.script.plan.clone()
+        plan.parameters.original_destination_connection_id = .Some(s.script.claimed_original ?? s.original ?? fail ServerBroken {})
+        plan.parameters.initial_source_connection_id = s.script.claimed_source ?? s.script.id
+        plan.parameters.retry_source_connection_id = s.script.claimed_retry ?? (if s.retried { .Some(id_of(RETRY_ID)) } else { .None })
+        let answer = bquic.tls.answer_hello(plan, s.first_hello, hello)?
+        queue_data(mut s.output[0], answer.hello)
+        queue_data(mut s.output[1], answer.flight)
+        set_server_keys(mut s, 1, .Some(server_keys(answer.client_handshake, answer.server_handshake)?))
+        set_server_keys(mut s, 2, .Some(server_keys(answer.client_one_rtt, answer.server_one_rtt)?))
+        s.reply = answer.reply.clone()
+    }
+    if s.confirmed || s.reply.is_empty() || s.got[1].len() < s.reply.len() { return }
+    if !s.got[1].view_of().eq(s.reply) { s.faults.push("the wrong Finished") }
+    s.confirmed = true
+    confirm_handshake(mut s.recovery, now)
+    drop_server_keys(mut s, .Handshake, now)
+    s.extras.insert(0, b"\x1e") ?? ()
+    s.due.insert_copy(0, true) ?? ()
+}
+
+priv fn server_wants(s: TestServer, i: u64, now: std.time.Instant) -> bool {
+    if s.keys[i] is .None { return false }
+    if s.probe[i] || has_data_to_send(s.output[i]) { return true }
+    if s.seen[i].ack_at is .Some(at) && at <= now { return true }
+    i == 2 && s.confirmed && s.due.contains(true)
+}
+
+/// Whether the amplification limit stops the server, which then has no timers either (RFC 9002
+/// section 6.2.2.1).
+priv fn is_limited(s: TestServer) -> bool { !s.validated && s.bytes_out + 1200 > 3 * s.bytes_in }
+
+/// Everything the server has to send now, on its way at once.
+priv fn server_transmit(mut s: TestServer, now: std.time.Instant) -> Vec<Vec<u8>> fails { ServerBroken, Unencodable, Unsampleable } {
+    if !is_limited(s) && timer_fired(mut s.recovery, now) is .Some(event) {
+        match event {
+            .Lost(space) => apply_server_results(mut s, space_index(space))
+            .Probe(space) => {
+                resend_oldest(mut s.recovery, space)
+                apply_server_results(mut s, space_index(space))
+                s.probe[space_index(space)] = true
+            }
+        }
+    }
+    let out = std.mem.replace(mut s.loose, [])
+    let batch = Batch.new()
+    let writer = PacketWriter {}
+    loop {
+        let wants = [server_wants(s, 0, now), server_wants(s, 1, now), server_wants(s, 2, now)]
+        let last: u64 = if wants[2] { 2 } else if wants[1] { 1 } else { 0 }
+        if !wants[last] { break }
+        if is_limited(s) { break }
+        let start = batch.bytes.len()
+        for i in 0..=last {
+            if !wants[i] { continue }
+            let h = PacketHeader {
+                kind: sending_kind(SPACES[i]), dcid: s.client_id, scid: s.script.id, number: s.recovery.spaces[i].next_number, number_len: 2,
+            }
+            let room = packet_room(writer, batch, h, 0, 1200)?
+            let frames = std.bytes.Bytes.new()
+            let carried: Vec<SentFrame> = []
+            if write_received_ack(mut s.seen[i], mut frames, now, room / 2)? is .Some(largest) { carried.push(.Ack(largest)) }
+            let eliciting = false
+            if i == 2 {
+                for n in 0..s.extras.len() {
+                    if !s.due[n] || !s.confirmed || frames.len() + s.extras[n].len() > room { continue }
+                    s.due[n] = false
+                    frames.push_bytes(s.extras[n])
+                    carried.push(.RetireConnectionId(n))
+                    eliciting = true
+                }
+            }
+            // Always leaves room for the packets that must follow.
+            let spare = 20 + 100 * (last - i)
+            if room > frames.len() + spare && take_to_send(mut s.output[i], room - frames.len() - spare) is .Some(range) {
+                write_crypto_header(mut frames, range.start, range.end - range.start)?
+                frames.push_bytes(range_bytes(s.output[i], range))
+                carried.push(.Crypto(range))
+                eliciting = true
+            }
+            if s.probe[i] && !eliciting {
+                frames.push_byte(0x01)
+                eliciting = true
+            }
+            s.probe[i] = false
+            let at = batch.bytes.len()
+            let .Some(keys) = s.keys[i] else { fail ServerBroken {} }
+            seal_packet(mut writer, mut batch, h, b"", keys.seal, frames, b"", b"", if i == last { .Some(server_address()) } else { .None })?
+            packet_built(mut s.recovery, SPACES[i], if eliciting { .Eliciting } else { .Passive }, batch.bytes.len() - at, carried, i == last)
+        }
+        s.bytes_out += batch.bytes.len() - start
+    }
+    for i in 0..3 {
+        if s.keys[i] is .Some(keys) { protect_packets(mut writer, mut batch, sending_kind(SPACES[i]), keys.seal_header)? }
+    }
+    datagrams_sent(mut s.recovery, batch.items.len(), now)
+    for d in 0..batch.items.len() { out.push(datagram_bytes(batch, d).to_vec()) }
+    out
+}
+
+/// When the server next has something to do on its own.
+priv fn server_deadline(s: TestServer) -> Option<std.time.Instant> {
+    if is_limited(s) { return .None }
+    let at = s.recovery.timer
+    for r in s.seen { if r.ack_at is .Some(due) { at = .Some(earliest(at, due)) } }
+    at
+}
+
+/// A datagram with one authentic packet that holds `payload`, whatever that is.
+priv fn forge_packet(mut s: TestServer, space: Space, payload: [u8]) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
+    let id = s.script.id
+    forge_packet_from(mut s, id, b"", space, payload)?
+}
+
+/// `forge_packet`, with any Source Connection ID and token.
+priv fn forge_packet_from(mut s: TestServer, scid: ConnectionId, token: [u8], space: Space, payload: [u8]) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
+    let batch = Batch.new()
+    let writer = PacketWriter {}
+    let h = PacketHeader { kind: sending_kind(space), dcid: s.client_id, scid, number: s.recovery.spaces[space_index(space)].next_number, number_len: 4 }
+    let .Some(keys) = s.keys[space_index(space)] else { fail ServerBroken {} }
+    seal_packet(mut writer, mut batch, h, token, keys.seal, payload, b"", b"", .Some(server_address()))?
+    protect_packets(mut writer, mut batch, h.kind, keys.seal_header)?
+    packet_built(mut s.recovery, space, .Passive, 0, [], true)
+    datagrams_sent(mut s.recovery, 1, at_ms(0))
+    batch.bytes.view_of().to_vec()
+}
+
+/// How the network treats each datagram, in percent.
+@derive(Copy)
+priv struct Weather {
+    pub drop: u64 = 0
+    pub duplicate: u64 = 0
+    /// How often a few bytes are changed.
+    pub damage: u64 = 0
+    /// How often the client's socket takes nothing for a while, or only some.
+    pub block: u64 = 0
+    /// The most delay added to the usual 20 ms.
+    pub jitter_ms: u64 = 0
+    /// The one datagram to drop, counting from 0 in both directions.
+    pub drop_nth: Option<u64> = .None
+    /// Whether the client can read only what arrives together, as it does when it is busy.
+    pub batched: bool = false
+}
+
+/// A datagram on its way.
+priv struct Travelling {
+    pub at: u64
+    pub to_server: bool
+    pub bytes: Vec<u8>
+}
+
+/// What became of a connection.
+@derive(Eq, Show)
+priv struct Outcome {
+    pub events: Vec<Event>
+    pub confirmed: bool
+    /// When it was settled.
+    pub ms: u64
+    /// How many datagrams were sent.
+    pub sent: u64
+}
+
+/// A client whose seed is the same every time.
+priv fn test_client(idle_ms: i64) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let name = tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {}
+    let config = ClientConfig {
+        server_name: name, roots: bquic.tls.trusted_roots()?, alpn: ["echo"], idle_timeout: std.time.millis(idle_ms),
+    }
+    Connection.client(config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())?
+}
+
+/// Moves datagrams between the two until the handshake is confirmed and all is quiet, or the
+/// connection is over. `.None` if it never ends, or a rule of the interface is broken.
+priv fn run_network(mut t: std.Tape, mut c: Connection, mut s: TestServer, weather: Weather, from_ms: u64) -> Option<Outcome> {
+    let done: Outcome = Outcome { events: [], confirmed: false, ms: from_ms, sent: 0 }
+    let air: Vec<Travelling> = []
+    let unsent = Batch.new()
+    let blocked_until: u64 = 0
+    let ms = from_ms
+    for _ in 0..3000 {
+        let now = at_ms(ms)
+        done.ms = ms
+        if c.deadline() is .Some(at) && at <= now {
+            c.expire(now)
+            // One call must be enough, or the driver spins.
+            if c.deadline() is .Some(still) && still <= now { return .None }
+        }
+        while c.event() is .Some(e) { done.events.push(e) }
+
+        c.sent(mut unsent, 0, now)
+        c.transmit(mut unsent, now)
+        if !unsent.items.is_empty() && blocked_until <= ms {
+            let count = unsent.items.len()
+            if happens(mut t, weather.block) {
+                count = t.pick(count)
+                blocked_until = ms + 1 + t.pick(3000)
+            }
+            for d in 0..count { launch(mut t, mut air, weather, ms, true, datagram_bytes(unsent, d), mut done.sent) }
+            c.sent(mut unsent, count, now)
+        }
+        let answers: Option<Vec<Vec<u8>>> = try server_transmit(mut s, now)
+        for d in answers? { launch(mut t, mut air, weather, ms, false, d, mut done.sent) }
+
+        done.confirmed = c.is_confirmed()
+        if c.deadline() is .None { return .Some(done) }
+        if air.is_empty() && done.confirmed && s.confirmed && c.in_flight() == 0 && bytes_in_flight(s.recovery) == 0 { return .Some(done) }
+
+        let next = std.u64.MAX
+        for a in air { next = std.num.min<u64>(next, a.at) }
+        if !unsent.items.is_empty() { next = std.num.min<u64>(next, blocked_until) }
+        if c.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+        if server_deadline(s) is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+        if next == std.u64.MAX { return .None }
+        ms = std.num.max<u64>(ms, next)
+
+        let arrived = Batch.new()
+        let k: u64 = 0
+        while k < air.len() {
+            if air[k].at > ms {
+                k += 1
+                continue
+            }
+            let a = air.try_remove(k)?
+            if a.to_server {
+                let ok: Option<()> = try server_receive(mut s, a.bytes, at_ms(ms))
+                if ok is .None { s.faults.push("something unreadable at $ms ms") }
+                continue
+            }
+            arrived.items.push(Datagram { at: arrived.bytes.len(), len: a.bytes.len(), peer: server_address() })
+            arrived.bytes.push_bytes(a.bytes)
+            if weather.batched { continue }
+            c.receive(mut arrived, at_ms(ms))
+            arrived = Batch.new()
+        }
+        if !arrived.items.is_empty() { c.receive(mut arrived, at_ms(ms)) }
+    }
+    .None
+}
+
+/// Puts a datagram on the network, or loses it.
+priv fn launch(mut t: std.Tape, mut air: Vec<Travelling>, weather: Weather, ms: u64, to_server: bool, bytes: [u8], mut sent: u64) {
+    let nth = sent
+    sent += 1
+    if weather.drop_nth == .Some(nth) || happens(mut t, weather.drop) { return }
+    let copies: u64 = if happens(mut t, weather.duplicate) { 2 } else { 1 }
+    for _ in 0..copies {
+        let copy = bytes.to_vec()
+        if happens(mut t, weather.damage) {
+            for _ in 0..1 + t.pick(3) {
+                let at = t.pick(copy.len())
+                copy[at] = copy[at] ^ (1 + t.pick(255)).to_u8()
+            }
+        }
+        air.push(Travelling { at: ms + 20 + t.pick(weather.jitter_ms + 1), to_server, bytes: copy })
+    }
+}

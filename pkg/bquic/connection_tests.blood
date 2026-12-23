@@ -1,0 +1,849 @@
+/// `Connection` against the scripted server of `connection_server_tests`.
+namespace bquic
+
+/// Shakes hands and expects it to work.
+priv fn check_handshake(mut t: std.Tape, script: ServerScript, weather: Weather) -> Outcome
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(script)
+    defer wipe_server(move s)
+    let .Some(done) = run_network(mut t, mut c, mut s, weather, 0) else { fail NotFound {} }
+    assert s.faults == []
+    assert done.events == [.Connected] && done.confirmed && s.confirmed
+    done
+}
+
+/// The usual server, but with a HelloRetryRequest or a Retry first.
+priv fn slow_servers() -> [ServerScript; 3] {
+    let asks_group = usual_server()
+    asks_group.plan.group = .Secp256r1
+    let asks_token = usual_server()
+    asks_token.retry_token = b"the token of a Retry"
+    [usual_server(), asks_group, asks_token]
+}
+
+/// A deterministic run, in which nothing random happens.
+priv fn no_chance() -> std.Tape { std.Tape.replaying([]) }
+
+test "the handshake survives the loss of any one datagram, in either direction" {
+    let extra_round_trips: u64 = 0
+    for script in slow_servers() {
+        let best = check_handshake(mut no_chance(), script, Weather {})?
+        // Two round trips of 40 ms, one more for the slow servers, then an ACK that waits 25 ms and
+        // travels for 20.
+        assert best.ms == 125 + 40 * extra_round_trips
+        assert best.sent >= 7
+        extra_round_trips = 1
+        for n in 0..best.sent {
+            let done = check_handshake(mut no_chance(), script, Weather { drop_nth: .Some(n) })?
+            // One initial PTO, and the rest.
+            assert done.ms < 1700
+        }
+    }
+}
+
+test "the handshake survives loss, damage, repeats, reordering and a blocked socket" {
+    verify.property(seed: 9000, trials: 400) { mut t =>
+        let weather = Weather {
+            drop: t.pick(25), duplicate: t.pick(40), damage: t.pick(20), block: t.pick(30), jitter_ms: t.pick(100), batched: t.pick(2) == 1,
+        }
+        let script = slow_servers()[t.pick(3)]
+        let ok: Option<bool> = try survives(mut t, script, weather)
+        ok == .Some(true)
+    }
+}
+
+priv fn survives(mut t: std.Tape, script: ServerScript, weather: Weather) -> bool fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    // Long enough for either side to back off a few times after a socket was blocked for seconds.
+    let c = test_client(600_000)?
+    defer c.wipe()
+    let s = new_server(script)
+    defer wipe_server(move s)
+    let .Some(done) = run_network(mut t, mut c, mut s, weather, 0) else { return false }
+    s.faults.is_empty() && done.events == [.Connected] && done.confirmed && s.confirmed
+}
+
+/// Sends whatever the client has, and gives it to the server. Returns the sizes of the datagrams.
+priv fn pass_on(mut c: Connection, mut s: TestServer, ms: u64) -> Vec<u64> fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed } {
+    let batch = Batch.new()
+    c.transmit(mut batch, at_ms(ms))
+    let sizes = [d.len for d in batch.items]
+    for d in 0..batch.items.len() { server_receive(mut s, datagram_bytes(batch, d), at_ms(ms))? }
+    c.sent(mut batch, batch.items.len(), at_ms(ms))
+    sizes
+}
+
+/// The server's whole first flight, once the client has said hello. Nothing is lost.
+priv fn first_flight(mut c: Connection, mut s: TestServer) -> Vec<Vec<u8>>
+    fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed, Unencodable, Unsampleable } {
+    pass_on(mut c, mut s, 0)?
+    s.validated = true
+    server_transmit(mut s, at_ms(20))?
+}
+
+test "packets that come before their keys are kept, whichever order they come in" {
+    for together in [false, true] {
+        let c = test_client(30_000)?
+        defer c.wipe()
+        let s = new_server(usual_server())
+        defer wipe_server(move s)
+        let flight = first_flight(mut c, mut s)?
+        assert flight.len() >= 3
+        flight.reverse()
+        // The ServerHello comes last. A 1-RTT packet before everything needs both sets of keys.
+        flight.insert(0, forge_packet(mut s, .Application, b"\x01")?) ?? ()
+        let batch = Batch.new()
+        for d in flight {
+            batch.items.push(Datagram { at: batch.bytes.len(), len: d.len(), peer: server_address() })
+            batch.bytes.push_bytes(d)
+            if together { continue }
+            c.receive(mut batch, at_ms(40))
+            batch = Batch.new()
+        }
+        c.receive(mut batch, at_ms(40))
+        assert c.event() == .Some(.Connected)
+        assert c.seen[2].largest == .Some(0)
+    }
+}
+
+test "early packets can't fill memory" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    for len in [1000u64, 3000] {
+        for _ in 0..100 {
+            let d = std.bytes.Bytes.new()
+            d.push_byte(0x40)
+            d.push_bytes(c.local_id.view_of())
+            d.resize(len, 1)
+            c.receive(mut one_datagram(d), at_ms(0))
+        }
+        assert c.early.len() == MAX_EARLY_PACKETS
+        for e in c.early { assert e.batch.bytes.len() == 1000 }
+    }
+}
+
+/// A handshake that the client must refuse. Returns the cause, and the CONNECTION_CLOSE frames the
+/// server got.
+priv fn refusal(script: ServerScript) -> (CloseCause, Vec<SeenFrame>) needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(script)
+    defer wipe_server(move s)
+    let .Some(done) = run_network(mut no_chance(), mut c, mut s, Weather {}, 0) else { fail NotFound {} }
+    assert !s.confirmed && done.events.len() == 1
+    assert c.peer() is .None
+    let .Some(.Closed(cause)) = done.events.get_view(0) else { fail NotFound {} }
+    (cause.clone(), s.frames.clone())
+}
+
+/// The one frame sent if QUIC closes during the handshake.
+priv fn handshake_close(error: TransportError) -> Vec<SeenFrame> {
+    // Its reason is empty, right at the end: 1 byte each for the type, the frame type and the
+    // length, and 2 or 1 for the code.
+    let at: u64 = if error.code() >= 64 { 5 } else { 4 }
+    [SeenFrame { space: .Handshake, frame: .Close { error, frame_type: 6, reason: Chunk { at, len: 0 } }, reason: "" }]
+}
+
+/// The frames, without where they were in their packets.
+priv fn same_closes(seen: Vec<SeenFrame>, want: Vec<SeenFrame>) -> bool {
+    if seen.len() != want.len() { return false }
+    for i in 0..seen.len() {
+        let .Close { error, frame_type, reason } = seen[i].frame else { return false }
+        let .Close { error: want_error, frame_type: want_type, .. } = want[i].frame else { return false }
+        if seen[i].space != want[i].space || error != want_error || frame_type != want_type || reason.len != 0 { return false }
+    }
+    true
+}
+
+test "a server with the wrong name, protocol or parameters is refused, and told why" {
+    let wrong_name = usual_server()
+    wrong_name.plan.host = "other.test"
+    let (cause, seen) = refusal(wrong_name)?
+    assert cause is .Tls(.Certificate { fault: .NameMismatch, .. })
+    // bad_certificate
+    assert same_closes(seen, handshake_close(.Crypto { alert: 42 }))
+
+    let wrong_protocol = usual_server()
+    wrong_protocol.plan.alpn = "h3"
+    let (cause, seen) = refusal(wrong_protocol)?
+    assert cause is .Tls(.Protocol(_))
+    assert same_closes(seen, handshake_close(.Crypto { alert: 47 }))
+
+    // max_udp_payload_size 1199.
+    let wrong_parameter = usual_server()
+    wrong_parameter.plan.more_parameters = [0x03, 0x02, 0x44, 0xaf]
+    let (cause, seen) = refusal(wrong_parameter)?
+    assert cause == .Tls(.TransportParameters(.Invalid { id: 3 }))
+    assert same_closes(seen, handshake_close(.TransportParameterError))
+}
+
+test "every connection ID in the transport parameters must match the wire" {
+    let original = usual_server()
+    original.claimed_original = .Some(id_of(b"imposter"))
+    let source = usual_server()
+    source.claimed_source = .Some(id_of(b"imposter"))
+    let retry_from_nowhere = usual_server()
+    retry_from_nowhere.claimed_retry = .Some(.Some(id_of(RETRY_ID)))
+    let retry_hidden = usual_server()
+    retry_hidden.retry_token = b"token"
+    retry_hidden.claimed_retry = .Some(.None)
+    let retry_wrong = retry_hidden.clone()
+    retry_wrong.claimed_retry = .Some(.Some(id_of(b"imposter")))
+    // After a Retry the original ID is still the very first.
+    let original_is_retry = retry_hidden.clone()
+    original_is_retry.claimed_retry = .None
+    original_is_retry.claimed_original = .Some(id_of(RETRY_ID))
+    for script in [original, source, retry_from_nowhere, retry_hidden, retry_wrong, original_is_retry] {
+        let (cause, seen) = refusal(script)?
+        assert cause == .Transport { error: .TransportParameterError, reason: "", by_peer: false }
+        assert same_closes(seen, handshake_close(.TransportParameterError))
+    }
+}
+
+/// The client's first datagram, sent at `ms`.
+priv fn first_datagram(mut c: Connection, ms: u64) -> Vec<u8> {
+    let batch = Batch.new()
+    c.transmit(mut batch, at_ms(ms))
+    let bytes = datagram_bytes(batch, 0).to_vec()
+    c.sent(mut batch, 1, at_ms(ms))
+    bytes
+}
+
+/// A Retry for this client, whose last tag byte is changed by `flip`.
+priv fn retry_for(c: Connection, scid: ConnectionId, token: [u8], flip: u8) -> Batch fails { Unencodable, NotFound } {
+    let out = std.bytes.Bytes.new()
+    write_retry(mut out, c.local_id, scid, token)?
+    let tag = retry_tag(c.original_id.view_of(), out) ?? fail NotFound {}
+    tag[15] = tag[15] ^ flip
+    out.push_bytes(tag)
+    one_datagram(out)
+}
+
+test "only the first good Retry counts" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let first = only_packet(first_datagram(mut c, 0), 8) ?? fail NotFound {}
+    let batch = Batch.new()
+    // Forged, with a token too long to carry, and with the ID the client chose itself.
+    c.receive(mut retry_for(c, id_of(RETRY_ID), b"token", 1)?, at_ms(10))
+    c.receive(mut retry_for(c, id_of(RETRY_ID), Vec.filled(MAX_TOKEN_LEN + 1, 1u8), 0)?, at_ms(10))
+    c.receive(mut retry_for(c, c.original_id, b"token", 0)?, at_ms(10))
+    assert !c.transmit(mut batch, at_ms(10))
+
+    c.receive(mut retry_for(c, id_of(RETRY_ID), Vec.filled(MAX_TOKEN_LEN, 1u8), 0)?, at_ms(10))
+    // At once, not after a timeout, and the longest token leaves less room for the ClientHello.
+    assert c.transmit(mut batch, at_ms(10))
+    assert batch.items.len() >= 2
+    for d in 0..batch.items.len() {
+        let p = only_packet(datagram_bytes(batch, d), 8) ?? fail NotFound {}
+        assert p.kind is .Initial && p.dcid == id_of(RETRY_ID) && p.scid == first.scid
+        assert p.token.len == MAX_TOKEN_LEN && batch.items[d].len == 1200
+    }
+    // Numbers carry on (RFC 9000 section 17.2.5.3).
+    assert c.recovery.spaces[0].next_number == 1 + batch.items.len()
+    c.sent(mut batch, batch.items.len(), at_ms(10))
+    c.receive(mut retry_for(c, id_of(b"second"), b"token", 0)?, at_ms(20))
+    assert !c.transmit(mut batch, at_ms(20)) && current_id(c.peer_ids) == id_of(RETRY_ID)
+}
+
+test "a Retry after the server's Initial is ignored" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(usual_server())
+    defer wipe_server(move s)
+    c.receive(mut one_datagram(first_flight(mut c, mut s)?[0]), at_ms(40))
+    c.receive(mut retry_for(c, id_of(RETRY_ID), b"token", 0)?, at_ms(40))
+    assert current_id(c.peer_ids) == id_of(b"server-1")
+}
+
+test "an Initial that no server would send is ignored" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(usual_server())
+    defer wipe_server(move s)
+    c.receive(mut one_datagram(first_flight(mut c, mut s)?[0]), at_ms(40))
+    // CONNECTION_CLOSE with another source, with a token, and then for real.
+    let close = b"\x1c\x02\x00\x00"
+    c.receive(mut one_datagram(forge_packet_from(mut s, id_of(b"imposter"), b"", .Initial, close)?), at_ms(41))
+    c.receive(mut one_datagram(forge_packet_from(mut s, s.script.id, b"token", .Initial, close)?), at_ms(41))
+    assert c.event() is .None
+    c.receive(mut one_datagram(forge_packet(mut s, .Initial, close)?), at_ms(41))
+    assert c.event() == .Some(.Closed(.Transport { error: .ConnectionRefused, reason: "", by_peer: true }))
+}
+
+test "a datagram padded for its Initial counts as in flight" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(usual_server())
+    defer wipe_server(move s)
+    c.receive(mut one_datagram(first_flight(mut c, mut s)?[0]), at_ms(40))
+    // Only ACKs: the PADDING is what counts (RFC 9002 section 2).
+    assert pass_on(mut c, mut s, 40)? == [1200]
+    assert c.recovery.spaces[1].bytes_in_flight > 1000 && eliciting_sent(c.recovery) == 0
+}
+
+priv fn version_negotiation(dcid: ConnectionId, scid: ConnectionId, versions: [u32]) -> Batch fails { Unencodable } {
+    let out = std.bytes.Bytes.new()
+    write_version_negotiation(mut out, 0, dcid.view_of(), scid.view_of(), versions)?
+    one_datagram(out)
+}
+
+test "Version Negotiation ends the attempt, but only a plausible one that comes first" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    first_datagram(mut c, 0)
+    // It lists our version, or doesn't repeat one of our connection IDs.
+    c.receive(mut version_negotiation(c.local_id, c.original_id, [7, 1])?, at_ms(10))
+    c.receive(mut version_negotiation(c.local_id, id_of(b"imposter"), [7])?, at_ms(10))
+    c.receive(mut version_negotiation(id_of(b"imposter"), c.original_id, [7])?, at_ms(10))
+    assert c.event() is .None
+    c.receive(mut version_negotiation(c.local_id, c.original_id, [7, 8])?, at_ms(10))
+    assert c.event() == .Some(.Closed(.VersionNegotiation))
+    assert c.deadline() is .None && !c.transmit(mut Batch.new(), at_ms(10))
+
+    let c = test_client(30_000)?
+    defer c.wipe()
+    first_datagram(mut c, 0)
+    c.receive(mut retry_for(c, id_of(RETRY_ID), b"token", 0)?, at_ms(10))
+    c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(10))
+    assert c.event() is .None
+}
+
+test "nothing from another address is read" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    first_datagram(mut c, 0)
+    let batch = version_negotiation(c.local_id, c.original_id, [7])?
+    batch.items[0].peer = std.sys.SocketAddr.localhost(4434)
+    c.receive(mut batch, at_ms(10))
+    assert c.event() is .None
+
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let reset = stateless_reset(RESET_TOKEN, 40)
+    reset.items[0].peer = std.sys.SocketAddr.localhost(4434)
+    p.client.receive(mut reset, at_ms(1000))
+    assert p.client.event() is .None
+}
+
+test "a socket blocked across a probe timeout" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let batch = Batch.new()
+    // Not sent yet, so there is nothing to time but the connection itself.
+    assert c.transmit(mut batch, at_ms(0)) && batch.items.len() == 1
+    assert c.deadline() == .Some(at_ms(30_000))
+    c.expire(at_ms(5000))
+    c.sent(mut batch, 0, at_ms(5000))
+    // The same datagram, and no second one behind it.
+    assert c.transmit(mut batch, at_ms(5000)) && batch.items.len() == 1
+    c.sent(mut batch, 1, at_ms(5000))
+    // The timers start when it goes: 333 ms and four times half of that.
+    assert batch.items.is_empty() && c.deadline() == .Some(at_ms(5999))
+
+    // The probe is due, but the socket blocks again.
+    c.expire(at_ms(5999))
+    assert c.transmit(mut batch, at_ms(5999)) && batch.items.len() == 1
+    for ms in [6500u64, 9000, 12_000] {
+        // Nothing to do until the socket takes it: a deadline in the past would spin.
+        assert c.deadline() == .Some(at_ms(35_000))
+        c.expire(at_ms(ms))
+        c.sent(mut batch, 0, at_ms(ms))
+        assert c.transmit(mut batch, at_ms(ms)) && batch.items.len() == 1
+    }
+    c.sent(mut batch, 1, at_ms(12_000))
+    // Twice as long, since one probe timeout passed. Not eight times.
+    assert c.deadline() == .Some(at_ms(12_000 + 2 * 999))
+    // The timer of the first question still runs.
+    assert idle_deadline(c) == at_ms(35_000)
+}
+
+test "a socket blocked while the server moves on sends nothing stale" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(usual_server())
+    defer wipe_server(move s)
+    // The probe of the ClientHello is stuck.
+    let flight = first_flight(mut c, mut s)?
+    c.expire(at_ms(999))
+    let batch = Batch.new()
+    assert c.transmit(mut batch, at_ms(999)) && batch.items.len() == 1
+    // Meanwhile a Retry makes it useless.
+    let c2 = test_client(30_000)?
+    defer c2.wipe()
+    let stuck = Batch.new()
+    assert c2.transmit(mut stuck, at_ms(0))
+    c2.receive(mut retry_for(c2, id_of(RETRY_ID), b"token", 0)?, at_ms(10))
+    c2.sent(mut stuck, 0, at_ms(10))
+    assert stuck.items.is_empty() && c2.transmit(mut stuck, at_ms(10))
+    assert (only_packet(datagram_bytes(stuck, 0), 8) ?? fail NotFound {}).dcid == id_of(RETRY_ID)
+
+    // An Initial is still allowed until a Handshake packet has gone out.
+    for d in flight { c.receive(mut one_datagram(d), at_ms(1000)) }
+    c.sent(mut batch, 0, at_ms(1000))
+    assert batch.items.len() == 1
+    c.sent(mut batch, 1, at_ms(1000))
+    assert c.keys[0] is .Some(_)
+    assert c.transmit(mut batch, at_ms(1000))
+    c.sent(mut batch, 1, at_ms(1000))
+    assert c.keys[0] is .None
+}
+
+/// A client and server that have confirmed their handshake.
+priv linear struct Pair {
+    client: Connection
+    server: TestServer
+}
+
+priv fn wipe_pair(move p: Pair) {
+    let Pair { client, server } = p
+    client.wipe()
+    wipe_server(move server)
+}
+
+/// At 1000 ms, with all quiet.
+priv fn confirmed_pair() -> Pair needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let client = test_client(30_000)?
+    errdefer client.wipe()
+    let server = new_server(usual_server())
+    errdefer wipe_server(move server)
+    let .Some(done) = run_network(mut no_chance(), mut client, mut server, Weather {}, 0) else { fail NotFound {} }
+    assert done.confirmed && done.ms < 1000
+    Pair { client, server }
+}
+
+/// Gives the client an authentic packet with these frames.
+priv fn tell(mut p: Pair, ms: u64, payload: [u8]) fails { ServerBroken, Unencodable, Unsampleable } {
+    p.client.receive(mut one_datagram(forge_packet(mut p.server, .Application, payload)?), at_ms(ms))
+}
+
+/// How the client reacts to an authentic 1-RTT packet: the error it closes with, if it does.
+priv fn reaction(payload: [u8]) -> Option<TransportError>
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, FrameError, TransportError } {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    tell(mut p, 1000, payload)?
+    let event = p.client.event()
+    pass_on(mut p.client, mut p.server, 1100)?
+    let error = match event {
+        .Some(.Closed(.Transport { error, by_peer: false, .. })) => error
+        .Some(.Closed(.Tls(error))) => error.transport_error()
+        other => {
+            assert other is .None && p.server.frames.is_empty()
+            return .None
+        }
+    }
+    // After the handshake, only a 1-RTT packet may say so.
+    assert p.server.frames.len() == 1 && p.server.frames[0].space is .Application
+    let .Close { error: told, frame_type, .. } = p.server.frames[0].frame else { fail NotFound {} }
+    assert told == error && frame_type == payload[0]
+    .Some(error)
+}
+
+test "frames a server may send after the handshake, and those it may not" {
+    let ticket = bquic.tls.ticket_message()
+    let crypto = std.bytes.Bytes.new()
+    crypto.push_bytes(b"\x06\x00")
+    crypto.push_bytes([0x40 | (ticket.len() >> 8).to_u8(), ticket.len().to_u8()])
+    crypto.push_bytes(ticket)
+    assert reaction(crypto)? is .None
+    // PING, NEW_TOKEN, MAX_DATA, MAX_STREAMS of both kinds, DATA_BLOCKED, STREAMS_BLOCKED,
+    // PATH_RESPONSE and a second HANDSHAKE_DONE.
+    assert reaction(b"\x01\x07\x01\xaa\x10\x05\x12\x05\x13\x05\x14\x00\x16\x00\x1b12345678\x1e")? is .None
+
+    let refused: [(Vec<u8>, TransportError); 12] = [
+        // A stream of the server's, which we allow none: with data, reset, blocked, or both ways.
+        (b"\x0a\x03\x01a", .StreamLimitError),
+        (b"\x04\x01\x00\x00", .StreamLimitError),
+        (b"\x15\x03\x00", .StreamLimitError),
+        (b"\x05\x01\x00", .StreamLimitError),
+        // It can't ask about a stream only it sends on, or about ours, which we never opened.
+        (b"\x05\x03\x00", .StreamStateError),
+        (b"\x11\x00\x05", .StreamStateError),
+        (b"\x0a\x00\x01a", .StreamStateError),
+        // Our only connection ID, and one we never issued.
+        (b"\x19\x00", .ProtocolViolation),
+        (b"\x19\x01", .ProtocolViolation),
+        // An ACK of a packet that was never sent, and a TLS KeyUpdate.
+        (b"\x02\x3f\x00\x00\x00", .ProtocolViolation),
+        (b"\x06\x00\x05\x18\x00\x00\x01\x00", .Crypto { alert: 10 }),
+        // CRYPTO data far past the limit.
+        (b"\x06\x80\x02\x00\x00\x01a", .CryptoBufferExceeded),
+    ]
+    for (payload, want) in refused {
+        assert reaction(payload)? == .Some(want)
+    }
+}
+
+/// A NEW_CONNECTION_ID frame for the ID "other-" and `sequence`.
+priv fn new_id_frame(sequence: u8, retire_prior_to: u8, token: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x18, sequence, retire_prior_to, 7]
+    out.push_str("other-")
+    out.push('0' + sequence)
+    for _ in 0..16 { out.push(token) }
+    out
+}
+
+test "new connection IDs are used and retired as asked" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    tell(mut p, 1000, new_id_frame(1, 0, 1))?
+    // The same again, which happens when an ACK is lost.
+    tell(mut p, 1000, new_id_frame(1, 0, 1))?
+    assert p.client.event() is .None && current_id(p.client.peer_ids) == id_of(b"server-1")
+    tell(mut p, 1000, new_id_frame(3, 3, 3))?
+    assert current_id(p.client.peer_ids) == id_of(b"other-3")
+    // The frames that retire 0 and 1 are lost, and probed for.
+    let batch = Batch.new()
+    assert p.client.transmit(mut batch, at_ms(1100))
+    assert (only_packet(datagram_bytes(batch, 0), 7) ?? fail NotFound {}).dcid == id_of(b"other-3")
+    p.client.sent(mut batch, 1, at_ms(1100))
+    let .Some(at) = p.client.deadline() else { fail NotFound {} }
+    p.client.expire(at)
+    // An ID that was to be retired before it came goes straight back, once.
+    tell(mut p, ms_until(at), new_id_frame(2, 0, 2))?
+    tell(mut p, ms_until(at), new_id_frame(2, 0, 2))?
+    p.server.script.id = id_of(b"other-3")
+    pass_on(mut p.client, mut p.server, ms_until(at))?
+    let retired: Vec<u64> = []
+    for f in p.server.frames { if f.frame is .RetireConnectionId(sequence) { retired.push(sequence) } }
+    retired.sort()
+    assert retired == [0, 1, 2] && p.server.faults.is_empty()
+}
+
+test "a server can go on replacing its connection ID" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let ms: u64 = 1000
+    for n in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+        tell(mut p, ms, new_id_frame(n, n, n))?
+        p.server.script.id = current_id(p.client.peer_ids)
+        let .Some(done) = run_network(mut no_chance(), mut p.client, mut p.server, Weather {}, ms) else { fail NotFound {} }
+        assert done.events.is_empty()
+        ms = done.ms
+    }
+    assert p.server.frames.len() == 12 && p.server.faults.is_empty()
+    // Neither side goes on repeating what the other knows.
+    assert p.client.peer_ids.retiring.is_empty() && p.client.seen[2].floor > 0
+}
+
+test "the server's transport parameters are followed" {
+    let script = usual_server()
+    script.plan.parameters.max_ack_delay_ms = 1000
+    script.plan.parameters.preferred_address = .Some(bquic.tls.PreferredAddress {
+        ipv4: [127, 0, 0, 1], ipv4_port: 4434, ipv6: [0; 16], ipv6_port: 0, connection_id: id_of(b"elsewhere"), stateless_reset_token: [5; 16],
+    })
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(script)
+    defer wipe_server(move s)
+    assert run_network(mut no_chance(), mut c, mut s, Weather {}, 0) is .Some(_)
+    assert pto_interval(c.recovery, .Application) > std.time.millis(1000)
+    // The connection ID that comes with the address is number 1, and takes over from number 0.
+    c.receive(mut one_datagram(forge_packet(mut s, .Application, new_id_frame(2, 1, 2))?), at_ms(3000))
+    assert c.event() is .None && current_id(c.peer_ids) == id_of(b"elsewhere")
+}
+
+test "connection IDs over the limit, or that contradict each other, close the connection" {
+    let cases: [(Vec<Vec<u8>>, TransportError); 4] = [
+        ([new_id_frame(1, 0, 1), new_id_frame(2, 0, 2)], .ConnectionIdLimitError),
+        // The same number for another ID, or token.
+        ([new_id_frame(1, 0, 1), [0x18, 1, 0, 1, 9, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]], .ProtocolViolation),
+        ([new_id_frame(1, 0, 1), new_id_frame(1, 0, 2)], .ProtocolViolation),
+        // More to retire than we keep track of.
+        ([new_id_frame(n, n, n) for n in [1u8, 2, 3, 4, 5, 6, 7, 8, 9]], .ConnectionIdLimitError),
+    ]
+    for (frames, want) in cases {
+        let p = confirmed_pair()?
+        defer wipe_pair(move p)
+        for f in frames {
+            assert p.client.event() is .None
+            tell(mut p, 1000, f)?
+        }
+        assert p.client.event() == .Some(.Closed(.Transport { error: want, reason: "", by_peer: false }))
+    }
+}
+
+test "a path challenge is answered at once, in a full datagram" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    for n in [0u8, 1, 2, 3, 4, 5, 6, 7, 8] { tell(mut p, 1000, [0x1a, 1, 2, 3, 4, 5, 6, 7, n])? }
+    assert pass_on(mut p.client, mut p.server, 1000)? == [1200]
+    let answers = [f.frame for f in p.server.frames]
+    let want: Vec<Frame> = [.PathResponse { data: [1, 2, 3, 4, 5, 6, 7, n] } for n in [0u8, 1, 2, 3]]
+    assert answers == want
+}
+
+test "a PING reaches the server and is acknowledged" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.ping()
+    let .Some(done) = run_network(mut no_chance(), mut p.client, mut p.server, Weather { drop_nth: .Some(0) }, 1000) else { fail NotFound {} }
+    assert [f.frame for f in p.server.frames] == [Frame.Ping]
+    assert p.client.in_flight() == 0 && done.events.is_empty()
+}
+
+test "a key update by the server is ignored" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    let writer = PacketWriter {}
+    let h = PacketHeader {
+        kind: .OneRtt, dcid: p.server.client_id, scid: id_of(b""), number: p.server.recovery.spaces[2].next_number, number_len: 2, key_phase: true,
+    }
+    {
+        let .Some(keys) = p.server.keys[2] else { fail NotFound {} }
+        let secret = sample_secret(.Aes128GcmSha256)?
+        defer secret.wipe()
+        let next = secret.packet_key()
+        defer next.wipe()
+        // A PING in a packet we have no key for.
+        seal_packet(mut writer, mut batch, h, b"", next, b"\x01", b"", b"", .Some(server_address()))?
+        protect_packets(mut writer, mut batch, .OneRtt, keys.seal_header)?
+    }
+    let before = p.client.seen[2].largest
+    p.client.receive(mut batch, at_ms(1000))
+    assert p.client.event() is .None && p.client.seen[2].largest == before && p.client.forged == 1
+    // The old keys still work.
+    tell(mut p, 1000, b"\x01")?
+    assert p.client.seen[2].largest != before
+}
+
+/// What a Stateless Reset looks like.
+priv fn stateless_reset(token: [u8; 16], len: u64) -> Batch {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x41)
+    out.resize(len - 16, 0x99)
+    out.push_bytes(token)
+    one_datagram(out)
+}
+
+test "a Stateless Reset ends the connection, if the token is that of the ID in use" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    // Wrong in the last byte, or too short to be one.
+    let wrong = RESET_TOKEN
+    wrong[15] = 0
+    p.client.receive(mut stateless_reset(wrong, 40), at_ms(1000))
+    p.client.receive(mut stateless_reset(RESET_TOKEN, 20), at_ms(1000))
+    // The token of an ID that isn't used yet.
+    tell(mut p, 1000, new_id_frame(1, 0, 1))?
+    p.client.receive(mut stateless_reset([1; 16], 40), at_ms(1000))
+    assert p.client.event() is .None
+    // Retired and used, the other way round.
+    tell(mut p, 1000, new_id_frame(2, 1, 2))?
+    p.client.receive(mut stateless_reset(RESET_TOKEN, 40), at_ms(1000))
+    assert p.client.event() is .None
+    p.client.receive(mut stateless_reset([1; 16], 40), at_ms(1000))
+    assert p.client.event() == .Some(.Closed(.StatelessReset))
+    assert !p.client.transmit(mut Batch.new(), at_ms(1001))
+}
+
+test "nothing leaves once the server has closed, not even what was waiting" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.ping()
+    let batch = Batch.new()
+    assert p.client.transmit(mut batch, at_ms(1000))
+    tell(mut p, 1500, b"\x1d\x2a\x03bye")?
+    assert p.client.event() == .Some(.Closed(.Application { code: 42, reason: "bye" }))
+    p.client.sent(mut batch, 0, at_ms(1500))
+    assert batch.items.is_empty() && !p.client.transmit(mut batch, at_ms(1500))
+    // Late packets change nothing, and it is over after three probe timeouts: the RTT is 40 ms.
+    tell(mut p, 1501, b"\x01")?
+    p.client.close(1, "", at_ms(1501))
+    assert !p.client.transmit(mut batch, at_ms(1501)) && p.client.event() is .None
+    let .Some(until) = p.client.deadline() else { fail NotFound {} }
+    assert until > at_ms(1500 + 3 * 65) && until < at_ms(1500 + 3 * 200)
+    p.client.expire(until)
+    assert p.client.deadline() is .None
+}
+
+test "closing replaces what was waiting, and answers late packets less and less" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.ping()
+    let batch = Batch.new()
+    assert p.client.transmit(mut batch, at_ms(1000))
+    p.client.close(7, "done", at_ms(1000))
+    p.client.sent(mut batch, 0, at_ms(1000))
+    assert batch.items.is_empty()
+    assert pass_on(mut p.client, mut p.server, 1000)?.len() == 1
+    assert p.server.frames.len() == 1 && p.server.frames[0].frame is .ApplicationClose { code: 7, .. }
+    assert p.server.frames[0].reason == "done"
+    assert p.client.event() == .Some(.Closed(.Local))
+    let answers: Vec<u64> = []
+    for n in 1..=20 {
+        tell(mut p, 1000, b"\x01")?
+        if pass_on(mut p.client, mut p.server, 1000)?.len() > 0 { answers.push(n) }
+    }
+    assert answers == [1, 2, 4, 8, 16]
+    // The server closes too, which ends the answers but not the wait.
+    let until = p.client.deadline()
+    tell(mut p, 1010, b"\x1c\x00\x00\x00")?
+    for _ in 0..20 { tell(mut p, 1010, b"\x01")? }
+    assert !p.client.transmit(mut batch, at_ms(1010)) && p.client.deadline() == until && p.client.event() is .None
+}
+
+test "an application's close during the handshake says nothing about the application" {
+    // Before anything was sent there is nobody to tell.
+    let c = test_client(30_000)?
+    defer c.wipe()
+    c.close(7, "secret", at_ms(0))
+    assert c.event() == .Some(.Closed(.Local)) && !c.transmit(mut Batch.new(), at_ms(0)) && c.deadline() is .None
+
+    // How much of the first flight has arrived, and where the close goes.
+    let cases: [(u64, Vec<Space>); 3] = [(0, [.Initial]), (1, [.Handshake]), (9, [.Handshake, .Application])]
+    for (arrived, spaces) in cases {
+        let c = test_client(30_000)?
+        defer c.wipe()
+        let s = new_server(usual_server())
+        defer wipe_server(move s)
+        let flight = first_flight(mut c, mut s)?
+        for n in 0..std.num.min<u64>(arrived, flight.len()) { c.receive(mut one_datagram(flight[n]), at_ms(40)) }
+        c.close(7, "secret", at_ms(40))
+        let sizes = pass_on(mut c, mut s, 40)?
+        assert sizes.len() == 1 && (arrived > 0 || sizes[0] == 1200)
+        assert [f.space for f in s.frames] == spaces
+        for f in s.frames {
+            if f.space is .Application {
+                assert f.frame is .ApplicationClose { code: 7, .. } && f.reason == "secret"
+            } else {
+                assert f.frame is .Close { error: .ApplicationError, frame_type: 0, .. } && f.reason.is_empty()
+            }
+        }
+    }
+}
+
+test "with nothing arriving the connection ends by its idle timeout" {
+    let c = test_client(10_000)?
+    defer c.wipe()
+    let s = new_server(usual_server())
+    defer wipe_server(move s)
+    let .Some(done) = run_network(mut std.Tape.replaying([]), mut c, mut s, Weather { drop: 100 }, 0) else { fail NotFound {} }
+    // Probes don't put it off.
+    assert done.events == [.Closed(.IdleTimeout)] && done.ms == 10_000
+    // The ClientHello, and again after 1, 3 and 7 seconds.
+    assert done.sent == 4
+}
+
+test "the idle timeout is the shorter of the two, but never less than three probe timeouts" {
+    for (theirs, least, most) in [(5000u64, 5000u64, 5100u64), (1, 150, 1000), (0, 30_000, 30_100)] {
+        let script = usual_server()
+        script.plan.parameters.max_idle_timeout_ms = theirs
+        let c = test_client(30_000)?
+        defer c.wipe()
+        let s = new_server(script)
+        defer wipe_server(move s)
+        let .Some(done) = run_network(mut no_chance(), mut c, mut s, Weather {}, 0) else { fail NotFound {} }
+        let .Some(at) = c.deadline() else { fail NotFound {} }
+        assert done.confirmed && ms_until(at) >= least && ms_until(at) <= done.ms + most
+        c.expire(at)
+        assert c.event() == .Some(.Closed(.IdleTimeout)) && c.deadline() is .None
+    }
+    let endless: Option<Connection> = try test_client(0)
+    assert endless is .None
+    match move endless {
+        .Some(c) => c.wipe()
+        .None => {}
+    }
+}
+
+test "the first question since the server was heard restarts the idle timer" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    // When it is asked, whether the server spoke just before, and the timeout after that.
+    for (ms, heard, ends) in [(5000u64, false, 35_000u64), (6000, false, 35_000), (10_000, true, 40_000), (20_000, false, 50_000)] {
+        if heard {
+            tell(mut p, ms, b"\x01")?
+        } else {
+            p.client.ping()
+        }
+        p.client.transmit(mut batch, at_ms(ms))
+        p.client.sent(mut batch, 1, at_ms(ms))
+        assert idle_deadline(p.client) == at_ms(ends)
+    }
+}
+
+test "a key that has sealed too much, or refused too much, closes the connection" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.sealed[2] = AES_GCM_CONFIDENTIALITY_LIMIT - SEALS_KEPT_BACK
+    p.client.ping()
+    let batch = Batch.new()
+    assert p.client.transmit(mut batch, at_ms(1000)) && p.client.event() is .None
+    p.client.sent(mut batch, 1, at_ms(1000))
+    p.client.ping()
+    let limit: CloseCause = .Transport { error: .AeadLimitReached, reason: "", by_peer: false }
+    assert p.client.transmit(mut batch, at_ms(1000)) && p.client.event() == .Some(.Closed(limit.clone()))
+    p.client.sent(mut batch, 1, at_ms(1000))
+    // Not even the close goes past the limit itself.
+    p.client.sealed[2] = AES_GCM_CONFIDENTIALITY_LIMIT
+    tell(mut p, 1000, b"\x01")?
+    assert !p.client.transmit(mut batch, at_ms(1000))
+
+    let q = confirmed_pair()?
+    defer wipe_pair(move q)
+    q.client.forged = AES_GCM_INTEGRITY_LIMIT - 1
+    for want in [Option<Event>.None, .Some(.Closed(limit.clone()))] {
+        let bad = forge_packet(mut q.server, .Application, b"\x01")?
+        bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
+        q.client.receive(mut one_datagram(bad), at_ms(1000))
+        assert q.client.event() == want
+    }
+}
+
+test "no authentic nonsense makes a client trap, hang or miss its deadline" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let ok: Option<bool> = try bears_nonsense(mut t)
+        ok == .Some(true)
+    }
+}
+
+/// Whether the deadline has passed, which it never has right after `expire`.
+priv fn is_late(c: Connection, now: std.time.Instant) -> bool { c.deadline() is .Some(at) && at <= now }
+
+/// Runs a handshake during which the server sends random frames at every level it can.
+priv fn bears_nonsense(mut t: std.Tape) -> bool
+    fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed, bquic.tls.BadConfig, Unencodable, Unsampleable } {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(usual_server())
+    defer wipe_server(move s)
+    let flight = first_flight(mut c, mut s)?
+    // What `draw_frame` takes data from.
+    let source: [u8; 100] = [7; 100]
+    let ms: u64 = 40
+    let turn = t.pick(flight.len() + 1)
+    let batch = Batch.new()
+    for n in 0..flight.len() + 30 {
+        if n < flight.len() { c.receive(mut one_datagram(flight[n]), at_ms(ms)) }
+        if n >= turn {
+            let payload = std.bytes.Bytes.new()
+            for _ in 0..1 + t.pick(4) {
+                let frame = draw_frame(mut t)
+                if t.pick(3) > 0 { write_frame(mut payload, frame, source) ?? () } else { payload.push_bytes(t.bytes(40)) }
+            }
+            let space = SPACES[t.pick(3)]
+            if !payload.is_empty() && s.keys[space_index(space)] is .Some(_) { c.receive(mut one_datagram(forge_packet(mut s, space, payload)?), at_ms(ms)) }
+        }
+        c.transmit(mut batch, at_ms(ms))
+        c.sent(mut batch, t.pick(batch.items.len() + 1), at_ms(ms))
+        ms += t.pick(200)
+        c.expire(at_ms(ms))
+        if is_late(c, at_ms(ms)) { return false }
+    }
+    // Then silence.
+    for _ in 0..100 {
+        let .Some(at) = c.deadline() else { return ms <= 100_000 }
+        ms = ms_until(at)
+        c.expire(at)
+        if is_late(c, at) { return false }
+        c.sent(mut batch, 0, at)
+        c.transmit(mut batch, at)
+        c.sent(mut batch, batch.items.len(), at)
+    }
+    false
+}
