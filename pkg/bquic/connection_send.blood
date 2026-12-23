@@ -1,0 +1,191 @@
+/// The sending half of a `Connection`.
+///
+/// `transmit` builds datagrams while there is a reason to. Each holds at most one packet of each
+/// space, in the order of `SPACES`, and each packet everything its space has to say.
+namespace bquic
+
+/// The size of the datagrams we send. Every path must be able to carry it (RFC 9000 section 14).
+priv const MAX_DATAGRAM: u64 = 1200
+
+/// The least room worth starting another packet in: its header and tag, and a frame of any kind.
+priv const MIN_PACKET_ROOM: u64 = 128
+
+/// How many packets a key keeps back from its limit, for CONNECTION_CLOSE.
+priv const SEALS_KEPT_BACK: u64 = 128
+
+/// Adds the datagrams that can go out now to `batch`. Returns whether there is anything to send.
+///
+/// It adds nothing while `batch` still holds datagrams that `sent` hasn't been told about.
+pub fn Connection.transmit(mut c: Connection, mut batch: Batch, now: std.time.Instant) -> bool {
+    advance_clock(mut c, now)
+    if !batch.items.is_empty() { return true }
+    batch.bytes.clear()
+    try { build_batch(mut c, mut batch)? } catch {
+        // Packet numbers have run out, after which nothing may be sent (RFC 9000 section 12.3), or
+        // there is a bug here.
+        Unencodable {} | Unsampleable {} => {
+            batch.bytes.clear()
+            batch.items.clear()
+            end_silently(mut c, .Transport { error: .InternalError, reason: "", by_peer: false })
+        }
+    }
+    !batch.items.is_empty()
+}
+
+/// Says that the first `count` datagrams of `batch` went out, or failed for good, and removes them.
+/// Only this starts their timers.
+///
+/// Also removes what may no longer be sent. So call it with 0 before trying again on a socket that
+/// was blocked, whenever `receive` or `expire` was called since.
+pub fn Connection.sent(mut c: Connection, mut batch: Batch, count: u64, now: std.time.Instant) {
+    advance_clock(mut c, now)
+    let gone = std.num.min<u64>(count, batch.items.len())
+    if gone > 0 && c.phase is .Open {
+        let before = eliciting_sent(c.recovery)
+        datagrams_sent(mut c.recovery, gone, c.clock)
+        c.probing = false
+        // The first question since the peer was last heard restarts the idle timer (RFC 9000
+        // section 10.1).
+        if eliciting_sent(c.recovery) > before && !c.asked {
+            c.asked = true
+            c.active_at = c.clock
+        }
+        // A client is done with Initial packets once a Handshake packet went out (RFC 9001 section
+        // 4.9.1).
+        if c.recovery.spaces[1].largest_sent is .Some(_) { discard_keys(mut c, .Initial, c.clock) }
+    } else {
+        datagrams_sent(mut c.recovery, gone, c.clock)
+    }
+    batch.items.drop_front(gone)
+    while take_stale_datagram(mut c.recovery) is .Some(d) { let _ = batch.items.try_remove(d) }
+    if batch.items.is_empty() { batch.bytes.clear() }
+}
+
+/// How many ack-eliciting packets were sent and are in flight.
+priv fn eliciting_sent(r: Recovery) -> u64 { r.spaces[0].eliciting + r.spaces[1].eliciting + r.spaces[2].eliciting }
+
+priv fn build_batch(mut c: Connection, mut batch: Batch) fails { Unencodable, Unsampleable } {
+    while c.phase is .Open && build_datagram(mut c, mut batch)? {}
+    if c.phase is .Closing(_) && c.closing.due { build_close(mut c, mut batch)? }
+    for space in SPACES {
+        if c.keys[space_index(space)] is .Some(keys) { protect_packets(mut c.writer, mut batch, sending_kind(space), keys.seal_header)? }
+    }
+}
+
+/// Builds one datagram. Returns false if there is no reason to.
+priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unencodable } {
+    let wanted = [wants_packet(c, 0), wants_packet(c, 1), wants_packet(c, 2)]
+    for s in 0..3 {
+        if !wanted[s] { continue }
+        if !can_seal(c, s, SEALS_KEPT_BACK) {
+            // Until milestone 3 there is no key update to turn to (RFC 9001 section 6.6).
+            close_for(mut c, .AeadLimitReached, 0)
+            return false
+        }
+    }
+    for s in 0..3 {
+        if !wanted[s] { continue }
+        let h = next_header(c, SPACES[s])?
+        let room = packet_room(c.writer, batch, h, initial_token(c.token, s).len(), MAX_DATAGRAM)?
+        let eliciting = fill_packet(mut c, SPACES[s], room)?
+        let more = (s < 1 && wanted[1]) || (s < 2 && wanted[2])
+        let last = !more || room - c.frames.len() < MIN_PACKET_ROOM
+        seal_frames(mut c, mut batch, h, room, eliciting, last)?
+        if last { return true }
+    }
+    false
+}
+
+/// Whether there is a reason to send a packet in the space with this index.
+priv fn wants_packet(c: Connection, s: u64) -> bool {
+    if c.keys[s] is .None { return false }
+    if c.probe[s] || has_data_to_send(c.output[s]) { return true }
+    if c.seen[s].ack_at is .Some(due) && due <= c.clock { return true }
+    // Streams: those with data, while the congestion window allows. Until the handshake is
+    // confirmed, leave room in it for Handshake data.
+    s == 2 && (c.ping || !c.challenges.is_empty() || has_id_to_retire(c.peer_ids))
+}
+
+/// Whether the key of a space may seal `spare` more packets (RFC 9001 section 6.6).
+priv fn can_seal(c: Connection, s: u64, spare: u64) -> bool {
+    let .Some(keys) = c.keys[s] else { return false }
+    c.sealed[s] + spare <= confidentiality_limit(keys.suite)
+}
+
+priv fn next_header(c: Connection, space: Space) -> PacketHeader fails { Unencodable } {
+    let number = next_number(c.recovery, space) ?? fail Unencodable {}
+    let number_len = packet_number_len(number, c.recovery.spaces[space_index(space)].largest_acked) ?? fail Unencodable {}
+    PacketHeader { kind: sending_kind(space), dcid: current_id(c.peer_ids), scid: c.local_id, number, number_len }
+}
+
+/// The token for a packet in this space: a Retry's goes in every Initial (RFC 9000 section 8.1.2).
+priv fn initial_token(token: [u8], s: u64) -> [u8] { if s == 0 { token } else { token[..0] } }
+
+/// Fills `c.frames` with up to `room` bytes, and `c.sent_frames` to match. Returns whether they are
+/// ack-eliciting.
+priv fn fill_packet(mut c: Connection, space: Space, room: u64) -> bool fails { Unencodable } {
+    let s = space_index(space)
+    c.frames.clear()
+    c.sent_frames.clear()
+    // During the handshake every packet repeats what arrived, in case an ACK was lost.
+    if c.seen[s].ack_at is .Some(_) || !(space is .Application) {
+        if write_received_ack(mut c.seen[s], mut c.frames, c.clock, room)? is .Some(largest) { c.sent_frames.push(.Ack(largest)) }
+    }
+    let quiet = c.frames.len()
+    if space is .Application { fill_control_frames(mut c, room)? }
+    // A CRYPTO frame takes up to 11 bytes besides its data.
+    while c.frames.len() + 11 < room {
+        let range = take_to_send(mut c.output[s], room - c.frames.len() - 11) ?? break
+        write_crypto_header(mut c.frames, range.start, range.end - range.start)?
+        let run = ring_run(c.output[s].ring, range)
+        let start = range.start + run.len()
+        c.frames.push_bytes(run)
+        c.frames.push_bytes(ring_run(c.output[s].ring, ByteRange { start, end: range.end }))
+        c.sent_frames.push(.Crypto(range))
+    }
+    // Streams: their frames, last.
+    if c.probe[s] && c.frames.len() == quiet && quiet < room { c.frames.push_byte(0x01) }
+    c.probe[s] = false
+    c.frames.len() > quiet
+}
+
+/// Adds the small frames of 1-RTT packets, none of which takes more than 9 bytes.
+priv fn fill_control_frames(mut c: Connection, room: u64) fails { Unencodable } {
+    if c.ping && c.frames.len() < room {
+        c.ping = false
+        c.frames.push_byte(0x01)
+    }
+    while has_id_to_retire(c.peer_ids) && c.frames.len() + 9 <= room {
+        let sequence = take_id_to_retire(mut c.peer_ids) ?? break
+        write_frame(mut c.frames, .RetireConnectionId { sequence }, b"")?
+        c.sent_frames.push(.RetireConnectionId(sequence))
+    }
+    let answered: u64 = 0
+    while answered < c.challenges.len() && c.frames.len() + 9 <= room {
+        write_frame(mut c.frames, .PathResponse { data: c.challenges[answered] }, b"")?
+        answered += 1
+    }
+    c.challenges.drop_front(answered)
+    // The answer must show that the path carries full-sized datagrams (RFC 9000 section 8.2.2).
+    // These bytes are PADDING frames.
+    if answered > 0 { c.frames.resize(room, 0) }
+}
+
+/// Seals `c.frames` into a packet and records it. `room` is what `packet_room` gave, and `last` ends
+/// the datagram.
+priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: u64, eliciting: bool, last: bool) fails { Unencodable } {
+    let space = received_space(h.kind) ?? fail Unencodable {}
+    let s = space_index(space)
+    let start = batch.bytes.len()
+    let datagram_at = c.writer.open_at ?? start
+    {
+        let .Some(keys) = c.keys[s] else { fail Unencodable {} }
+        let to: Option<std.sys.SocketAddr> = if last { .Some(c.address) } else { .None }
+        seal_packet(mut c.writer, mut batch, h, initial_token(c.token, s), keys.seal, c.frames, b"", b"", to)?
+    }
+    c.sealed[s] += 1
+    // Without padding this much of the datagram would be left.
+    let padded = batch.bytes.len() - datagram_at > MAX_DATAGRAM - (room - c.frames.len())
+    let kind: SentKind = if eliciting { .Eliciting } else if padded { .Padded } else { .Passive }
+    packet_built(mut c.recovery, space, kind, batch.bytes.len() - start, c.sent_frames, last)
+}

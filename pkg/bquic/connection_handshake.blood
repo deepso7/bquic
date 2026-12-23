@@ -1,0 +1,133 @@
+/// The handshake of a `Connection`: TLS, keys, Retry and Version Negotiation.
+namespace bquic
+
+/// The longest Retry token accepted. Every Initial carries it, and needs room for more in its 1200
+/// bytes.
+priv const MAX_TOKEN_LEN: u64 = 1000
+
+/// Queues what TLS wants to send in `space`.
+priv fn queue_crypto(mut c: Connection, space: Space) {
+    let out = std.bytes.Bytes.new()
+    c.handshake.take_output(crypto_level(space), mut out)
+    queue_data(mut c.output[space_index(space)], out)
+}
+
+/// Hands TLS the CRYPTO data of a frame, once everything before it is there, and acts on the result.
+priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fails { FrameError, bquic.tls.HandshakeError } {
+    let s = space_index(space)
+    add_received_data(mut c.input[s], offset, data) catch {
+        ReassemblyFull {} => fail FrameError { error: .CryptoBufferExceeded, frame_type: 0x06 }
+    }
+    let ready = std.bytes.Bytes.new()
+    if read_in_order(mut c.input[s], mut ready, std.u64.MAX) == 0 { return }
+    c.handshake.receive(crypto_level(space), ready)?
+    match move c.handshake.take_secrets(.Handshake) {
+        .Some(secrets) => {
+            install_keys(mut c, .Handshake, move secrets)
+            c.recovery.has_handshake_keys = true
+        }
+        .None => {}
+    }
+    // A HelloRetryRequest asks for a second ClientHello.
+    queue_crypto(mut c, .Initial)
+    if !c.handshake.is_complete() || c.connected { return }
+
+    // Before our Finished goes out, which would tell the server that all is well.
+    accept_parameters(mut c) catch { error => fail FrameError { error, frame_type: 0x06 } }
+    match move c.handshake.take_secrets(.OneRtt) {
+        .Some(secrets) => install_keys(mut c, .Application, move secrets)
+        .None => {}
+    }
+    queue_crypto(mut c, .Handshake)
+    c.connected = true
+    c.events.push(.Connected)
+}
+
+priv fn install_keys(mut c: Connection, space: Space, move secrets: bquic.tls.LevelSecrets) {
+    let (client, server) = secrets.into_parts()
+    let keys = client_keys(client, server)
+    client.wipe()
+    server.wipe()
+    wipe_keys(std.mem.replace(mut c.keys[space_index(space)], .Some(move keys)))
+    c.keys_came = true
+}
+
+/// Compares the connection IDs in the server's transport parameters with those on the wire (RFC 9000
+/// section 7.3), and takes over the rest.
+priv fn accept_parameters(mut c: Connection) fails { TransportError } {
+    let .Some(peer) = c.handshake.peer() else { fail .InternalError }
+    let p = peer.transport_parameters
+    if p.original_destination_connection_id != .Some(c.original_id) { fail .TransportParameterError }
+    if c.server_id != .Some(p.initial_source_connection_id) { fail .TransportParameterError }
+    if p.retry_source_connection_id != c.retry_id { fail .TransportParameterError }
+
+    // The shorter of the two timeouts. Zero means the server has none.
+    let ours = c.idle_timeout.ns.to_u64() / 1_000_000
+    if p.max_idle_timeout_ms != 0 && p.max_idle_timeout_ms < ours {
+        c.idle_timeout = std.time.Duration { ns: p.max_idle_timeout_ms.to_i64() * 1_000_000 }
+    }
+    set_peer_ack_delay(mut c.recovery, p.ack_delay_exponent, std.time.Duration { ns: p.max_ack_delay_ms.to_i64() * 1_000_000 })
+    c.peer_ids.active[0].reset_token = p.stateless_reset_token
+    // We don't move there, but its connection ID is issued like any other (RFC 9000 section 5.1.1).
+    if p.preferred_address is .Some(a) {
+        add_peer_id(mut c.peer_ids, PeerId { sequence: 1, id: a.connection_id, reset_token: .Some(a.stateless_reset_token) }, 0)?
+    }
+    // Streams: the peer's limits.
+}
+
+/// The server has confirmed the handshake (RFC 9001 sections 4.1.2 and 4.9.2).
+priv fn confirm(mut c: Connection, now: std.time.Instant) {
+    if c.confirmed { return }
+    c.confirmed = true
+    confirm_handshake(mut c.recovery, now)
+    discard_keys(mut c, .Initial, now)
+    discard_keys(mut c, .Handshake, now)
+}
+
+/// Throws away the keys of `space`, with all that was sent or still had to be (RFC 9001 section 4.9).
+priv fn discard_keys(mut c: Connection, space: Space, now: std.time.Instant) {
+    let s = space_index(space)
+    if c.keys[s] is .None { return }
+    wipe_keys(std.mem.replace(mut c.keys[s], .None))
+    c.output[s] = SendBuffer {}
+    c.input[s] = Reassembly { limit: 0 }
+    c.seen[s].ack_at = .None
+    forget_probes(mut c, space, now)
+}
+
+/// Forgets what was sent in `space`. A probe that was due there no longer is.
+priv fn forget_probes(mut c: Connection, space: Space, now: std.time.Instant) {
+    c.probe[space_index(space)] = false
+    c.probing = false
+    discard_space(mut c.recovery, space, now)
+}
+
+/// Starts again with the token and connection ID of a Retry packet, if it is the first, comes before
+/// anything else, and has the right tag (RFC 9000 section 17.2.5). `datagram` is the whole packet.
+priv fn take_retry(mut c: Connection, datagram: [u8], dcid: ConnectionId, scid: ConnectionId, token: Chunk) -> bool {
+    if !(c.phase is .Open) || c.server_id is .Some(_) || c.retry_id is .Some(_) { return false }
+    if dcid != c.local_id || scid == c.original_id || token.len > MAX_TOKEN_LEN { return false }
+    if !verify_retry(c.original_id.view_of(), datagram) { return false }
+    c.retry_id = .Some(scid)
+    c.token.push_bytes(chunk_bytes(datagram, token))
+    c.peer_ids.active[0].id = scid
+    wipe_keys(std.mem.replace(mut c.keys[0], .Some(client_initial_keys(scid))))
+    c.sealed[0] = 0
+    c.active_at = c.clock
+    c.asked = false
+    // The same ClientHello, in packets with new numbers.
+    forget_probes(mut c, .Initial, c.clock)
+    send_all_again(mut c.output[0])
+    true
+}
+
+/// Gives up if the server speaks other versions but not ours (RFC 9000 section 6.2). Nobody vouches
+/// for this packet, so it only counts before any other, and must repeat both our connection IDs.
+priv fn take_version_negotiation(mut c: Connection, datagram: [u8], dcid: Chunk, scid: Chunk, versions: Chunk) -> bool {
+    if !(c.phase is .Open) || c.server_id is .Some(_) || c.retry_id is .Some(_) { return false }
+    if !chunk_bytes(datagram, dcid).eq(c.local_id.view_of()) { return false }
+    if !chunk_bytes(datagram, scid).eq(c.original_id.view_of()) { return false }
+    if offers_version(datagram, versions, VERSION_1) { return false }
+    end_silently(mut c, .VersionNegotiation)
+    true
+}
