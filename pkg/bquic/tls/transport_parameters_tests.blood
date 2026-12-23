@@ -1,0 +1,158 @@
+namespace bquic.tls
+
+/// The test itself is broken: a certificate, key or script that can't be used.
+@derive(Copy, Eq, Show)
+priv struct SetupFailed {}
+
+/// A connection ID of up to 20 bytes. A longer one comes out empty.
+priv fn cid(bytes: [u8]) -> bquic.ConnectionId {
+    let made = try bquic.ConnectionId.from_bytes(bytes)
+    if made is .Ok(id) { id } else { cid(b"") }
+}
+
+/// Transport parameters a server may send.
+priv fn server_parameters() -> TransportParameters {
+    TransportParameters {
+        original_destination_connection_id: .Some(cid(b"\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11")),
+        initial_source_connection_id: cid(b"\x55\x66"),
+        initial_max_data: 100_000,
+        max_idle_timeout_ms: 30_000,
+    }
+}
+
+priv fn encoded(p: TransportParameters, from: Side) -> Vec<u8> fails { SetupFailed } {
+    let out = std.bytes.Bytes.new()
+    try { p.encode(from, mut out)? } catch { _ => fail SetupFailed {} }
+    out.into_vec()
+}
+
+/// How decoding `hex` fails, if it does.
+priv fn decode_error(hex: str, from: Side) -> Option<ParameterError> fails { std.Malformed } {
+    let raw = std.enc.hex_decode_vec(hex)?
+    let decoded = try TransportParameters.decode(raw, from)
+    if decoded is .Err(e) { .Some(e) } else { .None }
+}
+
+/// What every server must send: empty original_destination_ and initial_source_connection_id.
+priv const REQUIRED: str = "00000f00"
+
+test "every parameter survives a round trip" {
+    let p = TransportParameters {
+        original_destination_connection_id: .Some(cid(b"\x01\x02\x03\x04\x05\x06\x07\x08")),
+        max_idle_timeout_ms: 30_000,
+        stateless_reset_token: .Some([7; 16]),
+        max_udp_payload_size: 1200,
+        initial_max_data: 1,
+        initial_max_stream_data_bidi_local: 2,
+        initial_max_stream_data_bidi_remote: 3,
+        initial_max_stream_data_uni: bquic.MAX_VARINT,
+        initial_max_streams_bidi: 1 << 60,
+        initial_max_streams_uni: 6,
+        ack_delay_exponent: 20,
+        max_ack_delay_ms: 16_383,
+        disable_active_migration: true,
+        preferred_address: .Some(PreferredAddress {
+            ipv4: [192, 0, 2, 1], ipv4_port: 443, ipv6: [0xfe; 16], ipv6_port: 8443,
+            connection_id: cid([9u8; 20]), stateless_reset_token: [8; 16],
+        }),
+        active_connection_id_limit: 8,
+        initial_source_connection_id: cid(b"\xaa"),
+        retry_source_connection_id: .Some(cid([])),
+    }
+    let raw = encoded(p, .Server)?
+    assert TransportParameters.decode(raw, .Server)? == p
+}
+
+test "the encoding is the RFC's" {
+    let client = TransportParameters { initial_source_connection_id: cid(b"\xab\xcd"), initial_max_data: 16_384, disable_active_migration: true }
+    assert std.enc.hex_str(encoded(client, .Client)?) == "0404800040000c000f02abcd"
+    // Integers may use more bytes than they need (RFC 9000 section 16).
+    let wide = std.enc.hex_decode_vec("400408c0000000000000050f00")?
+    assert TransportParameters.decode(wide, .Client)?.initial_max_data == 5
+}
+
+test "absent parameters have their defaults" {
+    let p = TransportParameters.decode(std.enc.hex_decode_vec(REQUIRED)?, .Server)?
+    assert p.max_udp_payload_size == 65527 && p.ack_delay_exponent == 3 && p.max_ack_delay_ms == 25
+    assert p.active_connection_id_limit == 2 && p.max_idle_timeout_ms == 0 && !p.disable_active_migration
+    assert p.original_destination_connection_id == .Some(cid([])) && p.retry_source_connection_id is .None
+}
+
+test "limits are exact" {
+    // Each pair is the last value allowed and the first refused.
+    let cases: Vec<(str, str, u64)> = [
+        ("030244b0", "030244af", MAX_UDP_PAYLOAD_SIZE),
+        ("0808d000000000000000", "0808d000000000000001", INITIAL_MAX_STREAMS_BIDI),
+        ("0908d000000000000000", "0908d000000000000001", INITIAL_MAX_STREAMS_UNI),
+        ("0a0114", "0a0115", ACK_DELAY_EXPONENT),
+        ("0b027fff", "0b0480004000", MAX_ACK_DELAY),
+        ("0e0102", "0e0101", ACTIVE_CONNECTION_ID_LIMIT),
+        ("0c00", "0c0100", DISABLE_ACTIVE_MIGRATION),
+        ("1014${"11".repeat(20)}", "1015${"11".repeat(21)}", RETRY_SOURCE_CONNECTION_ID),
+        ("0210${"22".repeat(16)}", "020f${"22".repeat(15)}", STATELESS_RESET_TOKEN),
+        // An integer that ends early, and one with a byte after it.
+        ("040105", "040140", INITIAL_MAX_DATA),
+        ("010105", "01020500", MAX_IDLE_TIMEOUT),
+    ]
+    for (good, bad, id) in cases {
+        assert decode_error("$REQUIRED$good", .Server)? is .None
+        assert decode_error("$REQUIRED$bad", .Server)? == .Some(.Invalid { id })
+    }
+    assert decode_error("00000f15${"11".repeat(21)}", .Server)? == .Some(.Invalid { id: INITIAL_SOURCE_CONNECTION_ID })
+    assert decode_error("0015${"11".repeat(21)}0f00", .Server)? == .Some(.Invalid { id: ORIGINAL_DESTINATION_CONNECTION_ID })
+}
+
+test "a preferred address needs connection IDs" {
+    let addresses = "00".repeat(24)
+    let token = "33".repeat(16)
+    assert decode_error("00000f01aa0d2a${addresses}0177$token", .Server)? is .None
+    let refused = Option.Some(ParameterError.Invalid { id: PREFERRED_ADDRESS })
+    // An empty ID in it, from a server whose own ID is empty, a length past the end, and too long.
+    assert decode_error("00000f01aa0d29${addresses}00$token", .Server)? == refused
+    assert decode_error("${REQUIRED}0d2a${addresses}0177$token", .Server)? == refused
+    assert decode_error("00000f01aa0d2a${addresses}0277$token", .Server)? == refused
+    assert decode_error("00000f01aa0d3e${addresses}15${"77".repeat(21)}$token", .Server)? == refused
+    assert decode_error("00000f01aa0d2a${addresses}ff77$token", .Server)? == refused
+    assert decode_error("00000f01aa0d0100", .Server)? == refused
+}
+
+test "duplicates, missing IDs and server-only parameters are refused" {
+    assert decode_error("${REQUIRED}040105040105", .Server)? == .Some(.Duplicate { id: INITIAL_MAX_DATA })
+    // Unknown parameters are ignored, but not twice.
+    assert decode_error("${REQUIRED}7fff01aa", .Server)? is .None
+    assert decode_error("7fff01aa${REQUIRED}7fff00", .Server)? == .Some(.Duplicate { id: 0x3fff })
+    assert decode_error("0000", .Server)? == .Some(.Missing { id: INITIAL_SOURCE_CONNECTION_ID })
+    assert decode_error("0f00", .Server)? == .Some(.Missing { id: ORIGINAL_DESTINATION_CONNECTION_ID })
+    assert decode_error("0f00", .Client)? is .None
+    let server_only: Vec<(str, u64)> = [
+        ("0000", ORIGINAL_DESTINATION_CONNECTION_ID),
+        ("0210${"22".repeat(16)}", STATELESS_RESET_TOKEN),
+        ("0d2a${"00".repeat(24)}0177${"33".repeat(16)}", PREFERRED_ADDRESS),
+        ("1000", RETRY_SOURCE_CONNECTION_ID),
+    ]
+    for (extra, id) in server_only { assert decode_error("0f01aa$extra", .Client)? == .Some(.ServerOnly { id }) }
+}
+
+test "lengths past the end are refused" {
+    for cut in ["40", "04", "0402", "040480", "7fff05aabb", "04ffffffffffffffff"] {
+        assert decode_error("$REQUIRED$cut", .Server)? == .Some(.Malformed)
+    }
+}
+
+test "decoding random bytes never traps, and what decodes encodes again" {
+    let good = encoded(server_parameters(), .Server)?
+    verify.property(seed: 9000, trials: 20_000) { mut t =>
+        let raw = good.clone()
+        for _ in 0..t.uint_span(1, 4) { raw[t.pick(raw.len())] = t.draw<u8>() }
+        for _ in 0..t.uint_span(0, 12) { raw.push(t.draw<u8>()) }
+        let decoded = try TransportParameters.decode(raw, .Server)
+        if decoded is .Ok(p) { reencodes(p) } else { true }
+    }
+}
+
+priv fn reencodes(p: TransportParameters) -> bool {
+    let out = std.bytes.Bytes.new()
+    let encoding = try p.encode(.Server, mut out)
+    let again = try TransportParameters.decode(out, .Server)
+    encoding.is_ok() && again is .Ok(q) && q == p
+}

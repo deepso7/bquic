@@ -1,0 +1,266 @@
+/// Transport parameters (RFC 9000 section 18), the body of TLS's quic_transport_parameters
+/// extension (RFC 9001 section 8.2).
+namespace bquic.tls
+
+priv const ORIGINAL_DESTINATION_CONNECTION_ID: u64 = 0x00
+priv const MAX_IDLE_TIMEOUT: u64 = 0x01
+priv const STATELESS_RESET_TOKEN: u64 = 0x02
+priv const MAX_UDP_PAYLOAD_SIZE: u64 = 0x03
+priv const INITIAL_MAX_DATA: u64 = 0x04
+priv const INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: u64 = 0x05
+priv const INITIAL_MAX_STREAM_DATA_BIDI_REMOTE: u64 = 0x06
+priv const INITIAL_MAX_STREAM_DATA_UNI: u64 = 0x07
+priv const INITIAL_MAX_STREAMS_BIDI: u64 = 0x08
+priv const INITIAL_MAX_STREAMS_UNI: u64 = 0x09
+priv const ACK_DELAY_EXPONENT: u64 = 0x0a
+priv const MAX_ACK_DELAY: u64 = 0x0b
+priv const DISABLE_ACTIVE_MIGRATION: u64 = 0x0c
+priv const PREFERRED_ADDRESS: u64 = 0x0d
+priv const ACTIVE_CONNECTION_ID_LIMIT: u64 = 0x0e
+priv const INITIAL_SOURCE_CONNECTION_ID: u64 = 0x0f
+priv const RETRY_SOURCE_CONNECTION_ID: u64 = 0x10
+
+/// A preferred address without its connection ID: two addresses and ports, a length and a token.
+priv const PREFERRED_ADDRESS_FIXED_LEN: u64 = 41
+
+/// Which endpoint sent a set of transport parameters.
+@derive(Copy, Eq, Show)
+pub enum Side { Client, Server }
+
+/// Transport parameters that break RFC 9000 section 7.4 or 18. `id` says which one.
+@derive(Copy, Eq, Show)
+pub enum ParameterError {
+    /// An ID, length or value runs past the end.
+    Malformed
+    /// A value that doesn't parse or is out of range.
+    Invalid { id: u64 }
+    /// A parameter sent twice, known or not (RFC 9000 section 7.4).
+    Duplicate { id: u64 }
+    /// A parameter only a server may send, from a client.
+    ServerOnly { id: u64 }
+    /// A connection ID the sender must include (RFC 9000 section 7.3).
+    Missing { id: u64 }
+}
+
+/// Where a server would like to be reached after the handshake (RFC 9000 section 18.2). An
+/// address family it doesn't offer has an all-zero address and port.
+@derive(Copy, Eq)
+pub struct PreferredAddress {
+    pub ipv4: [u8; 4]
+    pub ipv4_port: u16
+    pub ipv6: [u8; 16]
+    pub ipv6_port: u16
+    pub connection_id: bquic.ConnectionId
+    pub stateless_reset_token: [u8; 16]
+}
+
+/// One endpoint's transport parameters (RFC 9000 section 18.2). A field left out has the value an
+/// absent parameter means.
+@derive(Eq)
+pub struct TransportParameters {
+    /// The Destination Connection ID of the client's first Initial. Servers must send it.
+    pub original_destination_connection_id: Option<bquic.ConnectionId> = .None
+    /// 0 means no idle timeout.
+    pub max_idle_timeout_ms: u64 = 0
+    /// Servers only.
+    pub stateless_reset_token: Option<[u8; 16]> = .None
+    pub max_udp_payload_size: u64 = 65527
+    pub initial_max_data: u64 = 0
+    pub initial_max_stream_data_bidi_local: u64 = 0
+    pub initial_max_stream_data_bidi_remote: u64 = 0
+    pub initial_max_stream_data_uni: u64 = 0
+    pub initial_max_streams_bidi: u64 = 0
+    pub initial_max_streams_uni: u64 = 0
+    pub ack_delay_exponent: u64 = 3
+    pub max_ack_delay_ms: u64 = 25
+    pub disable_active_migration: bool = false
+    /// Servers only.
+    pub preferred_address: Option<PreferredAddress> = .None
+    pub active_connection_id_limit: u64 = 2
+    /// The Source Connection ID of the sender's first Initial. Both sides must send it, even empty.
+    pub initial_source_connection_id: bquic.ConnectionId
+    /// The Source Connection ID of the server's Retry, if it sent one. Servers only.
+    pub retry_source_connection_id: Option<bquic.ConnectionId> = .None
+}
+
+/// Checks every limit in RFC 9000 section 18.2, and which side may send what.
+priv fn check_parameters(p: TransportParameters, from: Side) fails { ParameterError } {
+    if from is .Client {
+        if p.original_destination_connection_id is .Some(_) { fail .ServerOnly { id: ORIGINAL_DESTINATION_CONNECTION_ID } }
+        if p.stateless_reset_token is .Some(_) { fail .ServerOnly { id: STATELESS_RESET_TOKEN } }
+        if p.preferred_address is .Some(_) { fail .ServerOnly { id: PREFERRED_ADDRESS } }
+        if p.retry_source_connection_id is .Some(_) { fail .ServerOnly { id: RETRY_SOURCE_CONNECTION_ID } }
+    } else if p.original_destination_connection_id is .None {
+        fail .Missing { id: ORIGINAL_DESTINATION_CONNECTION_ID }
+    }
+    check_range(p.max_idle_timeout_ms, 0, bquic.MAX_VARINT, MAX_IDLE_TIMEOUT)?
+    check_range(p.max_udp_payload_size, 1200, bquic.MAX_VARINT, MAX_UDP_PAYLOAD_SIZE)?
+    check_range(p.initial_max_data, 0, bquic.MAX_VARINT, INITIAL_MAX_DATA)?
+    check_range(p.initial_max_stream_data_bidi_local, 0, bquic.MAX_VARINT, INITIAL_MAX_STREAM_DATA_BIDI_LOCAL)?
+    check_range(p.initial_max_stream_data_bidi_remote, 0, bquic.MAX_VARINT, INITIAL_MAX_STREAM_DATA_BIDI_REMOTE)?
+    check_range(p.initial_max_stream_data_uni, 0, bquic.MAX_VARINT, INITIAL_MAX_STREAM_DATA_UNI)?
+    // More than 2^60 streams would need stream IDs over 2^62 (RFC 9000 section 4.6).
+    check_range(p.initial_max_streams_bidi, 0, 1 << 60, INITIAL_MAX_STREAMS_BIDI)?
+    check_range(p.initial_max_streams_uni, 0, 1 << 60, INITIAL_MAX_STREAMS_UNI)?
+    check_range(p.ack_delay_exponent, 0, 20, ACK_DELAY_EXPONENT)?
+    check_range(p.max_ack_delay_ms, 0, (1 << 14) - 1, MAX_ACK_DELAY)?
+    check_range(p.active_connection_id_limit, 2, bquic.MAX_VARINT, ACTIVE_CONNECTION_ID_LIMIT)?
+    if p.preferred_address is .Some(a) {
+        // Neither this connection ID nor the server's own may be empty.
+        if a.connection_id.len() == 0 || p.initial_source_connection_id.len() == 0 { fail .Invalid { id: PREFERRED_ADDRESS } }
+    }
+}
+
+priv fn check_range(value: u64, min: u64, max: u64, id: u64) fails { ParameterError } {
+    if value < min || value > max { fail .Invalid { id } }
+}
+
+/// Appends `p` as `from` sends it (RFC 9000 section 18), leaving out values that match the
+/// defaults. Fails, with `out` unchanged, if the peer would have to refuse it.
+pub fn TransportParameters.encode(p: TransportParameters, from: Side, mut out: std.bytes.Bytes) fails { ParameterError } {
+    check_parameters(p, from)?
+    if p.original_destination_connection_id is .Some(cid) { push_bytes_parameter(mut out, ORIGINAL_DESTINATION_CONNECTION_ID, cid.view_of()) }
+    push_int_parameter(mut out, MAX_IDLE_TIMEOUT, p.max_idle_timeout_ms, 0)
+    if p.stateless_reset_token is .Some(token) { push_bytes_parameter(mut out, STATELESS_RESET_TOKEN, token) }
+    push_int_parameter(mut out, MAX_UDP_PAYLOAD_SIZE, p.max_udp_payload_size, 65527)
+    push_int_parameter(mut out, INITIAL_MAX_DATA, p.initial_max_data, 0)
+    push_int_parameter(mut out, INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, p.initial_max_stream_data_bidi_local, 0)
+    push_int_parameter(mut out, INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, p.initial_max_stream_data_bidi_remote, 0)
+    push_int_parameter(mut out, INITIAL_MAX_STREAM_DATA_UNI, p.initial_max_stream_data_uni, 0)
+    push_int_parameter(mut out, INITIAL_MAX_STREAMS_BIDI, p.initial_max_streams_bidi, 0)
+    push_int_parameter(mut out, INITIAL_MAX_STREAMS_UNI, p.initial_max_streams_uni, 0)
+    push_int_parameter(mut out, ACK_DELAY_EXPONENT, p.ack_delay_exponent, 3)
+    push_int_parameter(mut out, MAX_ACK_DELAY, p.max_ack_delay_ms, 25)
+    if p.disable_active_migration { push_bytes_parameter(mut out, DISABLE_ACTIVE_MIGRATION, b"") }
+    if p.preferred_address is .Some(a) { push_preferred_address(mut out, a) }
+    push_int_parameter(mut out, ACTIVE_CONNECTION_ID_LIMIT, p.active_connection_id_limit, 2)
+    push_bytes_parameter(mut out, INITIAL_SOURCE_CONNECTION_ID, p.initial_source_connection_id.view_of())
+    if p.retry_source_connection_id is .Some(cid) { push_bytes_parameter(mut out, RETRY_SOURCE_CONNECTION_ID, cid.view_of()) }
+}
+
+/// Appends a varint that `check_parameters` or a small constant keeps in range.
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let pushed = try bquic.encode_varint(value, mut out)
+    assert pushed.is_ok()
+}
+
+priv fn push_bytes_parameter(mut out: std.bytes.Bytes, id: u64, value: [u8]) {
+    push_varint(mut out, id)
+    push_varint(mut out, value.len())
+    out.push_bytes(value)
+}
+
+priv fn push_int_parameter(mut out: std.bytes.Bytes, id: u64, value: u64, default: u64) {
+    if value == default { return }
+    push_varint(mut out, id)
+    push_varint(mut out, bquic.varint_len(value) ?? 8)
+    push_varint(mut out, value)
+}
+
+priv fn push_preferred_address(mut out: std.bytes.Bytes, a: PreferredAddress) {
+    push_varint(mut out, PREFERRED_ADDRESS)
+    push_varint(mut out, PREFERRED_ADDRESS_FIXED_LEN + a.connection_id.len())
+    out.push_bytes(a.ipv4)
+    out.push_u16_be(a.ipv4_port)
+    out.push_bytes(a.ipv6)
+    out.push_u16_be(a.ipv6_port)
+    out.push_byte(a.connection_id.len().to_u8())
+    out.push_bytes(a.connection_id.view_of())
+    out.push_bytes(a.stateless_reset_token)
+}
+
+/// Reads and checks what `from` sent. Unknown parameters are ignored (RFC 9000 section 7.4.2).
+/// The caller still has to compare the connection IDs with the ones on the wire (section 7.3).
+pub fn TransportParameters.decode(src: [u8], from: Side) -> TransportParameters fails { ParameterError } {
+    let p = TransportParameters { initial_source_connection_id: read_cid(INITIAL_SOURCE_CONNECTION_ID, b"")? }
+    let ids: Vec<u64> = []
+    let has_source = false
+    let at: u64 = 0
+    while at < src.len() {
+        let id = take_varint(src, mut at)?
+        let len = take_varint(src, mut at)?
+        if len > src.len() - at { fail .Malformed }
+        read_parameter(mut p, id, src[at..at + len])?
+        if id == INITIAL_SOURCE_CONNECTION_ID { has_source = true }
+        ids.push(id)
+        at += len
+    }
+    // Sorting finds repeats of unknown parameters too, without a table a peer could flood.
+    ids.sort()
+    for i in 1..ids.len() {
+        if ids[i] == ids[i - 1] { fail .Duplicate { id: ids[i] } }
+    }
+    if !has_source { fail .Missing { id: INITIAL_SOURCE_CONNECTION_ID } }
+    check_parameters(p, from)?
+    p
+}
+
+priv fn take_varint(src: [u8], mut at: u64) -> u64 fails { ParameterError } {
+    let .Some(v) = bquic.decode_varint(src[at..]) else { fail .Malformed }
+    at += v.len
+    v.value
+}
+
+/// Stores one parameter. `check_parameters` judges its range afterwards.
+priv fn read_parameter(mut p: TransportParameters, id: u64, value: [u8]) fails { ParameterError } {
+    match id {
+        ORIGINAL_DESTINATION_CONNECTION_ID => p.original_destination_connection_id = .Some(read_cid(id, value)?)
+        MAX_IDLE_TIMEOUT => p.max_idle_timeout_ms = read_int(id, value)?
+        STATELESS_RESET_TOKEN => p.stateless_reset_token = .Some(read_token(id, value)?)
+        MAX_UDP_PAYLOAD_SIZE => p.max_udp_payload_size = read_int(id, value)?
+        INITIAL_MAX_DATA => p.initial_max_data = read_int(id, value)?
+        INITIAL_MAX_STREAM_DATA_BIDI_LOCAL => p.initial_max_stream_data_bidi_local = read_int(id, value)?
+        INITIAL_MAX_STREAM_DATA_BIDI_REMOTE => p.initial_max_stream_data_bidi_remote = read_int(id, value)?
+        INITIAL_MAX_STREAM_DATA_UNI => p.initial_max_stream_data_uni = read_int(id, value)?
+        INITIAL_MAX_STREAMS_BIDI => p.initial_max_streams_bidi = read_int(id, value)?
+        INITIAL_MAX_STREAMS_UNI => p.initial_max_streams_uni = read_int(id, value)?
+        ACK_DELAY_EXPONENT => p.ack_delay_exponent = read_int(id, value)?
+        MAX_ACK_DELAY => p.max_ack_delay_ms = read_int(id, value)?
+        DISABLE_ACTIVE_MIGRATION => {
+            if !value.is_empty() { fail .Invalid { id } }
+            p.disable_active_migration = true
+        }
+        PREFERRED_ADDRESS => p.preferred_address = .Some(read_preferred_address(value)?)
+        ACTIVE_CONNECTION_ID_LIMIT => p.active_connection_id_limit = read_int(id, value)?
+        INITIAL_SOURCE_CONNECTION_ID => p.initial_source_connection_id = read_cid(id, value)?
+        RETRY_SOURCE_CONNECTION_ID => p.retry_source_connection_id = .Some(read_cid(id, value)?)
+        _ => {}
+    }
+}
+
+/// An integer parameter is one varint that fills the whole value.
+priv fn read_int(id: u64, value: [u8]) -> u64 fails { ParameterError } {
+    let .Some(v) = bquic.decode_varint(value) else { fail .Invalid { id } }
+    if v.len != value.len() { fail .Invalid { id } }
+    v.value
+}
+
+priv fn read_cid(id: u64, value: [u8]) -> bquic.ConnectionId fails { ParameterError } {
+    try { bquic.ConnectionId.from_bytes(value)? } catch { bquic.ConnectionIdTooLong { .. } => fail .Invalid { id } }
+}
+
+priv fn read_token(id: u64, value: [u8]) -> [u8; 16] fails { ParameterError } {
+    if value.len() != 16 { fail .Invalid { id } }
+    let token: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut token, value)
+    token
+}
+
+priv fn read_preferred_address(value: [u8]) -> PreferredAddress fails { ParameterError } {
+    let id = PREFERRED_ADDRESS
+    if value.len() < PREFERRED_ADDRESS_FIXED_LEN { fail .Invalid { id } }
+    let cid_len = value[24].to_u64()
+    if value.len() != PREFERRED_ADDRESS_FIXED_LEN + cid_len { fail .Invalid { id } }
+    let ipv4: [u8; 4] = [0; 4]
+    let _ = std.slice.copy_bytes(mut ipv4, value[..4])
+    let ipv6: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut ipv6, value[6..22])
+    PreferredAddress {
+        ipv4,
+        ipv4_port: std.bytes.load_u16_be(value, 4),
+        ipv6,
+        ipv6_port: std.bytes.load_u16_be(value, 22),
+        connection_id: read_cid(id, value[25..25 + cid_len])?,
+        stateless_reset_token: read_token(id, value[25 + cid_len..])?,
+    }
+}
