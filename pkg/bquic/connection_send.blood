@@ -298,6 +298,16 @@ priv fn answer_challenges(mut c: Connection, room: u64) fails { Unencodable } {
     c.challenges.drop_front(answered)
 }
 
+/// Whether the packet being built needn't be remembered as one that awaits acknowledgment. Those about a move
+/// go out even if the congestion window is full, and have timers of their own. So a client that keeps moving
+/// and acknowledges nothing would add one each time.
+priv fn is_spare(c: Connection) -> bool {
+    if c.probing || bytes_in_flight(c.recovery) < 2 * c.recovery.window.size { return false }
+    // PATH_CHALLENGE, PATH_RESPONSE and PING frames aren't listed.
+    for f in c.work.sent_frames { if !(f is .Ack(_)) { return false } }
+    true
+}
+
 /// Seals `c.work.frames` and `c.tail` into a packet and records it. `room` is what `packet_room` gave for
 /// `limit`, and `last` ends the datagram.
 priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: u64, limit: u64, eliciting: bool, last: bool) fails { Unencodable } {
@@ -322,6 +332,6 @@ priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: 
     if s == 2 { for frame in c.work.sent_frames { if frame is .Ack(largest) { ack_written(mut c.updates, largest) } } }
     // Without padding this much of the datagram would be left.
     let padded = batch.bytes.len() - datagram_at > limit - (room - c.work.frames.len() - tail_len)
-    let kind: SentKind = if eliciting { .Eliciting } else if padded { .Padded } else { .Passive }
+    let kind: SentKind = if eliciting && is_spare(c) { .Passive } else if eliciting { .Eliciting } else if padded { .Padded } else { .Passive }
     packet_built(mut c.recovery, space, kind, batch.bytes.len() - start, c.work.sent_frames, last)
 }
