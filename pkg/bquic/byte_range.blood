@@ -1,4 +1,4 @@
-/// Sets of byte ranges, and a ring that holds the bytes. CRYPTO data uses them, and streams will.
+/// Sets of byte ranges, and a ring that holds the bytes. CRYPTO data and streams use them.
 ///
 /// A set is a `Vec` of ranges, lowest first, that neither overlap nor touch.
 namespace bquic
@@ -71,6 +71,11 @@ priv fn extend_ring(mut r: ByteRing, end: u64) {
         r = move grown
     }
     r.end = end
+}
+
+/// Frees the buffer if it is empty and larger than `kept`, so that idle streams hold little memory.
+priv fn trim_ring(mut r: ByteRing, kept: u64) {
+    if r.start == r.end && r.bytes.len() > kept { r.bytes = std.bytes.Bytes.new() }
 }
 
 /// Stores bytes that lie between `start` and `end`.
