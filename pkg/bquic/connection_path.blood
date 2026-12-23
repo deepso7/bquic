@@ -86,7 +86,7 @@ priv fn move_to(mut c: Connection, address: std.sys.SocketAddr, received: u64) {
         // It never left, or came back.
         settle_at(mut c, before)
     } else {
-        c.path = Path { address, received }
+        c.path = Path { address, received, first: c.recovery.spaces[2].next_number }
         c.validation = .Some(begin_validation(c, before))
         c.probe[2] = true
     }
@@ -148,7 +148,10 @@ priv fn take_path_response(mut c: Connection, data: [u8; 8]) {
         if !c.path.validated {
             c.path.validated = true
             // Another port is the same path (RFC 9000 section 9.4).
-            if c.path.address.ip() != v.before.ip() { change_path(mut c.recovery, c.clock) }
+            if c.path.address.ip() != v.before.ip() {
+                change_path(mut c.recovery, c.path.first, c.clock)
+                apply_recovery(mut c, .Application)
+            }
             heed_limit(mut c)
         }
         // The client is there, but it is yet to be seen whether a full-sized datagram gets through.

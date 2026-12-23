@@ -499,10 +499,47 @@ test "a path that reorders is given more time, but only as much as it needed" {
     ack_at(mut r, .Application, only(17), 0, 386)?
     assert numbers_of(r.resend) == [11]
     // It says nothing about another path.
-    change_path(mut r, at_ms(390))
+    change_path(mut r, r.spaces[2].next_number, at_ms(390))
     assert r.patience == Patience {}
     ack_at(mut r, .Application, [AckRange { smallest: 11, largest: 17 }], 0, 391)?
-    assert r.patience == Patience {} && r.late.len() == 1
+    assert r.patience == Patience {} && r.late.is_empty()
+}
+
+test "only what went to the new address counts on a new path" {
+    let r = steady()?
+    // Packets 1 to 5 went to the old address, and packet 5 only to the socket's queue. Then 6 to 9 followed.
+    for number in 1..10 { packet_built(mut r, .Application, .Eliciting, 100, [.Crypto(ByteRange { start: number, end: number + 1 })], true) }
+    datagrams_sent(mut r, 4, at_ms(100))
+    change_path(mut r, 6, at_ms(110))
+    assert numbers_of(r.resend) == [1, 2, 3, 4, 5] && bytes_in_flight(r) == 400 && !(r.timer is .Some(_))
+    datagrams_sent(mut r, 5, at_ms(120))
+    assert r.spaces[2].eliciting == 4 && r.timer is .Some(_)
+    // The first four were still on their way, which is no news. The others measure the new path.
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 4 }], 0, 130)?
+    assert r.acked.is_empty() && r.resend.is_empty() && r.window == Window {} && r.rtt == RttEstimator {}
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 5 }, AckRange { smallest: 7, largest: 9 }], 0, 150)?
+    assert numbers_of(r.acked) == [7, 8, 9] && r.rtt.latest == std.time.millis(30)
+    // Packet 6 costs half the window, but only until it turns out to be late.
+    assert numbers_of(r.resend) == [6] && r.window.size < INITIAL_WINDOW
+    ack_at(mut r, .Application, [AckRange { smallest: 6, largest: 9 }], 0, 151)?
+    assert r.window.size >= INITIAL_WINDOW && bytes_in_flight(r) == 0
+}
+
+test "a loss from before a cut doesn't undo it, though found at the same time" {
+    let r = overtaken()?
+    assert r.window.size == 50_000
+    for i in 0..10 { send_at(mut r, .Application, .Eliciting, 190 + i) }
+    // In one batch, packet 4 is lost without a new cut, and packet 11 with one.
+    ack_at(mut r, .Application, [AckRange { smallest: 5, largest: 10 }], 0, 275)?
+    assert numbers_of(r.resend) == [4] && r.window.size >= 50_000
+    ack_at(mut r, .Application, [AckRange { smallest: 5, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 275)?
+    let cut = r.window.size
+    assert numbers_of(r.resend) == [11] && cut < 30_000
+    ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 276)?
+    assert r.late.len() == 1 && r.window.size == cut
+    // Packet 11 does.
+    ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 14 }], 0, 277)?
+    assert r.window.size >= 50_000
 }
 
 test "neither patience nor what is remembered of lost packets has no end" {

@@ -331,7 +331,7 @@ test "a question from before a move isn't answered at the new address" {
     }
 }
 
-test "what is on its way to another host leaves the new path's window free" {
+test "what is on its way to another host is sent again, and leaves the new path's window free" {
     let n = busy_net()?
     defer wipe_net(move n)
     // Five initial windows go out and are never heard of again.
@@ -345,25 +345,28 @@ test "what is on its way to another host leaves the new path's window free" {
     let first = host_side(n, 0).recovery.spaces[2].next_number
     let to = new_address(true)
     say(mut n, Vec.filled(1300, 1u8), to)?
-    let said = server_sends(mut n, 0).filter { d => d.to == to && d.challenge is .Some(_) }
-    n.ms += 40
-    say(mut n, response(said[0].challenge), to)?
-    let now = server_sends(mut n, 0)
-    assert now.len() == 10 && now[0].to == to && now[0].len == 1200
-    assert host_side(n, 0).in_flight() <= INITIAL_WINDOW
-
-    // They still count as lost once later ones arrive, and are sent again. That costs the window nothing.
-    n.ms += 40
-    let top = host_side(n, 0).recovery.spaces[2].next_number - 1
-    let ack = std.bytes.Bytes.new()
-    write_ack(mut ack, [AckRange { smallest: top - 9, largest: top }], 0, .None)?
-    say(mut n, ack, to)?
-    let r = host_side(n, 0).recovery
-    assert r.window.size == INITIAL_WINDOW && bytes_in_flight(r) == 0 && r.spaces[2].bytes_behind == 0
-    for i in r.spaces[2].packets.head..r.spaces[2].packets.items.len() { assert r.spaces[2].packets.items[i].number >= first }
+    let said = server_sends(mut n, 0).filter { d => d.to == to }
+    let asked = said.find { d => d.challenge is .Some(_) }
+    n.ms += 1
+    say(mut n, response((asked ?? Sent { to, len: 0, challenge: .None }).challenge), to)?
     let again: u64 = 0
     for one in host_side(n, 0).streams.slots { for range in one.send.data.again { again += range.end - range.start } }
     assert again > 40 * 1100
+    // What went there while it was in question is still on its way.
+    let there = bytes_in_flight(host_side(n, 0).recovery)
+    assert there > 0 && there <= said.len() * MAX_DATAGRAM
+    let now = server_sends(mut n, 0)
+    assert now.len() >= 5 && now[0].to == to && now[0].len == 1200
+    let r = host_side(n, 0).recovery
+    assert bytes_in_flight(r) > there && bytes_in_flight(r) <= INITIAL_WINDOW
+    assert r.spaces[2].packets.items[r.spaces[2].packets.head].number >= first
+
+    // It arrived at the old address after all.
+    n.ms += 1
+    let ack = std.bytes.Bytes.new()
+    write_ack(mut ack, [AckRange { smallest: first - 40, largest: first - 1 }], 0, .None)?
+    say(mut n, ack, to)?
+    assert host_side(n, 0).close_cause() is .None && host_side(n, 0).recovery.window.size == INITIAL_WINDOW
 }
 
 test "nobody moves during the handshake" {
@@ -466,4 +469,20 @@ test "nor is one that proves each time that it has moved to another host" {
         n.ms += 1
     }
     assert queue_len(host_side(n, 0).recovery.spaces[2].packets) < 200 && host_side(n, 0).close_cause() is .None
+}
+
+test "nor is one that does so while there is much to send" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    for i in 0..300 {
+        let to = if i % 2 == 0 { new_address(true) } else { client_address(0) }
+        say(mut n, Vec.filled(1300, 1u8), to)?
+        for d in server_sends(mut n, 0) { if d.to == to && d.challenge is .Some(_) { say(mut n, response(d.challenge), to)? } }
+        server_sends(mut n, 0)
+        assert host_side(n, 0).path.validated && host_side(n, 0).path.address == to
+        n.ms += 1
+        let r = host_side(n, 0).recovery
+        assert bytes_in_flight(r) <= 2 * INITIAL_WINDOW && queue_len(r.spaces[2].packets) < 100 && queue_len(r.spaces[2].frames) < 400
+    }
+    assert host_side(n, 0).close_cause() is .None
 }

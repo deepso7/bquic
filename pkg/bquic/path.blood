@@ -14,6 +14,8 @@ priv struct Path {
     /// The size of the datagrams from and to it, which only counts until it is validated.
     pub received: u64 = 0
     pub sent: u64 = 0
+    /// The number of the first 1-RTT packet that could go there, if the peer moved.
+    pub first: u64 = 0
 }
 
 /// How many bytes may be sent there.

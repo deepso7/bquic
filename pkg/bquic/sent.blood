@@ -71,8 +71,6 @@ priv struct SentPacket {
     priv frame_count: u32
     priv bytes: u32
     priv kind: SentKind
-    /// Whether the path has changed since, so that it isn't in the way of anything.
-    priv is_behind: bool = false
     /// Set only while an ACK frame is processed.
     priv acked: bool = false
 }
@@ -83,6 +81,8 @@ priv struct LostPacket {
     pub number: u64
     pub sent_at: std.time.Instant
     pub lost_at: std.time.Instant
+    /// `Recovery.period` once the loss was counted.
+    pub period: u64 = 0
 }
 
 /// Items added at the back and dropped from the front. Unlike `std.VecDeque`, they can be changed
@@ -115,8 +115,6 @@ priv struct SentPackets {
     pub largest_acked: Option<u64> = .None
     /// The size of the packets in flight, counting those built but not sent yet.
     pub bytes_in_flight: u64 = 0
-    /// The same for packets that would be, had the path not changed.
-    pub bytes_behind: u64 = 0
     /// When the next packet will be lost by the time threshold.
     pub loss_at: Option<std.time.Instant> = .None
     /// Ack-eliciting packets that were sent and are still in flight.
@@ -309,12 +307,17 @@ priv fn detect_lost(mut s: SentPackets, threshold: u64, delay: std.time.Duration
         s.lost[end - 1 - k] = p
     }
     s.lost.drop_front(s.lost.len().saturating_sub(MAX_LOST_PACKETS))
-    drop_queued(mut s.packets, gone)
-    s.sent -= gone
+    drop_packets(mut s, gone)
+    result
+}
+
+/// Drops the first `count` packets, which are no longer in flight, and their frames.
+priv fn drop_packets(mut s: SentPackets, count: u64) {
+    drop_queued(mut s.packets, count)
+    s.sent = s.sent.saturating_sub(count)
     let first = if queue_len(s.packets) > 0 { s.packets.items[s.packets.head].first_frame } else { s.frames_gone + queue_len(s.frames) }
     drop_queued(mut s.frames, first - s.frames_gone)
     s.frames_gone = first
-    result
 }
 
 /// Whether an ack-eliciting packet is in flight or was built.
@@ -324,7 +327,7 @@ priv fn has_eliciting(s: SentPackets) -> bool { queue_len(s.packets) > s.passive
 priv fn leave_flight(mut s: SentPackets, p: SentPacket) {
     if p.kind is .Eliciting { s.eliciting -= 1 } else { s.passive -= 1 }
     if p.kind is .Passive { return }
-    if p.is_behind { s.bytes_behind -= p.bytes.to_u64() } else { s.bytes_in_flight -= p.bytes.to_u64() }
+    s.bytes_in_flight -= p.bytes.to_u64()
 }
 
 priv fn copy_frames(s: SentPackets, p: SentPacket, mut out: Vec<SentFrame>) {
@@ -344,11 +347,21 @@ priv fn copy_oldest(s: SentPackets, count: u64, mut out: Vec<SentFrame>) {
     }
 }
 
-/// Takes every packet so far out of flight. They are still acknowledged or lost.
-priv fn leave_path(mut s: SentPackets) {
-    for i in s.packets.head..s.packets.items.len() { s.packets.items[i].is_behind = true }
-    s.bytes_behind += s.bytes_in_flight
-    s.bytes_in_flight = 0
+/// Forgets every packet below number `first`, sent or not, and adds their frames to `lost`. If one is
+/// acknowledged later, that is ignored.
+priv fn forget_before(mut s: SentPackets, first: u64, mut lost: Vec<SentFrame>) {
+    let count: u64 = 0
+    while count < queue_len(s.packets) {
+        let p = s.packets.items[s.packets.head + count]
+        if p.number >= first { break }
+        // `eliciting` doesn't count those that weren't sent.
+        if count >= s.sent && p.kind is .Eliciting { s.eliciting += 1 }
+        leave_flight(mut s, p)
+        copy_frames(s, p, mut lost)
+        count += 1
+    }
+    drop_packets(mut s, count)
+    s.lost = []
 }
 
 /// Forgets every packet, sent or not, and frees the room they took. Numbers are still never used twice.
@@ -360,6 +373,5 @@ priv fn forget_sent(mut s: SentPackets) {
     s.passive = 0
     s.eliciting = 0
     s.bytes_in_flight = 0
-    s.bytes_behind = 0
     s.loss_at = .None
 }
