@@ -61,7 +61,7 @@ priv struct OnLink {
 priv fn follow_reno(mut r: Recovery, mut reno: RenoWindow, bytes: u64, now: std.time.Instant) {
     if r.period != reno.period {
         if now >= reno.cut_until {
-            reno = RenoWindow { size: std.num.max<u64>(reno.size / 2, MIN_WINDOW), in_slow_start: false, cut_until: later(now, r.rtt.smoothed) }
+            reno = RenoWindow { size: std.num.max<u64>(reno.size / 2, min_window(BASE_DATAGRAM)), in_slow_start: false, cut_until: later(now, r.rtt.smoothed) }
         }
         reno.period = r.period
     } else if now >= reno.cut_until {

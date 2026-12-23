@@ -13,6 +13,8 @@ pub struct Config {
     pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
     /// What the server may send and open.
     pub limits: bquic.Limits = bquic.Limits {}
+    /// The largest datagram to send. See `bquic.ClientConfig.max_datagram`.
+    pub max_datagram: u64 = 1452
 }
 
 /// How long the first address gets before the next is tried, if there are several.
@@ -98,15 +100,16 @@ priv struct Plan {
     priv timeout: std.time.Duration
     priv idle_timeout: std.time.Duration
     priv limits: bquic.Limits
+    priv max_datagram: u64
 }
 
 priv fn new_plan(name: tls.ServerName, move config: Config) -> Plan needs { std.sys.TlsRoots } fails { Error } {
-    let Config { alpn, roots, timeout, idle_timeout, limits } = config
+    let Config { alpn, roots, timeout, idle_timeout, limits, max_datagram } = config
     let roots = match move roots {
         .Some(roots) => roots
         .None => tls.TrustStore.system() catch { error => fail .Roots(error) }
     }
-    Plan { name: name.clone(), roots, alpn, timeout, idle_timeout, limits }
+    Plan { name: name.clone(), roots, alpn, timeout, idle_timeout, limits, max_datagram }
 }
 
 /// Tries the addresses in turn.
@@ -172,6 +175,7 @@ priv fn new_connection(address: std.sys.SocketAddr, plan: Plan) -> bquic.Connect
         alpn: plan.alpn.clone(),
         idle_timeout: plan.idle_timeout,
         limits: plan.limits,
+        max_datagram: plan.max_datagram,
     }
     bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadConfig(error) }
 }

@@ -16,6 +16,8 @@ pub struct ServerConfig {
     pub handshake_timeout: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
     /// What each client may send and open.
     pub limits: Limits = Limits {}
+    /// The largest datagram to send. See `ClientConfig.max_datagram`.
+    pub max_datagram: u64 = 1452
     /// The most connections at once, counting those that have ended until late packets are dealt with.
     /// More clients are refused.
     pub max_connections: u64 = 10_000
@@ -50,6 +52,7 @@ priv fn server_connection(
     config: bquic.tls.SharedServerConfig,
     parameters: bquic.tls.TransportParameters,
     limits: Limits,
+    max_datagram: u64,
     connect_by: std.time.Instant,
     first: FirstPacket,
     secrets: ServerSecrets,
@@ -69,7 +72,7 @@ priv fn server_connection(
     tls.hkdf_expand(.Sha256, secrets.seed, "tls", mut tls_seed)
     let handshake = bquic.tls.ServerHandshake.new(config, own, tls_seed)?
     let idle_timeout = std.time.millis(parameters.max_idle_timeout_ms.to_i64())
-    let c = new_connection(.Server, Path { address: first.address }, server_handshake(move handshake), secrets.id, first.dcid, limits, idle_timeout, now)
+    let c = new_connection(.Server, Path { address: first.address }, server_handshake(move handshake), secrets.id, first.dcid, limits, idle_timeout, max_datagram, now)
     c.connect_by = .Some(connect_by)
     tls.hkdf_expand(.Sha256, secrets.seed, "path", mut c.challenge_secret)
     heed_limit(mut c)

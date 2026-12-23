@@ -154,6 +154,8 @@ priv fn accept_parameters(mut c: Connection) fails { TransportError } {
         c.idle_timeout = std.time.Duration { ns: p.max_idle_timeout_ms.to_i64() * 1_000_000 }
     }
     set_peer_ack_delay(mut c.recovery, p.ack_delay_exponent, std.time.Duration { ns: p.max_ack_delay_ms.to_i64() * 1_000_000 })
+    // A hard limit (RFC 9000 section 18.2), and never less than 1200.
+    c.sizes.most = std.num.min<u64>(c.sizes.most, p.max_udp_payload_size)
     // Only a server has a token or a preferred address.
     c.peer_ids.active[0].reset_token = p.stateless_reset_token
     // We don't move there, but its connection ID is issued like any other (RFC 9000 section 5.1.1).

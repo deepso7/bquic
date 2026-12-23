@@ -57,11 +57,13 @@ pub struct Stats {
     pub confirmed: bool
     /// How often both sides have changed to new keys.
     pub key_updates: u64
+    /// The size of a full datagram, which grows once a probe has shown that the path carries more.
+    pub datagram_size: u64
 }
 
 priv fn stats_of(c: bquic.Connection) -> Stats {
     let (sent, received) = c.datagrams()
-    Stats { sent, received, in_flight: c.in_flight(), confirmed: c.is_confirmed(), key_updates: c.key_updates() }
+    Stats { sent, received, in_flight: c.in_flight(), confirmed: c.is_confirmed(), key_updates: c.key_updates(), datagram_size: c.datagram_size() }
 }
 
 priv fn on_client(stream: bquic.Stream) -> Stream { Stream { connection: bquic.ONLY_CONNECTION, stream } }

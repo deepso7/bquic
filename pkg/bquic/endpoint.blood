@@ -77,6 +77,7 @@ pub linear struct Endpoint {
     /// For every connection, but for its IDs and reset token.
     priv parameters: bquic.tls.TransportParameters
     priv limits: Limits
+    priv max_datagram: u64
     priv handshake_timeout: std.time.Duration
     priv max_connections: u64
     priv max_handshakes: u64
@@ -115,7 +116,7 @@ pub linear struct Endpoint {
 ///
 /// `seed` must be 32 bytes from a cryptographic random source, never used again.
 pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } {
-    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_connections, max_handshakes, max_growth } = config
+    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, max_growth } = config
     let checked: Result<bquic.tls.TransportParameters, bquic.tls.ParameterError> = try own_parameters(limits, idle_timeout)
     // This also wipes the private keys if it fails.
     let shared = bquic.tls.ServerConfig { identities, alpn }.share() catch { fault => fail .Tls(fault) }
@@ -135,6 +136,7 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
         tls: move shared,
         parameters,
         limits,
+        max_datagram,
         handshake_timeout,
         max_connections,
         max_handshakes,

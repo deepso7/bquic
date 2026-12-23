@@ -150,6 +150,7 @@ priv fn take_path_response(mut c: Connection, data: [u8; 8]) {
             // Another port is the same path (RFC 9000 section 9.4).
             if c.path.address.ip() != v.before.ip() {
                 change_path(mut c.recovery, c.path.first, c.clock)
+                c.sizes = new_search(c.sizes.most)
                 apply_recovery(mut c, .Application)
             }
             heed_limit(mut c)

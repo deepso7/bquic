@@ -124,12 +124,13 @@ priv fn packet_built(mut r: Recovery, space: Space, kind: SentKind, bytes: u64, 
     r.unsent[r.unsent.len() - 1].numbers[i] = .Some(r.spaces[i].next_number)
     add_built(mut r.spaces[i], kind, bytes, frames)
     if kind is .Passive | .Elsewhere { return }
-    spend_paced(mut r.pacer, bytes)
-    r.is_recovering = false
+    spend_paced(mut r.pacer, bytes, r.window.datagram)
+    // That is meant for data.
+    if !(kind is .SizeProbe) { r.is_recovering = false }
 }
 
 /// Call this before building packets, or `send_allowance` stays what it was.
-priv fn begin_sending(mut r: Recovery, now: std.time.Instant) { fill_pacer(mut r.pacer, r.window.size, r.rtt.smoothed, now) }
+priv fn begin_sending(mut r: Recovery, now: std.time.Instant) { fill_pacer(mut r.pacer, r.window, r.rtt.smoothed, now) }
 
 /// How many bytes may be sent now in ack-eliciting packets of `space`, headers included. It is 0 if
 /// that is less than a full datagram, so a packet of any size can go while it isn't.
@@ -138,8 +139,8 @@ priv fn begin_sending(mut r: Recovery, now: std.time.Instant) { fill_pacer(mut r
 /// 7, 7.5 and 7.7).
 priv fn send_allowance(r: Recovery, space: Space) -> u64 {
     let bytes = if r.pacer.paused { 0 } else { std.num.min<u64>(window_room(r, space), r.pacer.budget) }
-    if bytes >= BASE_DATAGRAM { return bytes }
-    if holds_up_handshake(r, space) { BASE_DATAGRAM } else { 0 }
+    if bytes >= r.window.datagram { return bytes }
+    if holds_up_handshake(r, space) { r.window.datagram } else { 0 }
 }
 
 /// Whether handshake data must go whatever the window says. No timer covers 1-RTT packets until the
@@ -152,13 +153,13 @@ priv fn holds_up_handshake(r: Recovery, space: Space) -> bool {
 priv fn window_room(r: Recovery, space: Space) -> u64 {
     let kept = if space is .Application && !r.confirmed { HANDSHAKE_ROOM } else { 0 }
     let room = r.window.size.saturating_sub(bytes_in_flight(r) + kept)
-    if r.is_recovering { std.num.max<u64>(room, BASE_DATAGRAM) } else { room }
+    if r.is_recovering { std.num.max<u64>(room, r.window.datagram) } else { room }
 }
 
 /// When `send_allowance` stops being 0, if only the pacer is in the way.
 priv fn pacer_opens(r: Recovery, space: Space) -> Option<std.time.Instant> {
-    if !r.pacer.paused || window_room(r, space) < BASE_DATAGRAM { return .None }
-    .Some(pause_end(r.pacer, r.window.size, r.rtt.smoothed))
+    if !r.pacer.paused || window_room(r, space) < r.window.datagram { return .None }
+    .Some(pause_end(r.pacer, r.window, r.rtt.smoothed))
 }
 
 /// Call this after building packets. `is_waiting` says whether anything ack-eliciting is left to send.
@@ -166,7 +167,7 @@ priv fn pacer_opens(r: Recovery, space: Space) -> Option<std.time.Instant> {
 /// is more to send doesn't count.
 priv fn end_sending(mut r: Recovery, is_waiting: bool, now: std.time.Instant) {
     let was_held = r.is_held
-    r.is_held = is_waiting || bytes_in_flight(r) + BASE_DATAGRAM > r.window.size
+    r.is_held = is_waiting || bytes_in_flight(r) + r.window.datagram > r.window.size
     if r.is_held && !was_held { skip_growth(mut r.window, now) }
     if is_waiting && r.pacer.used { r.pacer.paused = true }
 }
@@ -238,7 +239,9 @@ priv fn learn_patience(mut r: Recovery, i: u64, now: std.time.Instant) {
     let .Some(before) = std.mem.replace(mut r.window_before, .None) else { return }
     // Unless it has grown further since (RFC 9438 section 4.9.2).
     if r.window.size <= before.size {
+        let datagram = r.window.datagram
         r.window = move before
+        resize_datagrams(mut r.window, datagram)
         // There may not have been enough to send since the cut.
         skip_growth(mut r.window, now)
     }
@@ -397,6 +400,13 @@ priv fn change_path(mut r: Recovery, first: u64, now: std.time.Instant) {
     // The time of the next loss may have been that of a packet that is gone.
     find_losses(mut r, 2, now)
     arm_timer(mut r, now)
+}
+
+/// Full datagrams have `datagram` bytes from now on.
+priv fn set_datagram(mut r: Recovery, datagram: u64) {
+    resize_datagrams(mut r.window, datagram)
+    // Or nothing would say when there is enough for a larger one.
+    if r.pacer.budget < datagram { r.pacer.paused = true }
 }
 
 /// The size of all packets in flight, counting those built but not sent yet.

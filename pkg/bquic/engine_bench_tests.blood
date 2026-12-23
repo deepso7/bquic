@@ -200,8 +200,10 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
     fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, StreamLimit, Closed, StreamStopped, Unencodable } {
     let l = bench_link(1, BENCH_LIMITS)?
     defer wipe_link(move l)
-    let data: [u8; 20_000] = [3; 20_000]
+    let data: [u8; 24_000] = [3; 24_000]
     if !upload(mut l, data, 20_000_000) { return 0 }
+    // As much as fills sixteen datagrams.
+    let len = 16 * (l.n.guests[0].c.datagram_size() - 35)
     let s = l.n.guests[0].c.open(.Uni)?
     // The server knows of it, so that all is the same each time.
     l.n.guests[0].c.write(s, data[..1])?
@@ -217,7 +219,7 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
     let got: u64 = 0
     if receives {
         server_drains(mut l.n.server, l.id, s, mut l.buf, mut got)
-        l.n.guests[0].c.write(s, data[..16 * 1165])?
+        l.n.guests[0].c.write(s, data[..len])?
         l.n.guests[0].c.transmit(mut l.out, at_ms(l.n.ms))
         put_on_wire(mut l.out, mut l.wire, l.n.guests[0].address)
         let sealed = l.wire.bytes.clone()
@@ -242,7 +244,7 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
     while b.step() {
         l.n.ms += 1
         let now = at_ms(l.n.ms)
-        l.n.guests[0].c.write(s, data[..16 * 1165])?
+        l.n.guests[0].c.write(s, data[..len])?
         l.n.guests[0].c.transmit(mut l.out, now)
         sum = l.out.items.len()
         l.n.guests[0].c.sent(mut l.out, sum, now)
@@ -252,8 +254,8 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
         write_ack(mut ack, [AckRange { smallest: top - 15, largest: top }], 0, .None)?
         take_frames(mut l.n.guests[0].c, ack, .OneRtt, .Application, now) ?? return 0
         // It has read them.
-        l.n.guests[0].c.streams.send_limit += 16 * 1165
-        l.n.guests[0].c.streams.slots[0].send.data.limit += 16 * 1165
+        l.n.guests[0].c.streams.send_limit += len
+        l.n.guests[0].c.streams.slots[0].send.data.limit += len
     }
     sum
 }
