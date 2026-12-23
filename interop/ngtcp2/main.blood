@@ -1,5 +1,5 @@
-/// Accepts connections on port 4433 and says what becomes of them. The certificate and key are
-/// `/certs/cert.pem` and `/certs/key.pem`.
+/// Accepts connections on port 4433, serves the tasks of `interop/client` on their streams, and says
+/// what becomes of them. The certificate and key are `/certs/cert.pem` and `/certs/key.pem`.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     try {
         provide { quic.Native } { serve()? }
@@ -9,7 +9,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll
     }
 }
 
-priv fn serve() needs { quic.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { quic.Error, std.sys.IoError } {
+/// What is left to do on a stream.
+struct Job {
+    conn: u64
+    stream: quic.StreamId
+    /// The first byte: `e`, `d` or `u`. 0 until it came.
+    kind: u8 = 0
+    /// Bytes after the first, and how many of them are right.
+    got: u64 = 0
+    right: u64 = 0
+    /// How much a download is, and how much of it was sent.
+    size: u64 = 0
+    sent: u64 = 0
+    ended: bool = false
+    /// Read or made, but not taken by the stream yet.
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+fn pattern(i: u64) -> u8 { (i ^ (i >> 8) ^ (i >> 16)).to_u8() }
+
+fn serve() needs { quic.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { quic.Error, std.sys.IoError } {
     let server = quic.Server.bind(std.sys.SocketAddr.unspecified(4433), quic.ServerConfig {
         cert_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("/certs/cert.pem")?),
         key_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("/certs/key.pem")?),
@@ -20,8 +40,62 @@ priv fn serve() needs { quic.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std
     std.sys.Stdio.write_out("listening\n")?
     // Stops by itself, should nobody stop it.
     let until = std.sys.Clock.now() + 3_600_000_000_000
+    let jobs: Vec<Job> = []
     while std.sys.Clock.now() < until {
         server.drive_once(100)?
-        while server.next_event() is .Some(e) { std.sys.Stdio.write_out("$e\n")? }
+        while server.next_event() is .Some(e) {
+            match e {
+                .StreamOpened { conn_id, stream_id } => jobs.push(Job { conn: conn_id, stream: stream_id })
+                .PeerClosed { conn_id, .. } => {
+                    for j in mut jobs { if j.conn == conn_id { j.done = true } }
+                    std.sys.Stdio.write_out("$e\n")?
+                }
+                .PeerConnected { .. } => std.sys.Stdio.write_out("$e\n")?
+                _ => {}
+            }
+        }
+        for j in mut jobs {
+            // The connection is gone, or the stream.
+            work(mut server, mut j) catch { _ => j.done = true }
+        }
+        jobs.retain { j => !j.done }
+    }
+}
+
+/// Reads, answers and writes until the stream takes or has no more.
+fn work(mut server: quic.Server, mut j: Job) needs { quic.Native } fails { quic.Error } {
+    let buf = std.bytes.Bytes.new()
+    while !j.done {
+        if !j.waiting.is_empty() {
+            let took = server.stream_write(j.conn, j.stream, j.waiting, false)?
+            j.waiting.consume(took)
+            if !j.waiting.is_empty() { return }
+        }
+        if j.ended {
+            if j.kind == 'd' && j.sent < j.size {
+                for i in j.sent..std.num.min<u64>(j.size, j.sent + 65_536) { j.waiting.push_byte(pattern(i)) }
+                j.sent += j.waiting.len()
+                continue
+            }
+            server.stream_finish(j.conn, j.stream)?
+            j.done = true
+            return
+        }
+        buf.clear()
+        let r = server.stream_read(j.conn, j.stream, mut buf, 65_536)?
+        if r.bytes_read == 0 && !r.fin { return }
+        let from: u64 = 0
+        if j.kind == 0 && buf.len() > 0 {
+            j.kind = buf.byte(0)
+            from = 1
+        }
+        for i in from..buf.len() {
+            if j.kind == 'd' { j.size = (j.size << 8) | buf.byte(i).to_u64() }
+            if buf.byte(i) == pattern(j.got) { j.right += 1 }
+            j.got += 1
+        }
+        if j.kind == 'e' { j.waiting.push_bytes(buf) }
+        j.ended = r.fin
+        if j.ended && j.kind == 'u' { j.waiting.push_u64_be(j.right) }
     }
 }
