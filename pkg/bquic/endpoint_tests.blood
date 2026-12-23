@@ -796,3 +796,29 @@ test "two servers don't go on answering each other, nor one itself" {
         }
     }
 }
+
+/// A client's PINGs, each in a datagram of its own.
+priv fn pings(mut n: TestNet, count: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let batch = Batch.new()
+    for _ in 0..count {
+        n.guests[0].c.ping()
+        n.guests[0].c.transmit(mut batch, at_ms(n.ms))
+        for d in 0..batch.items.len() { out.push(datagram_bytes(batch, d).to_vec()) }
+        n.guests[0].c.sent(mut batch, batch.items.len(), at_ms(n.ms))
+    }
+    out
+}
+
+test "a packet that hundreds overtook can still be read" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    let late = pings(mut n, 300)
+    assert late.len() == 300
+    let before = n.guests[0].c.recovery.spaces[2].next_number - 300
+    for i in 1..300 { answer_to(mut n, late[i], client_address(0)) }
+    answer_to(mut n, late[0], client_address(0))
+    let id = n.host.connected[0]
+    let .Some(c) = n.server.connection(id) else { assert false; return }
+    assert c.forged == 0 && !is_new_number(c.seen[2], before) && c.seen[2].ranges[0].smallest <= before
+}
