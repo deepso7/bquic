@@ -110,6 +110,7 @@ async def run_client(client, root, server, is_lost, mode):
     host, port = transport.get_extra_info("sockname")
     process = await start_client(client, host, port, root, mode)
     output, _ = await process.communicate()
+    await asyncio.sleep(0.1)  # The client's close may still wait to be passed on.
     transport.close()
     return process.returncode == 0, proxy.count, output.decode().strip(), proxy.lost_last
 
