@@ -4,7 +4,8 @@
 /// is acknowledged, they grow to its size. There is one at a time, and only while there is enough to send to
 /// fill datagrams: a connection with little to say gains nothing from larger ones.
 ///
-/// Each size is tried once, though RFC 8899 would try three times, and after a loss comes one that fits nearly
+/// Each size is tried once, unless packets sent around the probe were lost too: then it says nothing about the
+/// size, and up to three probes are sent, as in RFC 8899. After a loss that counts comes a size that fits nearly
 /// everywhere. That is because `std` can't forbid IP to split datagrams. Linux does forbid it at first, and a
 /// probe that is too large is lost. But if a router says why, Linux knows the limit from then on and splits
 /// what is larger. The next probe that is too large would arrive in pieces, and prove nothing.
@@ -40,6 +41,9 @@ priv struct SizeSearch {
     /// The size of the probe on its way, and its packet number.
     priv asked: Option<u64> = .None
     priv asked_in: u64 = 0
+    /// How many probes of the size that is due were lost along with others, and when to send the next.
+    priv doubts: u64 = 0
+    priv pause_until: Option<std.time.Instant> = .None
     /// When to start again.
     priv rest_until: Option<std.time.Instant> = .None
     /// Whether the last datagram with stream data was full.
@@ -51,6 +55,13 @@ priv struct SizeSearch {
 
 /// `most` is from the application, which can ask for anything.
 priv fn new_search(most: u64) -> SizeSearch { SizeSearch { most: std.num.clamp<u64>(most, BASE_DATAGRAM, MAX_UDP_PAYLOAD) } }
+
+/// MAX_PROBES (RFC 8899 section 5.1.2).
+priv const MAX_PROBES: u64 = 3
+
+/// How far from a probe a packet that was lost makes it likely that both were for the same reason. A full queue
+/// drops several in a row.
+priv const NEARBY: u64 = 32
 
 /// The next size to try if datagrams of `size` bytes get through, or `.None` if the search is over. What
 /// Ethernet carries comes before anything larger, since most paths take that.
@@ -68,7 +79,7 @@ priv fn smaller_size(lost: u64) -> u64 {
 /// The size of the probe to send now, if one is due. None takes more than half of a window of `window` bytes,
 /// since the window has to hold two datagrams (RFC 9002 section 7.2).
 priv fn size_to_try(mut s: SizeSearch, size: u64, window: u64, now: std.time.Instant) -> Option<u64> {
-    if s.asked is .Some(_) { return .None }
+    if s.asked is .Some(_) || (s.pause_until is .Some(at) && at > now) { return .None }
     if s.rest_until is .Some(at) {
         if at > now { return .None }
         s.rest_until = .None
@@ -86,9 +97,24 @@ priv fn size_to_try(mut s: SizeSearch, size: u64, window: u64, now: std.time.Ins
 priv fn probe_answered(mut s: SizeSearch, number: u64, size: u64, works: u64, now: std.time.Instant) -> bool {
     if s.asked != .Some(size) || s.asked_in != number { return false }
     s.asked = .None
+    s.doubts = 0
     if works < size { s.lost = .Some(size) }
     if works < s.most && next_size(s, works) is .None { s.rest_until = .Some(later(now, SEARCH_AGAIN)) }
     true
+}
+
+/// Deals with the loss of a size probe.
+priv fn probe_lost(mut c: Connection, number: u64, size: u64) {
+    if c.sizes.asked_in != number { return }
+    let is_doubtful = c.recovery.spaces[2].lost.any({ p => p.number + NEARBY >= number && p.number <= number + NEARBY })
+    if is_doubtful && c.sizes.doubts + 1 < MAX_PROBES {
+        c.sizes.asked = .None
+        c.sizes.doubts += 1
+        // By then the queue should have room.
+        c.sizes.pause_until = .Some(later(c.clock, base_pto(c.recovery.rtt)))
+        return
+    }
+    let _ = probe_answered(mut c.sizes, number, size, c.recovery.window.datagram, c.clock)
 }
 
 /// Starts again from `BASE_DATAGRAM`: at once if data of the size in use `was_carried` since the last time,
