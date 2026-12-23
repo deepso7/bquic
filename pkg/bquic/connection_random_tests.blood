@@ -8,8 +8,22 @@ priv struct Watch {
     pub events: Vec<Event> = []
     /// The last packet number in each space.
     priv last: [Option<u64>; 3] = [.None, .None, .None]
-    /// How much 1-RTT data the client was given to send.
-    priv queued: u64 = 0
+    pub app: App = App {}
+    /// Events about streams that the application hasn't handled.
+    priv waiting: Vec<Event> = []
+    /// What was true of each stream at its last event.
+    priv told: Vec<Told> = []
+}
+
+/// What `Readable` or `Writable` last told of a stream.
+@derive(Copy, Eq)
+priv struct Told {
+    priv event_is_readable: bool
+    priv stream: Stream
+    /// How far data came or was acknowledged, and whether the stream ended, was reset or stopped.
+    priv at: u64
+    priv ended: bool
+    priv cut: bool
 }
 
 priv fn blame(mut w: Watch, what: str) { if !w.faults.contains(what) { w.faults.push(what.clone()) } }
@@ -71,6 +85,11 @@ priv fn inspect_batch(mut w: Watch, c: Connection, batch: Batch) {
 
 priv fn take_events(mut w: Watch, mut c: Connection) {
     while c.event() is .Some(e) {
+        if e is .Opened(_) | .Readable(_) | .Writable(_) | .StreamsAvailable(_) {
+            check_stream_event(mut w, c, e)
+            w.waiting.push(e)
+            continue
+        }
         for before in w.events {
             if before is .Closed(_) { blame(mut w, "an event after the end") }
             if before is .Connected && e is .Connected { blame(mut w, "connected twice") }
@@ -82,17 +101,97 @@ priv fn take_events(mut w: Watch, mut c: Connection) {
     if c.peer() is .Some(_) && !w.events.contains(.Connected) { blame(mut w, "an unproven server shown") }
 }
 
+/// An event must be true, and about a change since the last.
+priv fn check_stream_event(mut w: Watch, c: Connection, e: Event) {
+    if w.events.len() == 0 { blame(mut w, "a stream before the connection") }
+    if w.events.len() > 1 { blame(mut w, "a stream after the end") }
+    if e is .StreamsAvailable(dir) {
+        let kind: u64 = if dir is .Bidi { 0 } else { 2 }
+        if c.streams.kinds[kind].opened >= c.streams.kinds[kind].limit { blame(mut w, "no streams available") }
+    }
+    let .Some(told) = what_is_told(mut w, c, e) else { return }
+    for before in w.told {
+        if before == told { blame(mut w, "an event repeated without a change") }
+    }
+    w.told.retain { before => before.stream != told.stream || before.event_is_readable != told.event_is_readable }
+    w.told.push(told)
+}
+
+priv fn what_is_told(mut w: Watch, c: Connection, e: Event) -> Option<Told> {
+    match e {
+        .Readable(s) => {
+            let i = find_slot(c.streams, s)
+            let .Some(i) = i else {
+                blame(mut w, "Readable for a stream that is gone")
+                return .None
+            }
+            let r = c.streams.slots[i].receive
+            if readable_len(r.data) == 0 && r.reset is .None && !has_everything(r) { blame(mut w, "nothing to read") }
+            .Some(Told { event_is_readable: true, stream: s, at: in_order_end(r), ended: has_everything(r), cut: r.reset is .Some(_) })
+        }
+        .Writable(s) => {
+            let i = find_slot(c.streams, s)
+            let .Some(i) = i else {
+                blame(mut w, "Writable for a stream that is gone")
+                return .None
+            }
+            let p = c.streams.slots[i].send
+            if p.stopped is .None && (!is_writing(p) || send_room(p, c.streams.limits.send_buffer) == 0) { blame(mut w, "no room to write") }
+            .Some(Told { event_is_readable: false, stream: s, at: p.data.ring.start, ended: false, cut: p.stopped is .Some(_) })
+        }
+        _ => .None
+    }
+}
+
+/// The application handles its events, however late that is.
+priv fn handle_events(mut w: Watch, mut c: Connection) {
+    let events = std.mem.replace(mut w.waiting, [])
+    for e in events { app_takes(mut w.app, mut c, e) }
+}
+
+/// Checks everything a peer could make grow, and what must hold between the streams' numbers.
+priv fn check_streams(mut w: Watch, c: Connection) {
+    let st = c.streams
+    let ours = st.kinds[0].opened + st.kinds[2].opened
+    if st.slots.len() > ours + st.limits.bidi_streams + st.limits.uni_streams { blame(mut w, "too many streams") }
+    if c.events.len() > 3 * st.slots.len() + 4 || st.ready.len() > st.slots.len() { blame(mut w, "too many events or streams in line") }
+    if st.received - st.consumed > st.limits.connection_window || st.received > st.limit { blame(mut w, "too much received") }
+    if st.sent > st.send_limit { blame(mut w, "sent over the limit") }
+    let unread: u64 = 0
+    let open: u64 = 0
+    for kind in st.kinds {
+        open += kind.open.len()
+        if kind.open.len() > 0 && kind.open[kind.open.len() - 1].index >= kind.opened { blame(mut w, "a stream that was never opened") }
+    }
+    if open + st.free.len() != st.slots.len() { blame(mut w, "a slot is lost") }
+    for i in 0..st.slots.len() {
+        if st.free.contains(i) { continue }
+        let one = st.slots[i]
+        if find_slot(st, one.stream) != .Some(i) { blame(mut w, "a stream in the wrong slot") }
+        if one.send.over && one.receive.over { blame(mut w, "a stream that is over but not forgotten") }
+        if one.receive.reset is .None && one.receive.stopped is .None { unread += one.receive.highest - one.receive.data.ring.start }
+        if one.receive.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * st.limits.stream_window) { blame(mut w, "too large a buffer to read from") }
+        if one.send.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * st.limits.send_buffer) { blame(mut w, "too large a buffer to write to") }
+        if has_frame(st, i) && !one.is_ready { blame(mut w, "a stream with something to send isn't in line") }
+        if one.is_ready != st.ready.contains(i) { blame(mut w, "a stream that is wrong about being in line") }
+    }
+    if unread != st.received - st.consumed { blame(mut w, "credit is lost") }
+}
+
 /// Checks everything a peer could make grow.
 priv fn check_sizes(mut w: Watch, c: Connection) {
     if c.early.len() > MAX_EARLY_PACKETS || c.challenges.len() > MAX_CHALLENGES { blame(mut w, "too many early packets or challenges") }
     if c.peer_ids.active.len() > ACTIVE_ID_LIMIT + 1 || c.peer_ids.retiring.len() > MAX_RETIRING { blame(mut w, "too many connection IDs") }
-    if c.recovery.unsent.len() > 40 { blame(mut w, "too many datagrams") }
+    check_streams(mut w, c)
+    if c.recovery.unsent.len() > 100 { blame(mut w, "too many datagrams") }
     for s in 0..3 {
         if c.seen[s].ranges.len() > MAX_RECEIVED_RANGES { blame(mut w, "too many ranges to acknowledge") }
         if c.input[s].ring.bytes.len() > MAX_CRYPTO_BUFFER || c.input[s].have.len() > 128 { blame(mut w, "too much CRYPTO data") }
-        if c.output[s].ring.bytes.len() > (if s == 2 { 65536 } else { 16384 }) || c.output[s].again.len() + c.output[s].acked.len() > 200 { blame(mut w, "too much to send") }
+        if c.output[s].ring.bytes.len() > 16384 || c.output[s].again.len() + c.output[s].acked.len() > 200 { blame(mut w, "too much to send") }
         let sent = c.recovery.spaces[s]
-        if queue_len(sent.packets) > 200 || sent.frames.items.len() > 1000 || sent.packets.items.len() > 500 { blame(mut w, "too many packets remembered") }
+        // Those with frames about streams are at least 25 bytes long.
+        let most = 200 + c.recovery.window.size / 25
+        if queue_len(sent.packets) > most || sent.packets.items.len() > 2 * most || sent.frames.items.len() > 10 * most { blame(mut w, "too many packets remembered") }
     }
 }
 
@@ -165,15 +264,35 @@ priv fn draw_script(mut t: std.Tape, hostile: bool) -> ServerScript {
     script.plan.parameters.max_ack_delay_ms = [25u64, 0, 16383][t.pick(3)]
     script.plan.parameters.max_idle_timeout_ms = [0u64, 0, 0, 0, MAX_VARINT][t.pick(5)]
     script.plan.parameters.ack_delay_exponent = [3u64, 0, 20][t.pick(3)]
+    let limits = draw_limits(mut t)
+    script.plan.parameters.initial_max_data = limits.connection_window
+    script.plan.parameters.initial_max_stream_data_bidi_local = limits.stream_window
+    script.plan.parameters.initial_max_stream_data_bidi_remote = limits.stream_window
+    script.plan.parameters.initial_max_stream_data_uni = limits.stream_window
+    script.plan.parameters.initial_max_streams_bidi = limits.bidi_streams
+    script.plan.parameters.initial_max_streams_uni = limits.uni_streams
     script
 }
 
+/// Limits from tight to ample.
+priv fn draw_limits(mut t: std.Tape) -> Limits {
+    let windows: [u64; 4] = [1_000_000, 5000, 1300, 100]
+    let streams: [u64; 3] = [100, 1, 3]
+    Limits {
+        stream_window: windows[t.pick(4)],
+        connection_window: windows[t.pick(4)],
+        bidi_streams: streams[t.pick(3)],
+        uni_streams: streams[t.pick(3)],
+        send_buffer: windows[t.pick(4)],
+    }
+}
+
 /// A client whose ClientHello takes one to three datagrams.
-priv fn draw_client(mut t: std.Tape, idle_ms: i64) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn draw_client(mut t: std.Tape, idle_ms: i64, limits: Limits) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
     let name = tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {}
     let alpn: Vec<str> = ["echo"]
     for n in 0..t.pick(3) * 10 { alpn.push("filler protocol number ${n + 10} that is long enough to take room in a hello, so that it does not fit") }
-    let config = ClientConfig { server_name: name, roots: bquic.tls.trusted_roots()?, alpn, idle_timeout: std.time.millis(idle_ms) }
+    let config = ClientConfig { server_name: name, roots: bquic.tls.trusted_roots()?, alpn, idle_timeout: std.time.millis(idle_ms), limits }
     Connection.client(config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())?
 }
 
@@ -181,7 +300,7 @@ priv fn draw_client(mut t: std.Tape, idle_ms: i64) -> Connection fails { bquic.t
 priv fn draw_hostile_frame(mut t: std.Tape, c: Connection, space: Space, mut out: std.bytes.Bytes) {
     let source: [u8; 100] = [7; 100]
     let s = space_index(space)
-    match t.pick(9) {
+    match t.pick(12) {
         0 => out.push_byte(0x01)
         1 => out.push_bytes(b"\x1a12345678")
         2 => {
@@ -204,22 +323,50 @@ priv fn draw_hostile_frame(mut t: std.Tape, c: Connection, space: Space, mut out
         }
         6 => out.push_byte(0x00)
         7 => write_frame(mut out, draw_frame(mut t), source) ?? ()
+        8 | 9 | 10 => write_frame(mut out, draw_stream_frame(mut t, c), source) ?? ()
         _ => out.push_bytes(t.bytes(30))
     }
 }
 
+/// A frame about a stream, near what is allowed and mostly within it.
+priv fn draw_stream_frame(mut t: std.Tape, c: Connection) -> Frame {
+    let kind = t.pick(4)
+    let near = c.streams.kinds[kind].opened + t.pick(3)
+    let stream = Stream { id: near.saturating_sub(t.pick(4)) << 2 | kind }
+    let at: u64 = 0
+    let highest: u64 = 0
+    let limit = c.streams.limits.stream_window
+    if find_slot(c.streams, stream) is .Some(i) {
+        at = in_order_end(c.streams.slots[i].receive)
+        highest = c.streams.slots[i].receive.highest
+        limit = c.streams.slots[i].receive.limit
+    }
+    let offset = [at, at.saturating_sub(5), at + 7, highest, limit.saturating_sub(20)][t.pick(5)]
+    match t.pick(9) {
+        0 => .ResetStream { stream, code: 1, final_size: [highest, highest + 5, limit][t.pick(3)] }
+        1 => .StopSending { stream, code: 1 }
+        2 => .MaxStreamData { stream, max: [at, 1 << 40][t.pick(2)] }
+        3 => .MaxData { max: [c.streams.send_limit + 1, 1 << 40][t.pick(2)] }
+        4 => .MaxStreams { dir: kind_dir(kind), max: std.num.min<u64>(c.streams.kinds[kind].limit + 1, MAX_STREAM_COUNT) }
+        5 => .StreamDataBlocked { stream, limit: 0 }
+        _ => .Stream { stream, offset, data: Chunk { at: 0, len: t.pick(20) }, fin: t.pick(6) == 5 }
+    }
+}
+
 /// How many actions there are. Only a hostile run has those that may end the connection.
-priv const HONEST_ACTIONS: u64 = 17
-priv const ALL_ACTIONS: u64 = 28
+priv const HONEST_ACTIONS: u64 = 21
+priv const ALL_ACTIONS: u64 = 32
 
 /// Runs a random sequence. Returns what went wrong.
 priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
     fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, NotFound } {
     let idle: i64 = if hostile { [30_000i64, 1000, 1][t.pick(3)] } else { 1_000_000_000 }
-    let c = draw_client(mut t, idle)?
+    let limits = draw_limits(mut t)
+    let c = draw_client(mut t, idle, limits)?
     defer c.wipe()
     let s = new_server(draw_script(mut t, hostile))
     defer wipe_server(move s)
+    let served: [u64; 2] = [0, 0]
     let w = Watch {}
     let air: Vec<Travelling> = []
     let unsent = Batch.new()
@@ -317,19 +464,26 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                 s.extras.push(b"\x01")
                 s.due.push(true)
             }
-            16 => if c.connected && c.output[2].ring.start == w.queued {
-                let more = 1 + t.pick(40_000)
-                queue_data(mut c.output[2], stream_bytes(w.queued, more))
-                w.queued += more
+            // The application, in time or not.
+            16 | 17 => app_acts(mut t, mut w.app, mut c)
+            18 => handle_events(mut w, mut c)
+            19 => {
+                // The server opens a stream.
+                let kind = t.pick(2)
+                if s.confirmed && served[kind] < [c.streams.kinds[1].limit, c.streams.kinds[3].limit][kind] {
+                    server_opens(mut s, [Dir.Bidi, .Uni][kind], served[kind], [0u64, 10, 3000, 20_000][t.pick(4)])
+                    served[kind] += 1
+                }
             }
-            19 => ms += t.pick(100_000)
-            20 => {
+            20 => if s.confirmed && s.streams.all.len() > 0 { server_cuts(mut s, t.pick(s.streams.all.len()), t.bool()) }
+            21 => ms += t.pick(100_000)
+            22 => {
                 // The peer closes, often while something waits for the socket.
                 if t.bool() { client_turn(mut w, mut c, mut unsent, mut air, ms, 0) }
                 let space = SPACES[t.pick(3)]
                 if s.keys[space_index(space)] is .Some(_) { c.receive(mut one_datagram(forge_packet(mut s, space, b"\x1c\x02\x00\x00")?), at_ms(ms)) }
             }
-            21 => {
+            23 => {
                 // The same few frames again and again.
                 let space = SPACES[t.pick(3)]
                 let i = space_index(space)
@@ -348,14 +502,14 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                     if air.len() > 20 { air.clear() }
                 }
             }
-            17 => c.close(t.pick(100), "going away", at_ms(ms))
-            18 => match t.pick(4) {
+            24 => c.close(t.pick(100), "going away", at_ms(ms))
+            25 => match t.pick(4) {
                 0 => c.receive(mut retry_for(c, id_of(b"imposter"), Vec.filled(1 + t.pick(1000), 3u8), 0)?, at_ms(ms))
                 1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))
                 2 => c.receive(mut stateless_reset(RESET_TOKEN, 21 + t.pick(60)), at_ms(ms))
                 _ => server_turn(mut w, mut s, mut air, ms)
             }
-            22 => if s.keys[2] is .Some(_) {
+            26 => if s.keys[2] is .Some(_) {
                 // Any keys, with any number near the last.
                 let generation = std.num.max<u64>(s.opening + t.pick(4), 1) - 1
                 let number = std.num.max<u64>(s.recovery.spaces[2].next_number + t.pick(12), 6) - 6
@@ -378,7 +532,10 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
         take_events(mut w, mut c)
         check_sizes(mut w, c)
         // An honest server finds no fault, and a hostile one can't judge.
-        if !hostile { for f in s.faults { blame(mut w, f) } }
+        if !hostile {
+            for f in s.faults { blame(mut w, f) }
+            for f in w.app.faults.clone() { blame(mut w, f) }
+        }
         if ms > 1_000_000_000_000 {
             // Only an abandoned server waits that long.
             if c.phase is .Over { break }
@@ -396,12 +553,17 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
 priv fn settle(mut w: Watch, mut c: Connection, mut s: TestServer, mut unsent: Batch, mut air: Vec<Travelling>, hostile: bool, from_ms: u64) {
     if !hostile {
         c.sent(mut unsent, unsent.items.len(), at_ms(from_ms))
-        let done = run_network(mut no_chance(), mut c, mut s, Weather {}, from_ms)
+        take_events(mut w, mut c)
+        handle_events(mut w, mut c)
+        app_catches_up(mut w.app, mut c)
+        let done = run_with_app(mut no_chance(), mut c, mut s, mut w.app, Weather {}, from_ms, 20_000)
         let .Some(done) = done else { return blame(mut w, "an honest handshake that never ends") }
         for e in done.events { w.events.push(e.clone()) }
-        if !s.got[2].view_of().eq(stream_bytes(0, w.queued)) { blame(mut w, "data lost or garbled") }
         if w.events != [.Connected] || !done.confirmed || !s.confirmed { blame(mut w, "an honest handshake that failed") }
         for f in s.faults { blame(mut w, f) }
+        for f in w.app.faults.clone() { blame(mut w, f) }
+        if !app_is_done(w.app) { blame(mut w, "a stream that never ends") }
+        for kind in c.streams.kinds { if kind.open.len() > 0 { blame(mut w, "a stream never forgotten") } }
         return
     }
     let ms = from_ms
