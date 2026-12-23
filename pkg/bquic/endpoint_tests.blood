@@ -711,3 +711,41 @@ test "a config that no client could be served with is refused" {
     assert server_fault(ServerConfig { idle_timeout: std.time.nanos(0), ..test_server_config()? }) == .Some(.Limits(.Invalid { id: 0x01 }))
     assert server_fault(ServerConfig { limits: Limits { uni_streams: MAX_OPEN_STREAMS + 1, ..good }, ..test_server_config()? }) == .Some(.Limits(.Invalid { id: 0x09 }))
 }
+
+/// What comes from a client that is never heard of again after its ClientHello, with `early` Handshake packets
+/// before the end of that, and what the server sends it.
+priv fn sent_after_early(early: u64) -> (u64, u64) fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, Unencodable } {
+    let n = new_net(long_server_config()?)?
+    defer wipe_net(move n)
+    n.has_long_chain = true
+    join(mut n, App {}, Limits {}, 30)?
+    guest_turn(mut no_chance(), mut n, 0)
+    let came: u64 = 0
+    let went: u64 = 0
+    for i in 0..n.air.len() {
+        let bytes = n.air[i].bytes.clone()
+        came += bytes.len()
+        went += total_len(answer_to(mut n, bytes, client_address(0)))
+        if i > 0 { continue }
+        let packet = long_header(1, 0xe0, connection_at(n.server, 0).local_id.view_of(), n.guests[0].c.local_id.view_of(), 1200)?
+        // Its length, after two IDs of 8 bytes.
+        std.bytes.store_u16_be_slice(mut packet, 23, 0x4000 | 1175u16)
+        for _ in 0..early {
+            came += packet.len()
+            went += total_len(answer_to(mut n, packet, client_address(0)))
+        }
+    }
+    for _ in 0..40 {
+        n.ms = ms_until(n.server.deadline() ?? break)
+        n.server.expire(at_ms(n.ms))
+        went += total_len(server_says_now(mut n))
+    }
+    (came, went)
+}
+
+test "a packet that comes before its keys counts once towards the amplification limit" {
+    for early in [0u64, 1, 5] {
+        let (came, went) = sent_after_early(early)?
+        assert went > 2 * came && went <= 3 * came
+    }
+}
