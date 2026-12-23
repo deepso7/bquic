@@ -142,10 +142,10 @@ priv fn take_message(mut inbox: std.bytes.Bytes, bytes: [u8], mut at: u64) -> Op
     .None
 }
 
-/// Moves everything in `from` to the end of `out`.
+/// Moves everything in `from` to the end of `out`, and frees its buffer: little more comes, if anything.
 priv fn move_bytes(mut from: std.bytes.Bytes, mut out: std.bytes.Bytes) {
     out.push_bytes(from)
-    from.clear()
+    from = std.bytes.Bytes.new()
 }
 
 /// Appends the message that stands for the first ClientHello in the transcript after a

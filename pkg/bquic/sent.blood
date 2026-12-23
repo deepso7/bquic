@@ -351,11 +351,11 @@ priv fn leave_path(mut s: SentPackets) {
     s.bytes_in_flight = 0
 }
 
-/// Forgets every packet, sent or not. Numbers are still never used twice.
+/// Forgets every packet, sent or not, and frees the room they took. Numbers are still never used twice.
 priv fn forget_sent(mut s: SentPackets) {
-    drop_queued(mut s.packets, queue_len(s.packets))
-    drop_queued(mut s.frames, queue_len(s.frames))
-    s.lost.clear()
+    s.packets = Queue {}
+    s.frames = Queue {}
+    s.lost = []
     s.sent = 0
     s.passive = 0
     s.eliciting = 0

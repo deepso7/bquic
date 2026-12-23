@@ -47,12 +47,10 @@ priv fn can_sample(p: PacketSpan, len: u64) -> bool {
 /// 5 bytes of each mask are used (RFC 9001 sections 5.4.3 and 5.4.4).
 priv fn fill_masks(k: HeaderKey, mut blocks: [u8; 256], count: u64) requires count <= 16 {
     if count == 0 { return }
-    k.body.with_secret { body =>
-        if k.suite is .ChaCha20Poly1305Sha256 {
-            for i in 0..count { chacha20_mask(body.chacha, mut blocks[16 * i..16 * i + 16]) }
-        } else {
-            aes_encrypt_blocks(body.round_keys, body.rounds, mut blocks)
-        }
+    if k.suite is .ChaCha20Poly1305Sha256 {
+        for i in 0..count { chacha20_mask(k.body[0].chacha, mut blocks[16 * i..16 * i + 16]) }
+    } else {
+        aes_encrypt_blocks(k.body[0].round_keys, k.body[0].rounds, mut blocks)
     }
 }
 
