@@ -4,7 +4,7 @@ namespace bquic
 priv fn send_full(mut r: Recovery, at: std.time.Instant) -> bool {
     begin_sending(mut r, at)
     if send_allowance(r, .Application) == 0 { return false }
-    packet_built(mut r, .Application, .Eliciting, MAX_DATAGRAM, [], true)
+    packet_built(mut r, .Application, .Eliciting, BASE_DATAGRAM, [], true)
     datagrams_sent(mut r, 1, at)
     true
 }
@@ -23,7 +23,7 @@ priv fn fill_window(mut r: Recovery, ms: u64) -> u64 {
     loop {
         r.pacer = Pacer {}
         if send_allowance(r, .Application) == 0 { break }
-        packet_built(mut r, .Application, .Eliciting, MAX_DATAGRAM, [], true)
+        packet_built(mut r, .Application, .Eliciting, BASE_DATAGRAM, [], true)
         datagrams_sent(mut r, 1, at_ms(ms))
         count += 1
     }

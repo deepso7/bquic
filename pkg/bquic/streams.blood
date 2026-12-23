@@ -335,7 +335,7 @@ priv fn wanted_data_limit(st: Streams) -> u64 { std.num.min<u64>(st.consumed + s
 priv fn is_data_limit_due(st: Streams) -> bool {
     let wanted = wanted_data_limit(st)
     st.limit_lost || is_worth_raising(st.limit, wanted, st.window)
-        || (wanted > st.limit && st.limit - st.received < MAX_DATAGRAM)
+        || (wanted > st.limit && st.limit - st.received < BASE_DATAGRAM)
 }
 
 /// How many streams of a kind the peer may ever open, so that the right number can be open at once.

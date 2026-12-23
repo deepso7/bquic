@@ -65,7 +65,7 @@ priv fn follow_reno(mut r: Recovery, mut reno: RenoWindow, bytes: u64, now: std.
         }
         reno.period = r.period
     } else if now >= reno.cut_until {
-        reno.size += if reno.in_slow_start { bytes } else { MAX_DATAGRAM * bytes / reno.size }
+        reno.size += if reno.in_slow_start { bytes } else { BASE_DATAGRAM * bytes / reno.size }
     }
     r.window = Window { size: reno.size }
 }

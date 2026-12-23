@@ -661,7 +661,7 @@ test "a probe carries data even if as much as allowed is in flight" {
     // All of it is lost.
     p.client.transmit(mut batch, at_ms(1000))
     p.client.sent(mut batch, batch.items.len(), at_ms(1000))
-    assert p.client.in_flight() > p.client.recovery.window.size - MAX_DATAGRAM && !p.client.transmit(mut batch, at_ms(1001))
+    assert p.client.in_flight() > p.client.recovery.window.size - BASE_DATAGRAM && !p.client.transmit(mut batch, at_ms(1001))
     p.client.expire(p.client.deadline() ?? fail NotFound {})
     pass_on(mut p.client, mut p.server, 2000)?
     assert p.server.streams.all.len() == 1 && p.server.streams.all[0].got > 1000
@@ -680,7 +680,7 @@ test "frames share a packet without overfilling it, whatever is left of it" {
         p.client.write(b, flow_bytes(b, (len - 1100) * 30, 30))?
         // Late enough for the pacer.
         let sizes = pass_on(mut p.client, mut p.server, len * 100)?
-        assert sizes[0] <= MAX_DATAGRAM && sizes.len() <= 2
+        assert sizes[0] <= BASE_DATAGRAM && sizes.len() <= 2
         if sizes.len() == 1 { shared += 1 }
         acknowledge_all(mut p)?
     }
@@ -795,7 +795,7 @@ test "until the handshake is confirmed, stream data leaves room for Handshake da
     let batch = Batch.new()
     assert c.transmit(mut batch, at_ms(40))
     c.sent(mut batch, batch.items.len(), at_ms(40))
-    assert !c.is_confirmed() && c.streams.sent > 5000 && c.in_flight() + 2 * MAX_DATAGRAM <= 10 * MAX_DATAGRAM
+    assert !c.is_confirmed() && c.streams.sent > 5000 && c.in_flight() + 2 * BASE_DATAGRAM <= 10 * BASE_DATAGRAM
 }
 
 test "a steady transfer allocates nothing once warm, and copies no data into packets" {
