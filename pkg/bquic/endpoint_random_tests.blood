@@ -103,7 +103,8 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
         if !n.faults.is_empty() { return n.faults.clone() }
     }
     n.weather = Weather {}
-    for _ in 0..2000 {
+    // Long enough for the others to finish first, however small the windows: only then is it quiet enough to ask.
+    for _ in 0..20_000 {
         act(mut t, mut n)
         if is_settled(n) { break }
         if next_time(n) > n.ms + 1000 { for k in 0..clients { n.guests[k].c.ping() } }
