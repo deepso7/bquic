@@ -136,7 +136,7 @@ priv fn what_is_told(mut w: Watch, c: Connection, e: Event) -> Option<Told> {
                 return .None
             }
             let p = c.streams.slots[i].send
-            if p.stopped is .None && (!is_writing(p) || send_room(p, c.streams.limits.send_buffer) == 0) { blame(mut w, "no room to write") }
+            if p.stopped is .None && (!is_writing(p) || send_room(p) == 0) { blame(mut w, "no room to write") }
             .Some(Told { event_is_readable: false, stream: s, at: p.data.ring.start, ended: false, cut: p.stopped is .Some(_) })
         }
         _ => .None
@@ -149,17 +149,23 @@ priv fn handle_events(mut w: Watch, mut c: Connection) {
     for e in events { app_takes(mut w.app, mut c, e) }
 }
 
+/// How much may wait to be read, on all streams together.
+priv fn most_unread(l: Limits) -> u64 { std.num.max<u64>(l.connection_window, l.max_window + l.max_window / 2) }
+
 /// Checks everything a peer could make grow, and what must hold between the streams' numbers.
 priv fn check_streams(mut w: Watch, c: Connection) {
     let st = c.streams
     let ours = st.kinds[kind_of(st.role, .Bidi)].opened + st.kinds[kind_of(st.role, .Uni)].opened
     if st.slots.len() > ours + st.limits.bidi_streams + st.limits.uni_streams { blame(mut w, "too many streams") }
     if event_count(c.events) > 3 * st.slots.len() + 4 { blame(mut w, "too many events") }
-    if st.received - st.consumed > st.limits.connection_window || st.received > st.limit { blame(mut w, "too much received") }
+    if st.received - st.consumed > most_unread(st.limits) || st.received > st.limit { blame(mut w, "too much received") }
     if st.sent > st.send_limit { blame(mut w, "sent over the limit") }
     let unread: u64 = 0
     let open: u64 = 0
     let in_line: u64 = 0
+    let grown: u64 = 0
+    // A buffer that had grown is kept when it is empty, unless it is large.
+    let kept = if st.limits.max_window > 0 { KEPT_RING } else { MIN_RING }
     for kind in st.kinds {
         open += open_count(kind)
         if 2 * kind.gone > kind.open.len() { blame(mut w, "closed streams aren't swept out") }
@@ -172,11 +178,14 @@ priv fn check_streams(mut w: Watch, c: Connection) {
         if find_slot(st, one.stream) != .Some(i) { blame(mut w, "a stream in the wrong slot") }
         if one.send.over && one.receive.over { blame(mut w, "a stream that is over but not forgotten") }
         if one.receive.reset is .None && one.receive.stopped is .None { unread += one.receive.highest - one.receive.data.ring.start }
-        if one.receive.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * st.limits.stream_window) { blame(mut w, "too large a buffer to read from") }
-        if one.send.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * st.limits.send_buffer) { blame(mut w, "too large a buffer to write to") }
+        grown += one.send.size.saturating_sub(st.limits.send_buffer)
+        if one.receive.data.limit > std.num.max<u64>(st.limits.stream_window, st.limits.max_window) { blame(mut w, "too large a window") }
+        if one.receive.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * one.receive.data.limit) { blame(mut w, "too large a buffer to read from") }
+        if one.send.data.ring.bytes.len() > std.num.max<u64>(kept, 2 * one.send.size) { blame(mut w, "too large a buffer to write to") }
         if one.line != wanted_line(one) { blame(mut w, "a stream in the wrong line") }
         if one.line is .Some(_) { in_line += 1 }
     }
+    if st.send_growth != grown || grown > st.limits.max_window || st.window > most_unread(st.limits) { blame(mut w, "grew too much") }
     for line in [URGENT, FRESH] {
         let ahead: Option<u64> = .None
         let next = st.lines[line].first
@@ -298,6 +307,7 @@ priv fn draw_limits(mut t: std.Tape) -> Limits {
         bidi_streams: streams[t.pick(3)],
         uni_streams: streams[t.pick(3)],
         send_buffer: windows[t.pick(4)],
+        max_window: [0u64, 6000, 1_000_000][t.pick(3)],
     }
 }
 

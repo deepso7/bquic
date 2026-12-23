@@ -5,6 +5,8 @@ namespace bquic
 priv struct SendPart {
     /// What was written and isn't acknowledged. New data goes out up to the peer's MAX_STREAM_DATA.
     pub data: SendBuffer = SendBuffer {}
+    /// How much of that there may be, at least `Limits.send_buffer`.
+    pub size: u64 = 0
     /// Whether the application called `finish`.
     pub finished: bool = false
     /// Whether the end of the stream has to be sent, or sent again.
@@ -31,8 +33,8 @@ priv struct SendPart {
 /// Whether the application can still write.
 priv fn is_writing(s: SendPart) -> bool { !s.over && !s.finished && s.reset is .None }
 
-/// How much more fits in a buffer of `size` bytes.
-priv fn send_room(s: SendPart, size: u64) -> u64 { size.saturating_sub(s.data.ring.end - s.data.ring.start) }
+/// How much more fits in the buffer.
+priv fn send_room(s: SendPart) -> u64 { s.size - (s.data.ring.end - s.data.ring.start) }
 
 /// Whether there is new data that the stream's own limit lets out.
 priv fn has_new_data(s: SendPart) -> bool { s.data.next < std.num.min<u64>(s.data.ring.end, s.data.limit) }
@@ -50,14 +52,15 @@ priv fn is_blocked_unsaid(s: SendPart) -> bool {
     s.reset is .None && s.data.next == s.data.limit && s.data.next < s.data.ring.end && s.blocked_at != .Some(s.data.limit)
 }
 
-/// Gives up sending, with a RESET_STREAM (RFC 9000 section 3.1).
-priv fn reset_sending(mut s: SendPart, code: u64) {
-    s.reset = .Some(code)
-    s.reset_due = true
+/// Gives up sending on stream `i`, with a RESET_STREAM (RFC 9000 section 3.1).
+priv fn reset_sending(mut st: Streams, i: u64, code: u64) {
+    st.slots[i].send.reset = .Some(code)
+    st.slots[i].send.reset_due = true
     // Only what was sent counts, not what was written (RFC 9000 section 4.5).
-    s.final_size = s.data.next
-    s.data = SendBuffer {}
-    s.wants_room = false
+    st.slots[i].send.final_size = st.slots[i].send.data.next
+    st.slots[i].send.data = SendBuffer {}
+    st.slots[i].send.wants_room = false
+    shrink_send_buffer(mut st, i)
 }
 
 /// Sees whether the peer has everything, or knows of the reset, and the application is done too.

@@ -11,6 +11,7 @@ priv fn check_endpoint(mut n: TestNet) {
     if queue_len(e.sending) > e.slots.len_linear() || queue_len(e.speaking) > e.slots.len_linear() { n.faults.push("too long a line") }
     let handshakes: u64 = 0
     let routes: u64 = 0
+    let grown: u64 = 0
     let w = Watch {}
     for i in 0..e.slots.len_linear() {
         let timer: Option<u64> = if i < e.timers.places.len() { e.timers.places[i] } else { .None }
@@ -28,9 +29,11 @@ priv fn check_endpoint(mut n: TestNet) {
             n.faults.push("no timer")
         }
         check_sizes(mut w, c)
+        grown += growth(c.streams)
         if c.path.validated { n.ledgers.push(Ledger { address: c.path.address, proven: true }) }
     }
     for i in 1..e.timers.heap.len() { if e.timers.heap[i].at < e.timers.heap[(i - 1) / 2].at { n.faults.push("timers out of order") } }
+    if e.growth_left + grown != n.max_growth { n.faults.push("growth miscounted") }
     if handshakes != e.handshakes { n.faults.push("handshakes miscounted") }
     // Two clients can make up the same ID, but only on purpose.
     if e.routes.len() > routes { n.faults.push("a route to nowhere") }
@@ -61,6 +64,7 @@ priv fn rebind(mut n: TestNet, k: u64, port: u64) {
 test "honest clients come through accidents, moves and key changes" {
     verify.property(.{ seed: 1, trials: 40, name: "honest" }) { mut t =>
         let faults: Option<Vec<str>> = try honest_run(mut t)
+        t.show("faults", std.text.join(faults ?? ["none"], "; "))
         faults == .Some([])
     }
 }
@@ -68,6 +72,7 @@ test "honest clients come through accidents, moves and key changes" {
 priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
     let config = test_server_config()?
     config.limits = draw_limits(mut t)
+    config.max_growth = [1u64 << 40, 5000, 0][t.pick(3)]
     // The clients want this much at once.
     config.limits.bidi_streams = 100
     let n = new_net(move config)?
@@ -142,6 +147,7 @@ priv fn hostile_datagram(mut t: std.Tape, mut n: TestNet, k: u64) -> Option<Vec<
 priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
     let config = test_server_config()?
     config.limits = draw_limits(mut t)
+    config.max_growth = [1u64 << 40, 5000, 0][t.pick(3)]
     config.max_connections = 2 + t.pick(6)
     config.max_handshakes = 1 + t.pick(5)
     config.handshake_timeout = std.time.seconds(10)

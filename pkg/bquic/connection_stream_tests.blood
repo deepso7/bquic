@@ -209,7 +209,7 @@ test "a lost frame is replaced if it still matters, with what is true now" {
 }
 
 test "readiness is told once for each change, and never when it is stale" {
-    let p = stream_pair(Limits { send_buffer: 10 }, 1000, 1000, 5)?
+    let p = stream_pair(Limits { send_buffer: 10, max_window: 0 }, 1000, 1000, 5)?
     defer wipe_pair(move p)
     let buf = std.bytes.Bytes.new()
     // A gap isn't readable, and what fills it is, once.

@@ -22,6 +22,9 @@ pub struct ServerConfig {
     /// The most of them that may still be in the handshake. While there are as many, first packets of new
     /// clients are ignored, and they try again.
     pub max_handshakes: u64 = 1000
+    /// How much all connections together may hold beyond what `limits` start them with, as their windows and
+    /// send buffers grow. When it is used up, the others keep the size they have.
+    pub max_growth: u64 = 268_435_456
 }
 
 /// The first Initial of a client, as far as it can be read by anyone.
