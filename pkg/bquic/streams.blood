@@ -142,6 +142,11 @@ priv fn open_count(k: StreamKind) -> u64 { k.open.len() - k.gone }
 
 /// Where in `k.open` the stream with this index is, or would be.
 priv fn open_position(k: StreamKind, index: u64) -> u64 {
+    // Often none is missing in between.
+    if !k.open.is_empty() && index >= k.open[0].index {
+        let guess = index - k.open[0].index
+        if guess < k.open.len() && k.open[guess].index == index { return guess }
+    }
     let from: u64 = 0
     let to = k.open.len()
     while from < to {

@@ -162,7 +162,7 @@ pub fn Endpoint.event(mut e: Endpoint) -> Option<(ConnId, Event)> {
         e.slots[i].is_speaking = false
         if e.slots[i].connection.is_empty() { continue }
         let event = e.slots[i].connection[0].event()
-        heed(mut e, i)
+        note_events(mut e, i)
         if event is .Some(event) { return .Some((ConnId { slot: i, serial: e.slots[i].serial }, event.clone())) }
     }
     .None
@@ -273,19 +273,23 @@ priv fn note_touch(mut e: Endpoint, i: u64) {
 
 /// Takes note of what changed about a connection. Call this after anything was done to it.
 priv fn heed(mut e: Endpoint, i: u64) {
+    set_timer(mut e.timers, i, e.slots[i].connection[0].deadline())
+    note_events(mut e, i)
+}
+
+/// `heed`, for what can't have changed its deadline.
+priv fn note_events(mut e: Endpoint, i: u64) {
     if e.slots[i].is_new && e.slots[i].connection[0].connected {
         e.slots[i].is_new = false
         e.handshakes -= 1
     }
-    let deadline = e.slots[i].connection[0].deadline()
-    set_timer(mut e.timers, i, deadline)
     // Nobody heard of one that didn't get through the handshake, so nobody hears how it ended.
     let has_events = !e.slots[i].is_new && event_count(e.slots[i].connection[0].events) > 0
     if has_events && !e.slots[i].is_speaking {
         e.slots[i].is_speaking = true
         e.speaking.items.push(i)
     }
-    if deadline is .None && !has_events && !e.slots[i].is_done {
+    if e.slots[i].connection[0].phase is .Over && !has_events && !e.slots[i].is_done {
         e.slots[i].is_done = true
         e.done.push(i)
     }
