@@ -471,7 +471,7 @@ test "a late packet gives back the stage that the window was in, unless it has g
         let cut = r.window.clone()
         ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 1 }, AckRange { smallest: 4, largest: 4 }], 0, 186)?
         // The time since the cut doesn't count.
-        assert r.late.len() == 1 && r.window == (if grown { cut } else { Window { counted_at: r.window.counted_at, ..before.clone() } })
+        assert r.late.len() == 1 && r.window == (if grown { cut } else { Window { counted_at: .Some(at_ms(186)), ..before.clone() } })
     }
 }
 
@@ -488,6 +488,20 @@ test "a peer that holds back its ACKs doesn't end slow start, but a queue does" 
         }
         assert r.window.start.baseline.is_some() == !held
     }
+}
+
+test "a pause between a cut and its undoing doesn't count as growth" {
+    let r = steady()?
+    r.window = Window { size: 100_000, threshold: 70_000, peak: 120_000, counted_at: .Some(at_ms(90)), age_ns: 5 }
+    for i in 0..4 { send_at(mut r, .Application, .Eliciting, 100 + i) }
+    ack_at(mut r, .Application, only(4), 0, 185)?
+    assert r.window.size == 70_000
+    end_sending(mut r, false, at_ms(185))
+    // Ten seconds later there is much to send, and then packet 1 turns out to be late.
+    send_at(mut r, .Application, .Eliciting, 10_000)
+    end_sending(mut r, true, at_ms(10_000))
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 5 }], 0, 10_080)?
+    assert r.window.peak == 120_000 && r.window.age_ns == 5 && r.window.size < 101_000
 }
 
 test "a cut stands if only the losses before it were delays" {
