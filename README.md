@@ -2,16 +2,18 @@
 
 QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/blood): a sans-I/O engine and a small UDP driver.
 
-**Experimental, unaudited and not ready for use.** The client works against real servers. There is no server yet. Blood is pre-alpha and its own cryptography is unaudited too.
+**Experimental, unaudited and not ready for use.** The client and the server work against other implementations, but nobody has tuned or attacked them yet. Blood is pre-alpha and its own cryptography is unaudited too.
 
 | Package | Folder | What it is |
 |---|---|---|
 | `bquic` | `pkg/bquic` | The engine. No sockets, clock or randomness |
-| `bquic.io` | `pkg/bquic/io` | The client, over UDP |
+| `bquic.io` | `pkg/bquic/io` | A client and a server, over UDP |
 
-[interop/](interop/README.md) tries the client against quinn, ngtcp2 and aioquic.
+[interop/](interop/README.md) tries both against quinn, ngtcp2 and aioquic.
 
 ## Using it
+
+### A client
 
 ```blood
 let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
@@ -20,6 +22,24 @@ let reply = c.request("hello", 65536)?
 ```
 
 This opens a connection, checks the server's certificate against the system's roots, sends `hello` on a new stream and reads the reply, up to 64 KiB. [examples/client](examples/client/main.blood) is a whole program. The top of [client.blood](pkg/bquic/io/client.blood) shows how to use streams and events.
+
+### A server
+
+```blood
+let identity = tls.ServerIdentity.from_pem(chain, key, [])?
+let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
+defer server.close()
+while server.next()? is .Some(e) {
+    match e {
+        .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
+        _ => {}
+    }
+}
+```
+
+This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write: [examples/server](examples/server/main.blood) has them. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be.
+
+### In your package
 
 `bquic` isn't released, so depend on a commit. In your `package.blood`:
 
@@ -37,7 +57,7 @@ grants: [
 ]
 ```
 
-Then run `blood pkg lock`. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. To name `tls.TrustStore`, for `Config.roots`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`. Workspaces keep `grants` in `workspace.blood`.
+Then run `blood pkg lock`. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. To name `tls.TrustStore`, for `Config.roots`, or `tls.ServerIdentity`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`. Workspaces keep `grants` in `workspace.blood`.
 
 ## Status
 
@@ -49,7 +69,7 @@ Then run `blood pkg lock`. `.Net` is for sockets and DNS, `.Clock` for timers an
 | 2 | Client handshake | Done |
 | 3 | Streams, flow control, loss recovery, congestion control, key updates, close | Done |
 | 4 | `bquic.io` client | Done |
-| 5 | Server | Not started |
+| 5 | Server | Done |
 | 6 | Speed | Not started |
 
 ## Running the checks
