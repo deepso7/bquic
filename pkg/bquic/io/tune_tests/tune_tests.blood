@@ -1,0 +1,202 @@
+/// Tuned sockets on this system, whatever it can do.
+namespace bquic.io.tune_tests
+
+/// The system's clock, but for the date, which must suit the test's certificates.
+priv layer CertificateClock: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { bquic.tls.wall_time() }
+    ..
+}
+
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, std.os.Libc }
+
+/// The longest datagram there is without batches.
+priv const LONGEST: u64 = 1452
+
+/// Fails with `code` if anything longer than a datagram is sent.
+priv layer NoBatches(code: i32): std.sys.Net needs { std.sys.Net } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() > LONGEST { fail std.sys.io_of(code, "") }
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > LONGEST { fail std.sys.io_of(code, "") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+/// How many batches were sent.
+@derive(Copy)
+priv struct Counts {
+    pub by_client: u64 = 0
+    pub by_server: u64 = 0
+}
+
+priv shareable service Tally {
+    fn add(more: Counts)
+    fn total() -> Counts
+}
+
+priv layer Tally.Live(): Tally {
+    let counts: std.sync.Shared<std.sync.Mutex<Counts>> = std.sync.Shared.new_mutex(Counts {})
+    defer release_counts(move counts)
+
+    fn add(more: Counts) {
+        std.sync.Shared.with_mutex(counts, { mut c =>
+            c.by_client += more.by_client
+            c.by_server += more.by_server
+        })
+    }
+    fn total() -> Counts { std.sync.Shared.with_mutex(counts, { mut c => c }) }
+}
+
+priv fn release_counts(move counts: std.sync.Shared<std.sync.Mutex<Counts>>) { std.sync.Shared.release_mutex(move counts) }
+
+/// Counts what is longer than a datagram and was sent.
+priv layer CountBatches: std.sys.Net needs { std.sys.Net, Tally } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+        if bytes.len() > LONGEST { Tally.add(Counts { by_client: 1 }) }
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let sent = std.sys.Net.send_to(fd, addr, bytes)?
+        if bytes.len() > LONGEST { Tally.add(Counts { by_server: 1 }) }
+        sent
+    }
+    ..
+}
+
+priv fn listen_at(address: std.sys.SocketAddr) -> bquic.io.Server
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { bquic.io.Error, bquic.tls.PlanFailed } {
+    bquic.io.listen(address, bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"] })?
+}
+
+/// Has 3 MB echoed. Returns how large the datagrams were in the end, or `.None` if a byte was wrong.
+priv fn ask(address: std.sys.SocketAddr, is_tuned: bool) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } fails { bquic.io.Error } {
+    // A task may fail with one type of error only.
+    let roots = bquic.tls.trusted_roots() ?? fail .Cancelled
+    let c = bquic.io.connect_addr(address, "example.test", bquic.io.Config { alpn: ["echo"], roots: .Some(roots) })?
+    defer c.close()
+    if is_tuned { let _ = bquic.io.tune.client(mut c) }
+    let data = bquic.remote_bytes(0, 0, 3_000_000)
+    if !c.request(data, data.len())?.view_of().eq(data) { return .None }
+    .Some(c.stats().datagram_size)
+}
+
+/// Echoes until `clients` connections have ended.
+priv fn serve(mut server: bquic.io.Server, clients: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.io.Error } {
+    let ended: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while ended < clients && server.next_within(std.time.seconds(20))? is .Some(e) {
+        match e {
+            .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { e => server.abandon(s, if e is .StreamStopped(code) { code } else { 1 }) }
+            .Closed { .. } => ended += 1
+            _ => {}
+        }
+    }
+}
+
+priv fn echo(mut server: bquic.io.Server, s: bquic.io.Stream, mut buf: std.bytes.Bytes) fails { bquic.io.Error } {
+    loop {
+        buf.clear()
+        let room = server.writable(s)?
+        let r = server.read(s, mut buf, room)?
+        server.write(s, buf)?
+        if r.fin { return server.finish(s) }
+        if r.len == 0 { return }
+    }
+}
+
+test "tuning gets what the system has, and gets it once" {
+    provide { Real } {
+        let server = listen_at(std.sys.SocketAddr.localhost(0))?
+        defer server.close()
+        let before = std.os.get_option(server.socket(), std.os.SOL_SOCKET, std.os.SO_RCVBUF)?.to_u64()
+        let t = bquic.io.tune.server(mut server)
+        assert t.receive_buffer >= before && t.send_buffer > 0 && t.is_unsplit
+        assert t.batches == std.os.linux()
+        let sockets = server.batch_socket_count()
+        assert bquic.io.tune.server(mut server) == t && server.batch_socket_count() == sockets
+        // Nobody else gets onto the port, even by the same means.
+        let other = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move other)
+        std.os.set_option(other, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+        let bound: Option<()> = try std.sys.Net.bind(other, server.address())
+        assert bound is .None && std.os.get_option(server.socket(), std.os.SOL_SOCKET, std.os.SO_REUSEPORT)? == 0
+    }
+}
+
+test "all arrives, whichever side is tuned, over IPv4 and IPv6" {
+    provide { Real } { provide { CertificateClock } {
+        let v4 = std.sys.SocketAddr.localhost(0)
+        let v6 = std.sys.SocketAddr.localhost_v6(0)
+        // Where the server listens, and where its clients go.
+        for (at, to) in [(v4, v4), (v6, v6), (std.sys.SocketAddr.unspecified(0), v4), (std.sys.SocketAddr.unspecified_v6(0), v6)] {
+            let server = listen_at(at)?
+            defer server.close()
+            let _ = bquic.io.tune.server(mut server)
+            let address = to.with_port(server.address().port())
+            scope {
+                let a = fork { ask(address, true)? }
+                let b = fork { ask(address, false)? }
+                serve(mut server, 2) ?? ()
+                let (a, b) = (a.join().ok(), b.join().ok())
+                assert a is .Some(.Some(_)) && b is .Some(.Some(_))
+            }
+        }
+        // Only the client.
+        let server = listen_at(v4)?
+        defer server.close()
+        let address = server.address()
+        scope {
+            let a = fork { ask(address, true)? }
+            serve(mut server, 1) ?? ()
+            assert a.join().ok() is .Some(.Some(_))
+        }
+    } }
+}
+
+/// Has 3 MB echoed by a tuned server to a tuned client. Returns the size of the client's datagrams in the end.
+priv fn size_when_tuned() -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } fails { bquic.io.Error, bquic.tls.PlanFailed } {
+    let server = listen_at(std.sys.SocketAddr.localhost(0))?
+    defer server.close()
+    let _ = bquic.io.tune.server(mut server)
+    let address = server.address()
+    let size: u64 = 0
+    scope {
+        let a = fork { ask(address, true)? }
+        serve(mut server, 1) ?? ()
+        if a.join().ok() is .Some(.Some(n)) { size = n }
+    }
+    size
+}
+
+test "both sides send batches where the system can, of the largest datagrams" {
+    provide { Real } { provide { Tally.Live() } { provide { CertificateClock, CountBatches } {
+        // On a busy machine the only probe for a size can get lost. If batches of it broke, it would never last.
+        let size: u64 = 0
+        for _ in 0..8 { if size != 1452 { size = size_when_tuned()? } }
+        assert size == 1452
+        // 3 MB are over 2000 datagrams each way.
+        let batches = Tally.total()
+        assert if std.os.linux() { batches.by_client > 50 && batches.by_server > 50 } else { batches.by_client + batches.by_server == 0 }
+    } } }
+}
+
+test "all arrives if the system turns out not to send batches" {
+    for code in [std.os.EINVAL, std.os.EIO, std.os.EMSGSIZE, std.os.ENOBUFS] {
+        provide { Real } { provide { CertificateClock, NoBatches(code) } {
+            let server = listen_at(std.sys.SocketAddr.localhost(0))?
+            defer server.close()
+            let _ = bquic.io.tune.server(mut server)
+            let address = server.address()
+            scope {
+                let a = fork { ask(address, true)? }
+                serve(mut server, 1) ?? ()
+                assert a.join().ok() is .Some(.Some(_))
+            }
+        } }
+    }
+}
