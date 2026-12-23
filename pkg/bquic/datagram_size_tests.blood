@@ -382,6 +382,46 @@ test "a probe waits until the window has room for all of it" {
     assert pass_on(mut p.client, mut p.server, 2000)? == [1452]
 }
 
+test "a sender that always fills its window still gets a large probe out" {
+    let p = stream_pair(Limits {}, 10_000_000, 10_000_000, 2)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, Vec.filled(1_000_000, 1u8))?
+    p.client.sizes = new_search(1452)
+    set_datagram(mut p.client.recovery, 1452)
+    p.client.recovery.window.size = 40_000
+    p.client.recovery.window.threshold = 1
+    let first = p.client.recovery.spaces[2].next_number
+    let batch = Batch.new()
+    let idle: u64 = 0
+    let probed_at: Option<u64> = .None
+    for round in 0..160 {
+        let ms = 1000 + 5 * round
+        // The window is full by now.
+        if round == 100 {
+            assert bytes_in_flight(p.client.recovery) + 1452 > p.client.recovery.window.size
+            p.client.sizes = SizeSearch { is_busy: true, ..new_search(9000) }
+        }
+        // While that pauses, room adds up, so it must not be what helps.
+        p.client.recovery.pacer = Pacer { filled_at: at_ms(ms) }
+        let sent: u64 = 0
+        while p.client.transmit(mut batch, at_ms(ms)) {
+            for d in batch.items { if d.len == 9000 { probed_at = .Some(round) } }
+            sent += batch.items.len()
+            p.client.sent(mut batch, batch.items.len(), at_ms(ms))
+        }
+        if round >= 100 && sent == 0 { idle += 1 }
+        if probed_at is .Some(_) { break }
+        if round < 100 { continue }
+        // Two more have arrived.
+        let ack = std.bytes.Bytes.new()
+        write_ack(mut ack, [AckRange { smallest: first, largest: first + 2 * (round - 100) + 1 }], 0, .None)?
+        tell(mut p, ms + 1, ack)?
+    }
+    // Data waits for no more than what makes room for it.
+    assert probed_at is .Some(_) && idle <= 4
+}
+
 /// A window at the start of a stage, 30% below its peak.
 priv fn cut_window(datagram: u64) -> Window {
     let w = Window { size: 700_000, datagram, threshold: 1, peak: 1_000_000, prior: 1_000_000 }
