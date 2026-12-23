@@ -8,6 +8,8 @@ pub struct RemotePlan {
     pub stream_window: u64 = 1_000_000
     pub connection_window: u64 = 1_000_000
     pub streams: u64 = 100
+    /// Whether it asks for another key share, which takes one more round trip.
+    pub asks_again: bool = false
     /// Whether it sends back what it gets. Otherwise it answers the end of a stream with `download` bytes.
     pub echoes: bool = true
     pub download: u64 = 0
@@ -46,6 +48,7 @@ priv fn planned_server(plan: RemotePlan) -> TestServer {
     let script = stream_server(plan.stream_window, plan.connection_window, plan.streams)
     script.plan.host = plan.host.clone()
     script.plan.alpn = plan.alpn.clone()
+    if plan.asks_again { script.plan.group = .Secp256r1 }
     let server = new_server(script)
     server.streams.echoes = plan.echoes
     server.streams.download = plan.download

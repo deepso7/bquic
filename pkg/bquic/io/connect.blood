@@ -119,7 +119,7 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
         // The last one left gets all the time there is.
         let limit = until
         if addresses.len() > 1 { limit = std.num.min<std.time.Instant>(until, time_limit(std.time.nanos(head_start))) }
-        try { return connect_one(addresses[i], plan, limit)? } catch {
+        try { return connect_one(addresses[i], plan, limit, until)? } catch {
             Error.Io(error) => {
                 let _ = addresses.try_remove(i)
                 if addresses.is_empty() { fail .Io(error.clone()) }
@@ -128,6 +128,8 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
                 if instant() >= until { fail .Timeout }
                 i += 1
             }
+            // The idle timeout can be shorter than a later round.
+            Error.Closed(cause) if cause is .IdleTimeout && addresses.len() > 1 => i += 1
             _ => ?
         }
         if i >= addresses.len() {
@@ -137,7 +139,8 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
     }
 }
 
-priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, until: std.time.Instant) -> Client
+/// Connects to a server that answers by `limit`, and is done by `until`.
+priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Instant, until: std.time.Instant) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error } {
     let socket = open_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
@@ -150,8 +153,12 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, until: std.time.Ins
     while c.connection.peer() is .None {
         check_open(c)?
         if c.socket.unreachable is .Some(kind) { fail .Io(std.sys.IoError { kind, path: address.text() }) }
-        wait_until(mut c, until)?
+        wait_until(mut c, if c.socket.received > 0 { until } else { limit })?
     }
+    // The server waits for the end of our side of the handshake, and the application may not come back
+    // soon.
+    send_waiting(mut c)?
+    check_open(c)?
     c
 }
 

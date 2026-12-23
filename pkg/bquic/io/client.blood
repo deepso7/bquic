@@ -103,6 +103,11 @@ priv fn take_turn(mut c: Client, until: Option<std.time.Instant>) needs { std.sy
     }
 }
 
+/// Sends what there is, without waiting.
+priv fn send_waiting(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let _ = send_batches(mut c.socket, mut c.connection) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+}
+
 /// Whether the connection has a timer that is due.
 priv fn is_overdue(c: Client) -> bool needs { std.sys.Clock } { c.connection.deadline() is .Some(at) && at <= instant() }
 
