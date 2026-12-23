@@ -332,7 +332,8 @@ async def main():
             clients["aioquic"] = (f"aioquic {aioquic.__version__}", [sys.executable, pathlib.Path(__file__).parent / "aioquic_client.py"], "echo")
             if args.quinn:
                 clients["quinn"] = (f"quinn {QUINN_VERSION}", [args.quinn / "quinn-client"], "echo")
-            container = start_container(args.image, folder)
+            wants_ngtcp2 = not args.servers or any(s.startswith("to-us-ngtcp2") for s in args.servers)
+            container = start_container(args.image, folder) if wants_ngtcp2 else None
             clients["ngtcp2"] = ("ngtcp2 (Blood's pkg/quic)", ["docker", "exec", container, "client"], "echo")
             for key, (name, client, both) in clients.items():
                 checks |= {

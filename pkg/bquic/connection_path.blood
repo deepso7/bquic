@@ -79,6 +79,9 @@ priv fn is_probing(payload: [u8]) -> bool {
 /// Sends to `address` from now on, from which `received` bytes have come.
 priv fn move_to(mut c: Connection, address: std.sys.SocketAddr, received: u64) {
     let before = if c.validation is .Some(v) { v.before } else { c.path.address }
+    // Their answers would have to go where the questions came from (RFC 9000 section 8.2.2). The client
+    // asks again.
+    c.challenges.clear()
     if address == before {
         // It never left, or came back.
         settle_at(mut c, before)
