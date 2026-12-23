@@ -1,0 +1,482 @@
+/// Every stream of a connection, and the limits they share (RFC 9000 sections 2 to 4).
+///
+/// An open stream has a slot in `Streams.slots`, whose number the functions here call `i`. It is
+/// freed once both parts are over. Of a closed stream nothing is left but that its index is below
+/// `StreamKind.opened`, which is enough to know a late frame for it.
+///
+/// A stream that may have something to send is in `Streams.ready`, and they take turns.
+namespace bquic
+
+/// How much a connection takes in at once, and holds.
+///
+/// Whatever the peer does, what comes in takes at most about twice `connection_window`, and 128 KiB for
+/// each open stream. What goes out takes up to twice `send_buffer` for each stream written to.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// How many bytes the peer may send on a stream before the application has read them. At most
+    /// this much arrives per round trip.
+    pub stream_window: u64 = 1_048_576
+    /// The same for all streams together.
+    pub connection_window: u64 = 4_194_304
+    /// How many bidirectional streams of the peer's may be open at once, up to 65,536.
+    pub bidi_streams: u64 = 100
+    /// How many unidirectional ones, up to 65,536.
+    pub uni_streams: u64 = 100
+    /// How many bytes a stream holds that were written and the peer hasn't acknowledged, at least 1.
+    pub send_buffer: u64 = 1_048_576
+}
+
+/// The most streams of a kind that `Limits` may allow. A single frame can open them all.
+priv const MAX_OPEN_STREAMS: u64 = 65_536
+
+/// The largest empty buffer that a stream keeps.
+priv const KEPT_RING: u64 = 131_072
+
+priv struct StreamState {
+    pub stream: Stream
+    pub send: SendPart
+    pub receive: ReceivePart
+    /// Whether it is in `Streams.ready`.
+    priv is_ready: bool = false
+    /// Whether these events are in the queue.
+    pub readable_queued: bool = false
+    pub writable_queued: bool = false
+}
+
+/// Where to find an open stream.
+@derive(Copy)
+priv struct OpenStream {
+    priv index: u64
+    priv slot: u64
+}
+
+/// The streams of one type (RFC 9000 section 2.1, table 1).
+priv struct StreamKind {
+    /// How many there have ever been. They are opened in order, without gaps.
+    pub opened: u64 = 0
+    /// How many there may ever be: the peer's MAX_STREAMS for our streams, and ours for the peer's.
+    pub limit: u64 = 0
+    /// Whether the MAX_STREAMS that said so was lost.
+    pub limit_lost: bool = false
+    /// Those still open, lowest first.
+    priv open: Vec<OpenStream> = []
+    /// Whether `open` failed, so `StreamsAvailable` is owed.
+    pub refused: bool = false
+    /// The limit named in the last STREAMS_BLOCKED.
+    pub blocked_at: Option<u64> = .None
+}
+
+priv struct Streams {
+    priv role: Role
+    pub limits: Limits
+    /// Indexed by the two lowest bits of a stream's ID.
+    pub kinds: [StreamKind; 4]
+    /// The MAX_STREAM_DATA that streams of each kind start with, from the peer.
+    pub first_limits: [u64; 4] = [0, 0, 0, 0]
+    pub slots: Vec<StreamState> = []
+    priv free: Vec<u64> = []
+    /// Streams that may have something to send, the next one first.
+    priv ready: Vec<u64> = []
+
+    /// The peer's MAX_DATA, and how much of it is used.
+    pub send_limit: u64 = 0
+    pub sent: u64 = 0
+    /// The limit named in the last DATA_BLOCKED.
+    pub blocked_at: Option<u64> = .None
+
+    /// Our MAX_DATA, and how much of it the peer has used.
+    pub limit: u64
+    pub received: u64 = 0
+    /// How much of that was read or thrown away.
+    pub consumed: u64 = 0
+    /// Whether the MAX_DATA that gave `limit` was lost.
+    pub limit_lost: bool = false
+}
+
+priv fn new_streams(role: Role, limits: Limits) -> Streams {
+    let kinds = [StreamKind {}, StreamKind {}, StreamKind {}, StreamKind {}]
+    let peers: u64 = if role is .Client { 1 } else { 0 }
+    kinds[peers].limit = limits.bidi_streams
+    kinds[peers + 2].limit = limits.uni_streams
+    Streams { role, limits, kinds, limit: limits.connection_window }
+}
+
+priv fn kind_index(stream: Stream) -> u64 { stream.id & 3 }
+
+priv fn is_ours(st: Streams, kind: u64) -> bool { (kind & 1 == 0) == (st.role is .Client) }
+
+priv fn kind_dir(kind: u64) -> Dir { if kind & 2 == 0 { .Bidi } else { .Uni } }
+
+/// How many streams of the peer's of this kind may be open at once.
+priv fn open_limit(st: Streams, kind: u64) -> u64 {
+    if kind_dir(kind) is .Bidi { st.limits.bidi_streams } else { st.limits.uni_streams }
+}
+
+/// Where in `k.open` the stream with this index is, or would be.
+priv fn open_position(k: StreamKind, index: u64) -> u64 {
+    let from: u64 = 0
+    let to = k.open.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if k.open[middle].index < index { from = middle + 1 } else { to = middle }
+    }
+    from
+}
+
+/// The slot of a stream, if it is open.
+priv fn find_slot(st: Streams, stream: Stream) -> Option<u64> {
+    let kind = kind_index(stream)
+    let at = open_position(st.kinds[kind], stream.id >> 2)
+    if at < st.kinds[kind].open.len() && st.kinds[kind].open[at].index == stream.id >> 2 { return .Some(st.kinds[kind].open[at].slot) }
+    .None
+}
+
+/// Opens the next stream of a kind, whose limit the caller has checked.
+priv fn open_next(mut st: Streams, kind: u64) -> Stream {
+    let index = st.kinds[kind].opened
+    let stream = Stream { id: (index << 2) | kind }
+    let ours = is_ours(st, kind)
+    let one_way = kind_dir(kind) is .Uni
+    let window = st.limits.stream_window
+    let state = StreamState {
+        stream,
+        send: SendPart { data: SendBuffer { limit: st.first_limits[kind] }, over: one_way && !ours },
+        receive: ReceivePart { data: Reassembly { limit: window }, limit: window, over: one_way && ours },
+    }
+    let slot = st.slots.len()
+    if st.free.try_pop() is .Some(old) {
+        slot = old
+        st.slots[slot] = move state
+    } else {
+        st.slots.push(state)
+    }
+    st.kinds[kind].open.push(OpenStream { index, slot })
+    st.kinds[kind].opened += 1
+    stream
+}
+
+/// The slot that a frame is about, or `.None` if the stream is closed, and the frame late.
+/// `to_sender` is for the frames that only the receiver of a stream sends: MAX_STREAM_DATA and
+/// STOP_SENDING.
+///
+/// A frame for a new stream of the peer's opens it, and every lower one (RFC 9000 section 3.2). One
+/// for a stream of ours that doesn't exist, or that can't go that way, is a `StreamStateError` (RFC
+/// 9000 sections 19.4 to 19.13), and one past the limit a `StreamLimitError` (section 4.6).
+priv fn stream_for_frame(mut st: Streams, mut events: Vec<Event>, stream: Stream, to_sender: bool) -> Option<u64> fails { TransportError } {
+    let kind = kind_index(stream)
+    let index = stream.id >> 2
+    let ours = is_ours(st, kind)
+    if kind_dir(kind) is .Uni && to_sender != ours { fail .StreamStateError }
+    if ours && index >= st.kinds[kind].opened { fail .StreamStateError }
+    if !ours {
+        if index >= st.kinds[kind].limit { fail .StreamLimitError }
+        while st.kinds[kind].opened <= index { events.push(.Opened(open_next(mut st, kind))) }
+    }
+    find_slot(st, stream)
+}
+
+/// Forgets a stream whose parts are both over.
+priv fn settle_stream(mut st: Streams, mut events: Vec<Event>, i: u64) {
+    if !st.slots[i].send.over || !st.slots[i].receive.over { return }
+    let stream = st.slots[i].stream
+    drop_readable(mut st.slots[i], mut events)
+    drop_writable(mut st.slots[i], mut events)
+    if st.slots[i].is_ready { st.ready.retain { r => r != i } }
+    let kind = kind_index(stream)
+    let at = open_position(st.kinds[kind], stream.id >> 2)
+    let _ = st.kinds[kind].open.try_remove(at)
+    // Frees its buffers.
+    st.slots[i] = StreamState { stream, send: SendPart {}, receive: ReceivePart { data: Reassembly { limit: 0 }, limit: 0 } }
+    st.free.push(i)
+}
+
+/// Queues `Readable`, unless it is queued already.
+priv fn queue_readable(mut s: StreamState, mut events: Vec<Event>) {
+    if s.readable_queued { return }
+    s.readable_queued = true
+    events.push(.Readable(s.stream))
+}
+
+priv fn queue_writable(mut s: StreamState, mut events: Vec<Event>) {
+    s.send.wants_room = false
+    if s.writable_queued { return }
+    s.writable_queued = true
+    events.push(.Writable(s.stream))
+}
+
+/// Takes `Readable` back out of the queue, because it is no longer true.
+priv fn drop_readable(mut s: StreamState, mut events: Vec<Event>) {
+    if !s.readable_queued { return }
+    s.readable_queued = false
+    let stream = s.stream
+    events.retain { e => e != .Readable(stream) }
+}
+
+priv fn drop_writable(mut s: StreamState, mut events: Vec<Event>) {
+    if !s.writable_queued { return }
+    s.writable_queued = false
+    let stream = s.stream
+    events.retain { e => e != .Writable(stream) }
+}
+
+/// Queues `StreamsAvailable` where it is owed.
+priv fn announce_streams(mut st: Streams, mut events: Vec<Event>) {
+    for kind in 0..4 {
+        if !st.kinds[kind].refused || st.kinds[kind].opened >= st.kinds[kind].limit { continue }
+        st.kinds[kind].refused = false
+        events.push(.StreamsAvailable(kind_dir(kind)))
+    }
+}
+
+/// Puts a stream in line to send, if it isn't there. It may turn out to have nothing.
+priv fn mark_ready(mut st: Streams, i: u64) {
+    if st.slots[i].is_ready { return }
+    st.slots[i].is_ready = true
+    st.ready.push(i)
+}
+
+/// How much new data the peer's MAX_DATA still allows.
+priv fn send_credit(st: Streams) -> u64 { st.send_limit - st.sent }
+
+/// Whether a stream has a frame that can go out now.
+priv fn has_frame(st: Streams, i: u64) -> bool {
+    st.slots[i].send.reset_due || st.slots[i].receive.stop_due || is_limit_due(st.slots[i].receive)
+        || is_blocked_unsaid(st.slots[i].send) || has_stream_frame(st.slots[i].send, send_credit(st))
+}
+
+/// Whether a stream is held back only by the limit of the connection.
+priv fn waits_for_connection(st: Streams, i: u64) -> bool { send_credit(st) == 0 && has_new_data(st.slots[i].send) }
+
+/// Whether any stream has a frame that can go out now.
+priv fn has_ready_stream(st: Streams) -> bool {
+    for i in st.ready { if has_frame(st, i) { return true } }
+    false
+}
+
+/// Takes the next stream with a frame that can go out. `mark_ready` puts it behind the others again.
+/// Those that wait for the connection keep their place.
+priv fn take_ready_stream(mut st: Streams) -> Option<u64> {
+    let at: u64 = 0
+    while at < st.ready.len() {
+        let i = st.ready[at]
+        let found = has_frame(st, i)
+        if !found && waits_for_connection(st, i) {
+            at += 1
+            continue
+        }
+        let _ = st.ready.try_remove(at)
+        st.slots[i].is_ready = false
+        if found { return .Some(i) }
+    }
+    .None
+}
+
+/// What our MAX_DATA should be.
+priv fn wanted_data_limit(st: Streams) -> u64 { std.num.min<u64>(st.consumed + st.limits.connection_window, MAX_VARINT) }
+
+/// Whether to send MAX_DATA (RFC 9000 section 4.2). Unread streams can take up most of the window. So
+/// when the peer is about to run out, it gets even the little that others have freed.
+priv fn is_data_limit_due(st: Streams) -> bool {
+    let wanted = wanted_data_limit(st)
+    st.limit_lost || is_worth_raising(st.limit, wanted, st.limits.connection_window)
+        || (wanted > st.limit && st.limit - st.received < MAX_DATAGRAM)
+}
+
+/// How many streams of a kind the peer may ever open, so that the right number can be open at once.
+priv fn wanted_stream_limit(st: Streams, kind: u64) -> u64 {
+    let closed = st.kinds[kind].opened - st.kinds[kind].open.len()
+    std.num.min<u64>(closed + open_limit(st, kind), MAX_STREAM_COUNT)
+}
+
+/// Whether to send MAX_STREAMS (RFC 9000 section 4.6): like MAX_DATA, for every quarter, or if the
+/// peer has run out.
+priv fn is_stream_limit_due(st: Streams, kind: u64) -> bool {
+    if is_ours(st, kind) { return false }
+    let wanted = wanted_stream_limit(st, kind)
+    st.kinds[kind].limit_lost || is_worth_raising(st.kinds[kind].limit, wanted, open_limit(st, kind))
+        || (wanted > st.kinds[kind].limit && st.kinds[kind].opened == st.kinds[kind].limit)
+}
+
+/// Whether to say that the peer's limit keeps us from opening a stream, once for each limit.
+priv fn is_stream_block_unsaid(st: Streams, kind: u64) -> bool {
+    st.kinds[kind].refused && st.kinds[kind].blocked_at != .Some(st.kinds[kind].limit)
+}
+
+/// Whether to say that the peer's MAX_DATA holds back data, once for each limit.
+priv fn is_data_block_unsaid(st: Streams) -> bool {
+    if send_credit(st) > 0 || st.blocked_at == .Some(st.send_limit) { return false }
+    for i in st.ready { if has_new_data(st.slots[i].send) { return true } }
+    false
+}
+
+/// Whether there is a frame about streams to send.
+priv fn has_stream_frames(st: Streams) -> bool {
+    if is_data_limit_due(st) || is_data_block_unsaid(st) { return true }
+    for kind in 0..4 { if is_stream_limit_due(st, kind) || is_stream_block_unsaid(st, kind) { return true } }
+    has_ready_stream(st)
+}
+
+/// Counts data up to `end` against both limits, and checks it against the final size (RFC 9000
+/// sections 4.1 and 4.5). `is_final` means the stream ends there.
+priv fn count_received(mut st: Streams, i: u64, end: u64, is_final: bool) fails { TransportError } {
+    let highest = st.slots[i].receive.highest
+    if st.slots[i].receive.final_size is .Some(size) {
+        if end > size || (is_final && end != size) { fail .FinalSizeError }
+    } else if is_final && end < highest {
+        fail .FinalSizeError
+    }
+    if end > st.slots[i].receive.limit { fail .FlowControlError }
+    if end > highest {
+        if end - highest > st.limit - st.received { fail .FlowControlError }
+        st.received += end - highest
+        st.slots[i].receive.highest = end
+        // Nobody will read it.
+        if st.slots[i].receive.stopped is .Some(_) { st.consumed += end - highest }
+    }
+    if is_final { st.slots[i].receive.final_size = .Some(end) }
+}
+
+/// Throws away what wasn't read, and what will still come.
+priv fn discard_received(mut st: Streams, i: u64) {
+    st.consumed += st.slots[i].receive.highest - st.slots[i].receive.data.ring.start
+    st.slots[i].receive.data = Reassembly { limit: 0 }
+}
+
+/// A STREAM frame. `data` ends by 2^62 - 1, as `next_frame` checks.
+priv fn take_stream_data(mut st: Streams, mut events: Vec<Event>, stream: Stream, offset: u64, data: [u8], fin: bool) fails { TransportError } {
+    let .Some(i) = stream_for_frame(mut st, mut events, stream, false)? else { return }
+    let had_everything = has_everything(st.slots[i].receive)
+    count_received(mut st, i, offset + data.len(), fin)?
+    if st.slots[i].receive.reset is .Some(_) { return }
+    if st.slots[i].receive.stopped is .Some(_) {
+        if fin { end_stopped(mut st, mut events, i) }
+        return
+    }
+    let before = in_order_end(st.slots[i].receive)
+    // Only countless tiny pieces are refused here: the limits were checked.
+    add_received_data(mut st.slots[i].receive.data, offset, data) catch { ReassemblyFull {} => fail .InternalError }
+    let is_whole = !had_everything && has_everything(st.slots[i].receive)
+    if in_order_end(st.slots[i].receive) > before || is_whole { queue_readable(mut st.slots[i], mut events) }
+}
+
+/// The end of a stream that we don't read came, so there is nothing left to stop.
+priv fn end_stopped(mut st: Streams, mut events: Vec<Event>, i: u64) {
+    st.slots[i].receive.stop_due = false
+    st.slots[i].receive.over = true
+    settle_stream(mut st, mut events, i)
+}
+
+/// A RESET_STREAM frame (RFC 9000 section 3.2). It changes nothing if the end and all before it came
+/// already.
+priv fn take_stream_reset(mut st: Streams, mut events: Vec<Event>, stream: Stream, code: u64, final_size: u64) fails { TransportError } {
+    let .Some(i) = stream_for_frame(mut st, mut events, stream, false)? else { return }
+    let had_everything = has_everything(st.slots[i].receive)
+    count_received(mut st, i, final_size, true)?
+    if st.slots[i].receive.stopped is .Some(_) { return end_stopped(mut st, mut events, i) }
+    if had_everything || st.slots[i].receive.reset is .Some(_) { return }
+    discard_received(mut st, i)
+    st.slots[i].receive.reset = .Some(code)
+    queue_readable(mut st.slots[i], mut events)
+}
+
+/// A STOP_SENDING frame, which a RESET_STREAM with the same code answers (RFC 9000 section 3.5).
+priv fn take_stop(mut st: Streams, mut events: Vec<Event>, stream: Stream, code: u64) fails { TransportError } {
+    let .Some(i) = stream_for_frame(mut st, mut events, stream, true)? else { return }
+    if st.slots[i].send.over || st.slots[i].send.reset is .Some(_) { return }
+    reset_sending(mut st.slots[i].send, code)
+    mark_ready(mut st, i)
+    if st.slots[i].send.finished {
+        // The application is done with it, and needn't hear.
+        st.slots[i].send.told = true
+    } else {
+        st.slots[i].send.stopped = .Some(code)
+        queue_writable(mut st.slots[i], mut events)
+    }
+}
+
+/// A MAX_STREAM_DATA frame. A lower limit than before means nothing (RFC 9000 section 4.1).
+priv fn take_stream_limit(mut st: Streams, mut events: Vec<Event>, stream: Stream, max: u64) fails { TransportError } {
+    let .Some(i) = stream_for_frame(mut st, mut events, stream, true)? else { return }
+    if st.slots[i].send.data.limit >= max { return }
+    st.slots[i].send.data.limit = max
+    mark_ready(mut st, i)
+}
+
+/// The peer has a frame about streams. `f` may be of another kind.
+priv fn stream_frame_acked(mut st: Streams, mut events: Vec<Event>, f: SentFrame) {
+    match f {
+        .Stream { stream, range, fin } => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            if st.slots[i].send.over || st.slots[i].send.reset is .Some(_) { return }
+            let start = st.slots[i].send.data.ring.start
+            data_acked(mut st.slots[i].send.data, range)
+            if fin {
+                st.slots[i].send.fin_acked = true
+                st.slots[i].send.fin_due = false
+            }
+            if st.slots[i].send.data.ring.start > start {
+                trim_ring(mut st.slots[i].send.data.ring, KEPT_RING)
+                if st.slots[i].send.wants_room { queue_writable(mut st.slots[i], mut events) }
+            }
+            check_sending_over(mut st.slots[i].send)
+            settle_stream(mut st, mut events, i)
+        }
+        .ResetStream(stream) => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            st.slots[i].send.reset_acked = true
+            st.slots[i].send.reset_due = false
+            check_sending_over(mut st.slots[i].send)
+            settle_stream(mut st, mut events, i)
+        }
+        .StopSending(stream) => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            st.slots[i].receive.stop_due = false
+            // Otherwise the size is still to come, and counts towards MAX_DATA.
+            if st.slots[i].receive.final_size is .Some(_) { end_stopped(mut st, mut events, i) }
+        }
+        _ => {}
+    }
+}
+
+/// A frame about streams was lost, or goes into a probe. What it said is sent again if it still
+/// matters, and with the newest limits (RFC 9000 section 13.3). `f` may be of another kind.
+priv fn stream_frame_lost(mut st: Streams, f: SentFrame) {
+    match f {
+        .Stream { stream, range, fin } => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            if st.slots[i].send.over || st.slots[i].send.reset is .Some(_) { return }
+            send_again(mut st.slots[i].send.data, range)
+            if fin && !st.slots[i].send.fin_acked { st.slots[i].send.fin_due = true }
+            mark_ready(mut st, i)
+        }
+        .ResetStream(stream) => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            if st.slots[i].send.reset_acked { return }
+            st.slots[i].send.reset_due = true
+            mark_ready(mut st, i)
+        }
+        .StopSending(stream) => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            if st.slots[i].receive.over { return }
+            st.slots[i].receive.stop_due = true
+            mark_ready(mut st, i)
+        }
+        .MaxStreamData { stream, max } => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            if st.slots[i].receive.limit != max { return }
+            st.slots[i].receive.limit_lost = true
+            mark_ready(mut st, i)
+        }
+        .StreamDataBlocked { stream, limit } => {
+            let .Some(i) = find_slot(st, stream) else { return }
+            if st.slots[i].send.blocked_at != .Some(limit) { return }
+            st.slots[i].send.blocked_at = .None
+            mark_ready(mut st, i)
+        }
+        .MaxData(max) => if max == st.limit { st.limit_lost = true }
+        .MaxStreams { kind, max } => if max == st.kinds[kind].limit { st.kinds[kind].limit_lost = true }
+        .DataBlocked(limit) => if st.blocked_at == .Some(limit) { st.blocked_at = .None }
+        .StreamsBlocked { kind, limit } => if st.kinds[kind].blocked_at == .Some(limit) { st.kinds[kind].blocked_at = .None }
+        _ => {}
+    }
+}

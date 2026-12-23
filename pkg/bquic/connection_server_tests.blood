@@ -28,6 +28,12 @@ pub struct ServerAnswer {
 @derive(Copy, Eq, Show)
 pub struct PlanFailed {}
 
+/// The transport parameters in a ClientHello.
+pub fn client_parameters(hello: [u8]) -> TransportParameters fails { PlanFailed } {
+    let raw = hello_extension(hello, EXT_QUIC_TRANSPORT_PARAMETERS) ?? fail PlanFailed {}
+    TransportParameters.decode(raw, .Client) ?? fail PlanFailed {}
+}
+
 pub fn wall_time() -> std.time.Timestamp { NOW }
 
 /// A NewSessionTicket.
@@ -151,6 +157,7 @@ priv linear struct TestServer {
     /// Frames for 1-RTT packets, and whether each has yet to be sent. The first is HANDSHAKE_DONE.
     priv extras: Vec<Vec<u8>> = []
     priv due: Vec<bool> = []
+    pub streams: ServerStreams
     /// For the amplification limit, until the client's address is validated.
     priv bytes_in: u64 = 0
     priv bytes_out: u64 = 0
@@ -162,7 +169,14 @@ priv linear struct TestServer {
 priv fn new_server(script: ServerScript) -> TestServer {
     let keys: Vec<Option<SpaceKeys>> = Vec.new_linear()
     for _ in 0..3 { keys.push_linear(.None) }
-    TestServer { script: script.clone(), client_id: id_of(b""), seen: [received(0), received(0), received(25)], keys, generations: Vec.new_linear() }
+    TestServer {
+        script: script.clone(),
+        client_id: id_of(b""),
+        seen: [received(0), received(0), received(25)],
+        keys,
+        generations: Vec.new_linear(),
+        streams: new_server_streams(script.plan.parameters),
+    }
 }
 
 priv fn wipe_server(move s: TestServer) {
@@ -355,7 +369,12 @@ priv fn server_frames_in(mut s: TestServer, payload: [u8], kind: PacketKind, spa
                 add_received_data(mut s.input[i], offset, chunk_bytes(payload, data)) ?? fail .CryptoBufferExceeded
                 read_in_order(mut s.input[i], mut s.got[i], std.u64.MAX)
             }
+            .Stream { stream, offset, data, fin } => {
+                eliciting = true
+                server_takes_data(mut s, stream, offset, chunk_bytes(payload, data), fin)?
+            }
             other => {
+                server_takes_control(mut s, other)
                 let reason = Chunk {}
                 if other is .Close { reason: r, .. } { reason = r }
                 if other is .ApplicationClose { reason: r, .. } { reason = r }
@@ -372,15 +391,17 @@ priv fn apply_server_results(mut s: TestServer, i: u64) {
         match f {
             .Ack(largest) => forget_received(mut s.seen[i], largest)
             .Crypto(range) => data_acked(mut s.output[i], range)
-            .RetireConnectionId(_) => {}
+            _ => server_frame_acked(mut s.streams, f)
         }
     }
+    if i == 2 { for n in 0..s.streams.all.len() { server_closes(mut s, n) } }
     for f in s.recovery.resend {
         match f {
             .Ack(_) => {}
             .Crypto(range) => send_again(mut s.output[i], range)
             // Stands for one of `extras`, since a server never retires anything here.
             .RetireConnectionId(n) => s.due[n] = true
+            _ => server_frame_lost(mut s.streams, f)
         }
     }
 }
@@ -396,6 +417,7 @@ priv fn server_tls(mut s: TestServer, now: std.time.Instant) fails { ServerBroke
             queue_data(mut s.output[0], bquic.tls.hello_retry(s.script.plan)?)
             return
         }
+        server_reads_parameters(mut s.streams, bquic.tls.client_parameters(hello)?)
         let plan = s.script.plan.clone()
         plan.parameters.original_destination_connection_id = .Some(s.script.claimed_original ?? s.original ?? fail ServerBroken {})
         plan.parameters.initial_source_connection_id = s.script.claimed_source ?? s.script.id
@@ -423,7 +445,7 @@ priv fn server_wants(s: TestServer, i: u64, now: std.time.Instant) -> bool {
     if s.keys[i] is .None { return false }
     if s.probe[i] || has_data_to_send(s.output[i]) { return true }
     if s.seen[i].ack_at is .Some(at) && at <= now { return true }
-    i == 2 && s.confirmed && s.due.contains(true)
+    i == 2 && s.confirmed && (s.due.contains(true) || server_stream_to_send(s) is .Some(_))
 }
 
 /// Whether the amplification limit stops the server, which then has no timers either (RFC 9002
@@ -474,6 +496,7 @@ priv fn server_transmit(mut s: TestServer, now: std.time.Instant) -> Vec<Vec<u8>
                     eliciting = true
                 }
             }
+            if i == 2 && s.confirmed && server_fills(mut s, mut frames, mut carried, room)? { eliciting = true }
             // Always leaves room for the packets that must follow.
             let spare = 20 + 100 * (last - i)
             if room > frames.len() + spare && take_to_send(mut s.output[i], room - frames.len() - spare) is .Some(range) {
@@ -591,9 +614,13 @@ priv struct Outcome {
 
 /// A client whose seed is the same every time.
 priv fn test_client(idle_ms: i64) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    limited_client(idle_ms, Limits {})?
+}
+
+priv fn limited_client(idle_ms: i64, limits: Limits) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
     let name = tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {}
     let config = ClientConfig {
-        server_name: name, roots: bquic.tls.trusted_roots()?, alpn: ["echo"], idle_timeout: std.time.millis(idle_ms),
+        server_name: name, roots: bquic.tls.trusted_roots()?, alpn: ["echo"], idle_timeout: std.time.millis(idle_ms), limits,
     }
     Connection.client(config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())?
 }
@@ -601,12 +628,18 @@ priv fn test_client(idle_ms: i64) -> Connection fails { bquic.tls.PlanFailed, bq
 /// Moves datagrams between the two until the handshake is confirmed and all is quiet, or the
 /// connection is over. `.None` if it never ends, or a rule of the interface is broken.
 priv fn run_network(mut t: std.Tape, mut c: Connection, mut s: TestServer, weather: Weather, from_ms: u64) -> Option<Outcome> {
+    run_with_app(mut t, mut c, mut s, mut App {}, weather, from_ms, 3000)
+}
+
+/// `run_network`, with an application that must be done too. `rounds` limits how often anything
+/// happens.
+priv fn run_with_app(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut app: App, weather: Weather, from_ms: u64, rounds: u64) -> Option<Outcome> {
     let done: Outcome = Outcome { events: [], confirmed: false, ms: from_ms, sent: 0 }
     let air: Vec<Travelling> = []
     let unsent = Batch.new()
     let blocked_until: u64 = 0
     let ms = from_ms
-    for _ in 0..3000 {
+    for _ in 0..rounds {
         let now = at_ms(ms)
         done.ms = ms
         if c.deadline() is .Some(at) && at <= now {
@@ -614,7 +647,7 @@ priv fn run_network(mut t: std.Tape, mut c: Connection, mut s: TestServer, weath
             // One call must be enough, or the driver spins.
             if c.deadline() is .Some(still) && still <= now { return .None }
         }
-        while c.event() is .Some(e) { done.events.push(e) }
+        while c.event() is .Some(e) { if !app_takes(mut app, mut c, e) { done.events.push(e) } }
 
         c.sent(mut unsent, 0, now)
         c.transmit(mut unsent, now)
@@ -632,7 +665,7 @@ priv fn run_network(mut t: std.Tape, mut c: Connection, mut s: TestServer, weath
 
         done.confirmed = c.is_confirmed()
         if c.deadline() is .None { return .Some(done) }
-        let is_quiet = air.is_empty() && done.confirmed && s.confirmed && c.in_flight() == 0 && !has_eliciting_to_send(c, 2)
+        let is_quiet = air.is_empty() && app_is_done(app) && done.confirmed && s.confirmed && c.in_flight() == 0 && !has_eliciting_to_send(c, 2)
         if is_quiet && bytes_in_flight(s.recovery) == 0 { return .Some(done) }
 
         let next = std.u64.MAX

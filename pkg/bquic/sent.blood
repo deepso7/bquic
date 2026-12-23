@@ -18,6 +18,17 @@ priv enum SentFrame {
     Crypto { range: ByteRange }
     /// A RETIRE_CONNECTION_ID frame.
     RetireConnectionId { sequence: u64 }
+    /// A STREAM frame, and whether it ended the stream.
+    Stream { stream: Stream, range: ByteRange, fin: bool }
+    ResetStream { stream: Stream }
+    StopSending { stream: Stream }
+    MaxData { max: u64 }
+    MaxStreamData { stream: Stream, max: u64 }
+    /// `kind` is an index into `Streams.kinds`.
+    MaxStreams { kind: u64, max: u64 }
+    DataBlocked { limit: u64 }
+    StreamDataBlocked { stream: Stream, limit: u64 }
+    StreamsBlocked { kind: u64, limit: u64 }
 }
 
 /// How a packet counts (RFC 9002 section 2).

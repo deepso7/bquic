@@ -137,8 +137,8 @@ priv fn wants_packet(c: Connection, s: u64) -> bool {
 priv fn has_eliciting_to_send(c: Connection, s: u64) -> bool {
     if c.keys[s] is .None { return false }
     if has_data_to_send(c.output[s]) { return true }
-    // Streams: those with data that flow control lets through.
-    s == 2 && (c.ping || !c.challenges.is_empty() || has_id_to_retire(c.peer_ids))
+    // Of the streams, what flow control lets through.
+    s == 2 && (c.ping || !c.challenges.is_empty() || has_id_to_retire(c.peer_ids) || has_stream_frames(c.streams))
 }
 
 /// Whether the next packet in the space with this index may be ack-eliciting.
@@ -171,8 +171,8 @@ priv fn next_header(c: Connection, space: Space) -> PacketHeader fails { Unencod
 /// The token for a packet in this space: a Retry's goes in every Initial (RFC 9000 section 8.1.2).
 priv fn initial_token(token: [u8], s: u64) -> [u8] { if s == 0 { token } else { token[..0] } }
 
-/// Fills `c.frames` with up to `room` bytes, and `c.sent_frames` to match. Returns whether they are
-/// ack-eliciting, which they may only be if `allowed`.
+/// Fills `c.frames` and `c.tail` with up to `room` bytes, and `c.sent_frames` to match. Returns
+/// whether they are ack-eliciting, which they may only be if `allowed`.
 priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool) -> bool fails { Unencodable } {
     let s = space_index(space)
     c.frames.clear()
@@ -197,7 +197,7 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool) -
         c.frames.push_bytes(ring_run(c.output[s].ring, ByteRange { start, end: range.end }))
         c.sent_frames.push(.Crypto(range))
     }
-    // Streams: their frames, last.
+    if space is .Application { fill_stream_frames(mut c, room)? }
     if c.probe[s] && c.frames.len() == quiet && quiet < room { c.frames.push_byte(0x01) }
     c.probe[s] = false
     c.frames.len() > quiet
@@ -219,28 +219,36 @@ priv fn fill_control_frames(mut c: Connection, room: u64) fails { Unencodable } 
         write_frame(mut c.frames, .PathResponse { data: c.challenges[answered] }, b"")?
         answered += 1
     }
+    if answered > 0 { c.answers.push(c.recovery.spaces[2].next_number) }
     c.challenges.drop_front(answered)
     // The answer must show that the path carries full-sized datagrams (RFC 9000 section 8.2.2).
     // These bytes are PADDING frames.
     if answered > 0 { c.frames.resize(room, 0) }
 }
 
-/// Seals `c.frames` into a packet and records it. `room` is what `packet_room` gave, and `last` ends
+/// Seals `c.frames` and `c.tail` into a packet and records it. `room` is what `packet_room` gave, and `last` ends
 /// the datagram.
 priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: u64, eliciting: bool, last: bool) fails { Unencodable } {
     let space = received_space(h.kind) ?? fail Unencodable {}
     let s = space_index(space)
     let start = batch.bytes.len()
     let datagram_at = c.writer.open_at ?? start
+    let tail = c.tail ?? StreamTail { slot: 0, range: ByteRange { start: 0, end: 0 } }
+    let tail_len = tail.range.end - tail.range.start
+    c.tail = .None
     {
         let .Some(keys) = c.keys[s] else { fail Unencodable {} }
         let to: Option<std.sys.SocketAddr> = if last { .Some(c.address) } else { .None }
-        seal_packet(mut c.writer, mut batch, h, initial_token(c.token, s), keys.seal, c.frames, b"", b"", to)?
+        // The data lies in one piece in the stream's buffer, or in two if it wraps around.
+        let a: [u8] = if tail_len > 0 { ring_run(c.streams.slots[tail.slot].send.data.ring, tail.range) } else { b"" }
+        let rest = ByteRange { start: tail.range.start + a.len(), end: tail.range.end }
+        let b: [u8] = if a.len() < tail_len { ring_run(c.streams.slots[tail.slot].send.data.ring, rest) } else { b"" }
+        seal_packet(mut c.writer, mut batch, h, initial_token(c.token, s), keys.seal, c.frames, a, b, to)?
     }
     c.sealed[s] += 1
     if s == 2 { for frame in c.sent_frames { if frame is .Ack(largest) { ack_written(mut c.updates, largest) } } }
     // Without padding this much of the datagram would be left.
-    let padded = batch.bytes.len() - datagram_at > MAX_DATAGRAM - (room - c.frames.len())
+    let padded = batch.bytes.len() - datagram_at > MAX_DATAGRAM - (room - c.frames.len() - tail_len)
     let kind: SentKind = if eliciting { .Eliciting } else if padded { .Padded } else { .Passive }
     packet_built(mut c.recovery, space, kind, batch.bytes.len() - start, c.sent_frames, last)
 }

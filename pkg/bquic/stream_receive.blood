@@ -1,0 +1,45 @@
+/// The receiving part of a stream (RFC 9000 section 3.2).
+namespace bquic
+
+/// What the peer sends on one stream, or `over` from the start if only we send on it.
+priv struct ReceivePart {
+    /// What the application hasn't read. Empty for good once the stream is reset or stopped.
+    pub data: Reassembly
+    /// The MAX_STREAM_DATA the peer has from us.
+    pub limit: u64
+    /// Whether the frame that said so was lost.
+    pub limit_lost: bool = false
+    /// The end of the data that came, whatever is missing before it.
+    pub highest: u64 = 0
+    /// Where the stream ends (RFC 9000 section 4.5).
+    pub final_size: Option<u64> = .None
+    /// The code of the peer's RESET_STREAM.
+    pub reset: Option<u64> = .None
+    /// The code the application gave to `stop`.
+    pub stopped: Option<u64> = .None
+    pub stop_due: bool = false
+    /// Nothing is left to do, for us or the application.
+    pub over: bool = false
+}
+
+/// How far the data has come without a gap.
+priv fn in_order_end(r: ReceivePart) -> u64 { r.data.ring.start + readable_len(r.data) }
+
+/// Whether everything came. Not to be asked once the data was thrown away.
+priv fn has_everything(r: ReceivePart) -> bool { r.final_size == .Some(in_order_end(r)) }
+
+/// What MAX_STREAM_DATA should be: as much again as `Reassembly.limit` past what was read.
+priv fn wanted_limit(r: ReceivePart) -> u64 { std.num.min<u64>(r.data.ring.start + r.data.limit, MAX_VARINT) }
+
+/// Whether to send MAX_STREAM_DATA. That is after every quarter of the window, so that the peer hears
+/// of it long before it runs out, but not for every packet. It is pointless once the size is known
+/// (RFC 9000 section 3.2).
+priv fn is_limit_due(r: ReceivePart) -> bool {
+    if r.final_size is .Some(_) || r.stopped is .Some(_) { return false }
+    r.limit_lost || is_worth_raising(r.limit, wanted_limit(r), r.data.limit)
+}
+
+/// Whether `wanted` is a quarter of `window` above `limit`.
+priv fn is_worth_raising(limit: u64, wanted: u64, window: u64) -> bool {
+    wanted > limit && wanted - limit >= window / 4
+}
