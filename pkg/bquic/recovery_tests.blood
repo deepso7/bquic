@@ -553,6 +553,25 @@ test "a packet for another address doesn't measure this path" {
     assert numbers_of(r.acked) == [1] && r.rtt == before && bytes_in_flight(r) == 0
 }
 
+test "a packet for another address doesn't make those before it late" {
+    let r = steady()?
+    for i in 0..3 { send_at(mut r, .Application, .Eliciting, 100) }
+    send_at(mut r, .Application, .Elsewhere, 100)
+    change_path(mut r, 1, at_ms(101))
+    let probe = r.timer
+    ack_at(mut r, .Application, only(4), 0, 105)?
+    assert r.resend.is_empty() && r.window == Window {} && r.timer == probe && r.spaces[2].loss_at is .None
+    // Nor beside others, next to it or not.
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 1 }, AckRange { smallest: 4, largest: 4 }], 0, 110)?
+    assert numbers_of(r.acked) == [1] && r.spaces[2].largest_acked == .Some(1) && r.spaces[2].loss_at is .None
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 1 }, AckRange { smallest: 3, largest: 4 }], 0, 115)?
+    assert numbers_of(r.acked) == [3] && r.spaces[2].largest_acked == .Some(3) && r.resend.is_empty() && r.window.size >= INITIAL_WINDOW
+    // Packet 2 is, once others that took its way are three ahead.
+    for i in 0..2 { send_at(mut r, .Application, .Eliciting, 120) }
+    ack_at(mut r, .Application, [AckRange { smallest: 3, largest: 5 }], 0, 125)?
+    assert numbers_of(r.resend) == [2]
+}
+
 test "a loss from before a cut doesn't undo it, though found at the same time" {
     let r = overtaken()?
     assert r.window.size == 50_000
