@@ -371,7 +371,8 @@ priv fn set_blocked(mut r: Recovery, is_blocked: bool, now: std.time.Instant) {
 }
 
 /// Starts anew on a path with nothing in common with the one before (RFC 9000 section 9.4). Packets sent
-/// up to now are still acknowledged and lost, but neither moves the window or the RTT.
+/// up to now are still acknowledged and lost, but neither moves the window or the RTT, nor do they take up
+/// room in the window.
 priv fn change_path(mut r: Recovery, now: std.time.Instant) {
     r.rtt = RttEstimator {}
     r.window = Window { recovery_from: .Some(now) }
@@ -379,6 +380,7 @@ priv fn change_path(mut r: Recovery, now: std.time.Instant) {
     r.patience = Patience {}
     r.window_before = .None
     r.path_since = .Some(now)
+    for i in 0..3 { leave_path(mut r.spaces[i]) }
     r.sampled_at = .None
     r.pto_count = 0
     arm_timer(mut r, now)
