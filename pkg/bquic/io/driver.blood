@@ -1,0 +1,127 @@
+/// What a client and a server do alike: they move datagrams between a socket and an engine while the
+/// application waits.
+namespace bquic.io
+
+/// The most events handed out before the socket gets a turn.
+priv const EVENTS_PER_TURN: u64 = 16
+
+/// `bquic.Connection` or `bquic.Endpoint`, which are driven in the same way.
+priv trait Engine {
+    fn take_in(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant)
+    fn fill(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) -> bool
+    fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant)
+    fn wakes_at(x: Self) -> Option<std.time.Instant>
+    fn run_timers(mut x: Self, now: std.time.Instant)
+}
+
+impl Engine for bquic.Connection {
+    fn take_in(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) { x.receive(mut batch, now) }
+    fn fill(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) -> bool { x.transmit(mut batch, now) }
+    fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant) { x.sent(mut batch, count, now) }
+    fn wakes_at(x: Self) -> Option<std.time.Instant> { x.deadline() }
+    fn run_timers(mut x: Self, now: std.time.Instant) { x.expire(now) }
+}
+
+impl Engine for bquic.Endpoint {
+    fn take_in(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) { x.receive(mut batch, now) }
+    fn fill(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) -> bool { x.transmit(mut batch, now) }
+    fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant) { x.sent(mut batch, count, now) }
+    fn wakes_at(x: Self) -> Option<std.time.Instant> { x.deadline() }
+    fn run_timers(mut x: Self, now: std.time.Instant) { x.expire(now) }
+}
+
+priv linear struct Driver<E> {
+    priv socket: Socket
+    priv engine: E
+    /// Whether the application is owed `Wake`.
+    priv woken: bool = false
+    /// How many events were handed out since the socket last had a turn.
+    priv handed_out: u64 = 0
+}
+
+priv fn instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+/// The end of a wait that starts now.
+priv fn time_limit(d: std.time.Duration) -> std.time.Instant needs { std.sys.Clock } {
+    std.time.Instant { ns: std.sys.Clock.now().saturating_add(std.num.max<i64>(d.ns, 0).to_u64()) }
+}
+
+/// Fails if the task was told to stop. `Poll.wait` returns early then, but doesn't say why.
+priv fn check_cancelled() fails { Error } { if std.tasks.scope_cancelled() { fail .Cancelled } }
+
+/// Sends, waits until there is something to do or `until`, and does it.
+priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time.Instant>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try {
+        d.handed_out = 0
+        // Neither more to send nor the news that nobody is there can wait.
+        let is_urgent = send_batches(mut d)? || d.socket.unreachable is .Some(_)
+        let wake_at = until
+        if d.engine.wakes_at() is .Some(at) { wake_at = .Some(std.num.min<std.time.Instant>(at, until ?? at)) }
+        let now = std.sys.Clock.now()
+        let timeout: Option<u64> = if wake_at is .Some(at) { .Some(if is_urgent { 0 } else { at.ns.saturating_sub(now) }) } else { .None }
+        let woken = wait_for_socket(mut d.socket, timeout)?
+        if woken.by_waker { d.woken = true }
+        if woken.readable && read_arrived(mut d.socket)? { d.engine.take_in(mut d.socket.arrived, instant()) }
+        if is_overdue(d) { d.engine.run_timers(instant()) }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+    }
+}
+
+/// Sends what the engine has to say. Returns whether there may be more.
+priv fn send_batches<E: Engine + ?Discard>(mut d: Driver<E>) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    // Drops what may no longer go out.
+    d.engine.count_sent(mut d.socket.unsent, 0, instant())
+    d.socket.blocked = false
+    for _ in 0..BATCHES_PER_TURN {
+        if !d.engine.fill(mut d.socket.unsent, instant()) { return false }
+        let count = send_unsent(mut d.socket)?
+        d.engine.count_sent(mut d.socket.unsent, count, instant())
+        if d.socket.blocked { return false }
+    }
+    true
+}
+
+/// Sends what there is, without waiting.
+priv fn send_waiting<E: Engine + ?Discard>(mut d: Driver<E>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    while send_batches(mut d) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) } {}
+}
+
+/// Whether the engine has a timer that is due.
+priv fn is_overdue<E: Engine + ?Discard>(d: Driver<E>) -> bool needs { std.sys.Clock } { d.engine.wakes_at() is .Some(at) && at <= instant() }
+
+/// `take_turn`, for calls that must be done by `until`.
+priv fn wait_until<E: Engine + ?Discard>(mut d: Driver<E>, until: std.time.Instant) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    check_cancelled()?
+    if instant() >= until { fail .Timeout }
+    take_turn(mut d, .Some(until))?
+}
+
+/// For the loop that hands out events: call it before looking for one. However fast the application is
+/// given events, the peers have to be answered in time. `had_turn` is false at first.
+priv fn keep_pace<E: Engine + ?Discard>(mut d: Driver<E>, mut had_turn: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    check_cancelled()?
+    if had_turn || (d.handed_out < EVENTS_PER_TURN && !is_overdue(d)) { return }
+    take_turn(mut d, .Some(instant()))?
+    had_turn = true
+}
+
+/// And this if there was none. With no time at all it still looks at what has arrived.
+priv fn wait_for_more<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time.Instant>, mut had_turn: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if had_turn && until is .Some(at) && instant() >= at { fail .Timeout }
+    take_turn(mut d, until)?
+    had_turn = true
+}
+
+/// Whether the application is owed `Wake`, which it now gets.
+priv fn take_wake<E: ?Discard>(mut d: Driver<E>) -> bool {
+    let woken = d.woken
+    d.woken = false
+    woken
+}
+
+priv fn new_waker<E: ?Discard>(mut d: Driver<E>) -> std.sys.Waker fails { Error } {
+    d.socket.poller.waker(std.sys.WAKE_TOKEN) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+}

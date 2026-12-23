@@ -148,26 +148,24 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
         close_socket(move socket)
         fail error
     } }
-    let c = Client { socket, connection, timeout: plan.timeout }
+    let c = Client { driver: Driver { socket, engine: move connection }, timeout: plan.timeout }
     errdefer c.close()
-    while c.connection.peer() is .None {
+    while c.driver.engine.peer() is .None {
         check_open(c)?
-        if c.socket.unreachable is .Some(kind) { fail .Io(std.sys.IoError { kind, path: address.text() }) }
-        wait_until(mut c, if c.socket.received > 0 { until } else { limit })?
+        if c.driver.socket.unreachable is .Some(kind) { fail .Io(std.sys.IoError { kind, path: address.text() }) }
+        wait_until(mut c.driver, if c.driver.socket.was_reached { until } else { limit })?
     }
     // The server waits for the end of our side of the handshake, and the application may not come back
     // soon.
-    send_waiting(mut c)?
+    send_waiting(mut c.driver)?
     check_open(c)?
     c
 }
 
 priv fn new_connection(address: std.sys.SocketAddr, plan: Plan) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
-    let random = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
-    for i in 0..32 { seed[i] = random[i] }
-    std.mem.volatile_zero(mut random)
+    fill_seed(mut seed)?
     let config = bquic.ClientConfig {
         server_name: plan.name.clone(),
         roots: plan.roots.clone(),
@@ -176,4 +174,11 @@ priv fn new_connection(address: std.sys.SocketAddr, plan: Plan) -> bquic.Connect
         limits: plan.limits,
     }
     bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadConfig(error) }
+}
+
+/// Fills `seed` with bytes that nobody can guess.
+priv fn fill_seed(mut seed: [u8; 32]) needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
+    for i in 0..32 { seed[i] = random[i] }
+    std.mem.volatile_zero(mut random)
 }

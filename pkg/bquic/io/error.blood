@@ -19,6 +19,8 @@ pub enum Error {
     Cancelled
     /// The connection has ended.
     Closed { cause: bquic.CloseCause }
+    /// The connection ended some time ago, and the server has forgotten why.
+    Gone
     /// The server's side of the TLS handshake was refused, such as its certificate.
     Tls { error: bquic.tls.HandshakeError }
     /// `connect` wants `host:port`, and brackets around an IPv6 address. `connect_addr` wants a name or
@@ -26,6 +28,8 @@ pub enum Error {
     BadAddress { address: str }
     /// No connection can be made with this `Config`.
     BadConfig { error: bquic.tls.BadConfig }
+    /// No client can be served with this `bquic.ServerConfig`.
+    BadServerConfig { error: bquic.BadServerConfig }
     /// The host's name wasn't resolved.
     Dns { error: std.sys.DnsError }
     /// The system's root certificates can't be used.
@@ -44,9 +48,11 @@ impl std.Show for Error {
             .Timeout => s.push("timed out")
             .Cancelled => s.push("cancelled")
             .Closed(cause) => s.push("the connection ended: $cause")
+            .Gone => s.push("the connection is gone")
             .Tls(error) => s.push("the TLS handshake failed: $error")
             .BadAddress(address) => s.push("not a usable address: $address")
             .BadConfig(error) => s.push("the configuration can't be used: $error")
+            .BadServerConfig(error) => s.push("the configuration can't be used: $error")
             .Dns(error) => s.push("the name wasn't resolved: $error")
             .Roots(error) => s.push("the system's root certificates can't be used: $error")
             .Io(error) => s.push("$error")

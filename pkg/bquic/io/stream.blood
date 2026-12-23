@@ -1,19 +1,15 @@
 /// Streams and events, as `bquic` has them but for what a driver adds.
 namespace bquic.io
 
-/// Which connection a stream or an event belongs to. A client has only one.
-@derive(Copy, Eq, Hash, Show)
-pub struct ConnId { priv number: u64 }
-
 /// A stream's name. Holding one doesn't keep the stream open.
 @derive(Copy, Eq, Hash, Show)
 pub struct Stream {
-    priv connection: ConnId
+    priv connection: bquic.ConnId
     priv stream: bquic.Stream
 }
 
-/// The connection it is on.
-pub fn Stream.connection(s: Stream) -> ConnId { s.connection }
+/// The connection it is on. A client has only one, `bquic.ONLY_CONNECTION`.
+pub fn Stream.connection(s: Stream) -> bquic.ConnId { s.connection }
 
 /// The ID as it appears on the wire.
 pub fn Stream.id(s: Stream) -> u64 { s.stream.id() }
@@ -40,4 +36,42 @@ pub enum Event {
     Wake
     /// The connection ended. This is the last event.
     Closed { cause: bquic.CloseCause }
+}
+
+/// Something that happened on a server.
+@derive(Eq, Show)
+pub enum ServerEvent {
+    /// A client has completed the handshake. `Server.peer` says what it asked for.
+    Connected { connection: bquic.ConnId }
+    /// A client opened a stream.
+    Opened { stream: Stream }
+    /// As in `Event`.
+    Readable { stream: Stream }
+    Writable { stream: Stream }
+    /// `open` failed, and now the client allows another stream.
+    StreamsAvailable { connection: bquic.ConnId, dir: bquic.Dir }
+    /// Someone called `wake` on a waker, once or more.
+    Wake
+    /// The connection ended, and this is the last of it. What it had received can be read until the next
+    /// call of `next`.
+    Closed { connection: bquic.ConnId, cause: bquic.CloseCause }
+}
+
+/// Fails if the connection has ended.
+priv fn check_not_closed(c: bquic.Connection) fails { Error } { if c.close_cause() is .Some(cause) { fail cause_error(cause) } }
+
+priv fn write_to(mut c: bquic.Connection, s: bquic.Stream, data: [u8]) -> u64 fails { Error } {
+    check_not_closed(c)?
+    c.write(s, data) catch { bquic.StreamStopped { code } => fail .StreamStopped(code) }
+}
+
+priv fn room_on(mut c: bquic.Connection, s: bquic.Stream) -> u64 fails { Error } {
+    check_not_closed(c)?
+    c.writable(s) catch { bquic.StreamStopped { code } => fail .StreamStopped(code) }
+}
+
+priv fn read_from(mut c: bquic.Connection, s: bquic.Stream, mut out: std.bytes.Bytes, max: u64) -> bquic.Read fails { Error } {
+    let r = c.read(s, mut out, max) catch { bquic.StreamReset { code } => fail .StreamReset(code) }
+    if r.len == 0 && !r.fin && max > 0 { check_not_closed(c)? }
+    r
 }

@@ -49,9 +49,10 @@ For anything else, use streams and events, which work the same on client and ser
 
 ```blood
 let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-let server = bquic.io.listen(addr, ServerConfig { identities: [move identity], alpn: ["echo"] })?
+let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
 defer server.close()
 
+let buf = std.bytes.Bytes.new()
 while server.next()? is .Some(e) {
     match e {
         .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
@@ -59,7 +60,7 @@ while server.next()? is .Some(e) {
     }
 }
 
-fn echo(mut server: Server, s: Stream, mut buf: Bytes) fails { Error } {
+fn echo(mut server: bquic.io.Server, s: bquic.io.Stream, mut buf: std.bytes.Bytes) fails { bquic.io.Error } {
     loop {
         buf.clear()
         let room = server.writable(s)?
@@ -72,6 +73,10 @@ fn echo(mut server: Server, s: Stream, mut buf: Bytes) fails { Error } {
 ```
 
 Reading only what can be written means there is never leftover data to keep. Unread bytes stay in the stream, and flow control slows the peer. If one stream fails, the handler abandons it and the server carries on.
+
+`listen` takes a `std.sys.SocketAddr` and the engine's own `bquic.ServerConfig`: unlike a client's, it has nothing that only a driver could supply. `chain` and `key` are the bytes of PEM files.
+
+An application hears of a connection when its handshake is complete. Those that fail before that are never mentioned, or anyone could fill the log.
 
 With one identity, the server uses it whatever name the client asks for. With several, it picks by name and refuses unknown ones.
 
@@ -87,7 +92,7 @@ With one identity, the server uses it whatever name the client asks for. With se
 | `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone |
 | `abandon(s, code)` | Both of those |
 
-A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, and for `connect` also `BadAddress`, `BadConfig`, `Dns` and `Roots`. A stream error never means the connection failed.
+A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, for `connect` also `BadAddress`, `BadConfig`, `Dns` and `Roots`, for `listen` also `BadServerConfig`, and on a server `Gone` for a connection that ended so long ago that nobody remembers why. A stream error never means the connection failed.
 
 Once the connection has ended, `open`, `write` and `writable` fail with `Closed`, so that a loop that ignores events ends too. So does `read`, once what had arrived is read.
 
@@ -104,7 +109,7 @@ There are no separate reset or stop events, so a handler that only knows how to 
 
 So handlers loop until they make no progress, as `echo` does. Nothing fires repeatedly while nothing changes, and idle streams aren't woken. At most one of each is queued per stream, so the queue is bounded.
 
-A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` it also carries its `ConnId`, which is what `open`, `disconnect`, `alpn` and `stats` take on a server.
+A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` it also carries its `bquic.ConnId`, which is what `open`, `disconnect`, `alpn` and `stats` take on a server.
 
 ### Time, cancellation, closing
 
@@ -127,7 +132,7 @@ scope {
 - `wake()` doesn't interrupt `request` or `shutdown`: the event comes after them.
 - If the task's scope is cancelled, waits fail with `Cancelled`. `Poll.wait` returns silently in that case, so the driver checks.
 - `disconnect(code, reason)` closes with an application error. On a server it takes a `ConnId`.
-- `shutdown(std.time.seconds(5))` stops accepting, waits for sent data to be acknowledged, then closes. It fails with `Timeout` if time runs out first, having closed anyway. Either way `close()` is still what frees it, so a deferred `close()` is always right.
+- `shutdown(std.time.seconds(5))` refuses new clients, waits for sent data to be acknowledged, then closes. It fails with `Timeout` if time runs out first, having closed anyway. Either way `close()` is still what frees it, so a deferred `close()` is always right.
 - `close()` consumes the client or server without waiting, so it's safe in `defer`. It tries once to send CONNECTION_CLOSE, which a blocked socket can prevent.
 
 ## Engine interface
@@ -142,14 +147,18 @@ scope {
 | `deadline() -> Option<Instant>` | Next wake-up, including pacing |
 | `expire(now)` | Run timers |
 
+On an `Endpoint`, `event()` also says which connection it is about, and `with(id) { mut c => .. }` lends that `Connection` to a closure, so that everything a connection can do is written once. Blood can't return a reference that is good for writing.
+
 ```blood
 pub struct Batch { pub bytes: Bytes, pub items: Vec<Datagram> }
 pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: Option<Ecn> = .None }
 ```
 
 - **Honest metadata.** `ecn` is `.None` when the driver can't know, which is always the case with `std.sys.Net` today.
-- **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total.
-- **Storage.** Connections sit in a linear `Vec`, found through `SecureMap<ConnectionId, u64>`, since maps can't hold linear values.
+- **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total: clients past it are refused.
+- **Storage.** Connections sit in a linear `Vec` of slots, found through `SecureMap<ConnectionId, u64>`, since maps can't hold linear values. Slots are reused, and a `ConnId` also has a serial number, so that an old one never means a new connection.
+- **Cost.** Work follows what happens, not how many connections there are. Their deadlines are in a heap, and those with something to send or with events stand in two lines, where they take turns: up to 16 datagrams or one event each. The buffers for reading and building packets are lent to one connection at a time.
+- **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. So a flood of spoofed Initials costs at most `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory. That is where a Retry belongs. Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent.
 - **Two clocks, two types.** `now` is a monotonic `std.time.Instant`. Certificate checks take a wall-clock `std.time.Timestamp`, passed once at creation.
 - **Packets count as sent when they are.** `transmit` uses up packet numbers and reserves congestion and amplification budget. `sent` starts their recovery clocks and removes them from the batch. A packet number is never reused.
 - **Stale packets.** `sent` also drops anything no longer allowed out: packets whose keys are gone, everything if draining, and everything but the close packet if closing. Their data is requeued without counting as loss.
@@ -165,8 +174,6 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 - Event rules: 500 random mixes of data, credit and polling, plus a finish with no room to write, a finish with `Writable` already queued, an event handled after finish, and a reset or stop arriving while blocked or idle.
 - `sent`: 200 random blocked-socket runs keep order, stay within the window and record true send times; 500 runs with failing sends reuse no number and lose no data; an unreachable peer is retried by timer. A peer close while blocked sends nothing more.
 - Linear connections in a `Vec` found through `SecureMap`, and `pkg/tls` key functions called from an outside package.
-
-Not tested: `Endpoint` with many connections.
 
 ## Performance
 
@@ -191,9 +198,9 @@ Measured on this M2 Pro with `blood bench`, for a 1200-byte payload:
 - Client Initials padded to 1200 bytes; servers drop smaller ones before anything else, including Version Negotiation.
 - Handshake complete and handshake confirmed are different. Keys are discarded at the points RFC 9001 §4.9 gives, which differ by role: a client drops Initial keys when it first sends a Handshake packet, a server only when it first processes one. Any earlier and a server can't resend a lost first flight.
 - Connection IDs in transport parameters must match the ones used on the wire (RFC 9000 §7.3).
-- 3x amplification limit until the address is validated.
+- 3x amplification limit until the address is validated, again after every move to a new one, and for CONNECTION_CLOSE too. A server that it stops has no probe timer either.
 - Peer key updates, and AEAD usage limits, from the first 1-RTT packet.
-- Answer PATH_CHALLENGE and survive a NAT rebinding, even without active migration.
+- Answer PATH_CHALLENGE and survive a NAT rebinding, even without active migration. The server follows the newest packet that isn't a probe, asks the new address and the old, and goes back if there's no answer. While the limit leaves less than a datagram, only ACK and path frames go out: otherwise stream data would use it up, and a lost PATH_CHALLENGE could never be sent again.
 - Closing and draining last three PTOs, and nothing is sent while draining. Detect Stateless Resets; only send one in reply to a short header, and shorter than what triggered it.
 - No application CONNECTION_CLOSE in Initial or Handshake packets.
 - Bursts are limited from the start, as NewReno requires. Pacing uses `deadline()`.

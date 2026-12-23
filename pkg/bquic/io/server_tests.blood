@@ -1,0 +1,358 @@
+/// Our server and our client over real UDP on this machine, with real time and tasks. The server runs in
+/// the test's own task, and its clients in others.
+namespace bquic.io
+
+priv fn server_config() -> bquic.ServerConfig fails { bquic.tls.PlanFailed } {
+    bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["other", "echo"] }
+}
+
+priv fn local_server() -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error, bquic.tls.PlanFailed } {
+    listen(v4(), server_config()?)?
+}
+
+priv fn client_of(address: std.sys.SocketAddr) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    connect_addr(address, "example.test", client_config()?)?
+}
+
+/// `usual_config`, for tasks, which may fail with one type of error only.
+priv fn client_config() -> Config fails { Error } { usual_config() ?? fail .Cancelled }
+
+/// The echo server in PLAN.md. It stops after `clients` connections have ended.
+priv fn serve_echo(mut server: Server, clients: u64) -> Vec<bquic.CloseCause> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let ended: Vec<bquic.CloseCause> = []
+    let buf = std.bytes.Bytes.new()
+    while ended.len() < clients && server.next_within(std.time.seconds(20))? is .Some(e) {
+        match e {
+            .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { e => server.abandon(s, if e is .StreamStopped(code) { code } else { 1 }) }
+            .Closed { cause, .. } => ended.push(cause.clone())
+            _ => {}
+        }
+    }
+    ended
+}
+
+priv fn echo(mut server: Server, s: Stream, mut buf: std.bytes.Bytes) fails { Error } {
+    loop {
+        buf.clear()
+        let room = server.writable(s)?
+        let r = server.read(s, mut buf, room)?
+        server.write(s, buf)?
+        if r.fin {
+            server.finish(s)
+            return
+        }
+        if r.len == 0 { return }
+    }
+}
+
+/// Has `len` bytes echoed, `times` times.
+priv fn ask_for_echoes(address: std.sys.SocketAddr, len: u64, times: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let c = client_of(address)?
+    defer c.close()
+    let data = bquic.remote_bytes(0, 0, len)
+    for _ in 0..times { if !c.request(data, len)?.view_of().eq(data) { return false } }
+    c.alpn() == "echo"
+}
+
+test "clients have their data echoed, with IPv4 and IPv6" {
+    provide { Real } { provide { CertificateClock } {
+        for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            let server = listen(address, server_config()?)?
+            defer server.close()
+            let at = server.address()
+            assert at.port() != 0 && at.ip() == address.ip()
+            scope {
+                let a = fork { ask_for_echoes(at, 300_000, 2)? }
+                let b = fork { ask_for_echoes(at, 0, 3)? }
+                let c = fork { ask_for_echoes(at, 5, 20)? }
+                let ended = serve_echo(mut server, 3) ?? []
+                assert ended == [.Application { code: 0, reason: "" }, .Application { code: 0, reason: "" }, .Application { code: 0, reason: "" }]
+                let (a, b, c) = (a.join().ok(), b.join().ok(), c.join().ok())
+                assert a == .Some(true) && b == .Some(true) && c == .Some(true)
+            }
+        }
+    } }
+}
+
+/// Writes 200 kB, but reads only 2 kB every 2 ms.
+priv fn read_slowly(address: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let config = client_config()?
+    config.limits = bquic.Limits { stream_window: 5000, connection_window: 5000 }
+    let c = connect_addr(address, "example.test", move config)?
+    defer c.close()
+    let data = bquic.remote_bytes(0, 0, 200_000)
+    let s = c.open(.Bidi)?
+    let sent: u64 = 0
+    let reply = std.bytes.Bytes.new()
+    loop {
+        if sent < data.len() {
+            sent += c.write(s, data.view_of()[sent..])?
+            if sent == data.len() { c.finish(s) }
+        }
+        if c.read(s, mut reply, 2000)?.fin { break }
+        let e: Result<Option<Event>, Error> = try c.next_within(std.time.millis(2))
+        if e is .Err(error) && error != .Timeout { return false }
+    }
+    reply.view_of().eq(data)
+}
+
+/// The longest that one of 50 small requests took, in ms.
+priv fn longest_wait(address: std.sys.SocketAddr) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let c = client_of(address)?
+    defer c.close()
+    let longest: u64 = 0
+    for _ in 0..50 {
+        let start = now_ms()
+        c.request(b"hi", 9)?
+        longest = std.num.max<u64>(longest, now_ms() - start)
+    }
+    longest
+}
+
+test "a slow reader gets everything, and nobody waits for it" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let at = server.address()
+        scope {
+            let slow = fork { read_slowly(at)? }
+            let greedy = fork { ask_for_echoes(at, 3_000_000, 1)? }
+            let quick = fork { longest_wait(at)? }
+            serve_echo(mut server, 3) ?? []
+            let (slow, greedy, quick) = (slow.join().ok(), greedy.join().ok(), quick.join().ok())
+            assert slow == .Some(true) && greedy == .Some(true) && (quick ?? 9999) < 1000
+        }
+    } }
+}
+
+/// Connects, and drives the connection until it ends. Returns why it did.
+priv fn stay(address: std.sys.SocketAddr) -> Option<bquic.CloseCause>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let c = client_of(address)?
+    defer c.close()
+    let buf = std.bytes.Bytes.new()
+    while c.next_within(std.time.seconds(20))? is .Some(e) {
+        if e is .Closed(cause) { return .Some(cause.clone()) }
+        if e is .Readable(s) { c.read(s, mut buf, 1_000_000)? }
+    }
+    .None
+}
+
+/// The next event, which must come soon.
+priv fn soon(mut server: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { server.next_within(std.time.seconds(10)) ?? .None }
+
+priv fn next_is_none(mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { (try server.next()) is .Ok(.None) }
+
+/// A new stream, or one that is no good.
+priv fn opened(mut server: Server, id: bquic.ConnId) -> Stream { server.open(id, .Uni) ?? on_client(bquic.remote_stream(3)) }
+
+test "what a server knows of a client, and how it closes a connection" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let at = server.address()
+        scope {
+            let client = fork { stay(at)? }
+            let first = soon(mut server)
+            assert first is .Some(.Connected(_))
+            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            assert server.alpn(id) == "echo" && server.connection_count() == 1
+            let name: Option<str> = if server.peer(id) is .Some(p) { p.server_name.clone() } else { .None }
+            assert name == .Some("example.test")
+            let from = server.peer_address(id)
+            assert from is .Some(a) && a.ip() == at.ip() && a != at
+            assert server.stats(id) is .Some(stats) && stats.confirmed && stats.sent > 0 && stats.received > 0
+
+            let s = opened(mut server, id)
+            assert s.connection() == id && s.initiator() is .Server && (server.write(s, b"news") ?? 0) == 4
+            for _ in 0..99 { opened(mut server, id) }
+            assert failure(try server.open(id, .Uni)) == .Some(.StreamLimit)
+            server.disconnect(id, 7, "that's all")
+            assert failure(try server.write(s, b"more")) == .Some(.Closed(.Local))
+            assert soon(mut server) == .Some(.Closed { connection: id, cause: .Local })
+            assert client.join().ok() == .Some(.Some(.Application { code: 7, reason: "that's all" }))
+
+            // Late packets are answered for a while, and then nothing is left.
+            let give_up = now_ms() + 10_000
+            while server.connection_count() > 0 && now_ms() < give_up { let _ = server.next_within(std.time.millis(20)) ?? .None }
+            assert server.connection_count() == 0
+            assert failure(try server.open(id, .Uni)) == .Some(.Gone) && failure(try server.writable(s)) == .Some(.Gone)
+            assert server.alpn(id) == "" && server.stats(id) is .None && server.peer(id) is .None && server.peer_address(id) is .None
+            server.abandon(s, 1)
+            server.disconnect(id, 1, "")
+        }
+    } }
+}
+
+test "a server waits no longer than it is told, and wakes when it is told" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let start = now_ms()
+        assert failure(try server.next_within(std.time.millis(50))) == .Some(.Timeout)
+        assert now_ms() >= start + 50 && now_ms() < start + 1000
+        let waker = server.waker()?
+        defer waker.release()
+        scope {
+            let other = fork {
+                std.sys.Clock.sleep(std.time.millis(30))
+                waker.wake()
+            }
+            assert soon(mut server) == .Some(.Wake)
+            other.join_ok()
+        }
+    } }
+}
+
+/// Calls something that waits, in a scope that is cancelled meanwhile.
+priv fn cancelled_server_call(mut server: Server, shuts: bool) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let out: Option<Error> = .None
+    scope {
+        let token = std.tasks.scope_token()
+        let canceller = fork { cancel_soon(token) }
+        out = if shuts { failure(try server.shutdown(std.time.seconds(9))) } else { failure(try server.next()) }
+        canceller.join_ok()
+    }
+    out
+}
+
+/// Connects, says so, and then doesn't answer for a while.
+priv fn freeze(address: std.sys.SocketAddr, ms: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let c = client_of(address)?
+    defer c.close()
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+test "cancelling a server's task ends its waits, and shutdown closes all the same" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let at = server.address()
+        assert cancelled_server_call(mut server, false) == .Some(.Cancelled)
+        scope {
+            let client = fork { freeze(at, 400)? }
+            let first = soon(mut server)
+            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            let s = opened(mut server, id)
+            assert (server.write(s, b"never acknowledged") ?? 0) > 0
+            let start = now_ms()
+            assert cancelled_server_call(mut server, true) == .Some(.Cancelled) && now_ms() < start + 300
+            assert soon(mut server) == .Some(.Closed { connection: id, cause: .Local }) && next_is_none(mut server)
+            let _ = client.join()
+        }
+    } }
+}
+
+test "shutdown delivers what was written, refuses new clients, and ends the events" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let at = server.address()
+        scope {
+            let client = fork { stay(at)? }
+            let first = soon(mut server)
+            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            let s = opened(mut server, id)
+            // Longer than the first window, so it takes a while.
+            assert (server.write(s, bquic.remote_bytes(3, 0, 500_000)) ?? 0) == 500_000
+            server.finish(s)
+            assert failure(try server.shutdown(std.time.seconds(10))) is .None
+            assert server.connection_count() == 1
+            assert soon(mut server) == .Some(.Closed { connection: id, cause: .Local }) && next_is_none(mut server) && next_is_none(mut server)
+            assert client.join().ok() == .Some(.Some(.Application { code: 0, reason: "" }))
+        }
+        // The socket is still open, but nobody is let in.
+        scope {
+            let late = fork { stay(at)? }
+            let give_up = now_ms() + 300
+            while now_ms() < give_up { wait_until(mut server.driver, time_limit(std.time.millis(5))) ?? () }
+            let refused: Option<Option<bquic.CloseCause>> = late.join().ok()
+            assert refused is .None
+        }
+    } }
+}
+
+test "shutdown gives up on a client that doesn't answer" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let at = server.address()
+        scope {
+            let client = fork { freeze(at, 600)? }
+            let first = soon(mut server)
+            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            let s = opened(mut server, id)
+            assert (server.write(s, b"never acknowledged") ?? 0) > 0
+            let start = now_ms()
+            assert failure(try server.shutdown(std.time.millis(200))) == .Some(.Timeout)
+            assert now_ms() >= start + 200 && now_ms() < start + 500
+            let _ = client.join()
+        }
+    } }
+}
+
+test "a server that can't start says why" {
+    provide { Real } { provide { CertificateClock } {
+        assert server_refusal(v4(), bquic.ServerConfig { identities: [], alpn: ["echo"] }) == .Some(.BadServerConfig(.Tls(.NoIdentity)))
+        let server = local_server()?
+        defer server.close()
+        let taken = server.address()
+        assert server_refusal(taken, server_config()?) == .Some(.Io(std.sys.io_of(std.os.EADDRINUSE, taken.text())))
+    } }
+}
+
+priv fn server_refusal(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let made: Result<Server, Error> = try listen(address, move config)
+    match move made {
+        .Ok(server) => {
+            server.close()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// A server's network. In one of every `every` milliseconds datagrams to clients fail with an error, and in the
+/// last ten of every 47 the socket takes nothing. Neither fits into the seconds after which clients try again.
+priv layer ServerFaults(code: i32, every: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let ms = std.sys.Clock.now() / 1_000_000
+        if ms % 47 >= 37 { fail std.sys.io_of(std.os.EAGAIN, "") }
+        if ms % every == 0 { fail std.sys.io_of(code, "") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "a server gets over errors that are about one client, and a socket that is full" {
+    provide { Real } { provide { CertificateClock } {
+        // Such as that the client gave port 0 for its own.
+        for code in [std.os.EHOSTUNREACH, std.os.EINVAL, std.os.EADDRNOTAVAIL, std.os.EPERM] {
+            provide { ServerFaults(code, 7) } {
+                let server = local_server()?
+                defer server.close()
+                let at = server.address()
+                scope {
+                    let client = fork { ask_for_echoes(at, 100_000, 1)? }
+                    assert failure(try serve_echo(mut server, 1)) is .None
+                    assert client.join().ok() == .Some(true)
+                }
+            }
+        }
+        provide { ServerFaults(std.os.EBADF, 1) } {
+            let server = local_server()?
+            defer server.close()
+            let at = server.address()
+            scope {
+                let client = fork { ask_for_echoes(at, 100_000, 1)? }
+                assert failure(try serve_echo(mut server, 1)) is .Some(.Io(e)) && e.kind == std.sys.io_of(std.os.EBADF, "").kind
+                client.cancel()
+            }
+        }
+    } }
+}

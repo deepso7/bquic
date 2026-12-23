@@ -1,0 +1,246 @@
+/// A QUIC server.
+///
+/// ```blood
+/// let identity = tls.ServerIdentity.from_pem(chain, key, [])?
+/// let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
+/// defer server.close()
+/// while server.next()? is .Some(e) {
+///     match e {
+///         .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
+///         _ => {}
+///     }
+/// }
+/// ```
+///
+/// One task serves every client, and it is idle only in `next`: data moves while that waits, and in
+/// `shutdown`. So do a little for each event and come back. Handlers read and write until neither gets any
+/// further, because another event comes only when something has changed. This echoes a stream, however
+/// slow the client is, and holds nothing itself:
+///
+/// ```blood
+/// fn echo(mut server: bquic.io.Server, s: bquic.io.Stream, mut buf: std.bytes.Bytes) fails { bquic.io.Error } {
+///     loop {
+///         buf.clear()
+///         let room = server.writable(s)?
+///         let r = server.read(s, mut buf, room)?
+///         server.write(s, buf)?
+///         if r.fin { server.finish(s); return }
+///         if r.len == 0 { return }
+///     }
+/// }
+/// ```
+namespace bquic.io
+
+/// A socket that clients connect to, and their connections. It belongs to the task that made it. Get rid
+/// of it with `close`.
+pub linear struct Server {
+    priv driver: Driver<bquic.Endpoint>
+    priv address: std.sys.SocketAddr
+    /// Whether `shutdown` is through, so that there will be no more events.
+    priv is_shut: bool = false
+}
+
+/// Starts serving clients at `address`, such as `std.sys.SocketAddr.unspecified(4433)` for every IPv4
+/// address of this machine. With port 0 the system picks one, which `Server.address` tells.
+pub fn listen(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Error } {
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    // `config` has to be used up in any case.
+    let is_seeded = try fill_seed(mut seed)
+    let engine = bquic.Endpoint.new(move config, seed) catch { error => fail .BadServerConfig(error) }
+    errdefer engine.wipe()
+    is_seeded?
+    let socket = bind_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
+    let port = std.sys.Net.local_port(socket.fd) ?? address.port()
+    Server { driver: Driver { socket, engine }, address: address.with_port(port) }
+}
+
+/// Waits for the next event. `.None` means that `shutdown` was called and all has been said.
+///
+/// Clients take turns, so one that keeps the server busy doesn't hold up the others.
+pub fn Server.next(mut v: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    server_next_by(mut v, .None)?
+}
+
+/// `next`, but fails with `Timeout` once `limit` has passed. With no time at all it still looks at what
+/// has arrived.
+pub fn Server.next_within(mut v: Server, limit: std.time.Duration) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    server_next_by(mut v, .Some(time_limit(limit)))?
+}
+
+priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let had_turn = false
+    loop {
+        keep_pace(mut v.driver, mut had_turn)?
+        if take_wake(mut v.driver) { return .Some(.Wake) }
+        if v.driver.engine.event() is .Some((id, e)) {
+            v.driver.handed_out += 1
+            return .Some(server_event(id, e))
+        }
+        if v.is_shut { return .None }
+        wait_for_more(mut v.driver, until, mut had_turn)?
+    }
+}
+
+priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {
+    match e {
+        .Connected => .Connected(connection)
+        .Opened(stream) => .Opened(Stream { connection, stream })
+        .Readable(stream) => .Readable(Stream { connection, stream })
+        .Writable(stream) => .Writable(Stream { connection, stream })
+        .StreamsAvailable(dir) => .StreamsAvailable { connection, dir }
+        .Closed(cause) => .Closed { connection, cause: cause.clone() }
+    }
+}
+
+/// Opens a stream to a client. It learns of it with the first data, or its end.
+pub fn Server.open(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir) -> Stream fails { Error } {
+    let stream = v.driver.engine.with(connection) { mut c =>
+        check_not_closed(c)?
+        c.open(dir) catch { _ => fail Error.StreamLimit }
+    }?
+    Stream { connection, stream: stream ?? fail .Gone }
+}
+
+/// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the stream
+/// is full: `Writable` says when it has room again.
+///
+/// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the client sends on.
+pub fn Server.write(mut v: Server, s: Stream, data: [u8]) -> u64 fails { Error } {
+    let took = v.driver.engine.with(s.connection) { mut c => write_to(mut c, s.stream, data)? }?
+    took ?? fail .Gone
+}
+
+/// How many bytes `write` would take now. If that is 0, `Writable` says when it is more, except after
+/// `finish` or `reset`, or on a stream that is gone or only the client sends on.
+pub fn Server.writable(mut v: Server, s: Stream) -> u64 fails { Error } {
+    let room = v.driver.engine.with(s.connection) { mut c => room_on(mut c, s.stream)? }?
+    room ?? fail .Gone
+}
+
+/// Adds up to `max` bytes, in order, to the end of `out`. With `max` 0 it only says whether the stream
+/// has ended, and it goes on saying so. That is also its answer after `stop`, and on a stream that is
+/// gone or only we send on.
+///
+/// What arrived before the connection ended can still be read. After that it fails with `Closed`, unless
+/// it was all.
+pub fn Server.read(mut v: Server, s: Stream, mut out: std.bytes.Bytes, max: u64) -> bquic.Read fails { Error } {
+    let r = v.driver.engine.with(s.connection) { mut c => read_from(mut c, s.stream, mut out, max)? }?
+    r ?? fail .Gone
+}
+
+/// Says that nothing more will be written. What was written is still sent. Calling it again does
+/// nothing.
+pub fn Server.finish(mut v: Server, s: Stream) { let _ = v.driver.engine.with(s.connection) { mut c => c.finish(s.stream) } }
+
+/// Gives up sending, and tells the client so with a code of the application's. What it doesn't have yet
+/// may never arrive. It does nothing if there is nothing to give up.
+pub fn Server.reset(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
+    let _ = v.driver.engine.with(s.connection) { mut c => c.reset(s.stream, code) }
+}
+
+/// Throws away what wasn't read, and asks the client to stop sending, with a code of the application's.
+/// It does nothing if there is nothing to stop.
+pub fn Server.stop(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
+    let _ = v.driver.engine.with(s.connection) { mut c => c.stop(s.stream, code) }
+}
+
+/// Gives up both directions: `reset` and `stop`.
+pub fn Server.abandon(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
+    let _ = v.driver.engine.with(s.connection) { mut c => c.abandon(s.stream, code) }
+}
+
+/// Closes a client's connection with a code and a reason of the application's. `Closed` follows. What
+/// wasn't delivered may be lost.
+pub fn Server.disconnect(mut v: Server, connection: bquic.ConnId, code: u64, reason: str) needs { std.sys.Net, std.sys.Clock } requires code <= bquic.MAX_VARINT {
+    let now = instant()
+    let _ = v.driver.engine.with(connection) { mut c => c.close(code, reason, now) }
+    let _ = send_batches(mut v.driver) ?? false
+}
+
+/// The protocol that was agreed with a client, one of `ServerConfig.alpn`. Empty if the connection is gone.
+pub fn Server.alpn(v: Server, connection: bquic.ConnId) -> str { if v.peer(connection) is .Some(p) { p.alpn.clone() } else { "" } }
+
+/// What a client asked for and got, such as the host it wanted. `.None` if the connection is gone.
+pub fn Server.peer(v: Server, connection: bquic.ConnId) -> Option<view bquic.tls.ClientInfo> {
+    let c = v.driver.engine.connection(connection)?
+    c.client_info()
+}
+
+/// Where a client is. That can change, when it is behind a NAT. `.None` if the connection is gone.
+pub fn Server.peer_address(v: Server, connection: bquic.ConnId) -> Option<std.sys.SocketAddr> {
+    let c = v.driver.engine.connection(connection)?
+    .Some(c.peer_address())
+}
+
+/// How a connection is doing. `.None` if it is gone.
+pub fn Server.stats(v: Server, connection: bquic.ConnId) -> Option<Stats> {
+    let c = v.driver.engine.connection(connection)?
+    .Some(stats_of(c))
+}
+
+/// How many connections there are, counting those in the handshake, and those that ended less than a few
+/// seconds ago.
+pub fn Server.connection_count(v: Server) -> u64 { v.driver.engine.connection_count() }
+
+/// Where the server listens.
+pub fn Server.address(v: Server) -> std.sys.SocketAddr { v.address }
+
+/// Has a client acknowledge something, which puts off the idle timeout on both sides.
+pub fn Server.ping(mut v: Server, connection: bquic.ConnId) { let _ = v.driver.engine.with(connection) { mut c => c.ping() } }
+
+/// Changes a connection to new keys as soon as that is allowed. There is no need to: it happens in time by
+/// itself.
+pub fn Server.update_keys(mut v: Server, connection: bquic.ConnId) { let _ = v.driver.engine.with(connection) { mut c => c.update_keys() } }
+
+/// A handle that other tasks use to interrupt `next`, which then returns `Wake`. Give each task its own
+/// with `share`, or lend it to those in a scope. Each must be released.
+///
+/// `wake` doesn't interrupt `shutdown`: the event comes after it.
+pub fn Server.waker(mut v: Server) -> std.sys.Waker fails { Error } { new_waker(mut v.driver)? }
+
+/// Refuses new clients, waits until the others have acknowledged everything that was written, and closes
+/// their connections with code 0. That happens in any case, but after a failure something may be lost.
+///
+/// After this `next` returns what events are left, and then `.None`. `close` must still follow.
+pub fn Server.shutdown(mut v: Server, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let until = time_limit(limit)
+    v.driver.engine.stop_accepting(instant())
+    defer close_connections(mut v)
+    // Nothing more is written meanwhile, so one that is done stays so.
+    let waiting = v.driver.engine.open_connections()
+    while waiting.len() > 0 {
+        if is_delivered(v, waiting[waiting.len() - 1]) {
+            waiting.truncate(waiting.len() - 1)
+            continue
+        }
+        wait_until(mut v.driver, until)?
+    }
+}
+
+priv fn is_delivered(v: Server, connection: bquic.ConnId) -> bool {
+    let .Some(c) = v.driver.engine.connection(connection) else { return true }
+    c.close_cause() is .Some(_) || c.is_all_delivered()
+}
+
+/// Closes every connection, and says so as far as the socket takes it.
+priv fn close_connections(mut v: Server) needs { std.sys.Net, std.sys.Clock } {
+    let now = instant()
+    v.is_shut = true
+    v.driver.engine.stop_accepting(now)
+    for id in v.driver.engine.open_connections() { let _ = v.driver.engine.with(id) { mut c => c.close(0, "", now) } }
+    send_waiting(mut v.driver) ?? ()
+}
+
+/// Frees the server. Connections that are open are closed first, and the clients told as far as the socket
+/// takes it. It never waits, so what wasn't acknowledged may be lost: call `shutdown` before it if that
+/// matters.
+pub fn Server.close(move v: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    close_connections(mut v)
+    let Server { driver, .. } = v
+    let Driver { socket, engine, .. } = driver
+    engine.wipe()
+    close_socket(move socket)
+}

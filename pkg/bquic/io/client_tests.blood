@@ -75,7 +75,7 @@ test "a reply up to the limit is returned, and a longer one refused" {
         assert failure(try c.request(b"", 4999)) == .Some(.TooLarge)
         assert failure(try c.request(b"", 0)) == .Some(.TooLarge)
         assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
-        assert c.connection.is_all_delivered()
+        assert c.driver.engine.is_all_delivered()
     } }
 }
 
@@ -116,7 +116,7 @@ test "a request that fails abandons its stream, and only that" {
         assert failure(try c.request(bquic.remote_bytes(4, 0, 50_000), 100)) == .Some(.Timeout)
         assert now_ms() == start + 5000 && Peer.seen().waits < waits + 50
         assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
-        assert Peer.stream(1) == .Some((0, false, .Some(0))) && c.connection.is_all_delivered()
+        assert Peer.stream(1) == .Some((0, false, .Some(0))) && c.driver.engine.is_all_delivered()
     } }
 }
 
