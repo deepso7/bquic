@@ -2,7 +2,7 @@
 
 QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/blood): a sans-I/O engine and a small UDP driver.
 
-**Experimental, unaudited and not usable yet.** A client can shake hands with real servers and close, but there are no streams yet, so it can't carry any data. Blood is pre-alpha and its own cryptography is unaudited too.
+**Experimental, unaudited and not ready for use.** A client can exchange data with real servers over streams, but there is no UDP driver yet, so you would have to write the loop around it yourself. Blood is pre-alpha and its own cryptography is unaudited too.
 
 | Package | Folder | What it is |
 |---|---|---|
@@ -19,7 +19,7 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 |---|---|---|
 | 1 | Packet and frame codecs, Initial keys, packet protection | Done |
 | 2 | Client handshake | Done |
-| 3 | Streams, flow control, loss recovery, close | Not started |
+| 3 | Streams, flow control, loss recovery, congestion control, key updates, close | Done |
 | 4 | `bquic.io` client | Not started |
 | 5 | Server | Not started |
 | 6 | Speed | Not started |
