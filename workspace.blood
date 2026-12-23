@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.20"
-    members: ["pkg/**", "examples/*", "interop/client", "interop/server"]
+    members: ["pkg/**", "examples/*", "interop/client", "interop/server", "interop/speed/bquic"]
 }

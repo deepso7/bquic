@@ -1,0 +1,190 @@
+/// Usage: `bquic-speed server ADDRESS CERT.PEM KEY.PEM`, or `bquic-speed client ADDRESS ROOT.PEM TASK
+/// COUNT`. `interop/speed/README.md` has the tasks. Nothing that arrives is checked, only counted.
+namespace bquic_speed
+
+/// Why the run failed, apart from what `bquic.io` says.
+@derive(Copy, Eq, Show)
+priv enum Failed { Usage, BadRoot, Ended, WrongReply }
+
+priv const BLOCK: u64 = 65_536
+
+/// What is left to do on a stream of the server's.
+priv struct Job {
+    /// The first byte: `d`, `u` or `e`. 0 until it came.
+    kind: u8 = 0
+    /// How many bytes came, with the first.
+    got: u64 = 0
+    /// How much of a download is still to be written.
+    left: u64 = 0
+    ended: bool = false
+    /// To be written before all else.
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() == 4 && args[0] == "server" {
+            serve(args[1], args[2], args[3])?
+        } else if args.len() == 5 && args[0] == "client" {
+            let count = std.num.parse_u64(args[4]) ?? fail Failed.Usage
+            run(args[1], args[2], args[3], count)?
+        } else {
+            fail Failed.Usage
+        }
+        0
+    } catch {
+        Failed.Usage => complain("usage: bquic-speed server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT")
+        Failed.BadRoot => complain("the root certificate can't be used")
+        Failed.Ended => complain("the connection ended")
+        Failed.WrongReply => complain("a wrong reply")
+        std.Malformed { .. } => complain("the address isn't one")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        bquic.io.Error.Timeout => complain("too slow")
+        _ => complain("the connection or the certificate failed")
+    }
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+priv fn block() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(BLOCK)
+    for i in 0..BLOCK { b.push_byte(i.to_u8()) }
+    b
+}
+
+priv fn serve(address: str, chain: str, key: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
+    let at = std.sys.SocketAddr.parse(address)?
+    let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
+    let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["speed"] })?
+    defer server.close()
+    std.sys.Stdio.write_out("listening\n")?
+    let data = block()
+    let buf = std.bytes.Bytes.with_capacity(BLOCK)
+    let jobs: Map<bquic.io.Stream, Job> = Map.new()
+    while server.next()? is .Some(e) {
+        match e {
+            .Opened(s) => jobs.insert(s, Job {})
+            .Readable(s) | .Writable(s) => {
+                let .Some(job) = jobs.remove(s) else { continue }
+                let done = work(mut server, s, mut job, data, mut buf) catch { _ => {
+                    server.abandon(s, 1)
+                    true
+                } }
+                if !done { jobs.insert(s, move job) }
+            }
+            .Closed { connection, .. } => jobs.retain { s, _ => s.connection() != connection }
+            _ => {}
+        }
+    }
+}
+
+/// Reads, answers and writes until the stream takes or has no more. Returns whether all is done.
+priv fn work(mut server: bquic.io.Server, s: bquic.io.Stream, mut j: Job, data: [u8], mut buf: std.bytes.Bytes) -> bool fails { bquic.io.Error } {
+    loop {
+        while !j.waiting.is_empty() {
+            let took = server.write(s, j.waiting)?
+            if took == 0 { return false }
+            j.waiting.consume(took)
+        }
+        while j.left > 0 {
+            let took = server.write(s, data[..std.num.min<u64>(j.left, BLOCK)])?
+            if took == 0 { return false }
+            j.left -= took
+        }
+        if j.ended {
+            server.finish(s)
+            return true
+        }
+        buf.clear()
+        let r = server.read(s, mut buf, BLOCK)?
+        if r.len == 0 && !r.fin { return false }
+        take(mut j, buf, r.fin)
+    }
+}
+
+/// Takes in what was read.
+priv fn take(mut j: Job, bytes: [u8], ended: bool) {
+    if j.got == 0 && bytes.len() > 0 { j.kind = bytes[0] }
+    j.ended = ended
+    if j.kind == 'e' { j.waiting.push_bytes(bytes) }
+    if j.kind == 'd' {
+        for i in 0..bytes.len() {
+            if j.got + i > 0 { j.left = (j.left << 8) | bytes[i].to_u64() }
+        }
+    }
+    j.got += bytes.len()
+    if ended && j.kind == 'u' { j.waiting.push_u64_be(j.got - 1) }
+}
+
+priv fn run(address: str, root: str, task: str, count: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    fails { Failed, bquic.io.Error, std.sys.IoError, std.Malformed } {
+    let pem = std.sys.Fs.read(root)?
+    let c = bquic.io.connect_addr(std.sys.SocketAddr.parse(address)?, "localhost", .{
+        alpn: ["speed"],
+        roots: .Some(tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot),
+    })?
+    defer c.close()
+    let data = block()
+    let echo = std.bytes.Bytes.new()
+    echo.push_byte('e')
+    echo.push_bytes(data.view_of()[..100])
+    request(mut c, echo, 0, data, 101)?
+    let head = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    if task == "download" {
+        head.push_byte('d')
+        head.push_u64_be(count)
+        request(mut c, head, 0, data, count)?
+    } else if task == "upload" {
+        head.push_byte('u')
+        request(mut c, head, count, data, 8)?
+    } else if task == "many" {
+        for _ in 0..count { request(mut c, echo, 0, data, 101)? }
+    } else {
+        fail .Usage
+    }
+    let us = (std.sys.Clock.now() - started) / 1000
+    std.sys.Stdio.write_out("$us\n")?
+    c.disconnect(0, "done")
+}
+
+/// Sends `head` and `body` more bytes on a new stream, and counts what comes back.
+priv fn request(mut c: bquic.io.Client, head: [u8], body: u64, data: [u8], reply: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+    let buf = std.bytes.Bytes.new()
+    let s = c.open(.Bidi)?
+    let sent = c.write(s, head)?
+    if sent < head.len() { fail .Ended }
+    let left = body
+    let finished = false
+    let got: u64 = 0
+    loop {
+        while left > 0 {
+            let took = c.write(s, data[..std.num.min<u64>(left, BLOCK)])?
+            if took == 0 { break }
+            left -= took
+        }
+        if left == 0 && !finished {
+            c.finish(s)
+            finished = true
+        }
+        loop {
+            buf.clear()
+            let r = c.read(s, mut buf, BLOCK)?
+            got += r.len
+            if r.fin {
+                if got != reply { fail .WrongReply }
+                return
+            }
+            if r.len == 0 { break }
+        }
+        if c.next()? is .None | .Some(.Closed(_)) { fail .Ended }
+    }
+}
