@@ -311,7 +311,9 @@ priv fn server_frame_acked(mut st: ServerStreams, f: SentFrame) {
 priv fn server_frame_lost(mut st: ServerStreams, f: SentFrame) {
     let .Stream { stream, range, fin } = f else { return }
     for one in mut st.all {
-        if one.id != stream || one.stop is .Some(_) { continue }
+        // After a forged frame the client can speak of a stream before the server opens it. Then there are
+        // two, and only one has sent anything.
+        if one.id != stream || one.stop is .Some(_) || range.end > one.output.next { continue }
         send_again(mut one.output, range)
         if fin && !one.fin_acked { one.fin_due = true }
     }
