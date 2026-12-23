@@ -1,0 +1,257 @@
+/// Loss recovery for a connection (RFC 9002): what was sent in every packet number space, the RTT
+/// and the one timer.
+///
+/// - Sending: seal a packet numbered `next_number`, then call `packet_built`. Once the socket has
+///   taken datagrams, call `datagrams_sent`: only that starts any clocks.
+/// - After `ack_received`, handle `acked` and `resend`.
+/// - At `timer`, call `timer_fired`.
+///
+/// Milestone 3 adds congestion control here, since it is per path like the RTT. It learns of
+/// packets sent, acknowledged and lost at the places marked "Congestion". Until the handshake is
+/// confirmed, 1-RTT data must leave room in the window for Handshake data. No timer covers it then,
+/// so if it fills the window while Handshake data has to be sent again, nothing ever moves.
+namespace bquic
+
+/// A packet number space (RFC 9000 section 12.3).
+@derive(Copy, Eq, Show)
+priv enum Space {
+    Initial
+    Handshake
+    /// 0-RTT and 1-RTT packets.
+    Application
+}
+
+priv const SPACES: [Space; 3] = [.Initial, .Handshake, .Application]
+
+/// Its place in arrays that have one item for each space.
+priv fn space_index(space: Space) -> u64 {
+    match space {
+        .Initial => 0
+        .Handshake => 1
+        .Application => 2
+    }
+}
+
+/// A datagram that was built but not sent: its last packet in each space.
+@derive(Copy, Eq, Show)
+priv struct UnsentDatagram {
+    priv numbers: [Option<u64>; 3] = [.None, .None, .None]
+}
+
+priv const NO_PACKETS: UnsentDatagram = UnsentDatagram {}
+
+/// What the timer was for.
+@derive(Copy, Eq, Show)
+priv enum TimerEvent {
+    /// Packets in `space` were lost. Their frames are in `resend`.
+    Lost { space: Space }
+    /// Send one or two ack-eliciting packets in `space`, whatever the congestion window. Nothing is
+    /// lost yet: see `resend_oldest` (RFC 9002 section 6.2.4).
+    Probe { space: Space }
+}
+
+/// When to probe, and in which space.
+@derive(Copy)
+priv struct ProbeTime {
+    priv at: std.time.Instant
+    priv space: Space
+}
+
+/// Loss recovery for one connection.
+priv struct Recovery {
+    pub role: Role
+    /// Set it when they arrive. A client with nothing in flight probes with them (RFC 9002 section
+    /// 6.2.2.1).
+    pub has_handshake_keys: bool = false
+    pub rtt: RttEstimator = RttEstimator {}
+    /// Indexed by `space_index`.
+    pub spaces: [SentPackets; 3] = [SentPackets {}, SentPackets {}, SentPackets {}]
+    /// When to call `timer_fired`.
+    pub timer: Option<std.time.Instant> = .None
+    /// The frames of the packets that the last call found acknowledged.
+    pub acked: Vec<SentFrame> = []
+    /// The frames that the last call wants sent again, all of one space.
+    pub resend: Vec<SentFrame> = []
+    /// How often the probe timeout has passed since the peer was last heard from.
+    priv pto_count: u64 = 0
+    priv confirmed: bool = false
+    /// Whether the peer has acknowledged a Handshake packet.
+    priv handshake_acked: bool = false
+    /// The peer's transport parameters, or their defaults (RFC 9000 section 18.2).
+    priv peer_delay_exponent: u64 = 3
+    priv peer_max_delay: std.time.Duration = std.time.Duration { ns: 25_000_000 }
+    priv unsent: Vec<UnsentDatagram> = []
+    /// Whether the last of `unsent` is unfinished.
+    priv datagram_open: bool = false
+}
+
+/// The number for the next packet in `space`. `.None` when they have run out: the connection must
+/// then end without sending anything more (RFC 9000 section 12.3).
+priv fn next_number(r: Recovery, space: Space) -> Option<u64> {
+    let number = r.spaces[space_index(space)].next_number
+    if number >= MAX_VARINT { return .None }
+    .Some(number)
+}
+
+/// Records the packet just sealed with `next_number`. `bytes` is its size on the wire, and `last`
+/// means it ends its datagram, as in `seal_packet`.
+priv fn packet_built(mut r: Recovery, space: Space, kind: SentKind, bytes: u64, frames: [SentFrame], last: bool) {
+    let i = space_index(space)
+    if !r.datagram_open { r.unsent.push(UnsentDatagram {}) }
+    r.datagram_open = !last
+    r.unsent[r.unsent.len() - 1].numbers[i] = .Some(r.spaces[i].next_number)
+    add_built(mut r.spaces[i], kind, bytes, frames)
+}
+
+/// The first `count` unsent datagrams went out, or failed for good.
+priv fn datagrams_sent(mut r: Recovery, count: u64, now: std.time.Instant) {
+    let taken = std.num.min<u64>(count, r.unsent.len())
+    if taken == 0 { return }
+    for d in 0..taken {
+        for i in 0..3 {
+            if r.unsent[d].numbers[i] is .Some(number) { mark_sent(mut r.spaces[i], number, now) }
+        }
+    }
+    r.unsent.drop_front(taken)
+    // Congestion: packets sent.
+    arm_timer(mut r, now)
+}
+
+/// Forgets the first unsent datagram that holds only packets of discarded spaces, and returns its
+/// index. It must not be sent. Call this until it returns `.None`, and before sending the rest.
+priv fn take_stale_datagram(mut r: Recovery) -> Option<u64> {
+    for d in 0..r.unsent.len() {
+        if r.unsent[d] == NO_PACKETS {
+            let _ = r.unsent.try_remove(d)
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// Processes an ACK frame from `payload`, which arrived in `space`. `delay` is as `next_frame` gave
+/// it. Afterwards `acked` and `resend` are about `space`. A failure must close the connection.
+priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64, delay: u64, ranges: AckRanges, now: std.time.Instant) fails { TransportError } {
+    let i = space_index(space)
+    r.acked.clear()
+    r.resend.clear()
+    let found = take_ack(mut r.spaces[i], payload, largest, ranges, mut r.acked)?
+    if !found.any { return }
+    if found.rtt_from is .Some(sent_at) {
+        let latest = std.num.max<i64>(std.time.since(sent_at, now).ns, 0)
+        add_rtt_sample(mut r.rtt, std.time.Duration { ns: latest }, peer_ack_delay(r, space, delay))
+    }
+    detect_lost(mut r.spaces[i], loss_delay(r.rtt), now, mut r.resend)
+    // Congestion: packets acknowledged and lost.
+    if space is .Handshake { r.handshake_acked = true }
+    if knows_client_validated(r) { r.pto_count = 0 }
+    arm_timer(mut r, now)
+}
+
+/// The delay in an ACK frame, as far as it may be believed (RFC 9002 section 5.3).
+priv fn peer_ack_delay(r: Recovery, space: Space, delay: u64) -> std.time.Duration {
+    // Initial packets are acknowledged at once.
+    if space is .Initial { return std.time.nanos(0) }
+    let reported = std.time.nanos(delay.saturating_mul(1000 << r.peer_delay_exponent))
+    if r.confirmed { std.num.min<std.time.Duration>(reported, r.peer_max_delay) } else { reported }
+}
+
+/// Takes the peer's ack_delay_exponent, at most 20, and max_ack_delay (RFC 9000 section 18.2).
+priv fn set_peer_ack_delay(mut r: Recovery, exponent: u64, max_delay: std.time.Duration) {
+    r.peer_delay_exponent = std.num.min<u64>(exponent, 20)
+    r.peer_max_delay = max_delay
+}
+
+/// The probe timeout for `space` without backoff (RFC 9002 section 6.2.1). Closing and draining last
+/// three of these, for `Application` (RFC 9000 section 10.2).
+priv fn pto_interval(r: Recovery, space: Space) -> std.time.Duration {
+    let base = base_pto(r.rtt)
+    if space is .Application { std.time.Duration { ns: base.ns + r.peer_max_delay.ns } } else { base }
+}
+
+/// Whether a server is known to have validated its client's address, so that it can't be stuck at
+/// the amplification limit (RFC 9002 section A.8).
+priv fn knows_client_validated(r: Recovery) -> bool { r.role is .Server || r.handshake_acked || r.confirmed }
+
+/// When to probe, as things stand (RFC 9002 section A.8).
+priv fn next_probe(r: Recovery, now: std.time.Instant) -> Option<ProbeTime> {
+    let first: Option<ProbeTime> = .None
+    for space in SPACES {
+        if space is .Application && !r.confirmed { continue }
+        let s = space_index(space)
+        if r.spaces[s].eliciting == 0 { continue }
+        let at = later(r.spaces[s].last_eliciting_at, backed_off(r, space))
+        if !(first is .Some(f) && f.at <= at) { first = .Some(ProbeTime { at, space }) }
+    }
+    if first is .None && !knows_client_validated(r) {
+        // The server may be waiting for us to raise its amplification limit.
+        let space: Space = if r.has_handshake_keys { .Handshake } else { .Initial }
+        return .Some(ProbeTime { at: later(now, backed_off(r, space)), space })
+    }
+    first
+}
+
+priv fn backed_off(r: Recovery, space: Space) -> std.time.Duration {
+    let factor: u64 = 1 << std.num.min<u64>(r.pto_count, 62)
+    std.time.nanos(pto_interval(r, space).ns.to_u64().saturating_mul(factor))
+}
+
+/// Sets the timer: to the next loss by the time threshold, or else to the next probe (RFC 9002
+/// section 6.2.1).
+priv fn arm_timer(mut r: Recovery, now: std.time.Instant) {
+    r.timer = .None
+    for i in 0..3 {
+        if r.spaces[i].loss_at is .Some(at) { r.timer = .Some(earliest(r.timer, at)) }
+    }
+    if r.timer is .None && next_probe(r, now) is .Some(probe) { r.timer = .Some(probe.at) }
+}
+
+/// Runs the timer if it is due (RFC 9002 section A.9). Call it once, then send: if it is still due
+/// after that, it can be called again.
+priv fn timer_fired(mut r: Recovery, now: std.time.Instant) -> Option<TimerEvent> {
+    if !(r.timer is .Some(at) && at <= now) { return .None }
+    r.acked.clear()
+    r.resend.clear()
+    for space in SPACES {
+        let i = space_index(space)
+        // Only the earliest loss time can equal the timer: a probe is never armed beside one.
+        if r.spaces[i].loss_at is .None || r.spaces[i].loss_at != r.timer { continue }
+        detect_lost(mut r.spaces[i], loss_delay(r.rtt), now, mut r.resend)
+        // Congestion: packets lost.
+        arm_timer(mut r, now)
+        return .Some(.Lost(space))
+    }
+    let probe = next_probe(r, now)?
+    r.pto_count += 1
+    arm_timer(mut r, now)
+    .Some(.Probe(probe.space))
+}
+
+/// Puts the frames of the two oldest ack-eliciting packets of `space` in `resend`, to fill probes
+/// with. If there are none, probe with a PING. The packets stay in flight.
+priv fn resend_oldest(mut r: Recovery, space: Space) {
+    r.resend.clear()
+    copy_oldest(r.spaces[space_index(space)], 2, mut r.resend)
+}
+
+/// Forgets everything sent in `space`, because its keys were discarded (RFC 9002 section 6.4). Also
+/// for the Initial space after a Retry, where numbers carry on (RFC 9000 section 17.2.5.3).
+/// Only between datagrams, and `take_stale_datagram` must follow.
+priv fn discard_space(mut r: Recovery, space: Space, now: std.time.Instant) {
+    let i = space_index(space)
+    forget_sent(mut r.spaces[i])
+    for d in mut r.unsent { d.numbers[i] = .None }
+    r.pto_count = 0
+    arm_timer(mut r, now)
+}
+
+/// The handshake is confirmed, so 1-RTT packets can be probed for (RFC 9001 section 4.1.2).
+priv fn confirm_handshake(mut r: Recovery, now: std.time.Instant) {
+    r.confirmed = true
+    arm_timer(mut r, now)
+}
+
+/// The size of all packets in flight, counting those built but not sent yet.
+priv fn bytes_in_flight(r: Recovery) -> u64 {
+    r.spaces[0].bytes_in_flight + r.spaces[1].bytes_in_flight + r.spaces[2].bytes_in_flight
+}
