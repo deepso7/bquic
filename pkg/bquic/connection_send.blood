@@ -145,6 +145,8 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
         let h = next_header(c, SPACES[s])?
         let room = packet_room(c.work.writer, batch, h, initial_token(c.token, s).len(), limit)?
         let eliciting = fill_packet(mut c, SPACES[s], room, allowed[s], limit)?
+        // An ACK that is due can be too long for what the amplification limit leaves. It waits for more.
+        if c.work.frames.is_empty() && c.tail is .None { return false }
         let more = (s < 1 && wanted[1]) || (s < 2 && wanted[2])
         let last = !more || room - c.work.frames.len() < MIN_PACKET_ROOM
         seal_frames(mut c, mut batch, h, room, limit, eliciting, last)?

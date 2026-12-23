@@ -358,3 +358,28 @@ test "a server that has closed says nothing to a new address" {
     say(mut n, b"\x01", client_address(0))?
     assert server_sends(mut n, 0).len() == 1
 }
+
+test "an ACK that the amplification limit leaves no room for waits" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    let here = client_address(0)
+    // A large packet number makes for a long ACK.
+    let far = forge_from_guest(mut n, 0, b"\x01", 1 << 30)?
+    give(mut n, far, here)
+    server_sends(mut n, 0)
+    n.ms += 100
+    server_sends(mut n, 0)
+    let late = forge_from_guest(mut n, 0, b"\x01", 0)?
+    say(mut n, Vec.filled(14, 1u8), new_address(false))?
+    for _ in 0..140 {
+        server_sends(mut n, 0)
+        n.ms += 1
+    }
+    // It comes from the address before, so it lets nothing more out to the new one.
+    give(mut n, late, here)
+    let left = path_room(host_side(n, 0).path)
+    assert left >= 38 && left < 42 && server_sends(mut n, 0) == []
+    assert host_side(n, 0).close_cause() is .None && !is_late(host_side(n, 0), at_ms(n.ms))
+    say(mut n, b"\x01", new_address(false))?
+    assert server_sends(mut n, 0).len() == 1 && host_side(n, 0).seen[2].ack_at is .None
+}
