@@ -158,8 +158,7 @@ priv fn build_packet(mut p: Peer, space: Space, room: u64, now: std.time.Instant
     let i = space_index(space)
     if !p.keys[i] || room < 100 { return .None }
     let number = next_number(p.recovery, space)?
-    // A fixed window, which must not hold back handshake data: see `Recovery`.
-    let allowed = p.probe[i] || !(space is .Application) || bytes_in_flight(p.recovery) < 24_000
+    let allowed = p.probe[i] || send_allowance(p.recovery, space) > 0
     let has_data = allowed && has_data_to_send(p.output[i])
     let ack_due = p.seen[i].ack_at is .Some(at) && at <= now
     if !has_data && !ack_due && !p.probe[i] { return .None }
@@ -178,9 +177,12 @@ priv fn build_packet(mut p: Peer, space: Space, room: u64, now: std.time.Instant
     .Some(PlainPacket { space, number, payload: move payload })
 }
 
+priv fn data_waits(p: Peer, i: u64) -> bool { p.keys[i] && has_data_to_send(p.output[i]) }
+
 /// Builds every datagram there is a reason for. Like `transmit`, only once the last ones are gone.
 priv fn build_datagrams(mut p: Peer, now: std.time.Instant) fails { Unencodable } {
     if !p.unsent.is_empty() { return }
+    begin_sending(mut p.recovery, now)
     loop {
         let d = PlainDatagram {}
         let room: u64 = 1200
@@ -196,7 +198,7 @@ priv fn build_datagrams(mut p: Peer, now: std.time.Instant) fails { Unencodable 
                 d.packets.push(packet.clone())
             }
         }
-        if d.packets.is_empty() { return }
+        if d.packets.is_empty() { return end_sending(mut p.recovery, data_waits(p, 0) || data_waits(p, 1) || data_waits(p, 2)) }
         let handshake = false
         for k in 0..d.packets.len() {
             if d.packets[k].space is .Handshake { handshake = true }
@@ -261,6 +263,10 @@ priv fn run_link(mut t: std.Tape, link: Link, size: u64, mut sent: u64) -> Optio
         for p in peers {
             if !p.unsent.is_empty() { next = std.num.min<u64>(next, p.blocked_until) }
             if p.recovery.timer is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+            for i in 0..3 {
+                let opens = pacer_opens(p.recovery, SPACES[i])
+                if data_waits(p, i) && p.unsent.is_empty() && opens is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+            }
             for s in p.seen { if s.ack_at is .Some(at) && p.unsent.is_empty() { next = std.num.min<u64>(next, ms_until(at)) } }
         }
         if next == std.u64.MAX {

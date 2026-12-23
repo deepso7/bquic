@@ -1,0 +1,298 @@
+namespace bquic
+
+/// Builds and sends a full datagram, if that is allowed.
+priv fn send_full(mut r: Recovery, at: std.time.Instant) -> bool {
+    begin_sending(mut r, at)
+    if send_allowance(r, .Application) == 0 { return false }
+    packet_built(mut r, .Application, .Eliciting, MAX_DATAGRAM, [], true)
+    datagrams_sent(mut r, 1, at)
+    true
+}
+
+/// Sends as much as is allowed, and says that there is more. Returns the number of datagrams.
+priv fn send_burst(mut r: Recovery, at: std.time.Instant) -> u64 {
+    let count: u64 = 0
+    while send_full(mut r, at) { count += 1 }
+    end_sending(mut r, true)
+    count
+}
+
+/// `send_burst` as if there were no pacer.
+priv fn fill_window(mut r: Recovery, ms: u64) -> u64 {
+    let count: u64 = 0
+    loop {
+        r.pacer = Pacer {}
+        if send_allowance(r, .Application) == 0 { break }
+        packet_built(mut r, .Application, .Eliciting, MAX_DATAGRAM, [], true)
+        datagrams_sent(mut r, 1, at_ms(ms))
+        count += 1
+    }
+    end_sending(mut r, true)
+    count
+}
+
+priv fn range(smallest: u64, largest: u64) -> [AckRange; 1] { [AckRange { smallest, largest }] }
+
+test "the window is full when a datagram more would go over it" {
+    let r = steady()?
+    r.pacer = Pacer { budget: 20_000 }
+    packet_built(mut r, .Application, .Eliciting, 9 * 1200, [], true)
+    assert send_allowance(r, .Application) == 1200
+    packet_built(mut r, .Application, .Eliciting, 1, [], true)
+    // 1199 bytes are left, and one that is built counts like one that is sent.
+    assert send_allowance(r, .Application) == 0
+    // An ACK-only packet takes nothing.
+    let r = steady()?
+    r.pacer = Pacer {}
+    packet_built(mut r, .Application, .Passive, 1200, [], true)
+    assert send_allowance(r, .Application) == 12_000
+}
+
+test "slow start grows by what is acknowledged, and avoidance by a datagram per window" {
+    let r = steady()?
+    assert fill_window(mut r, 100) == 10
+    ack_at(mut r, .Application, range(1, 4), 0, 180)?
+    assert r.window.size == 12_000 + 4 * 1200
+    // 10 full datagrams, one byte short of the window.
+    let w = Window { size: 12_001, threshold: 12_001 }
+    grow_window(mut w, 12_000)
+    assert w.size == 12_001
+    grow_window(mut w, 1)
+    assert w.size == 13_201 && w.credit == 0
+    // What is over counts for the next one.
+    grow_window(mut w, 13_301)
+    assert w.size == 14_401 && w.credit == 100
+}
+
+test "the window doesn't grow while there is room left in it" {
+    // Whether something waits, how many are sent, and the window after they are acknowledged.
+    for (waits, count, size) in [(false, 9u64, 12_000u64), (false, 10, 24_000), (true, 9, 12_000 + 9 * 1200)] {
+        let r = steady()?
+        for _ in 0..count { send_full(mut r, at_ms(100)) }
+        end_sending(mut r, waits)
+        ack_at(mut r, .Application, range(1, count), 0, 180)?
+        assert r.window.size == size
+    }
+}
+
+test "one loss episode halves the window once" {
+    let r = steady()?
+    r.window.size = 24_000
+    assert fill_window(mut r, 100) == 20
+    // 1 and 2 are lost.
+    ack_at(mut r, .Application, range(3, 5), 0, 180)?
+    assert r.window.size == 12_000 && r.window.threshold == 12_000
+    // One datagram may go at once, though 15 are in flight. 21 is sent in the recovery period.
+    assert bytes_in_flight(r) == 18_000 && fill_window(mut r, 181) == 1
+    // More losses from the same flight, and ACKs of the rest of it, change nothing.
+    ack_at(mut r, .Application, range(9, 20), 0, 190)?
+    assert r.window.size == 12_000
+    assert fill_window(mut r, 191) == 9
+    // 21 ends the period, and 12000 bytes from then on are worth 1200.
+    ack_at(mut r, .Application, range(21, 29), 0, 270)?
+    assert r.window.size == 12_000
+    fill_window(mut r, 271)
+    ack_at(mut r, .Application, range(30, 30), 0, 350)?
+    assert r.window.size == 13_200
+    // A loss from after it is a new event.
+    ack_at(mut r, .Application, range(34, 34), 0, 351)?
+    assert r.window.size == 6600
+}
+
+test "the window never falls below two datagrams" {
+    let w = Window { size: 3000 }
+    assert shrink_window(mut w, at_ms(1), at_ms(2)) && w.size == 2400 && w.threshold == 1500
+}
+
+test "losing packets that weren't in flight is no sign of congestion" {
+    let r = steady()?
+    send_at(mut r, .Application, .Passive, 100)
+    for _ in 0..3 { send_at(mut r, .Application, .Eliciting, 100) }
+    ack_at(mut r, .Application, range(4, 4), 0, 180)?
+    assert r.window.size == 12_000 && bytes_in_flight(r) == 200
+}
+
+test "a loss found by the timer counts too" {
+    let r = steady()?
+    send_at(mut r, .Application, .Eliciting, 100)
+    send_at(mut r, .Application, .Eliciting, 105)
+    ack_at(mut r, .Application, only(2), 0, 185)?
+    assert r.window.size == 12_000
+    let .Some(at) = r.timer else { fail NotFound {} }
+    assert timer_fired(mut r, at) == .Some(.Lost(.Application)) && r.window.size == 6000
+}
+
+/// Sends a packet at each of these times and has only the last acknowledged. Returns the window.
+priv fn window_after(times: [u64], more: [AckRange]) -> u64 fails { Unencodable, FrameError, TransportError, NotFound } {
+    let r = steady()?
+    r.window.size = 100_000
+    for ms in times { send_at(mut r, .Application, .Eliciting, ms) }
+    let ranges: Vec<AckRange> = []
+    for a in more { ranges.push(a) }
+    ranges.push(AckRange { smallest: times.len(), largest: times.len() })
+    ack_at(mut r, .Application, ranges, 0, times[times.len() - 1] + 80)?
+    r.window.size
+}
+
+test "persistent congestion follows RFC 9002 section 7.6" {
+    // After the last ACK the RTT is 80 ms and varies by 30, so three of 80 + 120 + 25 ms count.
+    assert window_after([100, 300, 100 + 675, 2000], [])? == 50_000
+    assert window_after([100, 300, 100 + 676, 2000], [])? == MIN_WINDOW
+    // The first was sent as the RTT was first measured, not after.
+    assert window_after([80, 300, 80 + 676, 2000], [])? == 50_000
+    // One in between was acknowledged.
+    assert window_after([100, 300, 1000, 2000], only(2))? == 50_000
+}
+
+test "a packet acknowledged earlier interrupts persistent congestion" {
+    let r = steady()?
+    r.window.size = 100_000
+    for ms in [100u64, 101, 1000, 2000] { send_at(mut r, .Application, .Eliciting, ms) }
+    ack_at(mut r, .Application, only(2), 0, 181)?
+    // 1 and 3 are lost together, 900 ms apart, but 2 arrived.
+    ack_at(mut r, .Application, only(4), 0, 2080)?
+    assert r.window.size == 50_000
+}
+
+test "after persistent congestion the window is in slow start again" {
+    let r = steady()?
+    r.window.size = 100_000
+    for ms in [100u64, 1000, 2000] { send_at(mut r, .Application, .Eliciting, ms) }
+    ack_at(mut r, .Application, only(3), 0, 2080)?
+    assert fill_window(mut r, 2100) == 2
+    ack_at(mut r, .Application, range(4, 5), 0, 2180)?
+    assert r.window.size == 2 * MIN_WINDOW
+}
+
+test "discarded packets leave the window without being lost" {
+    let r = Recovery { role: .Client }
+    for _ in 0..10 { packet_built(mut r, .Handshake, .Eliciting, 1200, [], true) }
+    datagrams_sent(mut r, 10, at_ms(0))
+    r.pacer = Pacer {}
+    assert send_allowance(r, .Handshake) == 0
+    discard_space(mut r, .Handshake, at_ms(10))
+    assert send_allowance(r, .Handshake) == 12_000 && r.window == Window {}
+}
+
+test "1-RTT data leaves room for Handshake data until the handshake is confirmed" {
+    let r = Recovery { role: .Server }
+    packet_built(mut r, .Handshake, .Eliciting, 1200, [], true)
+    let count: u64 = 0
+    while send_allowance(r, .Application) > 0 {
+        packet_built(mut r, .Application, .Eliciting, 1200, [], true)
+        count += 1
+    }
+    assert count == 7 && send_allowance(r, .Handshake) == 2400
+    // Even if the window shrinks to nothing, handshake data that no timer covers may go.
+    collapse_window(mut r.window)
+    assert send_allowance(r, .Handshake) == 0
+    discard_space(mut r, .Handshake, at_ms(0))
+    assert send_allowance(r, .Handshake) == 1200 && send_allowance(r, .Application) == 0
+
+    let r = Recovery { role: .Client }
+    confirm_handshake(mut r, at_ms(0))
+    assert send_allowance(r, .Application) == 12_000
+}
+
+priv fn after(ms: u64, ns: u64) -> std.time.Instant { std.time.Instant { ns: at_ms(ms).ns + ns } }
+
+test "the pacer lets out ten datagrams, then a batch for each pause" {
+    // 5/4 of 12000 bytes per 100 ms: a datagram takes 8 ms.
+    let r = Recovery { role: .Client }
+    confirm_handshake(mut r, at_ms(0))
+    r.rtt.smoothed = std.time.millis(100)
+    r.window.size = 12_000
+    assert send_burst(mut r, at_ms(1000)) == 10
+    discard_space(mut r, .Application, at_ms(1000))
+    assert pacer_opens(r, .Application) == .Some(at_ms(1008))
+    assert send_burst(mut r, std.time.Instant { ns: at_ms(1008).ns - 1 }) == 0
+    assert send_burst(mut r, at_ms(1008)) == 1
+
+    // 15000 bytes per ms: sixteen datagrams take 1.28 ms.
+    r.window.size = 1_200_000
+    r.pacer.budget = 0
+    assert pacer_opens(r, .Application) == .Some(after(1009, 280_000))
+    assert send_burst(mut r, after(1009, 280_000)) == 16
+    // A driver that is 1 ms late loses nothing, but no more than that is made up for: 34200 bytes.
+    assert send_burst(mut r, after(1011, 560_000)) == 28
+    assert r.pacer.budget == 600
+    assert send_burst(mut r, at_ms(1100)) == 28
+
+    // On a very short path a pause is still 1 ms.
+    r.rtt.smoothed = std.time.Duration { ns: 1000 }
+    assert pacer_opens(r, .Application) == .Some(at_ms(1101))
+    // Nor does an RTT of 0 matter.
+    r.rtt.smoothed = std.time.Duration { ns: 0 }
+    assert pacer_opens(r, .Application) == .Some(at_ms(1101)) && send_full(mut r, at_ms(1101))
+}
+
+test "a long idle time earns no more than the first burst" {
+    let r = steady()?
+    r.window.size = 100 * 1200
+    assert send_burst(mut r, at_ms(3_600_000)) == 10
+    // With a full window only an ACK helps, not time.
+    let r = steady()?
+    assert send_burst(mut r, at_ms(100)) == 10 && pacer_opens(r, .Application) is .None
+}
+
+test "over an RTT the pacer lets out 5/4 of the window" {
+    // Datagrams, and the RTT in ms.
+    for (window, rtt) in [(2u64, 100u64), (10, 40), (50, 25), (333, 90), (3000, 200), (400, 2)] {
+        let r = Recovery { role: .Client }
+        confirm_handshake(mut r, at_ms(0))
+        r.rtt.smoothed = std.time.millis(rtt.to_i64())
+        r.window.size = window * 1200
+        r.pacer.budget = 0
+        r.pacer.paused = true
+        r.pacer.filled_at = at_ms(0)
+        let now = at_ms(0)
+        let sent: u64 = 0
+        while now < at_ms(10 * rtt) {
+            let next = pause_end(r.pacer, r.window.size, r.rtt.smoothed)
+            assert next.ns - now.ns >= 1_000_000
+            now = next
+            begin_sending(mut r, now)
+            while !r.pacer.paused {
+                spend_paced(mut r.pacer, 1200)
+                sent += 1
+            }
+        }
+        // The last pause may end just after the time is up.
+        let want = window * 25 / 2
+        assert sent + 1 >= want && sent <= want + want / 100 + 16
+    }
+}
+
+test "the application is held to the pacer, but ACKs, probes and closes aren't" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    p.client.recovery.window.size = 100 * 1200
+    queue_data(mut p.client.output[2], stream_bytes(0, 60_000))
+    assert p.client.transmit(mut batch, at_ms(1000)) && batch.items.len() == 10
+    // The socket has them still, so there is nothing to wake up for but the connection's own timers.
+    let idle = p.client.deadline()
+    assert idle is .Some(at) && at > at_ms(10_000)
+    p.client.sent(mut batch, 10, at_ms(1000))
+    let .Some(opens) = p.client.deadline() else { fail NotFound {} }
+    assert opens >= at_ms(1001) && opens < at_ms(1010)
+    assert !p.client.transmit(mut batch, at_ms(1000)) && p.client.deadline() == .Some(opens)
+
+    // Two PINGs make an ACK due at once. It goes alone.
+    tell(mut p, 1000, b"\x01")?
+    tell(mut p, 1000, b"\x01")?
+    assert p.client.transmit(mut batch, at_ms(1000)) && batch.items.len() == 1 && batch.items[0].len < 60
+    p.client.sent(mut batch, 1, at_ms(1000))
+    assert p.client.deadline() == .Some(opens) && p.client.recovery.spaces[2].eliciting == 10
+    p.client.probe[2] = true
+    assert p.client.transmit(mut batch, at_ms(1000)) && batch.items.len() == 1
+    p.client.sent(mut batch, 1, at_ms(1000))
+
+    // On time, without `receive` or anything else in between.
+    let .Some(opens) = p.client.deadline() else { fail NotFound {} }
+    p.client.expire(opens)
+    assert p.client.transmit(mut batch, opens) && batch.items.len() > 0
+    p.client.sent(mut batch, batch.items.len(), opens)
+    p.client.close(0, "", opens)
+    assert p.client.transmit(mut batch, opens) && batch.items.len() == 1
+}

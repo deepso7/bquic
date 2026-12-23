@@ -65,7 +65,9 @@ pub fn Connection.sent(mut c: Connection, mut batch: Batch, count: u64, now: std
 priv fn eliciting_sent(r: Recovery) -> u64 { r.spaces[0].eliciting + r.spaces[1].eliciting + r.spaces[2].eliciting }
 
 priv fn build_batch(mut c: Connection, mut batch: Batch) fails { Unencodable, Unsampleable } {
+    begin_sending(mut c.recovery, c.clock)
     while c.phase is .Open && build_datagram(mut c, mut batch)? {}
+    end_sending(mut c.recovery, has_eliciting_to_send(c, 0) || has_eliciting_to_send(c, 1) || has_eliciting_to_send(c, 2))
     if c.phase is .Closing(_) && c.closing.due { build_close(mut c, mut batch)? }
     for space in SPACES {
         if c.keys[space_index(space)] is .Some(keys) { protect_packets(mut c.writer, mut batch, sending_kind(space), keys.seal_header)? }
@@ -75,6 +77,8 @@ priv fn build_batch(mut c: Connection, mut batch: Batch) fails { Unencodable, Un
 /// Builds one datagram. Returns false if there is no reason to.
 priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unencodable } {
     let wanted = [wants_packet(c, 0), wants_packet(c, 1), wants_packet(c, 2)]
+    // For the whole datagram, before its first packet uses some of the window.
+    let allowed = [may_send_eliciting(c, 0), may_send_eliciting(c, 1), may_send_eliciting(c, 2)]
     for s in 0..3 {
         if !wanted[s] { continue }
         if !can_seal(c, s, SEALS_KEPT_BACK) {
@@ -87,7 +91,7 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
         if !wanted[s] { continue }
         let h = next_header(c, SPACES[s])?
         let room = packet_room(c.writer, batch, h, initial_token(c.token, s).len(), MAX_DATAGRAM)?
-        let eliciting = fill_packet(mut c, SPACES[s], room)?
+        let eliciting = fill_packet(mut c, SPACES[s], room, allowed[s])?
         let more = (s < 1 && wanted[1]) || (s < 2 && wanted[2])
         let last = !more || room - c.frames.len() < MIN_PACKET_ROOM
         seal_frames(mut c, mut batch, h, room, eliciting, last)?
@@ -99,11 +103,32 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
 /// Whether there is a reason to send a packet in the space with this index.
 priv fn wants_packet(c: Connection, s: u64) -> bool {
     if c.keys[s] is .None { return false }
-    if c.probe[s] || has_data_to_send(c.output[s]) { return true }
+    if c.probe[s] { return true }
     if c.seen[s].ack_at is .Some(due) && due <= c.clock { return true }
-    // Streams: those with data, while the congestion window allows. Until the handshake is
-    // confirmed, leave room in it for Handshake data.
+    has_eliciting_to_send(c, s) && may_send_eliciting(c, s)
+}
+
+/// Whether the space with this index has anything ack-eliciting to send, now or once the congestion
+/// window and the pacer allow it. Probes don't count.
+priv fn has_eliciting_to_send(c: Connection, s: u64) -> bool {
+    if c.keys[s] is .None { return false }
+    if has_data_to_send(c.output[s]) { return true }
+    // Streams: those with data that flow control lets through.
     s == 2 && (c.ping || !c.challenges.is_empty() || has_id_to_retire(c.peer_ids))
+}
+
+/// Whether the next packet in the space with this index may be ack-eliciting.
+priv fn may_send_eliciting(c: Connection, s: u64) -> bool { c.probe[s] || send_allowance(c.recovery, SPACES[s]) > 0 }
+
+/// When the pacer lets out what is waiting. `.None` if nothing is, or something else is in the way.
+priv fn pacing_deadline(c: Connection) -> Option<std.time.Instant> {
+    // `transmit` adds nothing before these are gone.
+    if !c.recovery.unsent.is_empty() { return .None }
+    let at: Option<std.time.Instant> = .None
+    for s in 0..3 {
+        if has_eliciting_to_send(c, s) && pacer_opens(c.recovery, SPACES[s]) is .Some(due) { at = .Some(earliest(at, due)) }
+    }
+    at
 }
 
 /// Whether the key of a space may seal `spare` more packets (RFC 9001 section 6.6).
@@ -122,8 +147,8 @@ priv fn next_header(c: Connection, space: Space) -> PacketHeader fails { Unencod
 priv fn initial_token(token: [u8], s: u64) -> [u8] { if s == 0 { token } else { token[..0] } }
 
 /// Fills `c.frames` with up to `room` bytes, and `c.sent_frames` to match. Returns whether they are
-/// ack-eliciting.
-priv fn fill_packet(mut c: Connection, space: Space, room: u64) -> bool fails { Unencodable } {
+/// ack-eliciting, which they may only be if `allowed`.
+priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool) -> bool fails { Unencodable } {
     let s = space_index(space)
     c.frames.clear()
     c.sent_frames.clear()
@@ -135,6 +160,7 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64) -> bool fails { 
         if write_received_ack(mut c.seen[s], mut c.frames, c.clock, ack_room)? is .Some(largest) { c.sent_frames.push(.Ack(largest)) }
     }
     let quiet = c.frames.len()
+    if !allowed { return false }
     if space is .Application { fill_control_frames(mut c, room)? }
     // A CRYPTO frame takes up to 11 bytes besides its data.
     while c.frames.len() + 11 < room {
