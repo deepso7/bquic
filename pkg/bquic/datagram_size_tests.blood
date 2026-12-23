@@ -1,0 +1,412 @@
+/// The search for the largest datagram, over simulated paths.
+namespace bquic
+
+/// A quiet connection over a path that carries datagrams of `limit` bytes, whose client may send `most`.
+priv fn sized_net(limit: u64, most: u64) -> TestNet
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = settled_net(test_server_config()?, App {})?
+    n.weather.limit = limit
+    n.guests[0].c.sizes = new_search(most)
+    n
+}
+
+/// Has the client send `len` bytes, and waits until all have arrived. Returns what went wrong.
+priv fn send_much(mut t: std.Tape, mut n: TestNet, len: u64) -> Vec<str> fails { StreamLimit, Closed, StreamStopped } {
+    let left = len
+    while left > 0 {
+        let s = n.guests[0].c.open(.Uni)?
+        let part = std.num.min<u64>(left, 200_000)
+        if n.guests[0].c.write(s, Vec.filled(part, 1u8))? != part { return ["no room to write"] }
+        n.guests[0].c.finish(s)
+        left -= part
+        let faults = run_net(mut t, mut n, 20_000)
+        if !faults.is_empty() { return faults }
+    }
+    []
+}
+
+test "the search finds what a path carries, and takes no loss of its probes for congestion" {
+    // What the path carries, what we may send, what is found, and how many probes are lost.
+    for (limit, most, found, lost) in [
+        (1200u64, 1452u64, 1200u64, 2u64), (1280, 1452, 1232, 1), (1400, 1452, 1232, 1), (1452, 1452, 1452, 0), (1500, 1452, 1452, 0),
+        (1500, 1300, 1300, 0), (1280, 1300, 1232, 1), (1280, 9000, 1232, 1), (1452, 9000, 1452, 7), (9000, 9000, 9000, 0),
+    ] {
+        let n = sized_net(limit, most)?
+        defer wipe_net(move n)
+        assert send_much(mut no_chance(), mut n, 3_000_000)? == []
+        assert (n.guests[0].c.datagram_size(), n.too_large) == (found, lost)
+        let r = n.guests[0].c.recovery
+        assert r.period == 0 && r.window.threshold == std.u64.MAX && r.patience == Patience {}
+    }
+}
+
+test "after a loss only a size that fits nearly everywhere is tried" {
+    // As on Linux, which splits datagrams once it knows that they are too large, so that they arrive.
+    let n = sized_net(1400, 1452)?
+    defer wipe_net(move n)
+    let t = no_chance()
+    let s = n.guests[0].c.open(.Uni)?
+    n.guests[0].c.write(s, Vec.filled(1_000_000, 1u8))?
+    while n.too_large == 0 { step(mut t, mut n) }
+    n.weather.limit = std.u64.MAX
+    pass_time(mut n, 5000)
+    assert n.guests[0].c.datagram_size() == 1232
+}
+
+test "sizes that were too large are tried again after ten minutes, and not before" {
+    let n = sized_net(1300, 1452)?
+    defer wipe_net(move n)
+    send_much(mut no_chance(), mut n, 3_000_000)?
+    let lost = n.too_large
+    let size = n.guests[0].c.datagram_size()
+    assert lost == 1 && size == 1232
+    // The path has become better, but nobody knows.
+    n.weather.limit = 1452
+    pass_time(mut n, 500_000)
+    send_much(mut no_chance(), mut n, 1_000_000)?
+    assert n.guests[0].c.datagram_size() == size
+    pass_time(mut n, 100_000)
+    send_much(mut no_chance(), mut n, 1_000_000)?
+    assert n.guests[0].c.datagram_size() == 1452 && n.too_large == lost
+}
+
+test "a connection with little to say sends no probes" {
+    let n = sized_net(1200, 1452)?
+    defer wipe_net(move n)
+    for _ in 0..50 { assert send_much(mut no_chance(), mut n, 1000)? == [] }
+    assert n.too_large == 0 && n.guests[0].c.sizes.asked is .None && n.guests[0].c.datagram_size() == 1200
+}
+
+test "a path that shrinks midway costs little time, and its new limit is found" {
+    for (first, second, found) in [(1452u64, 1200u64, 1200u64), (1452, 1400, 1232), (9000, 1452, 1452), (9000, 1300, 1232)] {
+        let n = sized_net(first, first)?
+        defer wipe_net(move n)
+        assert send_much(mut no_chance(), mut n, 1_000_000)? == []
+        assert n.guests[0].c.datagram_size() == first
+        n.weather.limit = second
+        let start = n.ms
+        assert send_much(mut no_chance(), mut n, 200_000)? == []
+        // It takes two probe timeouts to notice, of 65 ms and more.
+        assert n.ms < start + 1500 && n.guests[0].c.datagram_size() <= second
+        assert send_much(mut no_chance(), mut n, 1_000_000)? == [] && n.guests[0].c.datagram_size() == found
+    }
+}
+
+test "a path that carries probes but not data costs little more than one of 1200 bytes" {
+    let n = sized_net(1452, 1452)?
+    defer wipe_net(move n)
+    let t = no_chance()
+    let falls: u64 = 0
+    let before: u64 = 1200
+    let from = n.ms
+    for _ in 0..30 {
+        let s = n.guests[0].c.open(.Uni)?
+        n.guests[0].c.write(s, Vec.filled(200_000, 1u8))?
+        n.guests[0].c.finish(s)
+        for _ in 0..5000 {
+            let size = n.guests[0].c.datagram_size()
+            if size < before { falls += 1 }
+            before = size
+            n.weather.limit = if size == 1200 { 1452 } else { 1200 }
+            if is_settled(n) || !step(mut t, mut n) { break }
+        }
+        assert is_settled(n)
+    }
+    assert falls == 1 && n.ms < from + 30_000
+    // It is worth another try after a minute, but only once.
+    pass_time(mut n, 60_000)
+    n.weather.limit = 1452
+    assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.datagram_size() == 1452
+}
+
+test "a queue that overflows now and then doesn't keep datagrams small" {
+    let n = sized_net(1452, 1452)?
+    defer wipe_net(move n)
+    let t = no_chance()
+    for _ in 0..10 {
+        assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.datagram_size() == 1452
+        // A burst of large packets is lost, and a small one after it isn't.
+        let s = n.guests[0].c.open(.Uni)?
+        n.guests[0].c.write(s, Vec.filled(1400 * 8, 1u8))?
+        n.weather.limit = 1200
+        act(mut t, mut n)
+        n.weather.limit = 1452
+        n.guests[0].c.finish(s)
+        pass_time(mut n, 1000)
+    }
+}
+
+test "when nothing gets through for a while, datagrams are soon as large as before" {
+    let n = sized_net(1452, 1452)?
+    defer wipe_net(move n)
+    send_much(mut no_chance(), mut n, 1_000_000)?
+    let s = n.guests[0].c.open(.Uni)?
+    n.guests[0].c.write(s, Vec.filled(200_000, 1u8))?
+    n.guests[0].c.finish(s)
+    let t = no_chance()
+    act(mut t, mut n)
+    n.weather.limit = 0
+    pass_time(mut n, 400)
+    n.weather.limit = 1452
+    assert run_net(mut t, mut n, 5000) == []
+    assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.datagram_size() == 1452
+}
+
+test "random loss seldom keeps datagrams small" {
+    for (percent, limit, best) in [(1u64, 1452u64, 1452u64), (5, 1452, 1452), (2, 1400, 1232)] {
+        let reached: u64 = 0
+        verify.property(.{ seed: 7, trials: 10, name: "loss" }) { mut t =>
+            let size: Option<u64> = try size_after_loss(mut t, percent, limit)
+            if size == .Some(best) { reached += 1 }
+            size is .Some(n) && n >= 1200 && n <= limit
+        }
+        assert reached >= 8
+    }
+}
+
+priv fn size_after_loss(mut t: std.Tape, percent: u64, limit: u64) -> u64
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, StreamLimit, Closed, StreamStopped } {
+    let n = sized_net(limit, 1452)?
+    defer wipe_net(move n)
+    n.weather.drop = percent
+    if !send_much(mut t, mut n, 2_000_000)?.is_empty() { return 0 }
+    n.guests[0].c.datagram_size()
+}
+
+test "a peer's max_udp_payload_size is never exceeded" {
+    for (theirs, expected) in [(1200u64, 1200u64), (1300, 1300), (1452, 1452), (65_527, 1452), (MAX_VARINT, 1452)] {
+        let script = stream_server(10_000_000, 10_000_000, 100)
+        script.plan.parameters.max_udp_payload_size = theirs
+        let p = Pair { client: test_client(1_000_000)?, server: new_server(script) }
+        defer wipe_pair(move p)
+        let ready = run_network(mut no_chance(), mut p.client, mut p.server, Weather {}, 0)
+        assert ready is .Some(_)
+        let s = p.client.open(.Uni)?
+        p.client.write(s, flow_bytes(s, 0, 100_000))?
+        let largest: u64 = 0
+        for i in 0..100 {
+            for size in pass_on(mut p.client, mut p.server, 1000 + 50 * i)? { largest = std.num.max<u64>(largest, size) }
+            acknowledge_all(mut p)?
+        }
+        assert largest == expected && p.client.datagram_size() == expected && p.client.is_all_delivered()
+    }
+}
+
+test "a server's datagrams grow too, as far as its configuration allows" {
+    // The last has too little time to find what lies between 1452 and 6000.
+    for (most, expected) in [(0u64, 1200u64), (1200, 1200), (1452, 1452), (4000, 4000), (std.u64.MAX, 1452)] {
+        let n = new_net(ServerConfig { max_datagram: most, ..test_server_config()? })?
+        defer wipe_net(move n)
+        n.host.opens = 1
+        n.host.len = 200_000
+        n.weather.limit = 6000
+        join(mut n, App { served: 1 }, Limits {}, 0)?
+        assert run_net(mut no_chance(), mut n, 5000) == []
+        let size = host_side(n, 0).datagram_size()
+        assert size == expected
+    }
+}
+
+test "a client that moves to a smaller path is asked in 1200 bytes, and the search starts again" {
+    for other_host in [false, true] {
+        let n = new_net(test_server_config()?)?
+        defer wipe_net(move n)
+        n.host.opens = 3
+        n.host.len = 500_000
+        join(mut n, App { count: 1, up: 500_000, down: 500_000, served: 3 }, Limits {}, 0)?
+        let t = no_chance()
+        while host_side_size(n) != 1452 { step(mut t, mut n) }
+        for _ in 0..50 { step(mut t, mut n) }
+        assert !is_settled(n)
+        n.guests[0].address = new_address(other_host)
+        ledger(mut n, new_address(other_host))
+        let is_valid = false
+        for _ in 0..20_000 {
+            if !is_valid && host_side(n, 0).path.address == new_address(other_host) {
+                if host_side(n, 0).path.validated {
+                    is_valid = true
+                    n.weather.limit = 1280
+                    n.ledgers[1].proven = true
+                    // Nothing that is known of the other host's path holds here.
+                    if other_host { assert host_side(n, 0).datagram_size() == 1200 }
+                } else {
+                    for a in n.air { if !a.to_server && a.address == new_address(other_host) { assert a.bytes.len() <= 1200 } }
+                }
+            }
+            if is_settled(n) || !step(mut t, mut n) { break }
+        }
+        assert is_valid && is_settled(n) && n.faults == [] && n.host.faults == []
+        assert host_side(n, 0).datagram_size() <= 1280 && n.guests[0].c.datagram_size() <= 1280
+    }
+}
+
+priv fn host_side_size(n: TestNet) -> u64 { if n.server.connection_count() == 0 { 0 } else { host_side(n, 0).datagram_size() } }
+
+/// A lost size probe, between packets that are lost at the same time or not.
+priv fn send_probe(mut r: Recovery, ms: u64) {
+    packet_built(mut r, .Application, .SizeProbe, 1452, [.SizeProbe { size: 1452 }], true)
+    datagrams_sent(mut r, 1, at_ms(ms))
+}
+
+test "a lost probe leaves the window, the thresholds and persistent congestion alone" {
+    let r = steady()?
+    send_probe(mut r, 100)
+    assert bytes_in_flight(r) == 1452
+    for i in 0..3 { send_at(mut r, .Application, .Eliciting, 101 + i) }
+    ack_at(mut r, .Application, [AckRange { smallest: 2, largest: 4 }], 0, 183)?
+    assert r.resend == [.SizeProbe { size: 1452 }] && bytes_in_flight(r) == 0
+    assert r.window.size >= INITIAL_WINDOW && r.period == 0 && r.spaces[2].large.count == 0
+    // It was only late, which is no news about reordering.
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 4 }], 0, 184)?
+    assert r.patience == Patience {} && r.late.is_empty()
+
+    // Beside a real loss, the window is cut once, and comes back once that turns out to be late.
+    send_probe(mut r, 200)
+    for i in 0..5 { send_at(mut r, .Application, .Eliciting, 201 + i) }
+    let before = r.window.size
+    ack_at(mut r, .Application, [AckRange { smallest: 7, largest: 10 }], 0, 285)?
+    assert r.resend.len() == 2 && r.still_lost == 1 && r.window.size == before - before / 10 * 3
+    ack_at(mut r, .Application, [AckRange { smallest: 6, largest: 10 }], 0, 286)?
+    assert r.window.size >= before
+
+    // Probes at both ends make a time of loss no longer, and one in the middle no shorter.
+    for (kinds, is_persistent) in [([1u64, 0, 1], false), ([0, 1, 0], true)] {
+        let r = steady()?
+        r.window.size = 100_000
+        for k in 0..3 { if kinds[k] == 1 { send_probe(mut r, 100 + 400 * k) } else { send_at(mut r, .Application, .Eliciting, 100 + 400 * k) } }
+        send_at(mut r, .Application, .Eliciting, 2000)
+        ack_at(mut r, .Application, only(4), 0, 2080)?
+        assert (r.window.size == min_window(BASE_DATAGRAM)) == is_persistent
+    }
+}
+
+test "a probe timeout doesn't fill its packets with a size probe" {
+    let r = steady()?
+    send_probe(mut r, 100)
+    for i in 0..2 { send_at(mut r, .Application, .Eliciting, 101 + i) }
+    resend_oldest(mut r, .Application)
+    assert numbers_of(r.resend) == [2, 3] && r.resend.len() == 2
+    // But one alone in flight has a timer, or it would take up the window for ever.
+    let r = steady()?
+    send_probe(mut r, 100)
+    assert r.timer == .Some(at_ms(365))
+}
+
+test "only large packets that are lost while smaller ones arrive make a black hole" {
+    let l = LargeLosses {}
+    large_acked(mut l, 5, 1452)
+    // Before one that arrived, or small, or as large as one that arrived later.
+    large_lost(mut l, 4, 1452)
+    large_lost(mut l, 6, 1200)
+    assert l.count == 0
+    for n in 7..9 { large_lost(mut l, n, 1452) }
+    // Neither a smaller packet nor an older one says that such large ones arrive.
+    large_acked(mut l, 9, 1300)
+    large_acked(mut l, 6, 1452)
+    assert l.count == 2
+    large_lost(mut l, 8, 1452)
+    assert l.count == 3
+    large_acked(mut l, 10, 1452)
+    assert l.count == 0
+    // One of 1300 bytes would arrive.
+    large_acked(mut l, 20, 1300)
+    large_lost(mut l, 15, 1300)
+    large_lost(mut l, 16, 1301)
+    assert l.count == 1
+}
+
+test "larger datagrams keep the window and the pacer in proportion" {
+    let r = steady()?
+    r.pacer = Pacer { budget: 1300 }
+    set_datagram(mut r, 1452)
+    assert r.window.size == 14_520 && min_window(r.window.datagram) == 2904
+    // Not enough for a full one, so there has to be a time when there is.
+    assert send_allowance(r, .Application) == 0
+    let .Some(at) = pacer_opens(r, .Application) else { fail NotFound {} }
+    begin_sending(mut r, at)
+    assert send_allowance(r, .Application) >= 1452
+    // 14720 bytes, or two datagrams (RFC 9002 section 7.2).
+    set_datagram(mut r, 9000)
+    assert r.window.size == 18_000
+    // After a loss it isn't made larger than it has to be.
+    let r = steady()?
+    r.window = Window { size: 2400, threshold: 2400 }
+    set_datagram(mut r, 1452)
+    assert r.window.size == 2904
+    set_datagram(mut r, 1200)
+    assert r.window.size == 2904 && min_window(r.window.datagram) == 2400
+}
+
+test "a window that comes back is for datagrams of the size there is now" {
+    let r = steady()?
+    for i in 0..5 { send_at(mut r, .Application, .Eliciting, 100 + i) }
+    ack_at(mut r, .Application, [AckRange { smallest: 2, largest: 5 }], 0, 185)?
+    assert r.window.size < INITIAL_WINDOW
+    set_datagram(mut r, 1452)
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 5 }], 0, 186)?
+    assert r.window.size >= INITIAL_WINDOW && r.window.datagram == 1452
+}
+
+test "large packets that a small one overtook were late, not lost" {
+    let r = steady()?
+    for i in 0..3 {
+        packet_built(mut r, .Application, .Eliciting, 1452, [], true)
+        datagrams_sent(mut r, 1, at_ms(100 + i))
+    }
+    for i in 0..4 { send_at(mut r, .Application, .Eliciting, 103 + i) }
+    ack_at(mut r, .Application, [AckRange { smallest: 5, largest: 5 }], 0, 185)?
+    assert r.spaces[2].large.count == 2
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 2 }, AckRange { smallest: 5, largest: 7 }], 0, 186)?
+    assert r.spaces[2].large.count <= 1
+}
+
+test "a client answers a PATH_CHALLENGE in 1200 bytes, however large its datagrams are" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    set_datagram(mut p.client.recovery, 1452)
+    tell(mut p, 1000, b"\x1a12345678")?
+    assert pass_on(mut p.client, mut p.server, 1000)? == [1200]
+}
+
+test "a probe waits until the window has room for all of it" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, flow_bytes(s, 0, 100_000))?
+    p.client.sizes.is_busy = true
+    // Enough for a datagram of 1200 bytes.
+    p.client.recovery.window.size = 1451
+    assert pass_on(mut p.client, mut p.server, 1000)? == [1200]
+    acknowledge_all(mut p)?
+    p.client.recovery.window.size = 1452
+    assert pass_on(mut p.client, mut p.server, 2000)? == [1452]
+}
+
+/// A window at the start of a stage, 30% below its peak.
+priv fn cut_window(datagram: u64) -> Window {
+    let w = Window { size: 700_000, datagram, threshold: 1, peak: 1_000_000, prior: 1_000_000 }
+    w.counted_at = .Some(begin_stage(mut w, at_ms(0)))
+    w
+}
+
+test "the curve goes on from where it is when datagrams grow, and then climbs like theirs" {
+    let w = cut_window(1200)
+    w.age_ns = 4_000_000_000
+    let before = cubic_size(w, 4.0)
+    resize_datagrams(mut w, 9600)
+    assert (cubic_size(w, 4.0) - before).abs() < 1.0
+    // Eight times as large, they come from there to the peak in half the time.
+    let left = std.f64.cbrt(300_000.0 / 480.0) - 4.0
+    assert (w.rise - 4.0 - left / 2.0).abs() < 0.001 && (cubic_size(w, 4.0 + left / 2.0) - 1_000_000.0).abs() < 1.0
+}
+
+test "each window acknowledged is worth a datagram of the size in use" {
+    let rtt = std.time.millis(1)
+    for datagram in [1200u64, 1452, 9000] {
+        let w = Window { size: 100_000, datagram, threshold: 1, peak: 100_000, prior: 100_000 }
+        grow_window(mut w, 1, rtt, at_ms(0))
+        let from = w.friendly
+        grow_window(mut w, 100_000, rtt, at_ms(1))
+        assert (w.friendly - from - datagram.to_f64()).abs() < 1.0 && w.size >= 100_000 + datagram - 2
+    }
+}

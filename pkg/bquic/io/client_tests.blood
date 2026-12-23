@@ -382,6 +382,20 @@ test "errors that may pass don't end the connection, and those of our own socket
     }
 }
 
+test "a system that refuses large datagrams doesn't end the connection, whenever it starts" {
+    for (at_ms, most, found) in [(0u64, 1200u64, 1200u64), (0, 1400, 1232), (150, 1200, 1200)] {
+        provide { Simulation } { provide { ClientSide } {
+            let c = connected(bquic.RemotePlan {})?
+            defer check_end(move c, [(0, "")])
+            Peer.after(at_ms, .Limit { most })
+            Peer.act()
+            let data = bquic.remote_bytes(0, 0, 300_000)
+            assert c.request(data, 300_000)?.view_of().eq(data)
+            assert c.stats().datagram_size == found
+        } }
+    }
+}
+
 test "a turn of a cancelled task fails at once, even with events in line" {
     provide { Simulation, std.tasks.PoolTasks } { provide { ClientSide } {
         let c = connected(bquic.RemotePlan {})?

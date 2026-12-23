@@ -573,7 +573,6 @@ priv fn seal_alone(h: PacketHeader, token: [u8], key: PacketKey, header: HeaderK
 }
 
 /// How the network treats each datagram, in percent.
-@derive(Copy)
 priv struct Weather {
     pub drop: u64 = 0
     pub duplicate: u64 = 0
@@ -587,6 +586,8 @@ priv struct Weather {
     pub drop_nth: Option<u64> = .None
     /// Whether the client can read only what arrives together, as it does when it is busy.
     pub batched: bool = false
+    /// The largest datagram that gets through.
+    pub limit: u64 = std.u64.MAX
 }
 
 /// A datagram on its way.
@@ -702,7 +703,7 @@ priv fn launch(mut t: std.Tape, mut air: Vec<Travelling>, weather: Weather, ms: 
     let nth = done.sent
     done.sent += 1
     done.lost += 1
-    if weather.drop_nth == .Some(nth) || happens(mut t, weather.drop) { return }
+    if bytes.len() > weather.limit || weather.drop_nth == .Some(nth) || happens(mut t, weather.drop) { return }
     let copies: u64 = if happens(mut t, weather.duplicate) { 2 } else { 1 }
     let is_whole = false
     for _ in 0..copies {

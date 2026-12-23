@@ -24,6 +24,8 @@ priv struct Foe {
     /// How many of `TestServer.frames` it has dealt with.
     priv heard: u64 = 0
     priv windows: Limits
+    /// The largest datagram that the path to the server carries.
+    priv carries: u64
 }
 
 /// What `read` can say about a stream.
@@ -121,7 +123,7 @@ priv fn odd_turn(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestSe
         let before = c.in_flight()
         let any = c.transmit(mut unsent, now)
         let added = c.in_flight() - std.num.min<u64>(before, c.in_flight())
-        if added > c.recovery.window.size.saturating_sub(before) + 2 * BASE_DATAGRAM { blame(mut w, "more than the window allows") }
+        if added > c.recovery.window.size.saturating_sub(before) + 2 * c.recovery.window.datagram { blame(mut w, "more than the window allows") }
         if !any {
             if is_late(c, now) { blame(mut w, "a deadline in the past after a turn") }
             let is_stuck = has_eliciting_to_send(c, 2) && c.in_flight() == 0 && pacing_deadline(c) is .None
@@ -133,7 +135,7 @@ priv fn odd_turn(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestSe
         let blocked = lossy && t.pick(4) == 3
         if blocked { count = t.pick(count + 1) }
         for d in 0..count {
-            if lossy && t.bool() { continue }
+            if unsent.items[d].len > f.carries || (lossy && t.bool()) { continue }
             let ok: Option<()> = try server_receive(mut s, datagram_bytes(unsent, d), now)
             if ok is .None { blame(mut w, "the server couldn't read something") }
         }
@@ -488,7 +490,7 @@ priv fn odd_run(mut t: std.Tape, steps: u64) -> Vec<str>
     s.streams.is_slow = true
     let w = Watch {}
     w.last = [.None, .None, c.recovery.spaces[2].largest_sent]
-    let f = Foe { limit: limits.connection_window, allowed: [limits.bidi_streams, limits.uni_streams], windows: limits, heard: s.frames.len() }
+    let f = Foe { limit: limits.connection_window, allowed: [limits.bidi_streams, limits.uni_streams], windows: limits, heard: s.frames.len(), carries: draw_path(mut t) }
     let a = OddApp {}
     let unsent = Batch.new()
     let ms: u64 = 1000
@@ -503,7 +505,10 @@ priv fn odd_run(mut t: std.Tape, steps: u64) -> Vec<str>
                 foe_acks(mut t, mut c, mut s, ms, true)?
             }
             1 | 2 => odd_turn(mut t, mut w, mut c, mut s, mut f, mut unsent, ms, true)
-            3 => ms += t.pick([100u64, 10_000][t.pick(2)])
+            3 => {
+                ms += t.pick([100u64, 10_000][t.pick(2)])
+                if t.pick(4) == 3 { f.carries = draw_path(mut t) }
+            }
             4 => if c.deadline() is .Some(at) && ms_until(at) < 500_000 {
                 ms = std.num.max<u64>(ms, ms_until(at))
                 c.expire(at_ms(ms))

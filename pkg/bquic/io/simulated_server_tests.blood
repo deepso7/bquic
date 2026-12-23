@@ -10,6 +10,8 @@ priv enum Order {
     /// Sending fails this often with an error, or receiving does.
     FailSend { code: i32, times: u64 }
     FailReceive { code: i32, times: u64 }
+    /// From now on the client's system refuses to send datagrams over `most` bytes.
+    Limit { most: u64 }
 }
 
 /// What a test can find out.
@@ -38,6 +40,7 @@ priv linear struct World {
     asks_for_room: bool = false
     send_error: Repeated = Repeated {}
     receive_error: Repeated = Repeated {}
+    longest: u64 = std.u64.MAX
     waits: u64 = 0
     arrived: u64 = 0
 }
@@ -54,6 +57,8 @@ priv shareable service Peer {
     /// When something happens by itself.
     fn next_ns() -> Option<u64>
     fn take_error(sending: bool) -> Option<i32>
+    /// The longest datagram that the client's system sends.
+    fn longest() -> u64
     /// Whether the client can send, if it asked.
     fn has_room() -> bool
     fn ask_for_room(on: bool)
@@ -81,6 +86,7 @@ priv layer Peer.Simulated(): Peer needs { std.sys.Net, std.sim.ClockCtrl } fails
             std.mem.replace(mut w.server, bquic.RemoteServer.new(plan)).wipe()
             w.orders = []
             w.blocked_until = 0
+            w.longest = std.u64.MAX
         })
     }
     fn after(ms: u64, order: Order) {
@@ -114,6 +120,7 @@ priv layer Peer.Simulated(): Peer needs { std.sys.Net, std.sim.ClockCtrl } fails
         let now = std.sim.ClockCtrl.peek_ns()
         std.sync.Shared.with_mutex(world, { mut w => next_error(mut w, sending, now) })
     }
+    fn longest() -> u64 { std.sync.Shared.with_mutex(world, { mut w => w.longest }) }
     fn has_room() -> bool {
         let now = std.sim.ClockCtrl.peek_ns()
         std.sync.Shared.with_mutex(world, { mut w => w.asks_for_room && w.blocked_until <= now })
@@ -138,6 +145,7 @@ priv fn run_world(mut w: World, datagrams: Vec<std.bytes.Bytes>, now: u64) -> Ve
             .Server(deed) => w.server.does(deed)
             .Block(ms) => w.blocked_until = now + ms * 1_000_000
             .FailSend { code, times } => w.send_error = Repeated { code, times }
+            .Limit(most) => w.longest = most
             .FailReceive { code, times } => w.receive_error = Repeated { code, times }
         }
     }
@@ -169,6 +177,7 @@ priv fn next_error(mut w: World, sending: bool, now: u64) -> Option<i32> {
 priv layer FaultyNet: std.sys.Net needs { std.sys.Net, Peer } {
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         if Peer.take_error(true) is .Some(code) { fail std.sys.io_of(code, "") }
+        if bytes.len() > Peer.longest() { fail std.sys.io_of(std.os.EMSGSIZE, "") }
         std.sys.Net.send(fd, bytes)?
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
