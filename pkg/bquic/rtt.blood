@@ -1,0 +1,61 @@
+/// Round-trip time estimation (RFC 9002 section 5), and arithmetic on instants.
+namespace bquic
+
+/// kGranularity (RFC 9002 section 6.1.2).
+priv const GRANULARITY_NS: i64 = 1_000_000
+
+/// What is known of the path's round-trip time. It starts from kInitialRtt, 333 ms (RFC 9002
+/// section 6.2.2).
+@derive(Copy, Eq, Show)
+priv struct RttEstimator {
+    pub latest: std.time.Duration = std.time.Duration { ns: 0 }
+    pub min: std.time.Duration = std.time.Duration { ns: 0 }
+    pub smoothed: std.time.Duration = std.time.Duration { ns: 333_000_000 }
+    /// rttvar.
+    pub variation: std.time.Duration = std.time.Duration { ns: 166_500_000 }
+    priv sampled: bool = false
+}
+
+/// Takes in a sample, which is never negative. `ack_delay` is what the peer reported, already
+/// limited to its max_ack_delay if the handshake is confirmed (RFC 9002 section 5.3).
+///
+/// The variation is updated before the smoothed RTT, as in RFC 9002 appendix A.7 and RFC 6298. The
+/// text of section 5.3 can be read the other way round.
+priv fn add_rtt_sample(mut r: RttEstimator, latest: std.time.Duration, ack_delay: std.time.Duration) {
+    r.latest = latest
+    if !r.sampled {
+        r.sampled = true
+        r.min = latest
+        r.smoothed = latest
+        r.variation = std.time.Duration { ns: latest.ns / 2 }
+        return
+    }
+    r.min = std.num.min<std.time.Duration>(r.min, latest)
+    // Taking the delay off must not go below the minimum.
+    let adjusted = if latest.ns - r.min.ns >= ack_delay.ns { latest.ns - ack_delay.ns } else { latest.ns }
+    let off = if adjusted > r.smoothed.ns { adjusted - r.smoothed.ns } else { r.smoothed.ns - adjusted }
+    r.variation = std.time.Duration { ns: (3 * r.variation.ns + off) / 4 }
+    r.smoothed = std.time.Duration { ns: (7 * r.smoothed.ns + adjusted) / 8 }
+}
+
+/// How long after sending a packet it is lost, if a later one was acknowledged (RFC 9002 section
+/// 6.1.2).
+priv fn loss_delay(r: RttEstimator) -> std.time.Duration {
+    let rtt = std.num.max<i64>(r.smoothed.ns, r.latest.ns)
+    std.time.Duration { ns: std.num.max<i64>(rtt + rtt / 8, GRANULARITY_NS) }
+}
+
+/// The probe timeout, without max_ack_delay or backoff (RFC 9002 section 6.2.1).
+priv fn base_pto(r: RttEstimator) -> std.time.Duration {
+    std.time.Duration { ns: r.smoothed.ns + std.num.max<i64>(4 * r.variation.ns, GRANULARITY_NS) }
+}
+
+/// `t` plus `d`, which isn't negative. The end of time if there is no such instant.
+priv fn later(t: std.time.Instant, d: std.time.Duration) -> std.time.Instant {
+    std.time.Instant { ns: t.ns.saturating_add(d.ns.to_u64()) }
+}
+
+/// The earlier of two instants, if there are two.
+priv fn earliest(a: Option<std.time.Instant>, b: std.time.Instant) -> std.time.Instant {
+    if a is .Some(t) && t < b { t } else { b }
+}

@@ -1,0 +1,39 @@
+namespace bquic
+
+priv fn micros(n: i64) -> std.time.Duration { std.time.Duration { ns: n * 1000 } }
+
+test "RTT estimates follow RFC 9002 section 5.3" {
+    let r = RttEstimator {}
+    // The first sample ignores the delay.
+    add_rtt_sample(mut r, std.time.millis(100), std.time.millis(30))
+    assert r == RttEstimator { latest: std.time.millis(100), min: std.time.millis(100), smoothed: std.time.millis(100), variation: std.time.millis(50), sampled: true }
+    // Adjusted to 140: 3/4 * 50 + 1/4 * |100 - 140|, then 7/8 * 100 + 1/8 * 140.
+    add_rtt_sample(mut r, std.time.millis(160), std.time.millis(20))
+    assert r.variation == micros(47_500) && r.smoothed == std.time.millis(105)
+    // Taking off 20 would go below the minimum, so nothing is.
+    add_rtt_sample(mut r, std.time.millis(110), std.time.millis(20))
+    assert r.variation == micros(36_875) && r.smoothed == micros(105_625)
+    assert r.min == std.time.millis(100)
+    // Now it lands exactly on the minimum.
+    add_rtt_sample(mut r, std.time.millis(120), std.time.millis(20))
+    assert r.smoothed == std.time.Duration { ns: (7 * 105_625_000 + 100_000_000) / 8 }
+    add_rtt_sample(mut r, std.time.millis(40), std.time.nanos(0))
+    assert r.min == std.time.millis(40)
+}
+
+test "time threshold and PTO follow RFC 9002 section 6" {
+    let r = RttEstimator {}
+    assert base_pto(r) == std.time.millis(999)
+    add_rtt_sample(mut r, std.time.millis(80), std.time.nanos(0))
+    // 80 + 4 * 40.
+    assert base_pto(r) == std.time.millis(240)
+    assert loss_delay(r) == std.time.millis(90)
+    // The latest sample counts when it's above the smoothed 90.
+    add_rtt_sample(mut r, std.time.millis(160), std.time.nanos(0))
+    assert loss_delay(r) == std.time.millis(180)
+    // Neither goes below the timer granularity.
+    let fast = RttEstimator {}
+    add_rtt_sample(mut fast, micros(100), std.time.nanos(0))
+    assert loss_delay(fast) == std.time.millis(1)
+    assert base_pto(fast) == micros(1100)
+}
