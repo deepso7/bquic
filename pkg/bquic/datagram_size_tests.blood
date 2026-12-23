@@ -444,6 +444,26 @@ test "a size isn't used if the window has become too small for it" {
     }
 }
 
+test "a probe that was lost along with others is sent again, twice at most" {
+    // The number of the other packet that was lost, and after how many probes the size counts as too large.
+    for (other, probes) in [(82u64, 3u64), (18, 3), (17, 1), (83, 1)] {
+        let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
+        defer wipe_pair(move p)
+        p.client.recovery.spaces[2].lost = [LostPacket { number: other, bytes: 1200, sent_at: p.client.clock, lost_at: p.client.clock }]
+        for n in 1..=probes {
+            let at = later(p.client.clock, std.time.seconds(n.to_i64()))
+            assert p.client.sizes.lost is .None && size_to_try(mut p.client.sizes, 1200, 12_000, at) == .Some(1452)
+            p.client.sizes.asked = .Some(1452)
+            p.client.sizes.asked_in = 50
+            probe_lost(mut p.client, 50, 1452)
+            assert p.client.sizes.asked is .None
+            // Not at once: the queue may still be full.
+            if n < probes { assert size_to_try(mut p.client.sizes, 1200, 12_000, p.client.clock) is .None }
+        }
+        assert p.client.sizes.lost == .Some(1452) && p.client.sizes.doubts == 0
+    }
+}
+
 test "what was sent before a fall doesn't bring about another" {
     let l = LargeLosses { since: 10 }
     for n in 5..10 { large_lost(mut l, n, 9000) }
