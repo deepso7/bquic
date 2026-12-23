@@ -822,3 +822,14 @@ test "a packet that hundreds overtook can still be read" {
     let .Some(c) = n.server.connection(id) else { assert false; return }
     assert c.forged == 0 && !is_new_number(c.seen[2], before) && c.seen[2].ranges[0].smallest <= before
 }
+
+test "a path that reorders isn't taken for one that loses" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    // 40 to 100 ms there and back, so a hundred packets can overtake one.
+    n.weather = Weather { jitter_ms: 30, batched: true }
+    join(mut n, App { count: 1, dir: .Uni, up: 5_000_000 }, Limits {}, 0)?
+    assert run_net(mut std.tape.fresh(1), mut n, 100_000) == []
+    // It was two minutes when each packet behind three others counted as lost.
+    assert n.ms < 1600 && n.sent < 6000
+}
