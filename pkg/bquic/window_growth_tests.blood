@@ -2,7 +2,7 @@ namespace bquic
 
 /// Reads half of `window` in `ms` milliseconds with a round trip of `rtt_ms`, and judges it.
 priv fn judge(window: u64, ms: u64, rtt_ms: i64) -> bool {
-    let p = WindowPace { from: 1000, since: at_ms(0) }
+    let p = WindowPace { from: 1000, since: .Some(at_ms(0)) }
     is_too_small(mut p, window, 1000 + window / 2, .Some(std.time.millis(rtt_ms)), at_ms(ms))
 }
 
@@ -12,9 +12,9 @@ test "a window is too small if it is read in less than two round trips" {
     let p = WindowPace {}
     let rtt: Option<std.time.Duration> = .Some(std.time.millis(40))
     // Nobody knows when the first half began.
-    assert !is_too_small(mut p, 1000, 500, rtt, at_ms(5))
+    assert !is_too_small(mut p, 1000, 500, rtt, std.time.Instant { ns: 5_000_000 })
     // Less than half says nothing yet, and what follows counts from the same point.
-    assert !is_too_small(mut p, 1000, 999, rtt, at_ms(6)) && is_too_small(mut p, 1000, 1000, rtt, at_ms(7))
+    assert !is_too_small(mut p, 1000, 999, rtt, std.time.Instant { ns: 6_000_000 }) && is_too_small(mut p, 1000, 1000, rtt, std.time.Instant { ns: 7_000_000 })
     assert !is_too_small(mut p, 1000, 1500, .None, at_ms(8))
     // Numbers too large to multiply.
     assert !is_too_small(mut p, 1 << 60, 1 << 61, rtt, at_ms(9)) || p.from == 1 << 61
@@ -86,4 +86,63 @@ test "a queue of our own making doesn't make a window grow" {
     add_rtt_sample(mut r, std.time.millis(1), std.time.millis(0))
     for _ in 0..50 { add_rtt_sample(mut r, std.time.millis(100), std.time.millis(0)) }
     assert shortest_rtt(r) == .Some(std.time.millis(1))
+}
+
+test "what is thrown away unread doesn't make a window grow" {
+    let rtt: Option<std.time.Duration> = .Some(std.time.millis(40))
+    for is_read in [false, true] {
+        let st = new_streams(.Server, tight_limits(2_000_000))
+        for i in 1..=4 {
+            st.consumed = 40_000 * i
+            if is_read { st.read = st.consumed }
+            review_connection_window(mut st, rtt, at_ms(i))
+        }
+        assert (st.window > 40_000) == is_read
+    }
+}
+
+test "a stream's window grows within that of the connection without an allowance" {
+    let st = new_streams(.Server, Limits { stream_window: 30_000, connection_window: 90_000 })
+    st.allowance = 0
+    let s = open_next(mut st, kind_of(.Client, .Bidi))
+    let i = find_slot(st, s) ?? 0
+    for n in 1..=6 {
+        st.slots[i].receive.data.ring.start = 60_000 * n
+        review_stream_window(mut st, i, .Some(std.time.millis(40)), at_ms(n))
+    }
+    // Two thirds of it, so that others get something too.
+    assert st.slots[i].receive.data.limit == 60_000 && st.window == 90_000 && growth(st) == 0
+}
+
+test "a write that is larger than the buffer makes it grow, and it stays so while there is more" {
+    let p = stream_pair(Limits { send_buffer: 1000, max_window: 1_000_000 }, 1_000_000, 1_000_000, 5)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    // Twice the congestion window.
+    let data = Vec.filled(100_000, 1u8)
+    assert p.client.write(s, data)? == 24_000
+    // It all goes out.
+    p.client.streams.slots[0].send.data.next = 24_000
+    let sent: u64 = 0
+    while sent < 24_000 {
+        let range = ByteRange { start: sent, end: sent + 1000 }
+        stream_frame_acked(mut p.client.streams, mut p.client.events, .Stream { stream: s, range, fin: false })
+        sent += 1000
+    }
+    // All of it arrived before the application had its turn.
+    assert p.client.streams.slots[0].send.size == 24_000 && p.client.write(s, data)? >= 24_000
+    // Once there is no more, the room goes back.
+    let end = p.client.streams.slots[0].send.data.ring.end
+    p.client.streams.slots[0].send.data.next = end
+    p.client.finish(s)
+    stream_frame_acked(mut p.client.streams, mut p.client.events, .Stream { stream: s, range: ByteRange { start: sent, end }, fin: false })
+    assert growth(p.client.streams) == 0
+}
+
+test "a send buffer doesn't grow for what the peer has no room for" {
+    // Much for the stream, but little for all of them.
+    let p = stream_pair(Limits { send_buffer: 1000, max_window: 1_000_000 }, 1_000_000, 600, 5)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    assert p.client.write(s, Vec.filled(100_000, 1u8))? == 1200 && p.client.streams.slots[0].send.size == 1200
 }
