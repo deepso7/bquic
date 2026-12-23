@@ -175,6 +175,15 @@ pub fn Client.peer(c: Client) -> Option<view bquic.tls.Peer> { c.driver.engine.p
 /// The server's address.
 pub fn Client.peer_address(c: Client) -> std.sys.SocketAddr { c.driver.engine.peer_address() }
 
+/// `Server.datagram_sizes` for a client.
+pub fn Client.datagram_sizes(c: Client) -> Vec<u64> { c.driver.engine.datagram_sizes() }
+
+/// `Server.add_batch_socket` for a client. The socket is connected to the server too.
+pub fn Client.add_batch_socket(mut c: Client, move fd: std.os.Fd, size: u64) needs { std.sys.Net, std.sys.Poll } { add_outlet(mut c.driver.socket, move fd, size) }
+
+/// `Server.batch_socket_count` for a client.
+pub fn Client.batch_socket_count(c: Client) -> u64 { c.driver.socket.outlets.len_linear() }
+
 /// The UDP socket, for options that `std.sys.Net` has no call for. See `Server.socket`.
 pub fn Client.socket(c: Client) -> view std.os.Fd { c.driver.socket.fd }
 

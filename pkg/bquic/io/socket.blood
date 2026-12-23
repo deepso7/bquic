@@ -12,10 +12,37 @@ priv const MAX_RECEIVED: u64 = 65_535
 
 priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
 
+/// The most that goes into one call: the longest UDP payload over IPv4. That is fewer than the 64 datagrams that
+/// Linux allows, since none in a batch is shorter than 1200 bytes.
+priv const MAX_BATCH: u64 = 65_507
+
+/// The most peers and sizes remembered that batches don't work for. One that is forgotten costs a call that
+/// fails now and then.
+priv const MAX_REFUSALS: u64 = 16
+
+/// Another socket on the same port, for batches of datagrams of one size. `bquic.io.tune` makes them. What arrives
+/// can come in on any of them: Linux gives it all to one, but which depends on its version. So all are read.
+priv linear struct Outlet {
+    pub fd: std.os.Fd
+    /// The system splits what we write into datagrams of this size.
+    pub size: u64
+}
+
+/// The system can't send a batch with this size to this peer.
+@derive(Copy, Eq)
+priv struct Refusal {
+    priv peer: std.sys.SocketAddr
+    priv size: u64
+}
+
 /// A socket that exchanges datagrams with one server, or with any number of clients. Its buffers are as large as
-/// the system makes them, because only `std.os.Libc` can change that. See `Server.socket`.
+/// the system makes them, because only `std.os.Libc` can change that: see `bquic.io.tune`.
 priv linear struct Socket {
     priv fd: std.os.Fd
+    /// Those for batches, if there are any. Wherever sockets are numbered, `fd` is 0 and these follow.
+    pub outlets: Vec<Outlet>
+    priv refused: Vec<Refusal> = []
+    priv next_refused: u64 = 0
     /// The only one it exchanges datagrams with. `.None` for a server's.
     pub peer: Option<std.sys.SocketAddr>
     /// What it is for, in errors.
@@ -25,10 +52,12 @@ priv linear struct Socket {
     /// What has yet to go out. It holds something between turns only if the socket is `blocked`.
     priv unsent: bquic.Batch
     priv arrived: bquic.Batch
-    /// Whether the socket took no more the last time.
-    priv blocked: bool = false
-    /// Whether the poller was asked to say when it does.
-    priv asks_for_room: bool = false
+    /// The socket that took no more the last time, if one did.
+    priv blocked: Option<u64> = .None
+    /// The one that the poller was asked to watch until it does.
+    priv watched: Option<u64> = .None
+    /// Those with something to read, after `wait_for_socket`.
+    priv readable: Vec<u64> = []
     /// Whether anything ever came in.
     pub was_reached: bool = false
     /// Why the only peer can't be reached. That is only noted while it has never answered.
@@ -60,16 +89,29 @@ priv fn prepare_socket(move fd: std.os.Fd, peer: Option<std.sys.SocketAddr>, pur
     let poller = std.sys.Poll.open()?
     errdefer close_poller(mut poller)
     std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
-    Socket { fd, peer, purpose: purpose.clone(), poller, unsent: bquic.Batch.new(), arrived: bquic.Batch.new() }
+    Socket { fd, outlets: Vec.new_linear(), peer, purpose: purpose.clone(), poller, unsent: bquic.Batch.new(), arrived: bquic.Batch.new() }
 }
 
 priv fn close_socket(move s: Socket) needs { std.sys.Net, std.sys.Poll } {
-    let Socket { fd, poller, .. } = s
+    let Socket { fd, outlets, poller, .. } = s
     close_poller(mut poller)
+    outlets.drain_with { move o =>
+        let Outlet { fd, .. } = o
+        std.sys.Net.close_quiet(move fd)
+    }
     std.sys.Net.close_quiet(move fd)
 }
 
 priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? () }
+
+/// Takes over a socket for batches. If it can't be used, it is closed, and nothing else changes.
+priv fn add_outlet(mut s: Socket, move fd: std.os.Fd, size: u64) needs { std.sys.Net, std.sys.Poll } {
+    let is_ready: Option<()> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut s.poller, fd.borrow(), outlet_token(s.outlets.len_linear() + 1), std.sys.Interest.of(.Readable))?
+    }
+    if is_ready is .Some(_) { s.outlets.push_linear(Outlet { fd, size }) } else { std.sys.Net.close_quiet(move fd) }
+}
 
 /// Whether an error is about the network or the peer, and so may pass. A datagram that failed this way
 /// counts as sent, and lost on its way: the usual timers then deal with it. Any other error is about our
@@ -104,42 +146,110 @@ priv fn judge_error(mut s: Socket, move e: std.sys.IoError, is_sending: bool) fa
     if s.peer is .Some(_) && !s.was_reached && is_unreachable(e.kind) { s.unreachable = .Some(e.kind) }
 }
 
-/// Sends the datagrams in `unsent` until the socket is `blocked`. Returns how many are dealt with.
+/// How many datagrams from `i` on the system would get right if it split them itself: they go to one peer, lie one
+/// after the other, and all have the same size but for the last, which may be shorter.
+priv fn run_length(items: [bquic.Datagram], i: u64) -> u64 {
+    let first = items[i]
+    let count: u64 = 1
+    while i + count < items.len() && items[i + count - 1].len == first.len {
+        let d = items[i + count]
+        let at = first.at + count * first.len
+        if d.peer != first.peer || d.at != at || d.len > first.len || at + d.len - first.at > MAX_BATCH { break }
+        count += 1
+    }
+    count
+}
+
+/// The socket for a batch of these, if there is one and it works. The number is as in `Socket.outlets`.
+priv fn outlet_for(s: Socket, d: bquic.Datagram) -> Option<u64> {
+    let outlets = s.outlets.view_linear()
+    for k in 0..outlets.len() {
+        if outlets[k].size == d.len { return if s.refused.contains(Refusal { peer: d.peer, size: d.len }) { .None } else { .Some(k + 1) } }
+    }
+    .None
+}
+
+priv fn send_from(s: Socket, number: u64, peer: std.sys.SocketAddr, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let outlets = s.outlets.view_linear()
+    let fd: view std.os.Fd = if number == 0 { s.fd } else { outlets[number - 1].fd }
+    if s.peer is .Some(_) { std.sys.Net.send(fd, bytes)? } else { let _ = std.sys.Net.send_to(fd, peer, bytes)? }
+}
+
+/// Notes that a batch can't go to this peer, if that will be so the next time: it is too large for the link
+/// (EMSGSIZE, or EINVAL before Linux 6.14), or the device can't do it (EIO).
+priv fn note_refusal(mut s: Socket, d: bquic.Datagram, kind: std.sys.IoKind) {
+    let lasts = kind is .Invalid || (kind is .Other(code) && (code == std.os.EMSGSIZE || code == std.os.EIO || code == std.os.EINVAL))
+    if !lasts { return }
+    let refusal = Refusal { peer: d.peer, size: d.len }
+    if s.refused.len() < MAX_REFUSALS { s.refused.push(refusal) } else { s.refused[s.next_refused] = refusal }
+    s.next_refused = (s.next_refused + 1) % MAX_REFUSALS
+}
+
+/// Sends the datagrams in `unsent` until a socket is `blocked`. Returns how many are dealt with.
 priv fn send_unsent(mut s: Socket) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
-    for i in 0..s.unsent.items.len() {
-        let d = s.unsent.items[i]
-        let bytes = s.unsent.bytes.view_of()[d.at..d.at + d.len]
-        try {
-            if s.peer is .Some(_) { std.sys.Net.send(s.fd, bytes)? } else { let _ = std.sys.Net.send_to(s.fd, d.peer, bytes)? }
-        } catch {
+    let i: u64 = 0
+    // Those before this one go out one by one.
+    let alone_until: u64 = 0
+    while i < s.unsent.items.len() {
+        let first = s.unsent.items[i]
+        let count: u64 = 1
+        let number: u64 = 0
+        if i >= alone_until && outlet_for(s, first) is .Some(outlet) {
+            count = run_length(s.unsent.items, i)
+            if count > 1 { number = outlet }
+        }
+        let last = s.unsent.items[i + count - 1]
+        try { send_from(s, number, first.peer, s.unsent.bytes.view_of()[first.at..last.at + last.len])? } catch {
             e => {
                 if e.kind is .WouldBlock {
-                    s.blocked = true
+                    s.blocked = .Some(number)
                     return i
+                }
+                if number > 0 {
+                    // None of them went out. Each may still do so alone.
+                    note_refusal(mut s, first, e.kind)
+                    alone_until = i + count
+                    continue
                 }
                 judge_error(mut s, move e, true)?
             }
         }
+        i += count
     }
-    s.unsent.items.len()
+    i
+}
+
+priv fn outlet_token(number: u64) -> std.sys.Token { std.sys.Token { raw: number } }
+
+/// Has the poller say when socket `number` takes more, or no longer.
+priv fn watch_for_room(mut s: Socket, number: u64, is_wanted: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let interest = std.sys.Interest.of(.Readable)
+    if is_wanted { interest = interest.with(.Writable) }
+    if number == 0 {
+        std.sys.Poll.modify_fd(mut s.poller, s.fd.borrow(), SOCKET_TOKEN, interest)?
+    } else {
+        std.sys.Poll.modify_fd(mut s.poller, s.outlets[number - 1].fd.borrow(), outlet_token(number), interest)?
+    }
 }
 
 /// Waits until something arrives, the socket takes more if it was blocked, someone uses a waker, or
 /// `timeout` has passed. The end of the task's scope ends it too.
 priv fn wait_for_socket(mut s: Socket, timeout: Option<u64>) -> Woken needs { std.sys.Poll } fails { std.sys.IoError } {
-    if s.blocked != s.asks_for_room {
-        let interest = std.sys.Interest.of(.Readable)
-        if s.blocked { interest = interest.with(.Writable) }
-        std.sys.Poll.modify_fd(mut s.poller, s.fd.borrow(), SOCKET_TOKEN, interest)?
-        s.asks_for_room = s.blocked
+    if s.blocked != s.watched {
+        if s.watched is .Some(number) { watch_for_room(mut s, number, false)? }
+        s.watched = .None
+        if s.blocked is .Some(number) { watch_for_room(mut s, number, true)? }
+        s.watched = s.blocked
     }
     std.sys.Poll.wait(mut s.poller, mut s.ready, timeout)?
     let woken = Woken {}
+    s.readable.clear()
     for e in s.ready {
         if e.token == std.sys.WAKE_TOKEN {
             woken.by_waker = true
         } else if e.readable {
             woken.readable = true
+            s.readable.push(e.token.raw)
         }
     }
     woken
@@ -149,19 +259,36 @@ priv fn wait_for_socket(mut s: Socket, timeout: Option<u64>) -> Woken needs { st
 priv fn read_arrived(mut s: Socket) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     s.arrived.bytes.clear()
     s.arrived.items.clear()
-    for _ in 0..READS_PER_TURN {
-        let at = s.arrived.bytes.len()
-        try {
-            let info = std.sys.Net.recv_from(s.fd, mut s.arrived.bytes, MAX_RECEIVED)?
-            s.was_reached = true
-            s.arrived.items.push(bquic.Datagram { at, len: info.len, peer: s.peer ?? info.addr })
-        } catch {
-            e => {
-                if e.kind is .WouldBlock { break }
-                // Such as a datagram that is too long, or that one of ours wasn't delivered.
-                judge_error(mut s, move e, false)?
-            }
+    let reads: u64 = 0
+    for n in 0..s.readable.len() {
+        let number = s.readable[n]
+        while reads < READS_PER_TURN {
+            reads += 1
+            if !read_one(mut s, number)? { break }
         }
     }
     !s.arrived.items.is_empty()
+}
+
+/// Reads a datagram from socket `number`. Returns false if there is none.
+priv fn read_one(mut s: Socket, number: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let at = s.arrived.bytes.len()
+    try {
+        let info = recv_with(s.fd, s.outlets, number, mut s.arrived.bytes)?
+        s.was_reached = true
+        s.arrived.items.push(bquic.Datagram { at, len: info.len, peer: s.peer ?? info.addr })
+    } catch {
+        e => {
+            if e.kind is .WouldBlock { return false }
+            // Such as a datagram that is too long, or that one of ours wasn't delivered.
+            judge_error(mut s, move e, false)?
+        }
+    }
+    true
+}
+
+priv fn recv_with(first: std.os.Fd, others: Vec<Outlet>, number: u64, mut out: std.bytes.Bytes) -> std.sys.DatagramInfo needs { std.sys.Net } fails { std.sys.IoError } {
+    let outlets = others.view_linear()
+    let fd: view std.os.Fd = if number == 0 { first } else { outlets[number - 1].fd }
+    std.sys.Net.recv_from(fd, mut out, MAX_RECEIVED)?
 }
