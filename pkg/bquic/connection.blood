@@ -428,7 +428,7 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
             .Ack(largest) => forget_received(mut c.seen[s], largest)
             .Crypto(range) => data_acked(mut c.output[s], range)
             .RetireConnectionId(sequence) => id_retired(mut c.peer_ids, sequence)
-            .SizeProbe(size) => take_size(mut c, size)
+            .SizeProbe { number, size } => take_size(mut c, number, size)
             _ => stream_frame_acked(mut c.streams, mut c.events, f)
         }
     }
@@ -438,7 +438,7 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
             .Crypto(range) => send_again(mut c.output[s], range)
             .RetireConnectionId(sequence) => retire_again(mut c.peer_ids, sequence)
             .HandshakeDone => c.done_due = true
-            .SizeProbe(size) => { let _ = probe_answered(mut c.sizes, size, c.recovery.window.datagram, c.clock) }
+            .SizeProbe { number, size } => { let _ = probe_answered(mut c.sizes, number, size, c.recovery.window.datagram, c.clock) }
             _ => stream_frame_lost(mut c.streams, f)
         }
     }

@@ -185,15 +185,13 @@ priv fn watch_delay(mut w: Window, sent_at: std.time.Instant, rtt: std.time.Dura
     w.start.slow_rounds = 0
 }
 
-/// Adapts the window to datagrams of another size. One that has seen no loss is never smaller than it would
-/// have started with them (RFC 9002 section 7.2).
+/// Adapts the window to datagrams of another size. That they are larger is no reason to have more bytes in
+/// flight (RFC 8899 section 3).
 priv fn resize_datagrams(mut w: Window, datagram: u64) {
     // The curve is steeper for larger ones. Moved like this, it still passes through where it is now.
     let age = w.age_ns.to_f64() / 1.0e9
     w.rise = age - (age - w.rise) * std.f64.cbrt(w.datagram.to_f64() / datagram.to_f64())
     w.datagram = datagram
-    let least = if w.threshold == std.u64.MAX { initial_window(datagram) } else { min_window(datagram) }
-    w.size = std.num.max<u64>(w.size, least)
 }
 
 /// How many datagrams a pause of the pacer is worth at most, unless a millisecond is worth more. Sixteen
