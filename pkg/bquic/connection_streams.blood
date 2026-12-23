@@ -117,6 +117,19 @@ priv fn await_room(mut c: Connection, i: u64) {
     drop_writable(mut c.streams.slots[i], mut c.events)
 }
 
+/// Whether some of what was written to a stream has yet to go out for the first time.
+pub fn Connection.has_unsent(c: Connection, s: Stream) -> bool {
+    let .Some(i) = find_slot(c.streams, s) else { return false }
+    c.streams.slots[i].send.data.next < c.streams.slots[i].send.data.ring.end
+}
+
+/// Whether the peer has acknowledged everything that was written, and the end of each stream that was
+/// finished or reset. After that, closing the connection loses nothing.
+pub fn Connection.is_all_delivered(c: Connection) -> bool {
+    for s in c.streams.slots { if !has_arrived(s.send) { return false } }
+    true
+}
+
 /// Adds up to `max` bytes, in order, to the end of `out`. With `max` 0 it only says whether the
 /// stream has ended, and it goes on saying so. That is also its answer after `stop`, and on a stream
 /// that is gone or only we send on.

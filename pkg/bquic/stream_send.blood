@@ -69,3 +69,10 @@ priv fn check_sending_over(mut s: SendPart) {
         s.data = SendBuffer {}
     }
 }
+
+/// Whether the peer has everything that was written, and knows of the end or the reset.
+priv fn has_arrived(s: SendPart) -> bool {
+    if s.over { return true }
+    if s.reset is .Some(_) { return s.reset_acked }
+    s.data.ring.start == s.data.ring.end && (!s.finished || s.fin_acked)
+}
