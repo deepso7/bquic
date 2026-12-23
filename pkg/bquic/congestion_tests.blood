@@ -296,3 +296,30 @@ test "the application is held to the pacer, but ACKs, probes and closes aren't" 
     p.client.close(0, "", opens)
     assert p.client.transmit(mut batch, opens) && batch.items.len() == 1
 }
+
+test "what came due while the socket was busy still wakes the driver" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    p.client.recovery.window.size = 100 * 1200
+    queue_data(mut p.client.output[2], stream_bytes(0, 60_000))
+    // The ACK for this PING may wait for 25 ms.
+    tell(mut p, 1000, b"\x01")?
+    p.client.transmit(mut batch, at_ms(1001))
+    // Sending takes longer than the pacer's pause.
+    p.client.sent(mut batch, batch.items.len(), at_ms(1200))
+    assert p.client.deadline() is .Some(at) && at <= at_ms(1200)
+    p.client.expire(at_ms(1200))
+    assert !is_late(p.client, at_ms(1200)) && p.client.transmit(mut batch, at_ms(1200))
+    p.client.sent(mut batch, batch.items.len(), at_ms(1200))
+
+    // The same for an ACK that comes due in the meantime.
+    let q = confirmed_pair()?
+    defer wipe_pair(move q)
+    q.client.ping()
+    q.client.transmit(mut batch, at_ms(1000))
+    tell(mut q, 1001, b"\x01")?
+    let .Some(due) = q.client.seen[2].ack_at else { fail NotFound {} }
+    q.client.sent(mut batch, 1, at_ms(1100))
+    assert due < at_ms(1100) && q.client.deadline() == .Some(due)
+}

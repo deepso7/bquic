@@ -82,6 +82,9 @@ pub linear struct Connection {
     priv phase: Phase = .Open
     /// The latest time we were told, so that time never goes back.
     priv clock: std.time.Instant
+    /// When `transmit` or `expire` last looked at what is due. What came due later, while a batch was
+    /// being sent, has to show up in `deadline`.
+    priv looked_at: std.time.Instant
     priv events: Vec<Event> = []
 
     priv handshake: bquic.tls.ClientHandshake
@@ -185,6 +188,7 @@ pub fn Connection.client(
     let c = Connection {
         address,
         clock: now,
+        looked_at: now,
         handshake,
         local_id,
         original_id,
@@ -257,16 +261,17 @@ pub fn Connection.deadline(c: Connection) -> Option<std.time.Instant> {
     let at = idle_deadline(c)
     if !c.probing && c.recovery.timer is .Some(timer) { at = std.num.min<std.time.Instant>(at, timer) }
     for s in c.seen {
-        if s.ack_at is .Some(due) && due > c.clock { at = std.num.min<std.time.Instant>(at, due) }
+        if s.ack_at is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
     }
     if c.updates.old_until is .Some(due) { at = std.num.min<std.time.Instant>(at, due) }
-    if pacing_deadline(c) is .Some(due) && due > c.clock { at = std.num.min<std.time.Instant>(at, due) }
+    if pacing_deadline(c) is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
     .Some(at)
 }
 
 /// Runs the timers that are due. Then call `transmit`.
 pub fn Connection.expire(mut c: Connection, now: std.time.Instant) {
     advance_clock(mut c, now)
+    c.looked_at = c.clock
     match c.phase {
         .Over => return
         .Closing(until) | .Draining(until) => {

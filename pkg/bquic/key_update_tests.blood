@@ -88,6 +88,21 @@ test "a key is replaced halfway to its limit" {
     assert q.client.sealed[2] == 0
 }
 
+test "a client that only acknowledges asks for the ACK that lets it update" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    assert p.client.updates.acked_at is .None
+    p.client.sealed[2] = AES_GCM_CONFIDENTIALITY_LIMIT / 2
+    let ms: u64 = 1000
+    for _ in 0..3 {
+        tell(mut p, ms, b"\x01")?
+        tell(mut p, ms, b"\x01")?
+        let .Some(done) = run_network(mut no_chance(), mut p.client, mut p.server, Weather {}, ms) else { fail NotFound {} }
+        ms = done.ms
+    }
+    assert p.client.key_updates() == 1 && p.client.sealed[2] < 100
+}
+
 test "packets around the server's update arrive in any order" {
     let p = confirmed_pair()?
     defer wipe_pair(move p)

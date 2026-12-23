@@ -18,6 +18,7 @@ priv const SEALS_KEPT_BACK: u64 = 128
 /// It adds nothing while `batch` still holds datagrams that `sent` hasn't been told about.
 pub fn Connection.transmit(mut c: Connection, mut batch: Batch, now: std.time.Instant) -> bool {
     advance_clock(mut c, now)
+    c.looked_at = c.clock
     if !batch.items.is_empty() { return true }
     batch.bytes.clear()
     try { build_batch(mut c, mut batch)? } catch {
@@ -81,6 +82,8 @@ priv fn build_batch(mut c: Connection, mut batch: Batch) fails { Unencodable, Un
 priv fn start_update(mut c: Connection) {
     // Halfway to the limit there is plenty of time left for the ACK that `may_update` needs.
     let is_worn = c.keys[2] is .Some(keys) && c.sealed[2] >= confidentiality_limit(keys.suite) / 2
+    // A client that only receives sends nothing but ACKs, which are never acknowledged themselves.
+    if is_worn && c.updates.acked_at is .None && c.recovery.spaces[2].eliciting == 0 { c.ping = true }
     if !(c.update_asked || is_worn) || !c.confirmed || !may_update(c.updates, c.clock, three_ptos(c)) { return }
     let .Some(keys) = std.mem.replace(mut c.keys[2], .None) else { return }
     update_sealing(mut keys, mut c.updates, c.recovery.spaces[2].next_number)
