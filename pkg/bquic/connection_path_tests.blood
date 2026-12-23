@@ -369,6 +369,24 @@ test "what is on its way to another host is sent again, and leaves the new path'
     assert host_side(n, 0).close_cause() is .None && host_side(n, 0).recovery.window.size == INITIAL_WINDOW
 }
 
+test "the question for the old address doesn't measure the new path" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    let to = new_address(true)
+    say(mut n, Vec.filled(1300, 1u8), to)?
+    let sent = server_sends(mut n, 0)
+    // It goes out last, so an ACK for everything has it as the largest.
+    assert sent[0].to == to && sent[sent.len() - 1].to == client_address(0)
+    n.ms += 30
+    say(mut n, response(sent[0].challenge), to)?
+    assert host_side(n, 0).path.validated && host_side(n, 0).in_flight() > 0
+    let top = host_side(n, 0).recovery.spaces[2].next_number - 1
+    let ack = std.bytes.Bytes.new()
+    write_ack(mut ack, [AckRange { smallest: 0, largest: top }], 0, .None)?
+    say(mut n, ack, to)?
+    assert host_side(n, 0).in_flight() == 0 && host_side(n, 0).recovery.rtt == RttEstimator {}
+}
+
 test "nobody moves during the handshake" {
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)

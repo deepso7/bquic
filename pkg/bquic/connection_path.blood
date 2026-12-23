@@ -186,5 +186,5 @@ priv fn ask_before(mut c: Connection, mut batch: Batch) fails { Unencodable } {
         seal_packet(mut c.work.writer, mut batch, h, b"", keys.seal, c.work.frames, b"", b"", .Some(before))?
     }
     c.sealed[2] += 1
-    packet_built(mut c.recovery, .Application, .Passive, batch.bytes.len() - start, [], true)
+    packet_built(mut c.recovery, .Application, .Elsewhere, batch.bytes.len() - start, [], true)
 }
