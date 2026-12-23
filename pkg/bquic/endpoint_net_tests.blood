@@ -90,6 +90,8 @@ priv linear struct TestNet {
     pub weather: Weather = Weather {}
     /// How many datagrams were sent, by anyone.
     pub sent: u64 = 0
+    /// How many of them were over `Weather.limit`.
+    pub too_large: u64 = 0
     priv blocked_until: u64 = 0
     pub faults: Vec<str> = []
     /// The server's `ServerConfig.max_growth`.
@@ -167,6 +169,10 @@ priv fn fly(mut t: std.Tape, mut n: TestNet, client: u64, to_server: bool, addre
         let l = ledger(mut n, address)
         n.ledgers[l].to_client += bytes.len()
         if !n.ledgers[l].proven && n.ledgers[l].to_client > 3 * n.ledgers[l].to_server { n.faults.push("more than three times what came") }
+    }
+    if bytes.len() > n.weather.limit {
+        n.too_large += 1
+        return
     }
     if n.weather.drop_nth == .Some(nth) || happens(mut t, n.weather.drop) { return }
     let copies: u64 = if happens(mut t, n.weather.duplicate) { 2 } else { 1 }
@@ -388,9 +394,10 @@ priv fn is_settled(n: TestNet) -> bool {
 priv fn run_net(mut t: std.Tape, mut n: TestNet, rounds: u64) -> Vec<str> {
     let is_done = false
     for _ in 0..rounds {
-        if !step(mut t, mut n) { break }
-        if is_settled(n) {
-            is_done = true
+        // A timer can settle it, and then nothing happens until the idle timeout.
+        act(mut t, mut n)
+        if is_settled(n) || !step(mut t, mut n) || is_settled(n) {
+            is_done = is_settled(n)
             break
         }
         if !n.faults.is_empty() { break }

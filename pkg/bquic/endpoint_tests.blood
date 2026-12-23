@@ -10,7 +10,7 @@ priv fn usual_run(mut t: std.Tape, weather: Weather, extra: u64, is_long: bool) 
     let n = new_net(move config)?
     defer wipe_net(move n)
     n.has_long_chain = is_long
-    n.weather = weather
+    n.weather = weather.clone()
     n.host.opens = 1
     n.host.len = 5000
     join(mut n, App { count: 1, up: 5000, down: 5000, served: 1 }, Limits {}, extra)?

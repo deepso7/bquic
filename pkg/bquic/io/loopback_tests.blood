@@ -71,6 +71,39 @@ test "a request over real UDP, with IPv4 and IPv6" {
     } }
 }
 
+/// The size of the datagrams in the end, or 0 if something came back wrong.
+priv fn size_reached(socket: std.os.Fd, most: u64, least: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
+    let address = v4().with_port(std.sys.Net.local_port(socket)?)
+    let c = connect_addr(address, "example.test", Config { max_datagram: most, ..usual_config()? })?
+    defer c.close()
+    // Each stream has its own bytes.
+    for i in 0..60 {
+        let data = bquic.remote_bytes(4 * i, 0, 1_000_000)
+        if !c.request(data, 1_000_000)?.view_of().eq(data) { return 0 }
+        if c.stats().datagram_size >= least { break }
+    }
+    c.stats().datagram_size
+}
+
+test "datagrams grow on this machine, and those it refuses to send do no harm" {
+    provide { Real } { provide { CertificateClock } {
+        // macOS sends no more than 9216 bytes.
+        for (most, least) in [(1200u64, 1200u64), (1452, 1452), (20_000, 4000)] {
+            let socket = server_socket(v4())?
+            defer std.sys.Net.close_quiet(move socket)
+            scope {
+                let server = fork { serve_one(socket, bquic.RemotePlan {})? }
+                let size = size_reached(socket, most, least) ?? 0
+                assert size >= least && size <= most
+                let faults: Option<Vec<str>> = server.join().ok()
+                assert faults == .Some([])
+            }
+        }
+    } }
+}
+
 /// What connecting to this port fails with. The client must not get through.
 priv fn refusal(port: u16) -> Option<Error>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bquic.tls.PlanFailed } {

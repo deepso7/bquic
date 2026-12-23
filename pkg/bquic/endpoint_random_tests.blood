@@ -77,7 +77,7 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
     config.limits.bidi_streams = 100
     let n = new_net(move config)?
     defer wipe_net(move n)
-    n.weather = Weather { drop: t.pick(8), duplicate: t.pick(8), damage: t.pick(4), block: t.pick(4), jitter_ms: t.pick(60), batched: t.bool() }
+    n.weather = Weather { drop: t.pick(8), duplicate: t.pick(8), damage: t.pick(4), block: t.pick(4), jitter_ms: t.pick(60), batched: t.bool(), limit: draw_path(mut t) }
     let clients = 1 + t.pick(4)
     for _ in 0..clients { join(mut n, App { count: 1 + t.pick(3), up: t.pick(20_000), down: 0 }, Limits {}, t.pick(2) * 20)? }
     for k in 0..clients { n.guests[k].app.down = n.guests[k].app.up }
@@ -88,6 +88,7 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
             2 => n.guests[k].c.update_keys()
             3 => for id in n.server.open_connections() { n.server.with(id) { mut c => c.update_keys() } }
             4 => for id in n.server.open_connections() { n.server.with(id) { mut c => c.ping() } }
+            5 => n.weather.limit = draw_path(mut t)
             _ => {}
         }
         // Before the server says anything at this address.
@@ -167,7 +168,7 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
         t.show("action", action)
         match action {
             0 | 1 | 2 | 3 => step(mut t, mut n)
-            4 => { n.weather = Weather { drop: t.pick(50), duplicate: t.pick(50), damage: t.pick(50), block: t.pick(50), jitter_ms: t.pick(500), batched: t.bool() } }
+            4 => { n.weather = Weather { drop: t.pick(50), duplicate: t.pick(50), damage: t.pick(50), block: t.pick(50), jitter_ms: t.pick(500), batched: t.bool(), limit: draw_path(mut t) } }
             5 => rebind(mut n, k, i)
             6 | 7 | 8 | 9 => if hostile_datagram(mut t, mut n, k) is .Some(bytes) {
                 // Often enough to matter, and from anywhere.
