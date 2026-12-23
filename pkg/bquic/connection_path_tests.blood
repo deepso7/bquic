@@ -403,3 +403,19 @@ test "a close fits in the shortest datagram that the amplification limit allows"
     }
     assert lens.len() == 11 && lens[0] == 39
 }
+
+test "a client that moves again and again and acknowledges nothing isn't remembered for ever" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    for i in 0..3000 {
+        // To new addresses, and back to the one that is known.
+        say(mut n, b"\x01", if i % 2 == 0 { client_address(5 + i) } else { client_address(0) })?
+        server_says_now(mut n)
+    }
+    let sent = host_side(n, 0).recovery.spaces[2]
+    assert sent.bytes_in_flight < 2 * host_side(n, 0).recovery.window.size + MAX_DATAGRAM && host_side(n, 0).close_cause() is .None
+    // It is asked all the same, or one that means it would be lost.
+    n.guests[0].c.seen[2].largest = .Some(sent.next_number - 1)
+    say(mut n, b"\x01", new_address(false))?
+    assert server_sends(mut n, 0).filter({ d => d.to == new_address(false) && d.challenge is .Some(_) }).len() == 1
+}
