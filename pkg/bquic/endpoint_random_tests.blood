@@ -31,6 +31,8 @@ priv fn check_endpoint(mut n: TestNet) {
         check_sizes(mut w, c)
         grown += growth(c.streams)
         if c.path.validated { n.ledgers.push(Ledger { address: c.path.address, proven: true }) }
+        // A client can prove an address and leave it in the same batch.
+        if c.validation is .Some(v) { n.ledgers.push(Ledger { address: v.before, proven: true }) }
     }
     for i in 1..e.timers.heap.len() { if e.timers.heap[i].at < e.timers.heap[(i - 1) / 2].at { n.faults.push("timers out of order") } }
     if e.growth_left + grown != n.max_growth { n.faults.push("growth miscounted") }
