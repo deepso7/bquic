@@ -1,0 +1,54 @@
+/// Transport error codes (RFC 9000 section 20.1).
+namespace bquic
+
+/// Why a connection was closed by QUIC itself rather than the application (RFC 9000 section 20.1).
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    /// Closed without an error.
+    NoError
+    InternalError
+    ConnectionRefused
+    FlowControlError
+    StreamLimitError
+    StreamStateError
+    FinalSizeError
+    FrameEncodingError
+    TransportParameterError
+    ConnectionIdLimitError
+    ProtocolViolation
+    InvalidToken
+    ApplicationError
+    CryptoBufferExceeded
+    KeyUpdateError
+    AeadLimitReached
+    NoViablePath
+    /// The TLS handshake failed with this alert (RFC 9001 section 4.8).
+    Crypto { alert: u8 }
+    /// A code this version doesn't define.
+    Unknown { code: u64 }
+}
+
+/// The errors with a code of their own, each at the index equal to its code.
+priv const NUMBERED_ERRORS: [TransportError; 17] = [
+    .NoError, .InternalError, .ConnectionRefused, .FlowControlError, .StreamLimitError,
+    .StreamStateError, .FinalSizeError, .FrameEncodingError, .TransportParameterError,
+    .ConnectionIdLimitError, .ProtocolViolation, .InvalidToken, .ApplicationError,
+    .CryptoBufferExceeded, .KeyUpdateError, .AeadLimitReached, .NoViablePath,
+]
+
+/// The error a CONNECTION_CLOSE frame's code stands for.
+pub fn TransportError.from_code(code: u64) -> TransportError {
+    if code < NUMBERED_ERRORS.len() { return NUMBERED_ERRORS[code] }
+    if code >= 0x100 && code <= 0x1ff { return .Crypto(code.to_u8()) }
+    .Unknown(code)
+}
+
+/// The code to put in a CONNECTION_CLOSE frame.
+pub fn TransportError.code(e: TransportError) -> u64 {
+    if e is .Crypto(alert) { return 0x100 + alert.to_u64() }
+    if e is .Unknown(code) { return code }
+    for i in 0..NUMBERED_ERRORS.len() {
+        if NUMBERED_ERRORS[i] == e { return i }
+    }
+    1
+}

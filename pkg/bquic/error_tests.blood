@@ -1,0 +1,18 @@
+namespace bquic
+
+test "transport error codes match RFC 9000 section 20.1" {
+    let named: [(u64, TransportError); 21] = [
+        (0x00, .NoError), (0x01, .InternalError), (0x02, .ConnectionRefused), (0x03, .FlowControlError),
+        (0x04, .StreamLimitError), (0x05, .StreamStateError), (0x06, .FinalSizeError),
+        (0x07, .FrameEncodingError), (0x08, .TransportParameterError), (0x09, .ConnectionIdLimitError),
+        (0x0a, .ProtocolViolation), (0x0b, .InvalidToken), (0x0c, .ApplicationError),
+        (0x0d, .CryptoBufferExceeded), (0x0e, .KeyUpdateError), (0x0f, .AeadLimitReached),
+        (0x10, .NoViablePath), (0x11, .Unknown(0x11)), (0x100, .Crypto(0)), (0x1ff, .Crypto(255)),
+        (0x200, .Unknown(0x200)),
+    ]
+    for (code, error) in named {
+        assert TransportError.from_code(code) == error
+        assert error.code() == code
+    }
+    assert TransportError.from_code(0xff) == .Unknown(0xff)
+}

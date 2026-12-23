@@ -1,0 +1,44 @@
+/// Stream identifiers (RFC 9000 section 2.1).
+namespace bquic
+
+/// One end of a connection.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Client
+    Server
+}
+
+/// Whether a stream carries data both ways or only from the side that opened it.
+@derive(Copy, Eq, Show)
+pub enum Dir {
+    Bidi
+    Uni
+}
+
+/// A stream's ID, up to 2^62 - 1 (RFC 9000 section 2.1). It is only a name: holding one doesn't
+/// keep the stream open.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Stream {
+    priv id: u64
+}
+
+/// The most streams of one kind a connection can ever have, 2^60 (RFC 9000 section 4.6).
+priv const MAX_STREAM_COUNT: u64 = 1 << 60
+
+/// The ID as it appears on the wire.
+pub fn Stream.id(s: Stream) -> u64 { s.id }
+
+/// The side that opened the stream (RFC 9000 section 2.1).
+pub fn Stream.initiator(s: Stream) -> Role { if s.id & 1 == 0 { .Client } else { .Server } }
+
+/// Which ways data flows (RFC 9000 section 2.1).
+pub fn Stream.dir(s: Stream) -> Dir { if s.id & 2 == 0 { .Bidi } else { .Uni } }
+
+/// The stream that is `index`th, from 0, of those opened by `initiator` in direction `dir` (RFC
+/// 9000 section 2.1). `.None` past the last possible one.
+priv fn nth_stream(initiator: Role, dir: Dir, index: u64) -> Option<Stream> {
+    if index >= MAX_STREAM_COUNT { return .None }
+    let server: u64 = if initiator is .Server { 1 } else { 0 }
+    let uni: u64 = if dir is .Uni { 2 } else { 0 }
+    .Some(Stream { id: (index << 2) | uni | server })
+}
