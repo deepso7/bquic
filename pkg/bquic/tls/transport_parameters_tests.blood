@@ -102,11 +102,14 @@ test "limits are exact" {
     assert decode_error("0015${"11".repeat(21)}0f00", .Server)? == .Some(.Invalid { id: ORIGINAL_DESTINATION_CONNECTION_ID })
 }
 
-test "a preferred address needs connection IDs" {
-    let addresses = "00".repeat(24)
+test "a preferred address needs connection IDs and somewhere to go" {
+    let addresses = "c000020101bb${"00".repeat(18)}"
     let token = "33".repeat(16)
     assert decode_error("00000f01aa0d2a${addresses}0177$token", .Server)? is .None
     let refused = Option.Some(ParameterError.Invalid { id: PREFERRED_ADDRESS })
+    // Either address family is enough, but there must be one.
+    assert decode_error("00000f01aa0d2a${"00".repeat(6)}${"fe".repeat(16)}01bb0177$token", .Server)? is .None
+    assert decode_error("00000f01aa0d2a${"00".repeat(24)}0177$token", .Server)? == refused
     // An empty ID in it, from a server whose own ID is empty, a length past the end, and too long.
     assert decode_error("00000f01aa0d29${addresses}00$token", .Server)? == refused
     assert decode_error("${REQUIRED}0d2a${addresses}0177$token", .Server)? == refused

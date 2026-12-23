@@ -108,6 +108,10 @@ priv fn check_parameters(p: TransportParameters, from: Side) fails { ParameterEr
     if p.preferred_address is .Some(a) {
         // Neither this connection ID nor the server's own may be empty.
         if a.connection_id.len() == 0 || p.initial_source_connection_id.len() == 0 { fail .Invalid { id: PREFERRED_ADDRESS } }
+        // One address family may be left out, but not both.
+        let has_ipv4 = a.ipv4 != [0; 4] && a.ipv4_port != 0
+        let has_ipv6 = a.ipv6 != [0; 16] && a.ipv6_port != 0
+        if !has_ipv4 && !has_ipv6 { fail .Invalid { id: PREFERRED_ADDRESS } }
     }
 }
 
