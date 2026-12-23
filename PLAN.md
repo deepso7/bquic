@@ -203,7 +203,9 @@ An idle server connection takes 13 KB. Nothing is allocated for a packet once a 
 | UDP loopback: download / upload | 240 / 190 MB/s | 370 / 210 MB/s |
 | The same with 4 MB socket buffers for both | 340 / 240 MB/s | 400 / 210 MB/s |
 
-- **We lose downloads over UDP,** and many small requests at once by a little. `std` can't enlarge a socket's buffers, and Linux gives them room for about 100 datagrams, so the window never grows past that and the two sides wait for each other. A server on Linux should have `net.core.rmem_default` raised. The rest is that `std` moves one datagram per system call, until blood#1132 lands.
+- **We lose downloads over UDP** on Linux, and many small requests at once by a little. A socket there has room for about 100 datagrams, which `std` can't change (blood#450). More are dropped if they come while the program is away. A server should have `net.core.rmem_default` raised, or enlarge the buffer through `Server.socket`: with 4 MB, downloads and uploads over loopback gain about 15%.
+- **One system call for each datagram** is most of the rest. Linux takes 530 ns to send one with `sendto` and 420 with `sendmmsg` (blood#1132), but 140 if it splits a large one itself (UDP_SEGMENT). To receive one takes 200 ns, 110 with `recvmmsg`, and 40 if it comes in one piece with others (UDP_GRO).
+- **Long paths.** Over 40 ms 20 MB come at 32 MB/s, and over 100 ms at 14, where windows of a fixed 1 MiB gave 16 and 6. Most of that time is slow start. If the socket drops datagrams, that limits it instead.
 - **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 125 MB/s down and 170 up. On Linux they take 0.4, 0.5 and 0.2 us.
 - **Larger datagrams** would help both: over macOS loopback 1452 bytes gain 20%, and 8192 make downloads 4 times as fast. That needs path MTU probing.
 - **Header protection** goes through a software AES that does 16 blocks at once, because Blood's hardware block isn't public. So 16 packets cost what one does. We never wait to fill a group.
@@ -211,7 +213,7 @@ An idle server connection takes 13 KB. Nothing is allocated for a packet once a 
 - **Slow start** ends when the RTT grows (HyStart++, RFC 9406). In simulation, at 100 Mbit/s and 40 ms, that saves 3700 dropped datagrams if the queue holds 4 MB, and half of 1200 if it holds 500 kB. It costs 10% on a path whose delay jumps by 30 ms.
 - **Reordering.** Packets that turn out to be late rather than lost raise the thresholds for loss, up to 1000 packets and two RTTs, and undo the cut of the window (RFC 9002 section 6.1).
 
-What didn't help: pacing at twice the window per RTT in slow start instead of 5/4, which in simulation gains 2% without loss and costs a quarter where the queue is short; reading 16 or 32 datagrams per turn instead of 64, sending ACKs before the application has its turn, and building batches of 16 or 64.
+What didn't help: pacing at twice the window per RTT in slow start instead of 5/4, which in simulation gains 2% without loss and costs a quarter where the queue is short; reading 16 or 32 datagrams per turn instead of 64, sending ACKs before the application has its turn, and building batches of 16 or 64, and an ACK for every ten packets instead of two: they arrive in batches, each of which gets one ACK already.
 
 ## Protocol rules that are easy to miss
 
