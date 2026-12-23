@@ -17,7 +17,7 @@ priv fn check_app(mut t: std.Tape, script: ServerScript, limits: Limits, mut app
     assert done.events == [.Connected] && app_is_done(app)
     // Nothing is left of any stream, and all credit was given back.
     for kind in c.streams.kinds { assert kind.open.len() == 0 }
-    assert c.streams.received == c.streams.consumed && c.streams.ready.len() == 0
+    assert c.streams.received == c.streams.consumed && ready_stream(c.streams) is .None
     app.slots = c.streams.slots.len()
     done
 }
@@ -585,7 +585,7 @@ test "a server that opens, resets and blocks streams for ever takes no more memo
         }
     }
     assert !(p.client.phase is .Closing(_)) && p.client.streams.kinds[3].opened > 500
-    assert p.client.streams.slots.len() <= 8 && event_count(p.client.events) == 0 && p.client.streams.ready.len() == 0
+    assert p.client.streams.slots.len() <= 8 && event_count(p.client.events) == 0 && ready_stream(p.client.streams) is .None
     // As much as may be in flight.
     assert p.client.in_flight() <= p.client.recovery.window.size && queue_len(p.client.recovery.spaces[2].packets) < 2000
 }
@@ -768,7 +768,7 @@ test "a stream forgotten while in line to send leaves the line" {
     tell_frames(mut p, [data_frame(THEIR_UNI, 0, 5, false)])?
     p.client.stop(THEIR_UNI, 1)
     tell_frames(mut p, [data_frame(THEIR_UNI, 5, 0, true)])?
-    assert p.client.streams.free.len() == 1 && p.client.streams.ready.is_empty() && control_frames(mut p)? == []
+    assert p.client.streams.free.len() == 1 && ready_stream(p.client.streams) is .None && control_frames(mut p)? == []
 }
 
 test "a busy sender still answers path challenges" {
@@ -902,4 +902,24 @@ test "a transfer over a bad network arrives whole, and replays from its seed" {
     }
     assert outcomes[0] == outcomes[2] && outcomes[1] == outcomes[3]
     assert outcomes[0] != outcomes[4] && outcomes[1] != outcomes[5]
+}
+
+test "a stream leaves the line when what it had to say no longer matters" {
+    let p = stream_pair(Limits { stream_window: 4000 }, 100_000, 100_000, 3)?
+    defer wipe_pair(move p)
+    let out = std.bytes.Bytes.new()
+    // Reading makes a MAX_STREAM_DATA due, but then the end comes.
+    tell_frames(mut p, [data_frame(THEIR_UNI, 0, 2000, false)])?
+    assert p.client.read(THEIR_UNI, mut out, 2000)? == Read { len: 2000, fin: false } && ready_stream(p.client.streams) is .Some(_)
+    tell_frames(mut p, [data_frame(THEIR_UNI, 2000, 10, true)])?
+    assert ready_stream(p.client.streams) is .None && control_frames(mut p)? == []
+
+    // A STOP_SENDING that goes into a probe, but then the first one is acknowledged.
+    tell_frames(mut p, [data_frame(THEIRS, 0, 10, false)])?
+    p.client.stop(THEIRS, 5)
+    assert control_frames(mut p)? == [.StopSending { stream: THEIRS, code: 5 }]
+    stream_frame_lost(mut p.client.streams, .StopSending(THEIRS))
+    assert ready_stream(p.client.streams) is .Some(_)
+    stream_frame_acked(mut p.client.streams, mut p.client.events, .StopSending(THEIRS))
+    assert ready_stream(p.client.streams) is .None && control_frames(mut p)? == [] && p.client.close_cause() is .None
 }

@@ -154,13 +154,15 @@ priv fn check_streams(mut w: Watch, c: Connection) {
     let st = c.streams
     let ours = st.kinds[kind_of(st.role, .Bidi)].opened + st.kinds[kind_of(st.role, .Uni)].opened
     if st.slots.len() > ours + st.limits.bidi_streams + st.limits.uni_streams { blame(mut w, "too many streams") }
-    if event_count(c.events) > 3 * st.slots.len() + 4 || st.ready.len() > st.slots.len() { blame(mut w, "too many events or streams in line") }
+    if event_count(c.events) > 3 * st.slots.len() + 4 { blame(mut w, "too many events") }
     if st.received - st.consumed > st.limits.connection_window || st.received > st.limit { blame(mut w, "too much received") }
     if st.sent > st.send_limit { blame(mut w, "sent over the limit") }
     let unread: u64 = 0
     let open: u64 = 0
+    let in_line: u64 = 0
     for kind in st.kinds {
-        open += kind.open.len()
+        open += open_count(kind)
+        if 2 * kind.gone > kind.open.len() { blame(mut w, "closed streams aren't swept out") }
         if kind.open.len() > 0 && kind.open[kind.open.len() - 1].index >= kind.opened { blame(mut w, "a stream that was never opened") }
     }
     if open + st.free.len() != st.slots.len() { blame(mut w, "a slot is lost") }
@@ -172,9 +174,21 @@ priv fn check_streams(mut w: Watch, c: Connection) {
         if one.receive.reset is .None && one.receive.stopped is .None { unread += one.receive.highest - one.receive.data.ring.start }
         if one.receive.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * st.limits.stream_window) { blame(mut w, "too large a buffer to read from") }
         if one.send.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * st.limits.send_buffer) { blame(mut w, "too large a buffer to write to") }
-        if has_frame(st, i) && !one.is_ready { blame(mut w, "a stream with something to send isn't in line") }
-        if one.is_ready != st.ready.contains(i) { blame(mut w, "a stream that is wrong about being in line") }
+        if one.line != wanted_line(one) { blame(mut w, "a stream in the wrong line") }
+        if one.line is .Some(_) { in_line += 1 }
     }
+    for line in [URGENT, FRESH] {
+        let ahead: Option<u64> = .None
+        let next = st.lines[line].first
+        while next is .Some(i) {
+            if st.slots[i].line != .Some(line) || st.slots[i].ahead != ahead || in_line == 0 { return blame(mut w, "a line with a broken link") }
+            in_line -= 1
+            ahead = next
+            next = st.slots[i].behind
+        }
+        if st.lines[line].last != ahead { blame(mut w, "a line that ends elsewhere") }
+    }
+    if in_line != 0 { blame(mut w, "a stream that is wrong about being in line") }
     if unread != st.received - st.consumed { blame(mut w, "credit is lost") }
 }
 
