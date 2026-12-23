@@ -1,0 +1,219 @@
+/// Key updates for 1-RTT packets (RFC 9001 section 6).
+///
+/// Keys come in generations, counted from 0, and a packet's Key Phase bit is the lowest bit of its
+/// generation. `SpaceKeys` has the keys in use and `KeyUpdates` those before and after, so that an
+/// update only moves keys that are there already: how long a packet takes to process doesn't tell which
+/// key it needed (RFC 9001 sections 6.3 and 9.5).
+///
+/// - `start_updates` when the first 1-RTT keys come.
+/// - A packet is opened with the key that `choose_key` names, and only that one. Then call
+///   `follow_update` if that was the next key and `packet_opened` if not, and `ack_taken` for every ACK
+///   frame in it.
+/// - To start an update, call `update_sealing` when `may_update` says so.
+/// - Call `prepare_keys` now and then, but never while a packet is processed.
+/// - At `old_until`, call `wipe_old_key`.
+namespace bquic
+
+/// Which key a received packet needs.
+@derive(Copy, Eq, Show)
+priv enum KeyChoice {
+    Old
+    Current
+    Next
+}
+
+/// The 1-RTT keys that aren't in use, and what decides when they are.
+priv linear struct KeyUpdates {
+    /// The secrets of `next_seal` and `next_open`, or of the keys that these were.
+    priv seal_secret: Option<TrafficSecret>
+    priv open_secret: Option<TrafficSecret>
+    priv next_seal: Option<PacketKey>
+    priv next_open: Option<PacketKey>
+    priv old_open: Option<PacketKey>
+    /// When to wipe `old_open`.
+    pub old_until: Option<std.time.Instant> = .None
+
+    /// The generation we seal with. It is `opening`, or one more until the peer follows our update.
+    pub sealing: u64 = 0
+    /// The newest generation that a packet was opened with.
+    priv opening: u64 = 0
+    /// The generation of the last packet opened.
+    priv packet: u64 = 0
+
+    /// The number of the first packet we sealed in generation `sealing`.
+    priv first_sealed: u64 = 0
+    /// When one of those was first acknowledged.
+    priv acked_at: Option<std.time.Instant> = .None
+
+    /// The smallest and the largest number opened in generation `opening`, and the largest in any
+    /// before.
+    priv first_opened: Option<u64> = .None
+    priv last_opened: Option<u64> = .None
+    priv last_old: Option<u64> = .None
+    /// Whether we have acknowledged a packet of generation `opening`. Before that the peer may not start
+    /// another update.
+    priv is_answered: bool = false
+}
+
+priv fn no_updates() -> KeyUpdates {
+    KeyUpdates { seal_secret: .None, open_secret: .None, next_seal: .None, next_open: .None, old_open: .None }
+}
+
+/// Prepares the first update. `seal` and `open` are the secrets of generation 0, which still have to be
+/// wiped.
+priv fn start_updates(mut u: KeyUpdates, seal: TrafficSecret, open: TrafficSecret) {
+    let (seal_secret, next_seal) = next_generation(seal)
+    let (open_secret, next_open) = next_generation(open)
+    wipe_secret(std.mem.replace(mut u.seal_secret, .Some(move seal_secret)))
+    wipe_secret(std.mem.replace(mut u.open_secret, .Some(move open_secret)))
+    wipe_key(std.mem.replace(mut u.next_seal, .Some(move next_seal)))
+    wipe_key(std.mem.replace(mut u.next_open, .Some(move next_open)))
+}
+
+priv fn next_generation(s: TrafficSecret) -> (TrafficSecret, PacketKey) {
+    let next = s.next()
+    let key = next.packet_key()
+    (move next, move key)
+}
+
+/// Derives the next keys, once both of the last ones are in use. This takes time that anyone can
+/// measure, so call it when nothing depends on a packet that has just arrived (RFC 9001 section 9.5).
+priv fn prepare_keys(mut u: KeyUpdates) {
+    if u.next_seal is .Some(_) || u.next_open is .Some(_) { return }
+    let seal = std.mem.replace(mut u.seal_secret, .None)
+    let open = std.mem.replace(mut u.open_secret, .None)
+    if seal is .Some(s) && open is .Some(o) { start_updates(mut u, s, o) }
+    wipe_secret(move seal)
+    wipe_secret(move open)
+}
+
+priv fn wipe_key(move key: Option<PacketKey>) {
+    match move key {
+        .Some(k) => k.wipe()
+        .None => {}
+    }
+}
+
+priv fn wipe_secret(move secret: Option<TrafficSecret>) {
+    match move secret {
+        .Some(s) => s.wipe()
+        .None => {}
+    }
+}
+
+/// Zeroes the key before the current one, if it is still there.
+priv fn wipe_old_key(mut u: KeyUpdates) {
+    wipe_key(std.mem.replace(mut u.old_open, .None))
+    u.old_until = .None
+}
+
+/// Zeroes every key and secret.
+priv fn wipe_updates(move u: KeyUpdates) {
+    let KeyUpdates { seal_secret, open_secret, next_seal, next_open, old_open, .. } = u
+    wipe_secret(move seal_secret)
+    wipe_secret(move open_secret)
+    wipe_key(move next_seal)
+    wipe_key(move next_open)
+    wipe_key(move old_open)
+}
+
+/// The Key Phase bit of the packets we seal.
+priv fn sealing_phase(u: KeyUpdates) -> bool { u.sealing & 1 == 1 }
+
+/// The key for packet `number` with this Key Phase bit (RFC 9001 section 6.5).
+///
+/// The bit is the same for the generations before and after the current one. A number that isn't above
+/// all those of the current one can't belong to the next.
+priv fn choose_key(u: KeyUpdates, key_phase: bool, number: u64) -> KeyChoice {
+    if key_phase == (u.opening & 1 == 1) { return .Current }
+    if u.last_opened is .Some(last) && number <= last { .Old } else { .Next }
+}
+
+/// Opens packet `i` with that key, as `open_packet` does.
+priv fn open_with_choice(
+    u: KeyUpdates,
+    current: PacketKey,
+    choice: KeyChoice,
+    r: PacketReader,
+    batch: Batch,
+    i: u64,
+    h: UncoveredHeader,
+    mut payload: std.bytes.Bytes,
+) fails { OpenFailed, TransportError } {
+    if choice is .Next && u.next_open is .Some(next) { return open_packet(r, batch, i, h, next, mut payload)? }
+    if choice is .Old && u.old_open is .Some(old) { return open_packet(r, batch, i, h, old, mut payload)? }
+    open_packet(r, batch, i, h, current, mut payload)?
+    // Without the right key any other takes the same time. It must not open the packet even if the peer
+    // sealed it with the wrong one.
+    if !(choice is .Current) { fail OpenFailed {} }
+}
+
+/// Records that packet `number` was opened with the old or the current key. A failure must close the
+/// connection: the peer used old keys after new ones (RFC 9001 section 6.4).
+priv fn packet_opened(mut u: KeyUpdates, choice: KeyChoice, number: u64) fails { TransportError } {
+    let first = u.first_opened ?? number
+    if choice is .Old {
+        if number > first { fail .KeyUpdateError }
+        u.packet = u.opening - 1
+        u.last_old = .Some(std.num.max<u64>(u.last_old ?? 0, number))
+        return
+    }
+    let is_late = u.last_old is .Some(old) && number < old
+    if is_late { fail .KeyUpdateError }
+    u.packet = u.opening
+    u.first_opened = .Some(std.num.min<u64>(first, number))
+    u.last_opened = .Some(std.num.max<u64>(u.last_opened ?? 0, number))
+}
+
+/// Moves on to the next keys because they opened packet `number`. If the peer started this update, we
+/// seal with new keys too, from packet `next_number` on. The old key is kept for `three_ptos` (RFC 9001
+/// section 6.5).
+///
+/// A failure must close the connection: the peer updated again before it could know that we followed
+/// (RFC 9001 section 6.2).
+priv fn follow_update(mut keys: SpaceKeys, mut u: KeyUpdates, number: u64, next_number: u64, at: std.time.Instant, three_ptos: std.time.Duration)
+    fails { TransportError } {
+    let is_peers = u.sealing == u.opening
+    if is_peers && u.opening > 0 && !u.is_answered { fail .KeyUpdateError }
+    let .Some(next) = std.mem.replace(mut u.next_open, .None) else { fail .InternalError }
+    wipe_key(std.mem.replace(mut u.old_open, .Some(std.mem.replace(mut keys.open, move next))))
+    u.old_until = .Some(later(at, three_ptos))
+    u.opening += 1
+    u.packet = u.opening
+    if u.last_opened is .Some(last) { u.last_old = .Some(last) }
+    u.first_opened = .Some(number)
+    u.last_opened = .Some(number)
+    u.is_answered = false
+    if is_peers { update_sealing(mut keys, mut u, next_number) }
+}
+
+/// Takes the largest number of a valid ACK frame in the last packet opened. A failure must close the
+/// connection: the peer has seen our new keys but goes on with the old ones (RFC 9001 section 6.2).
+priv fn ack_taken(mut u: KeyUpdates, largest: u64, at: std.time.Instant) fails { TransportError } {
+    if largest < u.first_sealed { return }
+    if u.packet < u.sealing { fail .KeyUpdateError }
+    if u.acked_at is .None { u.acked_at = .Some(at) }
+}
+
+/// Records that we send an ACK frame with this largest number.
+priv fn ack_written(mut u: KeyUpdates, largest: u64) {
+    if u.first_opened is .Some(first) && largest >= first { u.is_answered = true }
+}
+
+/// Whether we may start an update, once the handshake is confirmed. The peer must have acknowledged a
+/// packet with the current keys, and after an update that must be `three_ptos` ago, so that it is done
+/// with the keys before them (RFC 9001 sections 6.1 and 6.5).
+priv fn may_update(u: KeyUpdates, now: std.time.Instant, three_ptos: std.time.Duration) -> bool {
+    let .Some(acked_at) = u.acked_at else { return false }
+    u.next_seal is .Some(_) && u.sealing == u.opening && (u.sealing == 0 || later(acked_at, three_ptos) <= now)
+}
+
+/// Seals with the next key from packet `next_number` on.
+priv fn update_sealing(mut keys: SpaceKeys, mut u: KeyUpdates, next_number: u64) {
+    let .Some(next) = std.mem.replace(mut u.next_seal, .None) else { return }
+    let old = std.mem.replace(mut keys.seal, move next)
+    old.wipe()
+    u.sealing += 1
+    u.first_sealed = next_number
+    u.acked_at = .None
+}

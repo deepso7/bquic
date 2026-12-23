@@ -1,0 +1,263 @@
+/// Key updates between a `Connection` and the scripted server, which derives its keys on its own.
+namespace bquic
+
+/// Has a PING acknowledged, and lets all go quiet. Returns when that is.
+priv fn round_trip(mut p: Pair, ms: u64) -> u64 fails { NotFound } {
+    p.client.ping()
+    let .Some(done) = run_network(mut no_chance(), mut p.client, mut p.server, Weather {}, ms) else { fail NotFound {} }
+    if !done.events.is_empty() || !p.server.faults.is_empty() { fail NotFound {} }
+    done.ms
+}
+
+/// Gives the client a 1-RTT packet of any generation and number.
+priv fn tell_in(mut p: Pair, ms: u64, generation: u64, number: u64, payload: [u8]) fails { ServerBroken, Unencodable, Unsampleable } {
+    p.client.receive(mut one_datagram(forge_one_rtt(mut p.server, generation, number, payload)?), at_ms(ms))
+    // So that an ACK of it is no surprise.
+    let next = std.num.max<u64>(p.server.recovery.spaces[2].next_number, number + 1)
+    p.server.recovery.spaces[2].next_number = next
+    p.server.recovery.spaces[2].largest_sent = .Some(next - 1)
+}
+
+priv fn update_error() -> Option<Event> { .Some(.Closed(.Transport { error: .KeyUpdateError, reason: "", by_peer: false })) }
+
+priv fn has_opened(p: Pair, number: u64) -> bool { !is_new_number(p.client.seen[2], number) }
+
+test "we update when asked, once the server has acknowledged a packet with the current keys" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.update_keys()
+    // Nothing of ours was acknowledged yet, so this PING goes with the first keys.
+    let ms = round_trip(mut p, 1000)?
+    assert p.client.key_updates() == 0 && p.server.opening == 0
+    ms = round_trip(mut p, ms)?
+    assert p.client.key_updates() == 1 && p.server.opening == 1 && p.server.sealing == 1
+
+    // The next has to wait for three probe timeouts from the ACK on, to the nanosecond.
+    p.client.update_keys()
+    let .Some(acked_at) = p.client.updates.acked_at else { fail NotFound {} }
+    let due = later(acked_at, three_ptos(p.client))
+    let batch = Batch.new()
+    p.client.ping()
+    p.client.transmit(mut batch, std.time.Instant { ns: due.ns - 1 })
+    p.client.sent(mut batch, 1, std.time.Instant { ns: due.ns - 1 })
+    assert p.client.updates.sealing == 1
+    p.client.ping()
+    p.client.transmit(mut batch, due)
+    assert p.client.updates.sealing == 2
+    for d in 0..batch.items.len() { server_receive(mut p.server, datagram_bytes(batch, d), due)? }
+    p.client.sent(mut batch, batch.items.len(), due)
+    ms = round_trip(mut p, ms_until(due))?
+    assert p.client.key_updates() == 2 && p.server.opening == 2
+    // It was asked for once.
+    round_trip(mut p, ms + 5000)?
+    assert p.client.key_updates() == 2
+}
+
+test "we never start an update before the handshake is confirmed, but follow one" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let ms = round_trip(mut p, 1000)?
+    p.client.confirmed = false
+    p.client.update_keys()
+    p.client.ping()
+    pass_on(mut p.client, mut p.server, ms)?
+    assert p.client.updates.sealing == 0
+    server_update(mut p.server)?
+    tell(mut p, ms, b"\x01")?
+    assert p.client.updates.sealing == 1 && p.client.key_updates() == 1
+}
+
+test "a key is replaced halfway to its limit" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let ms = round_trip(mut p, 1000)?
+    p.client.sealed[2] = AES_GCM_CONFIDENTIALITY_LIMIT / 2 - 1
+    p.client.ping()
+    pass_on(mut p.client, mut p.server, ms)?
+    assert p.client.updates.sealing == 0
+    p.client.ping()
+    pass_on(mut p.client, mut p.server, ms)?
+    assert p.client.updates.sealing == 1 && p.client.sealed[2] == 1
+
+    // An update by the server gives us a new key too.
+    let q = confirmed_pair()?
+    defer wipe_pair(move q)
+    q.client.sealed[2] = 1000
+    server_update(mut q.server)?
+    tell(mut q, 1000, b"\x01")?
+    assert q.client.sealed[2] == 0
+}
+
+test "packets around the server's update arrive in any order" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let n = p.server.recovery.spaces[2].next_number
+    // 2 is the first of the new keys, but 3 comes first. 0 and 1 have the old ones, 4 the new ones.
+    for (number, generation) in [(n + 3, 1u64), (n + 1, 0), (n + 2, 1), (n + 4, 1), (n, 0)] {
+        tell_in(mut p, 1000, generation, number, b"\x01")?
+        assert has_opened(p, number) && p.client.key_updates() == 1
+    }
+    assert p.client.event() is .None && p.client.forged == 0
+    // The answer has the new keys, and the server can read it.
+    pass_on(mut p.client, mut p.server, 1000)?
+    assert p.server.opening == 1 && p.server.faults.is_empty() && p.server.seen[2].largest is .Some(_)
+}
+
+test "old keys after new ones close the connection" {
+    for (first, second) in [
+        // An old key with a number above one of the new key, below another.
+        ([(1u64, 2u64), (1, 9)], (0u64, 5u64)),
+        // A new key with a number below one of the old key.
+        ([(0, 5), (1, 9)], (1, 3)),
+        // The same if the old one came only after the update.
+        ([(1, 9), (0, 5)], (1, 3)),
+    ] {
+        let p = confirmed_pair()?
+        defer wipe_pair(move p)
+        let n = p.server.recovery.spaces[2].next_number
+        for (generation, number) in first { tell_in(mut p, 1000, generation, n + number, b"\x01")? }
+        assert p.client.event() is .None
+        tell_in(mut p, 1000, second.0, n + second.1, b"\x01")?
+        assert p.client.event() == update_error()
+    }
+}
+
+test "both sides can update at once" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let ms = round_trip(mut p, 1000)?
+    p.client.update_keys()
+    p.client.ping()
+    let batch = Batch.new()
+    p.client.transmit(mut batch, at_ms(ms))
+    server_update(mut p.server)?
+    tell(mut p, ms, b"\x01")?
+    assert p.client.updates.sealing == 1 && p.client.key_updates() == 1
+    for d in 0..batch.items.len() { server_receive(mut p.server, datagram_bytes(batch, d), at_ms(ms))? }
+    p.client.sent(mut batch, batch.items.len(), at_ms(ms))
+    round_trip(mut p, ms)?
+    assert p.client.key_updates() == 1 && p.server.opening == 1 && p.server.sealing == 1
+}
+
+test "a second update must wait for our ACK of the first" {
+    for answered in [false, true] {
+        let p = confirmed_pair()?
+        defer wipe_pair(move p)
+        let n = p.server.recovery.spaces[2].next_number
+        // Two PINGs make the ACK due at once.
+        tell_in(mut p, 1000, 1, n, b"\x01")?
+        tell_in(mut p, 1000, 1, n + 1, b"\x01")?
+        let batch = Batch.new()
+        // The next keys are ready either way.
+        p.client.sent(mut batch, 0, at_ms(1000))
+        if answered { assert p.client.transmit(mut batch, at_ms(1000)) }
+        tell_in(mut p, 1001, 2, n + 2, b"\x01")?
+        assert p.client.event() == (if answered { .None } else { update_error() })
+        assert p.client.key_updates() == (if answered { 2 } else { 1 })
+    }
+}
+
+test "an ACK with old keys of a packet with new ones closes the connection" {
+    for generation in [0u64, 1] {
+        let p = confirmed_pair()?
+        defer wipe_pair(move p)
+        let ms = round_trip(mut p, 1000)?
+        p.client.update_keys()
+        p.client.ping()
+        let batch = Batch.new()
+        p.client.transmit(mut batch, at_ms(ms))
+        p.client.sent(mut batch, batch.items.len(), at_ms(ms))
+        let top = p.client.recovery.spaces[2].largest_sent ?? fail NotFound {}
+        let n = p.server.recovery.spaces[2].next_number
+        let ack = std.bytes.Bytes.new()
+        write_ack(mut ack, only(top - 1), 0, .None)?
+        tell_in(mut p, ms, 0, n, ack)?
+        assert p.client.event() is .None
+        ack.clear()
+        write_ack(mut ack, only(top), 0, .None)?
+        tell_in(mut p, ms, generation, n + 1, ack)?
+        assert p.client.event() == (if generation == 0 { update_error() } else { .None })
+    }
+}
+
+test "a packet with the wrong Key Phase bit changes nothing" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let n = p.server.recovery.spaces[2].next_number
+    for (turn, number) in [(0u64, n), (1, n + 10)] {
+        // The second time there are old keys, and the next ones aren't ready.
+        if turn == 1 { tell_in(mut p, 1000, 1, n + 9, b"\x01")? }
+        for at in [number, n + 8] {
+            // Sealed with the key in use, by a server that lies.
+            let h = PacketHeader { kind: .OneRtt, dcid: p.server.client_id, scid: id_of(b""), number: at, number_len: 4, key_phase: turn == 0 }
+            let .Some(keys) = p.server.keys[2] else { fail NotFound {} }
+            let bad = seal_alone(h, b"", p.server.generations[turn].seal, keys.seal_header, b"\x01")?
+            let before = p.client.forged
+            p.client.receive(mut one_datagram(bad), at_ms(1000))
+            assert p.client.forged == before + 1 && !has_opened(p, at) && p.client.key_updates() == turn
+        }
+    }
+    assert p.client.event() is .None
+    tell_in(mut p, 1000, 1, n + 11, b"\x01")?
+    assert has_opened(p, n + 11) && p.client.forged == 4
+}
+
+test "forged packets count towards the limit across updates" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.forged = AES_GCM_INTEGRITY_LIMIT - 1
+    server_update(mut p.server)?
+    tell(mut p, 1000, b"\x01")?
+    for want in [Option<Event>.None, .Some(.Closed(.Transport { error: .AeadLimitReached, reason: "", by_peer: false }))] {
+        let bad = forge_packet(mut p.server, .Application, b"\x01")?
+        bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
+        p.client.receive(mut one_datagram(bad), at_ms(1000))
+        assert p.client.event() == want
+    }
+}
+
+test "the old keys are wiped three probe timeouts after the update" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let n = p.server.recovery.spaces[2].next_number
+    tell_in(mut p, 1000, 1, n + 5, b"\x01")?
+    let due = later(at_ms(1000), three_ptos(p.client))
+    pass_on(mut p.client, mut p.server, 1030)?
+    assert p.client.deadline() == .Some(due)
+    let just_before = std.time.Instant { ns: due.ns - 1 }
+    p.client.expire(just_before)
+    p.client.receive(mut one_datagram(forge_one_rtt(mut p.server, 0, n, b"\x01")?), just_before)
+    assert has_opened(p, n)
+    p.client.expire(due)
+    assert p.client.updates.old_open is .None && !is_late(p.client, due)
+    p.client.receive(mut one_datagram(forge_one_rtt(mut p.server, 0, n + 1, b"\x01")?), due)
+    assert !has_opened(p, n + 1) && p.client.event() is .None
+}
+
+test "the next keys are ready before the next packet, and not made while one is read" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    assert p.client.updates.next_open is .Some(_) && p.client.updates.next_seal is .Some(_)
+    tell_in(mut p, 1000, 1, p.server.recovery.spaces[2].next_number, b"\x01")?
+    assert p.client.updates.next_open is .None && p.client.updates.next_seal is .None
+    pass_on(mut p.client, mut p.server, 1030)?
+    assert p.client.updates.next_open is .Some(_) && p.client.updates.next_seal is .Some(_)
+}
+
+test "what the socket still held when the keys changed is sent and understood" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.ping()
+    let batch = Batch.new()
+    assert p.client.transmit(mut batch, at_ms(1000))
+    server_update(mut p.server)?
+    tell(mut p, 1010, b"\x01")?
+    p.client.sent(mut batch, 0, at_ms(1010))
+    assert batch.items.len() == 1
+    // The server has moved on, but not the client yet.
+    server_receive(mut p.server, datagram_bytes(batch, 0), at_ms(1010))?
+    p.client.sent(mut batch, 1, at_ms(1010))
+    assert p.server.opening == 0 && [f.frame for f in p.server.frames] == [Frame.Ping]
+    round_trip(mut p, 1010)?
+    assert p.server.opening == 1
+}

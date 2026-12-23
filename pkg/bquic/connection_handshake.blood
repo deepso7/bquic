@@ -46,6 +46,7 @@ priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fa
 priv fn install_keys(mut c: Connection, space: Space, move secrets: bquic.tls.LevelSecrets) {
     let (client, server) = secrets.into_parts()
     let keys = client_keys(client, server)
+    if space is .Application { start_updates(mut c.updates, client, server) }
     client.wipe()
     server.wipe()
     wipe_keys(std.mem.replace(mut c.keys[space_index(space)], .Some(move keys)))

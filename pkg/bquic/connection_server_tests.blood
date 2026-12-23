@@ -127,6 +127,18 @@ priv linear struct TestServer {
     pub original: Option<ConnectionId> = .None
     priv retried: bool = false
     priv keys: Vec<Option<SpaceKeys>>
+    /// 1-RTT keys by generation, as far as they were needed. Only their `seal` and `open` are right.
+    priv generations: Vec<SpaceKeys>
+    /// The 1-RTT secrets of the last of those.
+    priv client_secret: Vec<u8> = []
+    priv server_secret: Vec<u8> = []
+    /// The generation it seals with, and the newest from the client, each with its first number.
+    pub sealing: u64 = 0
+    priv first_sealed: u64 = 0
+    pub opening: u64 = 0
+    priv first_opened: u64 = 0
+    /// Whether it acknowledged a packet of that generation.
+    priv answered: bool = false
     priv recovery: Recovery = Recovery { role: .Server }
     priv seen: [ReceivedNumbers; 3]
     priv output: [SendBuffer; 3] = [SendBuffer {}, SendBuffer {}, SendBuffer {}]
@@ -150,12 +162,13 @@ priv linear struct TestServer {
 priv fn new_server(script: ServerScript) -> TestServer {
     let keys: Vec<Option<SpaceKeys>> = Vec.new_linear()
     for _ in 0..3 { keys.push_linear(.None) }
-    TestServer { script: script.clone(), client_id: id_of(b""), seen: [received(0), received(0), received(25)], keys }
+    TestServer { script: script.clone(), client_id: id_of(b""), seen: [received(0), received(0), received(25)], keys, generations: Vec.new_linear() }
 }
 
 priv fn wipe_server(move s: TestServer) {
-    let TestServer { keys, .. } = s
+    let TestServer { keys, generations, .. } = s
     keys.drain_with { move k => wipe_keys(move k) }
+    generations.drain_with { move k => wipe_keys(.Some(move k)) }
 }
 
 priv fn server_address() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4433) }
@@ -179,6 +192,51 @@ priv fn server_initial_keys(dcid: ConnectionId) -> SpaceKeys {
     client.wipe()
     server.wipe()
     keys
+}
+
+/// Derives 1-RTT keys up to `generation` (RFC 9001 section 6.1).
+priv fn make_generation(mut s: TestServer, generation: u64) fails { ServerBroken } {
+    while s.generations.len() <= generation {
+        if !s.generations.is_empty() {
+            s.client_secret = next_secret(s.client_secret)
+            s.server_secret = next_secret(s.server_secret)
+        }
+        s.generations.push_linear(server_keys(s.client_secret, s.server_secret)?)
+    }
+}
+
+priv fn next_secret(secret: [u8]) -> Vec<u8> {
+    let next: Vec<u8> = Vec.filled(32, 0u8)
+    tls.hkdf_expand_label(.Sha256, secret, "quic ku", b"", mut next.items.slice_mut(0, 32))
+    next
+}
+
+/// Seals with new keys from now on.
+priv fn server_update(mut s: TestServer) fails { ServerBroken } {
+    s.sealing += 1
+    s.first_sealed = s.recovery.spaces[2].next_number
+    make_generation(mut s, s.sealing)?
+}
+
+/// Whether it may do that (RFC 9001 section 6.1).
+priv fn server_may_update(s: TestServer) -> bool {
+    s.confirmed && s.sealing == s.opening && s.recovery.spaces[2].largest_acked is .Some(top) && top >= s.first_sealed
+}
+
+/// Judges the generation of an authentic 1-RTT packet, and follows an update.
+priv fn note_generation(mut s: TestServer, generation: u64, number: u64) fails { ServerBroken } {
+    if generation < s.opening {
+        if number > s.first_opened { s.faults.push("old keys after new ones") }
+    } else if generation == s.opening {
+        s.first_opened = std.num.min<u64>(s.first_opened, number)
+    } else {
+        if s.opening > 0 && !s.answered { s.faults.push("a second key update too soon") }
+        if !s.confirmed { s.faults.push("a key update before the handshake was confirmed") }
+        s.opening = generation
+        s.first_opened = number
+        s.answered = false
+        if s.sealing < generation { server_update(mut s)? }
+    }
 }
 
 priv fn drop_server_keys(mut s: TestServer, space: Space, now: std.time.Instant) {
@@ -213,7 +271,7 @@ priv fn server_receive(mut s: TestServer, datagram: [u8], now: std.time.Instant)
         let is_new = space is .Initial && s.keys[0] is .None && s.reply.is_empty()
         if is_new { set_server_keys(mut s, 0, .Some(server_initial_keys(p.dcid))) }
         let payload = std.bytes.Bytes.new()
-        let .Some(number) = server_open(s, mut reader, mut batch, i, mut payload) else {
+        let .Some(number) = server_open(mut s, mut reader, mut batch, i, mut payload)? else {
             if is_new { set_server_keys(mut s, 0, .None) }
             continue
         }
@@ -240,13 +298,27 @@ priv fn server_receive(mut s: TestServer, datagram: [u8], now: std.time.Instant)
 }
 
 /// Decrypts packet `i` of a one-datagram batch.
-priv fn server_open(s: TestServer, mut reader: PacketReader, mut batch: Batch, i: u64, mut payload: std.bytes.Bytes) -> Option<u64> {
+priv fn server_open(mut s: TestServer, mut reader: PacketReader, mut batch: Batch, i: u64, mut payload: std.bytes.Bytes) -> Option<u64> fails { ServerBroken } {
     let .Protected(p) = reader.packets[i].packet else { return .None }
-    let n = space_index(received_space(p.kind)?)
+    let .Some(space) = received_space(p.kind) else { return .None }
+    let n = space_index(space)
     let .Some(keys) = s.keys[n] else { return .None }
-    let h = uncover_packet(mut reader, mut batch, i, keys.open_header, s.seen[n].largest)?
-    let opened: Option<()> = try open_packet(reader, batch, i, h, keys.open, mut payload)
-    if opened is .Some(_) { .Some(h.number) } else { .None }
+    let .Some(h) = uncover_packet(mut reader, mut batch, i, keys.open_header, s.seen[n].largest) else { return .None }
+    if n < 2 {
+        let opened: Option<()> = try open_packet(reader, batch, i, h, keys.open, mut payload)
+        return if opened is .Some(_) { .Some(h.number) } else { .None }
+    }
+    // Every generation it can be.
+    let from = s.opening - std.num.min<u64>(s.opening, 1)
+    for generation in from..=s.opening + 1 {
+        if h.key_phase != (generation & 1 == 1) { continue }
+        make_generation(mut s, generation)?
+        let opened: Option<()> = try open_packet(reader, batch, i, h, s.generations[generation].open, mut payload)
+        if opened is .None { continue }
+        note_generation(mut s, generation, h.number)?
+        return .Some(h.number)
+    }
+    .None
 }
 
 /// Answers the first Initial of a client, or the first since a Retry. Returns whether to go on.
@@ -333,6 +405,9 @@ priv fn server_tls(mut s: TestServer, now: std.time.Instant) fails { ServerBroke
         queue_data(mut s.output[1], answer.flight)
         set_server_keys(mut s, 1, .Some(server_keys(answer.client_handshake, answer.server_handshake)?))
         set_server_keys(mut s, 2, .Some(server_keys(answer.client_one_rtt, answer.server_one_rtt)?))
+        s.client_secret = answer.client_one_rtt.clone()
+        s.server_secret = answer.server_one_rtt.clone()
+        make_generation(mut s, 0)?
         s.reply = answer.reply.clone()
     }
     if s.confirmed || s.reply.is_empty() || s.got[1].len() < s.reply.len() { return }
@@ -380,11 +455,15 @@ priv fn server_transmit(mut s: TestServer, now: std.time.Instant) -> Vec<Vec<u8>
             if !wants[i] { continue }
             let h = PacketHeader {
                 kind: sending_kind(SPACES[i]), dcid: s.client_id, scid: s.script.id, number: s.recovery.spaces[i].next_number, number_len: 2,
+                key_phase: i == 2 && s.sealing & 1 == 1,
             }
             let room = packet_room(writer, batch, h, 0, 1200)?
             let frames = std.bytes.Bytes.new()
             let carried: Vec<SentFrame> = []
-            if write_received_ack(mut s.seen[i], mut frames, now, room / 2)? is .Some(largest) { carried.push(.Ack(largest)) }
+            if write_received_ack(mut s.seen[i], mut frames, now, room / 2)? is .Some(largest) {
+                carried.push(.Ack(largest))
+                if i == 2 && largest >= s.first_opened { s.answered = true }
+            }
             let eliciting = false
             if i == 2 {
                 for n in 0..s.extras.len() {
@@ -410,7 +489,12 @@ priv fn server_transmit(mut s: TestServer, now: std.time.Instant) -> Vec<Vec<u8>
             s.probe[i] = false
             let at = batch.bytes.len()
             let .Some(keys) = s.keys[i] else { fail ServerBroken {} }
-            seal_packet(mut writer, mut batch, h, b"", keys.seal, frames, b"", b"", if i == last { .Some(server_address()) } else { .None })?
+            let to: Option<std.sys.SocketAddr> = if i == last { .Some(server_address()) } else { .None }
+            if i == 2 {
+                seal_packet(mut writer, mut batch, h, b"", s.generations[s.sealing].seal, frames, b"", b"", to)?
+            } else {
+                seal_packet(mut writer, mut batch, h, b"", keys.seal, frames, b"", b"", to)?
+            }
             packet_built(mut s.recovery, SPACES[i], if eliciting { .Eliciting } else { .Passive }, batch.bytes.len() - at, carried, i == last)
         }
         s.bytes_out += batch.bytes.len() - start
@@ -439,14 +523,34 @@ priv fn forge_packet(mut s: TestServer, space: Space, payload: [u8]) -> Vec<u8> 
 
 /// `forge_packet`, with any Source Connection ID and token.
 priv fn forge_packet_from(mut s: TestServer, scid: ConnectionId, token: [u8], space: Space, payload: [u8]) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
-    let batch = Batch.new()
-    let writer = PacketWriter {}
-    let h = PacketHeader { kind: sending_kind(space), dcid: s.client_id, scid, number: s.recovery.spaces[space_index(space)].next_number, number_len: 4 }
-    let .Some(keys) = s.keys[space_index(space)] else { fail ServerBroken {} }
-    seal_packet(mut writer, mut batch, h, token, keys.seal, payload, b"", b"", .Some(server_address()))?
-    protect_packets(mut writer, mut batch, h.kind, keys.seal_header)?
+    let number = s.recovery.spaces[space_index(space)].next_number
+    let bytes = if space is .Application {
+        let generation = s.sealing
+        forge_one_rtt(mut s, generation, number, payload)?
+    } else {
+        let h = PacketHeader { kind: sending_kind(space), dcid: s.client_id, scid, number, number_len: 4 }
+        let .Some(keys) = s.keys[space_index(space)] else { fail ServerBroken {} }
+        seal_alone(h, token, keys.seal, keys.seal_header, payload)?
+    }
     packet_built(mut s.recovery, space, .Passive, 0, [], true)
     datagrams_sent(mut s.recovery, 1, at_ms(0))
+    bytes
+}
+
+/// A datagram with a 1-RTT packet of any generation and number, of which the server keeps no record.
+priv fn forge_one_rtt(mut s: TestServer, generation: u64, number: u64, payload: [u8]) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
+    let h = PacketHeader { kind: .OneRtt, dcid: s.client_id, scid: s.script.id, number, number_len: 4, key_phase: generation & 1 == 1 }
+    make_generation(mut s, generation)?
+    let .Some(keys) = s.keys[2] else { fail ServerBroken {} }
+    seal_alone(h, b"", s.generations[generation].seal, keys.seal_header, payload)?
+}
+
+/// A datagram with one packet.
+priv fn seal_alone(h: PacketHeader, token: [u8], key: PacketKey, header: HeaderKey, payload: [u8]) -> Vec<u8> fails { Unencodable, Unsampleable } {
+    let batch = Batch.new()
+    let writer = PacketWriter {}
+    seal_packet(mut writer, mut batch, h, token, key, payload, b"", b"", .Some(server_address()))?
+    protect_packets(mut writer, mut batch, h.kind, header)?
     batch.bytes.view_of().to_vec()
 }
 

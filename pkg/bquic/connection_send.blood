@@ -59,6 +59,8 @@ pub fn Connection.sent(mut c: Connection, mut batch: Batch, count: u64, now: std
     batch.items.drop_front(gone)
     while take_stale_datagram(mut c.recovery) is .Some(d) { let _ = batch.items.try_remove(d) }
     if batch.items.is_empty() { batch.bytes.clear() }
+    // Not before what was waiting has gone: its delay would show that keys were changed.
+    prepare_keys(mut c.updates)
 }
 
 /// How many ack-eliciting packets were sent and are in flight.
@@ -66,12 +68,30 @@ priv fn eliciting_sent(r: Recovery) -> u64 { r.spaces[0].eliciting + r.spaces[1]
 
 priv fn build_batch(mut c: Connection, mut batch: Batch) fails { Unencodable, Unsampleable } {
     begin_sending(mut c.recovery, c.clock)
+    if c.phase is .Open { start_update(mut c) }
     while c.phase is .Open && build_datagram(mut c, mut batch)? {}
     end_sending(mut c.recovery, has_eliciting_to_send(c, 0) || has_eliciting_to_send(c, 1) || has_eliciting_to_send(c, 2))
     if c.phase is .Closing(_) && c.closing.due { build_close(mut c, mut batch)? }
     for space in SPACES {
         if c.keys[space_index(space)] is .Some(keys) { protect_packets(mut c.writer, mut batch, sending_kind(space), keys.seal_header)? }
     }
+}
+
+/// Changes to new 1-RTT keys if there is a reason to and it is allowed (RFC 9001 sections 6.1 and 6.6).
+priv fn start_update(mut c: Connection) {
+    // Halfway to the limit there is plenty of time left for the ACK that `may_update` needs.
+    let is_worn = c.keys[2] is .Some(keys) && c.sealed[2] >= confidentiality_limit(keys.suite) / 2
+    if !(c.update_asked || is_worn) || !c.confirmed || !may_update(c.updates, c.clock, three_ptos(c)) { return }
+    let .Some(keys) = std.mem.replace(mut c.keys[2], .None) else { return }
+    update_sealing(mut keys, mut c.updates, c.recovery.spaces[2].next_number)
+    wipe_keys(std.mem.replace(mut c.keys[2], .Some(move keys)))
+    restart_seal_count(mut c)
+}
+
+/// Counts from 0 for a new 1-RTT key.
+priv fn restart_seal_count(mut c: Connection) {
+    c.sealed[2] = 0
+    c.update_asked = false
 }
 
 /// Builds one datagram. Returns false if there is no reason to.
@@ -82,7 +102,8 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
     for s in 0..3 {
         if !wanted[s] { continue }
         if !can_seal(c, s, SEALS_KEPT_BACK) {
-            // Until milestone 3 there is no key update to turn to (RFC 9001 section 6.6).
+            // The server never acknowledged a packet with this key, or there would be a new one (RFC 9001
+            // section 6.6).
             close_for(mut c, .AeadLimitReached, 0)
             return false
         }
@@ -140,7 +161,8 @@ priv fn can_seal(c: Connection, s: u64, spare: u64) -> bool {
 priv fn next_header(c: Connection, space: Space) -> PacketHeader fails { Unencodable } {
     let number = next_number(c.recovery, space) ?? fail Unencodable {}
     let number_len = packet_number_len(number, c.recovery.spaces[space_index(space)].largest_acked) ?? fail Unencodable {}
-    PacketHeader { kind: sending_kind(space), dcid: current_id(c.peer_ids), scid: c.local_id, number, number_len }
+    let key_phase = space is .Application && sealing_phase(c.updates)
+    PacketHeader { kind: sending_kind(space), dcid: current_id(c.peer_ids), scid: c.local_id, number, number_len, key_phase }
 }
 
 /// The token for a packet in this space: a Retry's goes in every Initial (RFC 9000 section 8.1.2).
@@ -213,6 +235,7 @@ priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: 
         seal_packet(mut c.writer, mut batch, h, initial_token(c.token, s), keys.seal, c.frames, b"", b"", to)?
     }
     c.sealed[s] += 1
+    if s == 2 { for frame in c.sent_frames { if frame is .Ack(largest) { ack_written(mut c.updates, largest) } } }
     // Without padding this much of the datagram would be left.
     let padded = batch.bytes.len() - datagram_at > MAX_DATAGRAM - (room - c.frames.len())
     let kind: SentKind = if eliciting { .Eliciting } else if padded { .Padded } else { .Passive }
