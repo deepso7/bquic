@@ -1,0 +1,436 @@
+/// `Connection` through random sequences of events. Nothing here says what the client should do
+/// next, only what must hold whatever happened before.
+namespace bquic
+
+/// What was seen of a client so far, and the rules it broke.
+priv struct Watch {
+    pub faults: Vec<str> = []
+    pub events: Vec<Event> = []
+    /// The last packet number in each space.
+    priv last: [Option<u64>; 3] = [.None, .None, .None]
+}
+
+priv fn blame(mut w: Watch, what: str) { if !w.faults.contains(what) { w.faults.push(what.clone()) } }
+
+/// Reads datagrams the client has just built, with its own keys.
+priv fn inspect_batch(mut w: Watch, c: Connection, batch: Batch) {
+    if c.phase is .Draining(_) | .Over { blame(mut w, "sent something after the end") }
+    let payload = std.bytes.Bytes.new()
+    for d in 0..batch.items.len() {
+        let copy = one_datagram(datagram_bytes(batch, d))
+        let size = copy.bytes.len()
+        if size > 1200 { blame(mut w, "a datagram over 1200 bytes") }
+        let reader = PacketReader {}
+        find_packets(mut reader, copy, 0, current_id(c.peer_ids).len())
+        let read_to: u64 = 0
+        for i in 0..reader.packets.len() {
+            let .Protected(p) = reader.packets[i].packet else { continue }
+            let .Some(space) = received_space(p.kind) else { continue }
+            let s = space_index(space)
+            if p.kind is .Initial && size < 1200 { blame(mut w, "an Initial in a short datagram") }
+            if p.dcid != current_id(c.peer_ids) { blame(mut w, "sent to an ID not in use") }
+            let .Some(keys) = c.keys[s] else {
+                blame(mut w, "a packet without a key")
+                continue
+            }
+            let .Some(h) = uncover_packet(mut reader, mut copy, i, keys.seal_header, w.last[s]) else {
+                blame(mut w, "a packet too short")
+                continue
+            }
+            let opened: Option<()> = try open_packet(reader, copy, i, h, keys.seal, mut payload)
+            if opened is .None {
+                blame(mut w, "a packet that can't be read")
+                continue
+            }
+            if w.last[s] is .Some(before) && h.number <= before { blame(mut w, "a packet number used twice") }
+            w.last[s] = .Some(h.number)
+            read_to = p.end
+            let at: u64 = 0
+            let ended = false
+            while !ended {
+                match (try next_frame(payload, mut at, p.kind)) {
+                    .Ok(.Some(frame)) => {
+                        let closes = frame is .Close { .. } | .ApplicationClose { .. }
+                        if c.phase is .Closing(_) && !closes && !(frame is .Padding(_)) { blame(mut w, "more than a close while closing") }
+                        if c.phase is .Open && closes { blame(mut w, "a close while open") }
+                    }
+                    .Ok(.None) => ended = true
+                    .Err(_) => {
+                        blame(mut w, "a frame that can't be read")
+                        ended = true
+                    }
+                }
+            }
+        }
+        if read_to != size { blame(mut w, "a datagram with unreadable bytes") }
+    }
+}
+
+priv fn take_events(mut w: Watch, mut c: Connection) {
+    while c.event() is .Some(e) {
+        for before in w.events {
+            if before is .Closed(_) { blame(mut w, "an event after the end") }
+            if before is .Connected && e is .Connected { blame(mut w, "connected twice") }
+        }
+        w.events.push(e)
+    }
+    let ended = w.events.len() > 0 && w.events[w.events.len() - 1] is .Closed(_)
+    if ended == (c.phase is .Open) { blame(mut w, "the phase and the events disagree") }
+    if c.peer() is .Some(_) && !w.events.contains(.Connected) { blame(mut w, "an unproven server shown") }
+}
+
+/// Checks everything a peer could make grow.
+priv fn check_sizes(mut w: Watch, c: Connection) {
+    if c.early.len() > MAX_EARLY_PACKETS || c.challenges.len() > MAX_CHALLENGES { blame(mut w, "too many early packets or challenges") }
+    if c.peer_ids.active.len() > ACTIVE_ID_LIMIT + 1 || c.peer_ids.retiring.len() > MAX_RETIRING { blame(mut w, "too many connection IDs") }
+    if c.recovery.unsent.len() > 40 { blame(mut w, "too many datagrams") }
+    for s in 0..3 {
+        if c.seen[s].ranges.len() > MAX_RECEIVED_RANGES { blame(mut w, "too many ranges to acknowledge") }
+        if c.input[s].ring.bytes.len() > MAX_CRYPTO_BUFFER || c.input[s].have.len() > 128 { blame(mut w, "too much CRYPTO data") }
+        if c.output[s].ring.bytes.len() > 16384 || c.output[s].again.len() + c.output[s].acked.len() > 200 { blame(mut w, "too much to send") }
+        let sent = c.recovery.spaces[s]
+        if queue_len(sent.packets) > 200 || sent.frames.items.len() > 1000 || sent.packets.items.len() > 500 { blame(mut w, "too many packets remembered") }
+    }
+}
+
+/// A driver's turn. The socket takes `room` datagrams.
+priv fn client_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air: Vec<Travelling>, ms: u64, room: u64) {
+    let now = at_ms(ms)
+    if c.deadline() is .Some(at) && at <= now {
+        c.expire(now)
+        if is_late(c, now) { blame(mut w, "a deadline in the past after expire") }
+    }
+    take_events(mut w, mut c)
+    c.sent(mut unsent, 0, now)
+    if c.phase is .Draining(_) && !unsent.items.is_empty() { blame(mut w, "kept something to send after the end") }
+    let was_empty = unsent.items.is_empty()
+    let any = c.transmit(mut unsent, now)
+    if any == unsent.items.is_empty() { blame(mut w, "transmit said the wrong thing") }
+    if was_empty && any { inspect_batch(mut w, c, unsent) }
+    check_sizes(mut w, c)
+    let count = std.num.min<u64>(room, unsent.items.len())
+    for d in 0..count { air.push(Travelling { at: ms + 20, to_server: true, bytes: datagram_bytes(unsent, d).to_vec() }) }
+    c.sent(mut unsent, count, now)
+    take_events(mut w, mut c)
+}
+
+/// Turns with an open socket, until there is nothing more to send.
+priv fn full_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air: Vec<Travelling>, ms: u64) {
+    for _ in 0..4 {
+        let before = air.len()
+        client_turn(mut w, mut c, mut unsent, mut air, ms, std.u64.MAX)
+        if air.len() > before { continue }
+        if is_late(c, at_ms(ms)) { blame(mut w, "a deadline in the past after a full turn") }
+        if c.phase is .Open && c.probing { blame(mut w, "a probe that never goes out") }
+        return
+    }
+    blame(mut w, "never stops sending")
+}
+
+priv fn deliver(mut w: Watch, mut c: Connection, mut s: TestServer, a: Travelling, ms: u64, hostile: bool) {
+    if a.to_server {
+        let ok: Option<()> = try server_receive(mut s, a.bytes, at_ms(ms))
+        if ok is .None && !hostile { blame(mut w, "the server couldn't read something") }
+        return
+    }
+    c.receive(mut one_datagram(a.bytes), at_ms(ms))
+    take_events(mut w, mut c)
+}
+
+priv fn server_turn(mut w: Watch, mut s: TestServer, mut air: Vec<Travelling>, ms: u64) {
+    let out: Option<Vec<Vec<u8>>> = try server_transmit(mut s, at_ms(ms))
+    if out is .Some(datagrams) {
+        for d in datagrams { air.push(Travelling { at: ms + 20, to_server: false, bytes: d.clone() }) }
+    } else {
+        blame(mut w, "the server couldn't send")
+    }
+}
+
+priv fn draw_script(mut t: std.Tape, hostile: bool) -> ServerScript {
+    let script = usual_server()
+    if t.pick(3) == 1 { script.plan.group = .Secp256r1 }
+    let token_len = [0u64, 0, 20, 600, if hostile { 600 } else { MAX_TOKEN_LEN }][t.pick(5)]
+    script.retry_token = Vec.filled(token_len, 5u8)
+    script.id = [id_of(b"server-1"), id_of(b""), id_of(b"a server ID 20 long!")][t.pick(3)]
+    script.plan.parameters.max_ack_delay_ms = [25u64, 0, 16383][t.pick(3)]
+    script.plan.parameters.max_idle_timeout_ms = [0u64, 0, 0, 0, MAX_VARINT][t.pick(5)]
+    script.plan.parameters.ack_delay_exponent = [3u64, 0, 20][t.pick(3)]
+    script
+}
+
+/// A client whose ClientHello takes one to three datagrams.
+priv fn draw_client(mut t: std.Tape, idle_ms: i64) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let name = tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {}
+    let alpn: Vec<str> = ["echo"]
+    for n in 0..t.pick(3) * 10 { alpn.push("filler protocol number ${n + 10} that is long enough to take room in a hello, so that it does not fit") }
+    let config = ClientConfig { server_name: name, roots: bquic.tls.trusted_roots()?, alpn, idle_timeout: std.time.millis(idle_ms) }
+    Connection.client(config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())?
+}
+
+/// A frame for a hostile packet: mostly ones that get far.
+priv fn draw_hostile_frame(mut t: std.Tape, c: Connection, space: Space, mut out: std.bytes.Bytes) {
+    let source: [u8; 100] = [7; 100]
+    let s = space_index(space)
+    match t.pick(9) {
+        0 => out.push_byte(0x01)
+        1 => out.push_bytes(b"\x1a12345678")
+        2 => {
+            // An ACK of what was sent, or a little more.
+            let top = (c.recovery.spaces[s].largest_sent ?? 0) + (if t.pick(20) == 19 { 1 } else { 0 })
+            let largest = top - t.pick(std.num.min<u64>(top, 8) + 1)
+            let ranges: Vec<AckRange> = [AckRange { smallest: largest - t.pick(std.num.min<u64>(largest, 4) + 1), largest }]
+            if t.bool() && ranges[0].smallest >= 2 { ranges.insert_copy(0, AckRange { smallest: 0, largest: ranges[0].smallest - 2 }) ?? () }
+            write_ack(mut out, ranges, draw_varint(mut t), .None) ?? ()
+        }
+        3 => {
+            let sequence = t.pick(12)
+            out.push_bytes(new_id_frame(sequence.to_u8(), t.pick(sequence + 1).to_u8(), sequence.to_u8()))
+        }
+        4 => out.push_byte(0x1e)
+        5 => {
+            // The next CRYPTO data, or some after a gap.
+            let offset = c.input[s].ring.start + (if t.bool() { t.pick(70_000) } else { 0 })
+            write_frame(mut out, .Crypto { offset, data: Chunk { at: 0, len: t.pick(100) } }, source) ?? ()
+        }
+        6 => out.push_byte(0x00)
+        7 => write_frame(mut out, draw_frame(mut t), source) ?? ()
+        _ => out.push_bytes(t.bytes(30))
+    }
+}
+
+/// How many actions there are. Only a hostile run has those that may end the connection.
+priv const HONEST_ACTIONS: u64 = 14
+priv const ALL_ACTIONS: u64 = 24
+
+/// Runs a random sequence. Returns what went wrong.
+priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
+    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, NotFound } {
+    let idle: i64 = if hostile { [30_000i64, 1000, 1][t.pick(3)] } else { 1_000_000_000 }
+    let c = draw_client(mut t, idle)?
+    defer c.wipe()
+    let s = new_server(draw_script(mut t, hostile))
+    defer wipe_server(move s)
+    let w = Watch {}
+    let air: Vec<Travelling> = []
+    let unsent = Batch.new()
+    let ms: u64 = 0
+    // Leaving out some kinds of action altogether makes the others go further.
+    let allowed = t.draw<u64>()
+    if hostile && t.bool() {
+        // After an ordinary handshake.
+        let done = run_network(mut no_chance(), mut c, mut s, Weather {}, 0) ?? fail NotFound {}
+        for e in done.events { w.events.push(e.clone()) }
+        w.last = [.None, .None, c.recovery.spaces[2].largest_sent]
+        ms = done.ms
+    }
+    for _ in 0..steps {
+        let action = t.pick(if hostile { ALL_ACTIONS } else { HONEST_ACTIONS })
+        if (allowed >> action) & 1 == 0 { action = 0 }
+        t.show("at", ms)
+        t.show("action", action)
+        // What an action on a datagram is about.
+        let k = if air.is_empty() { 0 } else { t.pick(air.len()) }
+        match action {
+            // The network and both ends as they should be.
+            0 => {
+                full_turn(mut w, mut c, mut unsent, mut air, ms)
+                server_turn(mut w, mut s, mut air, ms)
+                if air.is_empty() {
+                    let next = std.u64.MAX
+                    if c.deadline() is .Some(at) { next = ms_until(at) }
+                    if server_deadline(s) is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+                    if next < 500_000_000 || (hostile && next != std.u64.MAX) { ms = std.num.max<u64>(ms, next) }
+                } else {
+                    let a = air.try_remove(0) ?? fail NotFound {}
+                    ms = std.num.max<u64>(ms, a.at)
+                    deliver(mut w, mut c, mut s, a, ms, hostile)
+                }
+            }
+            1 => if !air.is_empty() { deliver(mut w, mut c, mut s, air.try_remove(k) ?? fail NotFound {}, ms, hostile) }
+            2 => { let _ = air.try_remove(k) }
+            3 => if !air.is_empty() { deliver(mut w, mut c, mut s, Travelling { at: 0, to_server: air[k].to_server, bytes: air[k].bytes.clone() }, ms, hostile) }
+            4 => if !air.is_empty() {
+                let at = t.pick(air[k].bytes.len())
+                air[k].bytes[at] = air[k].bytes[at] ^ (1 + t.pick(255)).to_u8()
+            }
+            5 => if !air.is_empty() && !air[k].to_server { air[k].bytes.truncate(1 + t.pick(air[k].bytes.len())) }
+            6 => if !air.is_empty() && !air[k].to_server {
+                // Two datagrams in one.
+                for j in 0..air.len() {
+                    if j == k || air[j].to_server { continue }
+                    let more = air[j].bytes.clone()
+                    air[k].bytes.push_bytes(more)
+                    break
+                }
+            }
+            7 => ms += t.pick(300)
+            8 => if c.deadline() is .Some(at) && (hostile || ms_until(at) < ms + 10_000) {
+                ms = std.num.max<u64>(ms, ms_until(at))
+                c.expire(at_ms(ms))
+                if is_late(c, at_ms(ms)) { blame(mut w, "a deadline in the past after expire") }
+            }
+            9 => client_turn(mut w, mut c, mut unsent, mut air, ms, t.pick(3))
+            10 => match t.pick(4) {
+                0 => c.expire(at_ms(ms))
+                1 => c.sent(mut unsent, 0, at_ms(ms))
+                2 => c.expire(at_ms(ms / 2))
+                _ => take_events(mut w, mut c)
+            }
+            11 => c.ping()
+            12 => {
+                // What anyone on the path can forge, once it must be ignored.
+                if c.server_id is .Some(_) {
+                    match t.pick(3) {
+                        0 => c.receive(mut retry_for(c, id_of(b"imposter"), b"token", 0)?, at_ms(ms))
+                        1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))
+                        _ => c.receive(mut stateless_reset([1; 16], 21 + t.pick(60)), at_ms(ms))
+                    }
+                }
+            }
+            13 => {
+                // Everything for the client at once, in any order.
+                let together = Batch.new()
+                let at = air.len()
+                while at > 0 {
+                    at -= 1
+                    if air[at].to_server { continue }
+                    let a = air.try_remove(at) ?? fail NotFound {}
+                    let place = if t.bool() { 0 } else { together.items.len() }
+                    together.items.insert_copy(place, Datagram { at: together.bytes.len(), len: a.bytes.len(), peer: server_address() }) ?? ()
+                    together.bytes.push_bytes(a.bytes)
+                }
+                c.receive(mut together, at_ms(ms))
+            }
+            16 => ms += t.pick(100_000)
+            17 => {
+                // The peer closes, often while something waits for the socket.
+                if t.bool() { client_turn(mut w, mut c, mut unsent, mut air, ms, 0) }
+                let space = SPACES[t.pick(3)]
+                if s.keys[space_index(space)] is .Some(_) { c.receive(mut one_datagram(forge_packet(mut s, space, b"\x1c\x02\x00\x00")?), at_ms(ms)) }
+            }
+            18 => {
+                // The same few frames again and again.
+                let space = SPACES[t.pick(3)]
+                let i = space_index(space)
+                let gap = [0u64, 1, 1 << 30][t.pick(3)]
+                let turns = t.bool()
+                let payload = std.bytes.Bytes.new()
+                for _ in 0..1 + t.pick(2) { draw_hostile_frame(mut t, c, space, mut payload) }
+                for _ in 0..[40u64, 300][t.pick(2)] {
+                    if s.keys[i] is .None || payload.len() == 0 || !w.faults.is_empty() { break }
+                    c.receive(mut one_datagram(forge_packet(mut s, space, payload)?), at_ms(ms))
+                    s.recovery.spaces[i].next_number += gap
+                    if !turns { continue }
+                    ms += 1
+                    full_turn(mut w, mut c, mut unsent, mut air, ms)
+                    // Lost on the way, or it would take forever.
+                    if air.len() > 20 { air.clear() }
+                }
+            }
+            14 => c.close(t.pick(100), "going away", at_ms(ms))
+            15 => match t.pick(4) {
+                0 => c.receive(mut retry_for(c, id_of(b"imposter"), Vec.filled(1 + t.pick(1000), 3u8), 0)?, at_ms(ms))
+                1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))
+                2 => c.receive(mut stateless_reset(RESET_TOKEN, 21 + t.pick(60)), at_ms(ms))
+                _ => server_turn(mut w, mut s, mut air, ms)
+            }
+            _ => {
+                let space = SPACES[t.pick(3)]
+                if s.keys[space_index(space)] is .Some(_) {
+                    let payload = std.bytes.Bytes.new()
+                    for _ in 0..1 + t.pick(4) { draw_hostile_frame(mut t, c, space, mut payload) }
+                    if t.pick(4) == 3 { s.recovery.spaces[space_index(space)].next_number += t.pick(1 << 30) }
+                    let copies = 1 + t.pick(3) * 8
+                    for _ in 0..copies { if payload.len() > 0 { c.receive(mut one_datagram(forge_packet(mut s, space, payload)?), at_ms(ms)) } }
+                    if t.bool() { full_turn(mut w, mut c, mut unsent, mut air, ms) }
+                }
+            }
+        }
+        take_events(mut w, mut c)
+        check_sizes(mut w, c)
+        // An honest server finds no fault, and a hostile one can't judge.
+        if !hostile { for f in s.faults { blame(mut w, f) } }
+        if ms > 1_000_000_000_000 {
+            // Only an abandoned server waits that long.
+            if c.phase is .Over { break }
+            blame(mut w, "lives for ever")
+        }
+        if !w.faults.is_empty() { break }
+    }
+    if w.faults.is_empty() { settle(mut w, mut c, mut s, mut unsent, mut air, hostile, ms) }
+    t.show("events", w.events)
+    t.show("faults", std.text.join(w.faults, "; "))
+    std.mem.replace(mut w.faults, [])
+}
+
+/// Lets the run end: with an honest server on a perfect network, or with nobody there.
+priv fn settle(mut w: Watch, mut c: Connection, mut s: TestServer, mut unsent: Batch, mut air: Vec<Travelling>, hostile: bool, from_ms: u64) {
+    if !hostile {
+        c.sent(mut unsent, unsent.items.len(), at_ms(from_ms))
+        let done = run_network(mut no_chance(), mut c, mut s, Weather {}, from_ms)
+        let .Some(done) = done else { return blame(mut w, "an honest handshake that never ends") }
+        for e in done.events { w.events.push(e.clone()) }
+        if w.events != [.Connected] || !done.confirmed || !s.confirmed { blame(mut w, "an honest handshake that failed") }
+        for f in s.faults { blame(mut w, f) }
+        return
+    }
+    let ms = from_ms
+    let patience = ms_until(later(at_ms(0), three_ptos(c))) * 3 + 2 * ms_until(later(at_ms(0), c.idle_timeout)) + 1000
+    for _ in 0..200 {
+        full_turn(mut w, mut c, mut unsent, mut air, ms)
+        if !w.faults.is_empty() { return }
+        let .Some(at) = c.deadline() else {
+            if ms - from_ms > patience { blame(mut w, "took too long to end") }
+            if w.events.is_empty() || !(w.events[w.events.len() - 1] is .Closed(_)) { blame(mut w, "no word of the end") }
+            return
+        }
+        ms = ms_until(at)
+    }
+    blame(mut w, "never ends")
+}
+
+test "an honest handshake completes after any run of accidents" {
+    verify.property(.{ seed: 1, trials: 100, name: "accidents" }) { mut t =>
+        let faults: Option<Vec<str>> = try random_run(mut t, false, 60)
+        faults == .Some([])
+    }
+}
+
+test "no hostile server makes a client break the rules" {
+    verify.property(.{ seed: 1, trials: 120, name: "hostile" }) { mut t =>
+        let faults: Option<Vec<str>> = try random_run(mut t, true, 60)
+        faults == .Some([])
+    }
+}
+
+/// How often the client allocates in 200 rounds of getting an ACK and `payload`, and answering with
+/// a PING, once it is warm.
+priv fn allocations(payload: [u8]) -> u64
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable } {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    let spent: u64 = 0
+    for n in 0..300 {
+        let ms = 1000 + n * 30
+        let top = p.client.recovery.spaces[2].largest_sent ?? fail NotFound {}
+        let packet = std.bytes.Bytes.new()
+        write_ack(mut packet, [AckRange { smallest: top, largest: top }], 0, .None)?
+        packet.push_bytes(payload)
+        let incoming = one_datagram(forge_packet(mut p.server, .Application, packet)?)
+        let before = std.perf.heap_allocs()
+        p.client.receive(mut incoming, at_ms(ms))
+        p.client.ping()
+        p.client.expire(at_ms(ms))
+        p.client.transmit(mut batch, at_ms(ms))
+        assert batch.items.len() == 1
+        p.client.sent(mut batch, 1, at_ms(ms))
+        if n >= 100 { spent += std.perf.heap_allocs() - before }
+    }
+    assert p.client.event() is .None
+    spent
+}
+
+test "a warm connection doesn't allocate for packets" {
+    assert allocations(b"\x01")? == 0 && allocations(b"\x1a12345678")? == 0
+}
