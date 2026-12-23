@@ -120,6 +120,17 @@ test "ranges the peer knows of are no longer sent, but still count as received" 
     assert r.largest == .Some(9)
 }
 
+test "an ACK frame of many ranges fits its room" {
+    let r = received(0)
+    for i in 0..MAX_RECEIVED_RANGES { record_received(mut r, 2 * i, true, at_ms(0)) }
+    let ranges: Vec<AckRange> = []
+    // 2 bytes for each range but the first. More than 64 need another for their number.
+    for room in 100..300 {
+        read_own_ack(mut r, 0, room, mut ranges)?
+        assert ranges.len() == std.num.min<u64>(1 + (room - 7) / 2, MAX_RECEIVED_RANGES)
+    }
+}
+
 test "an ACK frame leaves out old ranges to fit its room" {
     let r = received(0)
     for i in 0..20 { record_received(mut r, 1000 * i, true, at_ms(0)) }

@@ -6,8 +6,9 @@
 /// 4. When a packet with that ACK is acknowledged, call `forget_received`.
 namespace bquic
 
-/// The most ranges remembered, which also keeps an ACK frame under 530 bytes.
-priv const MAX_RECEIVED_RANGES: u64 = 32
+/// The most ranges remembered. A packet below the lowest is dropped, so where packets overtake each other
+/// there have to be more ranges than gaps. An ACK frame usually takes 2 bytes for each.
+priv const MAX_RECEIVED_RANGES: u64 = 128
 
 /// The ack_delay_exponent we write ACK frames with. It is the default, so it needs no transport
 /// parameter (RFC 9000 section 18.2).
@@ -88,8 +89,8 @@ priv fn write_received_ack(mut r: ReceivedNumbers, mut out: std.bytes.Bytes, now
     let top = r.ranges[first]
     let waited = std.num.max<i64>(std.time.since(r.largest_at, now).ns, 0).to_u64()
     let delay = (waited / 1000) >> ACK_DELAY_EXPONENT
-    // The type and the number of ranges take one byte each.
-    let size = 2 + ack_field_len(top.largest) + ack_field_len(delay) + ack_field_len(top.largest - top.smallest)
+    // The type takes one byte.
+    let size = 1 + ack_field_len(first) + ack_field_len(top.largest) + ack_field_len(delay) + ack_field_len(top.largest - top.smallest)
     if size > room { return .None }
     while first > 0 {
         let below = r.ranges[first - 1]
