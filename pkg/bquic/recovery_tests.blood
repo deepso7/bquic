@@ -443,20 +443,36 @@ priv fn overtaken() -> Recovery fails { Unencodable, FrameError, TransportError,
 
 test "losses that turn out to be delays give the window back" {
     let r = overtaken()?
-    assert numbers_of(r.resend) == [1, 2, 3] && r.window.size == 50_000
+    assert numbers_of(r.resend) == [1, 2, 3] && r.window.size == 70_000
     // While one of them may be lost, the cut stands.
     ack_at(mut r, .Application, [AckRange { smallest: 2, largest: 3 }, AckRange { smallest: 6, largest: 6 }], 0, 186)?
-    assert r.window.size == 50_000 && r.late.len() == 2
+    assert r.window.size == 70_000 && r.late.len() == 2
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 3 }, AckRange { smallest: 6, largest: 6 }], 0, 187)?
     assert r.window.size == 100_000 && r.window.threshold == std.u64.MAX && r.window.recovery_from is .None
     // Nothing is counted twice.
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 6 }], 0, 188)?
     assert r.late.is_empty() && bytes_in_flight(r) == 400
 
-    // A real loss still costs half.
+    // A real loss still counts.
     for i in 0..10 { send_at(mut r, .Application, .Eliciting, 200 + i) }
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 10 }, AckRange { smallest: 12, largest: 20 }], 0, 290)?
-    assert numbers_of(r.resend) == [11] && r.window.size <= 51_000
+    assert numbers_of(r.resend) == [11] && r.window.size <= 71_000
+}
+
+test "a late packet gives back the stage that the window was in, unless it has grown further" {
+    let before = Window { size: 100_000, threshold: 70_000, peak: 120_000, prior: 110_000, counted_at: .Some(at_ms(90)), age_ns: 5, rise: 2.0, friendly: 90_000.0 }
+    for grown in [false, true] {
+        let r = steady()?
+        r.window = before.clone()
+        for i in 0..4 { send_at(mut r, .Application, .Eliciting, 100 + i) }
+        ack_at(mut r, .Application, only(4), 0, 185)?
+        assert numbers_of(r.resend) == [1] && r.window.size == 70_000 && r.window.peak == 85_000
+        if grown { r.window.size = 100_001 }
+        let cut = r.window.clone()
+        ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 1 }, AckRange { smallest: 4, largest: 4 }], 0, 186)?
+        // The time since the cut doesn't count.
+        assert r.late.len() == 1 && r.window == (if grown { cut } else { Window { counted_at: r.window.counted_at, ..before.clone() } })
+    }
 }
 
 test "a cut stands if only the losses before it were delays" {
@@ -465,13 +481,13 @@ test "a cut stands if only the losses before it were delays" {
     ack_at(mut r, .Application, only(7), 0, 186)?
     assert numbers_of(r.resend) == [4]
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 3 }, AckRange { smallest: 5, largest: 7 }], 0, 187)?
-    assert r.window.size < 60_000
+    assert r.window.size < 80_000
     // A new period has begun, and what is known of the last one says nothing about it.
     let r = overtaken()?
     for i in 0..10 { send_at(mut r, .Application, .Eliciting, 190 + i) }
     ack_at(mut r, .Application, only(14), 0, 275)?
     let cut = r.window.size
-    assert cut < 30_000
+    assert cut < 50_000
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 3 }, AckRange { smallest: 14, largest: 14 }], 0, 276)?
     assert r.window.size == cut
     // Not even if fewer were lost in the new one.
@@ -479,7 +495,7 @@ test "a cut stands if only the losses before it were delays" {
     for i in 0..4 { send_at(mut r, .Application, .Eliciting, 190 + i) }
     ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 270)?
     let cut = r.window.size
-    assert numbers_of(r.resend) == [11] && cut < 30_000
+    assert numbers_of(r.resend) == [11] && cut < 50_000
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 271)?
     assert r.late.len() == 3 && r.window.size == cut
 }
@@ -519,7 +535,7 @@ test "only what went to the new address counts on a new path" {
     assert r.acked.is_empty() && r.resend.is_empty() && r.window == Window {} && r.rtt == RttEstimator {}
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 5 }, AckRange { smallest: 7, largest: 9 }], 0, 150)?
     assert numbers_of(r.acked) == [7, 8, 9] && r.rtt.latest == std.time.millis(30)
-    // Packet 6 costs half the window, but only until it turns out to be late.
+    // Packet 6 costs a part of the window, but only until it turns out to be late.
     assert numbers_of(r.resend) == [6] && r.window.size < INITIAL_WINDOW
     ack_at(mut r, .Application, [AckRange { smallest: 6, largest: 9 }], 0, 151)?
     assert r.window.size >= INITIAL_WINDOW && bytes_in_flight(r) == 0
@@ -580,7 +596,7 @@ test "nor do several, however often they are acknowledged" {
     send_at(mut r, .Application, .Elsewhere, 106)
     ack_at(mut r, .Application, only(4), 0, 107)?
     ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 5 }], 0, 108)?
-    assert r.resend.is_empty() && r.window == Window {} && r.spaces[2].largest_acked == .Some(0)
+    assert r.resend.is_empty() && r.window.size == INITIAL_WINDOW && r.spaces[2].largest_acked == .Some(0)
     ack_at(mut r, .Application, [AckRange { smallest: 2, largest: 2 }, AckRange { smallest: 4, largest: 5 }], 0, 109)?
     assert numbers_of(r.acked) == [2] && r.spaces[2].largest_acked == .Some(2) && r.resend.is_empty()
     // A client that moves for ever doesn't make the list grow.
@@ -590,19 +606,19 @@ test "nor do several, however often they are acknowledged" {
 
 test "a loss from before a cut doesn't undo it, though found at the same time" {
     let r = overtaken()?
-    assert r.window.size == 50_000
+    assert r.window.size == 70_000
     for i in 0..10 { send_at(mut r, .Application, .Eliciting, 190 + i) }
     // In one batch, packet 4 is lost without a new cut, and packet 11 with one.
     ack_at(mut r, .Application, [AckRange { smallest: 5, largest: 10 }], 0, 275)?
-    assert numbers_of(r.resend) == [4] && r.window.size >= 50_000
+    assert numbers_of(r.resend) == [4] && r.window.size >= 70_000
     ack_at(mut r, .Application, [AckRange { smallest: 5, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 275)?
     let cut = r.window.size
-    assert numbers_of(r.resend) == [11] && cut < 30_000
+    assert numbers_of(r.resend) == [11] && cut < 50_000
     ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 276)?
     assert r.late.len() == 1 && r.window.size == cut
     // Packet 11 does.
     ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 14 }], 0, 277)?
-    assert r.window.size >= 50_000
+    assert r.window.size >= 70_000
 }
 
 test "neither patience nor what is remembered of lost packets has no end" {
