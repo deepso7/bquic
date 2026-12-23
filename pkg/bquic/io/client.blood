@@ -1,0 +1,282 @@
+/// A QUIC client.
+///
+/// ```blood
+/// let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
+/// defer c.close()
+/// let reply = c.request("hello", 65536)?
+/// ```
+///
+/// For anything but a request and its reply, use streams and events. Data only moves while a call
+/// waits: `next`, `next_within`, `request` or `shutdown`. So come back to `next` after each event.
+///
+/// Read and write until neither gets any further, because another event comes only when something has
+/// changed. This sends `data` and handles the reply as it comes:
+///
+/// ```blood
+/// let s = c.open(.Bidi)?
+/// let sent = c.write(s, data)?
+/// if sent == data.len() { c.finish(s) }
+/// while c.next()? is .Some(e) {
+///     match e {
+///         .Writable(_) => {
+///             sent += c.write(s, data.view_of()[sent..])?
+///             if sent == data.len() { c.finish(s) }
+///         }
+///         .Readable(_) => {
+///             buf.clear()
+///             let r = c.read(s, mut buf, 65536)?
+///             handle(buf)
+///             if r.fin { break }
+///         }
+///         _ => {}
+///     }
+/// }
+/// ```
+namespace bquic.io
+
+/// The most events handed out before the socket gets a turn.
+priv const EVENTS_PER_TURN: u64 = 16
+
+/// A connection to a server, and its socket. It belongs to the task that made it. Get rid of it with
+/// `close`.
+pub linear struct Client {
+    priv socket: Socket
+    priv connection: bquic.Connection
+    /// `Config.timeout`.
+    priv timeout: std.time.Duration
+    /// Whether the application is owed `Wake`.
+    priv woken: bool = false
+    /// Whether it is owed `StreamsAvailable`, by `dir_index`. `request` wants some for itself.
+    priv refused: [bool; 2] = [false, false]
+    /// How many events were handed out since the socket last had a turn.
+    priv handed_out: u64 = 0
+}
+
+/// How a connection is doing.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Datagrams that went out, and that came in.
+    pub sent: u64
+    pub received: u64
+    /// Bytes that were sent and are neither acknowledged nor lost.
+    pub in_flight: u64
+    /// Whether the server has confirmed the handshake (RFC 9001 section 4.1.2).
+    pub confirmed: bool
+    /// How often both sides have changed to new keys.
+    pub key_updates: u64
+}
+
+priv const ONLY_CONNECTION: ConnId = ConnId { number: 0 }
+
+priv fn on_client(stream: bquic.Stream) -> Stream { Stream { connection: ONLY_CONNECTION, stream } }
+
+priv fn dir_index(dir: bquic.Dir) -> u64 { if dir is .Bidi { 0 } else { 1 } }
+
+/// The end of a wait that starts now.
+priv fn time_limit(d: std.time.Duration) -> std.time.Instant needs { std.sys.Clock } {
+    std.time.Instant { ns: std.sys.Clock.now().saturating_add(std.num.max<i64>(d.ns, 0).to_u64()) }
+}
+
+/// Fails if the task was told to stop. `Poll.wait` returns early then, but doesn't say why.
+priv fn check_cancelled() fails { Error } { if std.tasks.scope_cancelled() { fail .Cancelled } }
+
+/// Fails if the connection has ended.
+priv fn check_open(c: Client) fails { Error } { if c.connection.close_cause() is .Some(cause) { fail cause_error(cause) } }
+
+/// Sends, waits until there is something to do or `until`, and does it.
+priv fn take_turn(mut c: Client, until: Option<std.time.Instant>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try {
+        c.handed_out = 0
+        // Neither more to send nor the news that nobody is there can wait.
+        let is_urgent = send_batches(mut c.socket, mut c.connection)? || c.socket.unreachable is .Some(_)
+        let wake_at = until
+        if c.connection.deadline() is .Some(at) { wake_at = .Some(std.num.min<std.time.Instant>(at, until ?? at)) }
+        let now = std.sys.Clock.now()
+        let timeout: Option<u64> = if wake_at is .Some(at) { .Some(if is_urgent { 0 } else { at.ns.saturating_sub(now) }) } else { .None }
+        let woken = wait_for_socket(mut c.socket, timeout)?
+        if woken.by_waker { c.woken = true }
+        if woken.readable { receive_batch(mut c.socket, mut c.connection)? }
+        if is_overdue(c) { c.connection.expire(instant()) }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+    }
+}
+
+/// Whether the connection has a timer that is due.
+priv fn is_overdue(c: Client) -> bool needs { std.sys.Clock } { c.connection.deadline() is .Some(at) && at <= instant() }
+
+/// `take_turn`, for calls that must be done by `until`.
+priv fn wait_until(mut c: Client, until: std.time.Instant) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    check_cancelled()?
+    if instant() >= until { fail .Timeout }
+    take_turn(mut c, .Some(until))?
+}
+
+/// Waits for the next event. `.None` means that the connection has ended and `Closed` was handed out.
+pub fn Client.next(mut c: Client) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    next_by(mut c, .None)?
+}
+
+/// `next`, but fails with `Timeout` once `limit` has passed. With no time at all it still looks at what
+/// has arrived.
+pub fn Client.next_within(mut c: Client, limit: std.time.Duration) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    next_by(mut c, .Some(time_limit(limit)))?
+}
+
+priv fn next_by(mut c: Client, until: Option<std.time.Instant>) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let had_turn = false
+    loop {
+        check_cancelled()?
+        // However fast the application is given events, the peer has to be answered in time.
+        if !had_turn && (c.handed_out >= EVENTS_PER_TURN || is_overdue(c)) {
+            take_turn(mut c, .Some(instant()))?
+            had_turn = true
+        }
+        if c.woken {
+            c.woken = false
+            return .Some(.Wake)
+        }
+        while c.connection.event() is .Some(e) {
+            if passed_on(mut c, move e) is .Some(e) {
+                c.handed_out += 1
+                return .Some(e)
+            }
+        }
+        if c.connection.close_cause() is .Some(_) { return .None }
+        if had_turn && until is .Some(at) && instant() >= at { fail .Timeout }
+        take_turn(mut c, until)?
+        had_turn = true
+    }
+}
+
+/// What the application is told of an event of the engine's.
+priv fn passed_on(mut c: Client, move e: bquic.Event) -> Option<Event> {
+    match e {
+        // That is what `connect` returning means.
+        .Connected => .None
+        .Opened(s) => .Some(.Opened(on_client(s)))
+        .Readable(s) => .Some(.Readable(on_client(s)))
+        .Writable(s) => .Some(.Writable(on_client(s)))
+        .StreamsAvailable(dir) => {
+            let is_owed = c.refused[dir_index(dir)]
+            c.refused[dir_index(dir)] = false
+            if is_owed { .Some(.StreamsAvailable(dir)) } else { .None }
+        }
+        .Closed(cause) => .Some(.Closed(cause.clone()))
+    }
+}
+
+/// Opens a stream. The peer learns of it with the first data, or its end.
+pub fn Client.open(mut c: Client, dir: bquic.Dir) -> Stream fails { Error } {
+    check_open(c)?
+    let s = c.connection.open(dir) catch { _ => {
+        c.refused[dir_index(dir)] = true
+        fail .StreamLimit
+    } }
+    on_client(s)
+}
+
+/// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the stream
+/// is full: `Writable` says when it has room again.
+///
+/// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the server sends on.
+pub fn Client.write(mut c: Client, s: Stream, data: [u8]) -> u64 fails { Error } {
+    check_open(c)?
+    c.connection.write(s.stream, data) catch { bquic.StreamStopped { code } => fail .StreamStopped(code) }
+}
+
+/// How many bytes `write` would take now. If that is 0, `Writable` says when it is more, except after
+/// `finish` or `reset`, or on a stream that is gone or only the server sends on.
+pub fn Client.writable(mut c: Client, s: Stream) -> u64 fails { Error } {
+    check_open(c)?
+    c.connection.writable(s.stream) catch { bquic.StreamStopped { code } => fail .StreamStopped(code) }
+}
+
+/// Adds up to `max` bytes, in order, to the end of `out`. With `max` 0 it only says whether the stream
+/// has ended, and it goes on saying so. That is also its answer after `stop`, and on a stream that is
+/// gone or only we send on.
+///
+/// What arrived before the connection ended can still be read. After that it fails with `Closed`, unless
+/// it was all.
+pub fn Client.read(mut c: Client, s: Stream, mut out: std.bytes.Bytes, max: u64) -> bquic.Read fails { Error } {
+    let r = c.connection.read(s.stream, mut out, max) catch { bquic.StreamReset { code } => fail .StreamReset(code) }
+    if r.len == 0 && !r.fin && max > 0 { check_open(c)? }
+    r
+}
+
+/// Says that nothing more will be written. What was written is still sent. Calling it again does
+/// nothing.
+pub fn Client.finish(mut c: Client, s: Stream) { c.connection.finish(s.stream) }
+
+/// Gives up sending, and tells the server so with a code of the application's. What it doesn't have yet
+/// may never arrive. It does nothing if there is nothing to give up.
+pub fn Client.reset(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { c.connection.reset(s.stream, code) }
+
+/// Throws away what wasn't read, and asks the server to stop sending, with a code of the application's.
+/// It does nothing if there is nothing to stop.
+pub fn Client.stop(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { c.connection.stop(s.stream, code) }
+
+/// Gives up both directions: `reset` and `stop`.
+pub fn Client.abandon(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { c.connection.abandon(s.stream, code) }
+
+/// The protocol that was agreed, one of `Config.alpn`.
+pub fn Client.alpn(c: Client) -> str { if c.connection.peer() is .Some(p) { p.alpn.clone() } else { "" } }
+
+/// What the handshake agreed and proved about the server.
+pub fn Client.peer(c: Client) -> Option<view bquic.tls.Peer> { c.connection.peer() }
+
+/// The server's address.
+pub fn Client.peer_address(c: Client) -> std.sys.SocketAddr { c.socket.peer }
+
+/// How the connection is doing.
+pub fn Client.stats(c: Client) -> Stats {
+    Stats {
+        sent: c.socket.sent,
+        received: c.socket.received,
+        in_flight: c.connection.in_flight(),
+        confirmed: c.connection.is_confirmed(),
+        key_updates: c.connection.key_updates(),
+    }
+}
+
+/// Has the server acknowledge something, which puts off the idle timeout on both sides.
+pub fn Client.ping(mut c: Client) { c.connection.ping() }
+
+/// Changes to new keys as soon as that is allowed. There is no need to: it happens in time by itself.
+pub fn Client.update_keys(mut c: Client) { c.connection.update_keys() }
+
+/// A handle that other tasks use to interrupt `next`, which then returns `Wake`. Give each task its own
+/// with `share`, or lend it to those in a scope. Each must be released.
+///
+/// `wake` doesn't interrupt `request` and `shutdown`: the event comes after them.
+pub fn Client.waker(mut c: Client) -> std.sys.Waker fails { Error } {
+    c.socket.poller.waker(std.sys.WAKE_TOKEN) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+}
+
+/// Closes the connection with a code and a reason of the application's. `next` then returns `Closed`.
+/// What wasn't delivered may be lost.
+pub fn Client.disconnect(mut c: Client, code: u64, reason: str) needs { std.sys.Net, std.sys.Clock } requires code <= bquic.MAX_VARINT {
+    c.connection.close(code, reason, instant())
+    let _ = send_batches(mut c.socket, mut c.connection) ?? false
+}
+
+/// Waits until the server has acknowledged everything that was written, then closes the connection. It is
+/// closed in any case, but after a failure something may be lost. `close` must still follow.
+pub fn Client.shutdown(mut c: Client, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let until = time_limit(limit)
+    defer c.disconnect(0, "")
+    while !c.connection.is_all_delivered() {
+        check_open(c)?
+        wait_until(mut c, until)?
+    }
+}
+
+/// Frees the client. If the connection is still open, it is closed first, and the server told if the
+/// socket takes one more datagram. It never waits, so what wasn't acknowledged may be lost: call
+/// `shutdown` before it if that matters.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.disconnect(0, "")
+    let Client { socket, connection, .. } = c
+    connection.wipe()
+    close_socket(move socket)
+}

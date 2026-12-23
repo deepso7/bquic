@@ -1,0 +1,155 @@
+/// The UDP socket under a connection, and waiting for it.
+namespace bquic.io
+
+/// The most datagrams read before it is time to send again.
+priv const READS_PER_TURN: u64 = 64
+
+/// The most batches sent before it is time to read again.
+priv const BATCHES_PER_TURN: u64 = 4
+
+/// The longest datagram there can be. We set the peer no limit of our own, so all are welcome.
+priv const MAX_RECEIVED: u64 = 65_535
+
+priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
+
+/// A socket that exchanges datagrams with one peer only. Its buffers are as large as the system makes
+/// them, because `std` can't change that.
+priv linear struct Socket {
+    priv fd: std.os.Fd
+    pub peer: std.sys.SocketAddr
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent> = []
+    /// What has yet to go out. It holds something between turns only if the socket is `blocked`.
+    priv unsent: bquic.Batch
+    priv arrived: bquic.Batch
+    /// Whether the socket took no more the last time.
+    priv blocked: bool = false
+    /// Whether the poller was asked to say when it does.
+    priv asks_for_room: bool = false
+    /// Why the peer can't be reached. That is only noted while it has never answered.
+    pub unreachable: Option<std.sys.IoKind> = .None
+    /// How many datagrams went out and came in.
+    pub sent: u64 = 0
+    pub received: u64 = 0
+}
+
+/// What ended a wait.
+@derive(Copy)
+priv struct Woken {
+    /// Whether there is something to read.
+    pub readable: bool = false
+    /// Whether someone used a waker.
+    pub by_waker: bool = false
+}
+
+priv fn instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+/// The socket is connected, so the system drops what others send, and says if nobody listens there.
+priv fn open_socket(peer: std.sys.SocketAddr) -> Socket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.dial_udp(peer)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
+    Socket { fd, peer, poller, unsent: bquic.Batch.new(), arrived: bquic.Batch.new() }
+}
+
+priv fn close_socket(move s: Socket) needs { std.sys.Net, std.sys.Poll } {
+    let Socket { fd, poller, .. } = s
+    close_poller(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? () }
+
+/// Whether an error is about the network or the peer, and so may pass. A datagram that failed this way
+/// counts as sent, and lost on its way: the usual timers then deal with it. Any other error is about our
+/// own socket, which is no use any more.
+priv fn may_pass(kind: std.sys.IoKind) -> bool {
+    match kind {
+        // A firewall's answer.
+        .Denied | .TimedOut => true
+        .Other(code) => is_unreachable(kind) || code == std.os.ECONNRESET || code == std.os.EADDRNOTAVAIL
+            || code == std.os.ENOBUFS || code == std.os.ENOMEM || code == std.os.EMSGSIZE
+        _ => false
+    }
+}
+
+/// Whether an error says that the peer isn't there.
+priv fn is_unreachable(kind: std.sys.IoKind) -> bool {
+    let .Other(code) = kind else { return false }
+    code == std.os.ECONNREFUSED || code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH
+}
+
+/// Goes on after an error that may pass, and fails with any other.
+priv fn judge_error(mut s: Socket, move e: std.sys.IoError) fails { std.sys.IoError } {
+    if !may_pass(e.kind) { fail std.sys.IoError { kind: e.kind, path: "UDP socket for ${s.peer.text()}" } }
+    if s.received == 0 && is_unreachable(e.kind) { s.unreachable = .Some(e.kind) }
+}
+
+/// Sends what the connection has to say. Returns whether there may be more.
+priv fn send_batches(mut s: Socket, mut c: bquic.Connection) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    // Drops what may no longer go out.
+    c.sent(mut s.unsent, 0, instant())
+    s.blocked = false
+    for _ in 0..BATCHES_PER_TURN {
+        if !c.transmit(mut s.unsent, instant()) { return false }
+        let count: u64 = 0
+        while count < s.unsent.items.len() && !s.blocked {
+            let d = s.unsent.items[count]
+            try {
+                std.sys.Net.send(s.fd, s.unsent.bytes.view_of()[d.at..d.at + d.len])?
+                s.sent += 1
+            } catch {
+                e => if e.kind is .WouldBlock { s.blocked = true } else { judge_error(mut s, move e)? }
+            }
+            if !s.blocked { count += 1 }
+        }
+        c.sent(mut s.unsent, count, instant())
+        if s.blocked { return false }
+    }
+    true
+}
+
+/// Waits until something arrives, the socket takes more if it was blocked, someone uses a waker, or
+/// `timeout` has passed. The end of the task's scope ends it too.
+priv fn wait_for_socket(mut s: Socket, timeout: Option<u64>) -> Woken needs { std.sys.Poll } fails { std.sys.IoError } {
+    if s.blocked != s.asks_for_room {
+        let interest = std.sys.Interest.of(.Readable)
+        if s.blocked { interest = interest.with(.Writable) }
+        std.sys.Poll.modify_fd(mut s.poller, s.fd.borrow(), SOCKET_TOKEN, interest)?
+        s.asks_for_room = s.blocked
+    }
+    std.sys.Poll.wait(mut s.poller, mut s.ready, timeout)?
+    let woken = Woken {}
+    for e in s.ready {
+        if e.token == std.sys.WAKE_TOKEN {
+            woken.by_waker = true
+        } else if e.readable {
+            woken.readable = true
+        }
+    }
+    woken
+}
+
+/// Reads what has arrived, up to a limit, and gives it to the connection.
+priv fn receive_batch(mut s: Socket, mut c: bquic.Connection) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    s.arrived.bytes.clear()
+    s.arrived.items.clear()
+    for _ in 0..READS_PER_TURN {
+        let at = s.arrived.bytes.len()
+        try {
+            let info = std.sys.Net.recv_from(s.fd, mut s.arrived.bytes, MAX_RECEIVED)?
+            s.received += 1
+            s.arrived.items.push(bquic.Datagram { at, len: info.len, peer: s.peer })
+        } catch {
+            e => {
+                if e.kind is .WouldBlock { break }
+                // Such as a datagram that is too long, or that one of ours wasn't delivered.
+                judge_error(mut s, move e)?
+            }
+        }
+    }
+    if !s.arrived.items.is_empty() { c.receive(mut s.arrived, instant()) }
+}

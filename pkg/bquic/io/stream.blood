@@ -1,0 +1,43 @@
+/// Streams and events, as `bquic` has them but for what a driver adds.
+namespace bquic.io
+
+/// Which connection a stream or an event belongs to. A client has only one.
+@derive(Copy, Eq, Hash, Show)
+pub struct ConnId { priv number: u64 }
+
+/// A stream's name. Holding one doesn't keep the stream open.
+@derive(Copy, Eq, Hash, Show)
+pub struct Stream {
+    priv connection: ConnId
+    priv stream: bquic.Stream
+}
+
+/// The connection it is on.
+pub fn Stream.connection(s: Stream) -> ConnId { s.connection }
+
+/// The ID as it appears on the wire.
+pub fn Stream.id(s: Stream) -> u64 { s.stream.id() }
+
+/// The side that opened the stream.
+pub fn Stream.initiator(s: Stream) -> bquic.Role { s.stream.initiator() }
+
+/// Which ways data flows.
+pub fn Stream.dir(s: Stream) -> bquic.Dir { s.stream.dir() }
+
+/// Something that happened on a client.
+@derive(Eq, Show)
+pub enum Event {
+    /// The server opened a stream.
+    Opened { stream: Stream }
+    /// More can be read from a stream, or it ended, or the peer reset it, which `read` then says.
+    Readable { stream: Stream }
+    /// `write` or `writable` found a stream full, and now there is room. Or the peer asked us to stop
+    /// sending on it, which they then say.
+    Writable { stream: Stream }
+    /// `open` failed, and now the peer allows another stream.
+    StreamsAvailable { dir: bquic.Dir }
+    /// Someone called `wake` on a waker, once or more.
+    Wake
+    /// The connection ended. This is the last event.
+    Closed { cause: bquic.CloseCause }
+}
