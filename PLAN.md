@@ -102,7 +102,7 @@ A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime pa
 
 ### Time, cancellation, closing
 
-- `next()` waits. A connection ending is a `Closed` event with its cause, on client and server alike: `Application { code, reason }`, `Transport { code, reason }`, `IdleTimeout`, `StatelessReset` or `Local`. Application and transport codes are separate number spaces, so they're never mixed. After that a client returns `.None`; a server does so only when it's shut down itself.
+- `next()` waits. A connection ending is a `Closed` event with its cause, on client and server alike: `Application { code, reason }`, `Transport { error, reason, by_peer }`, `Tls { error }`, `VersionNegotiation`, `IdleTimeout`, `StatelessReset` or `Local`. Application and transport codes are separate number spaces, so they're never mixed. After that a client returns `.None`; a server does so only when it's shut down itself.
 - `next_within(std.time.millis(50))` fails with `Timeout`. Every public wait takes a `std.time.Duration`, so units can't be mixed up. Time and cancellation are checked even while events keep coming.
 - `request` and `connect` use `Config.timeout`. One exception: the system DNS lookup can't be interrupted, so a slow resolver can make `connect` overrun. `connect_addr(addr, name, config)` skips DNS.
 - A `Client` or `Server` belongs to the task that creates it: Blood won't move a linear value into a `fork`. Other tasks send work over a bounded `Channel` and call `wake()` on a waker, which arrives as a `Wake` event:
@@ -129,7 +129,7 @@ scope {
 
 | Call | Purpose |
 |---|---|
-| `receive(batch, now)` | Datagrams in |
+| `receive(mut batch, now)` | Datagrams in. Header protection is removed in place |
 | `transmit(mut batch, now) -> bool` | Datagrams out |
 | `sent(mut batch, n, now)` | The first `n` went out, or failed for good |
 | `deadline() -> Option<Instant>` | Next wake-up, including pacing |
