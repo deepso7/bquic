@@ -10,6 +10,11 @@ priv const MAX_EARLY_LEN: u64 = 2048
 /// The most PATH_CHALLENGE frames answered in one go.
 priv const MAX_CHALLENGES: u64 = 4
 
+/// How many ack-eliciting 1-RTT packets may await acknowledgment before PATH_CHALLENGE frames are
+/// ignored. Each answer is one more packet to remember, for as long as the peer likes.
+// Streams: packets with their data must not count, or a busy sender stops answering.
+priv const MAX_UNACKED_FOR_CHALLENGES: u64 = 64
+
 /// A packet that came before its keys, alone in a batch.
 priv struct EarlyPacket {
     priv batch: Batch
@@ -184,7 +189,10 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         // We issue one ID, which the packet with this frame was sent to (RFC 9000 section 19.16).
         .RetireConnectionId(_) => fail FrameError { error: .ProtocolViolation, frame_type }
         // One that is left out can be asked again (RFC 9000 section 8.2.2).
-        .PathChallenge(data) => if c.challenges.len() < MAX_CHALLENGES { c.challenges.push(data) }
+        .PathChallenge(data) => {
+            let is_flood = c.challenges.len() == MAX_CHALLENGES || c.recovery.spaces[2].eliciting >= MAX_UNACKED_FOR_CHALLENGES
+            if !is_flood { c.challenges.push(data) }
+        }
         // We never ask, so it answers nothing (RFC 9000 section 19.18).
         .PathResponse(_) => {}
         .Close { error, reason, .. } => {
