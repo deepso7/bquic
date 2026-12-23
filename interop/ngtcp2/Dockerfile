@@ -13,8 +13,9 @@ RUN set -e; case "$(uname -m)" in x86_64) host=linux-x86_64 ;; *) host=linux-arm
     grep "  $file\$" SHA256SUMS.txt | sha256sum -c -; mkdir /opt/blood; tar -xzf "$file" -C /opt/blood; rm "$file"
 ENV PATH=/opt/blood:$PATH
 WORKDIR /server
-COPY package.blood main.blood client.blood ./
+COPY package.blood main.blood client.blood engine.blood ./
 RUN blood pkg lock && blood pkg fetch && blood build --dev -o /usr/local/bin/server
 # Only a package's `entry` may use C.
 RUN sed -i s/server.main/client.main/ package.blood && blood build -o /usr/local/bin/client
+RUN sed -i s/client.main/engine.main/ package.blood && blood build -o /usr/local/bin/engine
 CMD ["server"]

@@ -1,0 +1,210 @@
+/// Usage: `engine CERT.PEM KEY.PEM ROOT.PEM`. Times the engine under Blood's `pkg/quic` as
+/// `pkg/bquic/engine_bench_tests.blood` does ours: a client and a server hand each other their datagrams in
+/// memory, and the time they are told moves by a millisecond per round.
+namespace engine
+
+const LIMITS: quic.TransportConfig = quic.TransportConfig {
+    max_idle_timeout_ms: 10_000_000,
+    initial_max_stream_data_uni: 4_194_304,
+    initial_max_streams_bidi: 65_536,
+    initial_max_streams_uni: 65_536,
+    max_udp_payload_size: 1200,
+    congestion_control: .Reno,
+    grease_quic_bit: false,
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        let server = quic.ServerConfig {
+            cert_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read(args[0])?),
+            key_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read(args[1])?),
+            alpn: ["echo"],
+            transport: LIMITS,
+        }
+        let client = quic.ClientConfig { server_name: "localhost", alpn: ["echo"], ca_pem: .Some(std.bytes.Bytes.from_vec(std.sys.Fs.read(args[2])?)), transport: LIMITS }
+        provide { quic.Native } { run(client, server)? }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain(path)
+        _ => complain("something failed")
+    }
+}
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+linear struct Link {
+    client: quic.Connection
+    server: quic.Connection
+    now: u64
+    out: std.bytes.Bytes
+    lens: Vec<u32>
+    buf: std.bytes.Bytes
+}
+
+fn near() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(10_000) }
+fn far() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4433) }
+
+/// A client that has said its first word, and a server that has heard it.
+fn begin(client_tls: quic.ClientTlsCtx, server_tls: quic.ServerTlsCtx, now: u64) -> Link needs { quic.Native } fails { quic.Error } {
+    let client = quic.Connection.client_with_tls(client_tls, "localhost", LIMITS, near(), far(), now)?
+    errdefer client.destroy()
+    let out = std.bytes.Bytes.new()
+    let lens: Vec<u32> = []
+    // Two datagrams, because OpenSSL offers a post-quantum key share too.
+    client.write_packets_batch(mut out, mut lens, 4, now)?
+    let first = std.num.min<u64>(1200, out.len())
+    let server = quic.Connection.server_with_tls(server_tls, out.view_of()[..first], LIMITS, far(), near(), now)?
+    errdefer server.destroy()
+    let at: u64 = 0
+    for len in lens {
+        server.read_packet(out.view_of()[at..at + len.to_u64()], far(), near(), now)?
+        at += len.to_u64()
+    }
+    Link { client, server, now, out, lens, buf: std.bytes.Bytes.new() }
+}
+
+fn connect(client_tls: quic.ClientTlsCtx, server_tls: quic.ServerTlsCtx, now: u64) -> Link needs { quic.Native } fails { quic.Error } {
+    let l = begin(client_tls, server_tls, now)?
+    errdefer end(move l)
+    for _ in 0..50 {
+        tick(mut l)?
+        to_client(mut l)?
+        to_server(mut l)?
+        if l.client.is_handshake_completed() && l.server.is_handshake_completed() { break }
+    }
+    to_client(mut l)?
+    if !l.client.is_handshake_completed() || !l.server.is_handshake_completed() { fail .Timeout }
+    l
+}
+
+fn end(move l: Link) needs { quic.Native } {
+    let Link { client, server, .. } = l
+    client.destroy()
+    server.destroy()
+}
+
+/// Passes on all that one side has to say, up to 64 datagrams at a time.
+fn pass(mut from: quic.Connection, mut to: quic.Connection, mut out: std.bytes.Bytes, mut lens: Vec<u32>, now: u64, sender: std.sys.SocketAddr, receiver: std.sys.SocketAddr) -> u64
+    needs { quic.Native } fails { quic.Error } {
+    let count: u64 = 0
+    loop {
+        out.clear()
+        let sent = from.write_packets_batch(mut out, mut lens, 64, now)?
+        if sent.packet_count == 0 { return count }
+        count += sent.packet_count
+        let at: u64 = 0
+        for len in lens {
+            to.read_packet(out.view_of()[at..at + len.to_u64()], receiver, sender, now)?
+            at += len.to_u64()
+        }
+    }
+}
+
+fn to_client(mut l: Link) -> u64 needs { quic.Native } fails { quic.Error } { pass(mut l.server, mut l.client, mut l.out, mut l.lens, l.now, far(), near())? }
+fn to_server(mut l: Link) -> u64 needs { quic.Native } fails { quic.Error } { pass(mut l.client, mut l.server, mut l.out, mut l.lens, l.now, near(), far())? }
+
+fn tick(mut l: Link) needs { quic.Native } fails { quic.Error } {
+    l.now += 1_000_000
+    if l.client.next_expiry_ns() is .Some(at) && at <= l.now { l.client.handle_expiry(l.now)? }
+    if l.server.next_expiry_ns() is .Some(at) && at <= l.now { l.server.handle_expiry(l.now)? }
+}
+
+fn drain(mut c: quic.Connection, s: quic.StreamId, mut buf: std.bytes.Bytes) -> bool needs { quic.Native } fails { quic.Error } {
+    loop {
+        buf.clear()
+        let r = c.stream_read(s, mut buf, 65_536)?
+        if r.fin { return true }
+        if r.bytes_read == 0 { return false }
+    }
+}
+
+/// `len` bytes on a new stream of the server's.
+fn download(mut l: Link, data: [u8], len: u64) needs { quic.Native } fails { quic.Error } {
+    let s = l.server.open_uni_stream()?
+    let left = len
+    loop {
+        while left > 0 {
+            let took = l.server.stream_write(s, data[..std.num.min<u64>(left, data.len())], false)?
+            left -= took
+            if took == 0 { break }
+            if left == 0 { l.server.stream_finish(s)? }
+        }
+        to_client(mut l)?
+        let done = drain(mut l.client, s, mut l.buf) catch { _ => false }
+        while l.client.next_event() is .Some(_) {}
+        to_server(mut l)?
+        while l.server.next_event() is .Some(_) {}
+        if done { return }
+        tick(mut l)?
+    }
+}
+
+/// 100 bytes there and back on each of `count` new streams.
+fn requests(mut l: Link, count: u64) needs { quic.Native } fails { quic.Error } {
+    let data: [u8; 100] = [7; 100]
+    let back: u64 = 0
+    for _ in 0..count {
+        let s = l.client.open_bidi_stream()?
+        l.client.stream_write(s, data, true)?
+    }
+    while back < count {
+        to_server(mut l)?
+        while l.server.next_event() is .Some(e) {
+            let .StreamReadable { id, .. } = e else { continue }
+            l.buf.clear()
+            let r = l.server.stream_read(id, mut l.buf, 65_536)?
+            l.server.stream_write(id, l.buf, r.fin)?
+        }
+        to_client(mut l)?
+        while l.client.next_event() is .Some(e) {
+            if e is .StreamReadable { id, .. } && drain(mut l.client, id, mut l.buf)? { back += 1 }
+        }
+        if back < count { tick(mut l)? }
+    }
+}
+
+/// Prints the median of fifteen runs, in nanoseconds for each of `each` rounds.
+fn report(name: str, times: Vec<u64>, each: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sorted = times.clone()
+    sorted.sort()
+    std.sys.Stdio.write_out("$name: ${sorted[sorted.len() / 2] / each} ns\n")?
+}
+
+fn run(client: quic.ClientConfig, server: quic.ServerConfig) needs { quic.Native, std.sys.Stdio } fails { quic.Error, std.sys.IoError } {
+    let client_tls = quic.ClientTlsCtx.new(client)?
+    defer client_tls.close()
+    let server_tls = quic.ServerTlsCtx.new(server)?
+    defer server_tls.close()
+    let times: Vec<u64> = []
+    for _ in 0..15 {
+        let from = std.perf.now_ns()
+        for _ in 0..20 { end(connect(client_tls, server_tls, 1_000_000_000)?) }
+        times.push(std.perf.now_ns() - from)
+    }
+    report("handshake", times, 20)?
+
+    let l = connect(client_tls, server_tls, 1_000_000_000)?
+    defer end(move l)
+    let data: [u8; 65_536] = [3; 65_536]
+    for _ in 0..50 { download(mut l, data, 1_000_000)? }
+    times.clear()
+    for _ in 0..15 {
+        let from = std.perf.now_ns()
+        for _ in 0..20 { download(mut l, data, 1_000_000)? }
+        times.push(std.perf.now_ns() - from)
+    }
+    report("download_1mb", times, 20)?
+    for (count, rounds) in [(1u64, 2000u64), (100, 100)] {
+        times.clear()
+        for _ in 0..15 {
+            let from = std.perf.now_ns()
+            for _ in 0..rounds { requests(mut l, count)? }
+            times.push(std.perf.now_ns() - from)
+        }
+        report("request_x$count", times, rounds)?
+    }
+}
