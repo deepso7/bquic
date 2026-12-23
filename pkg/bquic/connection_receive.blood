@@ -195,7 +195,8 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
             announce_streams(mut c.streams, mut c.events)
         }
         // The limits follow what is read, not what the peer would like (RFC 9000 section 4.2).
-        .DataBlocked(_) | .StreamsBlocked { .. } => {}
+        .DataBlocked(_) => {}
+        .StreamsBlocked { dir, limit } => offer_streams(mut c.streams, dir, limit)
         .Stream { .. } | .ResetStream { .. } | .StopSending { .. } | .MaxStreamData { .. } | .StreamDataBlocked { .. } => {
             take_stream_frame(mut c, payload, frame) catch { error => fail FrameError { error, frame_type } }
         }
