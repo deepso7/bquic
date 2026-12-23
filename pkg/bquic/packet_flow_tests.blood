@@ -1,0 +1,533 @@
+/// Packets sealed by `seal_packet` and read by `open_packet`.
+namespace bquic
+
+priv const NO_BYTES: [u8; 0] = []
+
+/// One direction's keys at one level.
+priv linear struct LevelKeys {
+    packet: PacketKey
+    header: HeaderKey
+}
+
+/// One direction's keys, with a different suite at each level.
+priv linear struct FlowKeys {
+    initial: LevelKeys
+    handshake: LevelKeys
+    one_rtt: LevelKeys
+}
+
+priv fn level_keys(suite: tls.CipherSuite) -> LevelKeys fails { BadSecretLength } {
+    let s = sample_secret(suite)?
+    defer s.wipe()
+    LevelKeys { packet: s.packet_key(), header: s.header_key() }
+}
+
+priv fn wipe_level(move k: LevelKeys) {
+    let LevelKeys { packet, header } = k
+    packet.wipe()
+    header.wipe()
+}
+
+priv fn flow_keys() -> FlowKeys fails { BadSecretLength } {
+    let initial = level_keys(.Aes128GcmSha256)?
+    errdefer wipe_level(move initial)
+    let handshake = level_keys(.ChaCha20Poly1305Sha256)?
+    errdefer wipe_level(move handshake)
+    let one_rtt = level_keys(.Aes256GcmSha384)?
+    FlowKeys { initial, handshake, one_rtt }
+}
+
+priv fn FlowKeys.wipe(move k: FlowKeys) {
+    let FlowKeys { initial, handshake, one_rtt } = k
+    wipe_level(move initial)
+    wipe_level(move handshake)
+    wipe_level(move one_rtt)
+}
+
+/// The keys at a `sending_index`.
+priv fn FlowKeys.at(k: FlowKeys, level: u64) -> view LevelKeys {
+    match level {
+        0 => k.initial
+        1 => k.handshake
+        _ => k.one_rtt
+    }
+}
+
+priv fn peer() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4433) }
+
+priv fn plain_header(kind: PacketKind, number: u64) -> PacketHeader {
+    PacketHeader { kind, dcid: id_of(b"\x01\x02\x03\x04"), scid: id_of(b"\x05"), number, number_len: 1 }
+}
+
+/// Seals a packet with a one-byte number.
+priv fn send(mut w: PacketWriter, mut batch: Batch, keys: FlowKeys, kind: PacketKind, number: u64, payload: [u8], last: bool) fails { Unencodable } {
+    let to: Option<std.sys.SocketAddr> = if last { .Some(peer()) } else { .None }
+    let level = sending_index(kind) ?? fail Unencodable {}
+    seal_packet(mut w, mut batch, plain_header(kind, number), b"", keys.at(level).packet, payload, b"", b"", to)?
+}
+
+priv fn protect_all(mut w: PacketWriter, mut batch: Batch, keys: FlowKeys) fails { Unsampleable } {
+    protect_packets(mut w, mut batch, .Initial, keys.at(0).header)?
+    protect_packets(mut w, mut batch, .Handshake, keys.at(1).header)?
+    protect_packets(mut w, mut batch, .OneRtt, keys.at(2).header)?
+}
+
+/// Reads a batch as a connection would. Each packet gives its datagram, level and what became of
+/// it: its number and payload, or why there are none. Only levels in `have` have keys.
+priv fn receive_all(mut batch: Batch, keys: FlowKeys, have: [bool; 3]) -> Vec<str> {
+    let seen: Vec<str> = []
+    let largest: [Option<u64>; 3] = [.None, .None, .None]
+    let r = PacketReader {}
+    for d in 0..batch.items.len() { find_packets(mut r, batch, d, 4) }
+    let payload = std.bytes.Bytes.new()
+    for i in 0..r.packets.len() {
+        let .Protected(p) = r.packets[i].packet else {
+            seen.push("other")
+            continue
+        }
+        let at = "${r.packets[i].datagram} ${p.kind}"
+        let .Some(level) = sending_index(p.kind) else {
+            seen.push("$at no keys")
+            continue
+        }
+        if !have[level] {
+            seen.push("$at no keys")
+            continue
+        }
+        let .Some(h) = uncover_packet(mut r, mut batch, i, keys.at(level).header, largest[level]) else {
+            seen.push("$at dropped")
+            continue
+        }
+        let ok: Option<()> = try open_packet(r, batch, i, h, keys.at(level).packet, mut payload)
+        if ok is .None {
+            seen.push("$at forged")
+            continue
+        }
+        largest[level] = .Some(std.num.max<u64>(largest[level] ?? 0, h.number))
+        seen.push("$at ${h.number} ${std.text.from_utf8_lossy(payload)}")
+    }
+    seen
+}
+
+/// A batch holding `datagrams`, as a socket would deliver them.
+priv fn batch_of(datagrams: Vec<Vec<u8>>) -> Batch {
+    let batch = Batch.new()
+    for d in datagrams {
+        batch.items.push(Datagram { at: batch.bytes.len(), len: d.len(), peer: peer() })
+        batch.bytes.push_bytes(d)
+    }
+    batch
+}
+
+/// Reads the only packet of `wire`, checks it, then builds the same packet and compares.
+priv fn check_flow(s: TrafficSecret, wire: [u8], h: PacketHeader, largest: Option<u64>, payload: [u8], last: Option<std.sys.SocketAddr>)
+    needs { std.test.Asserts } fails { Unencodable, Unsampleable, OpenFailed, TransportError, NotFound } {
+    let packet_key = s.packet_key()
+    defer packet_key.wipe()
+    let header_key = s.header_key()
+    defer header_key.wipe()
+
+    let batch = batch_of([wire.to_vec()])
+    let r = PacketReader {}
+    find_packets(mut r, batch, 0, h.dcid.len())
+    assert r.packets.len() == 1
+    let .Some(got) = uncover_packet(mut r, mut batch, 0, header_key, largest) else { fail NotFound {} }
+    assert got.number == h.number
+    let plain = std.bytes.Bytes.new()
+    open_packet(r, batch, 0, got, packet_key, mut plain)?
+    assert plain.view_of().eq(payload)
+
+    let w = PacketWriter {}
+    let built = Batch.new()
+    let third = payload.len() / 3
+    seal_packet(mut w, mut built, h, b"", packet_key, payload[..third], payload[third..2 * third], payload[2 * third..], last)?
+    protect_packets(mut w, mut built, h.kind, header_key)?
+    assert built.bytes.view_of().eq(wire)
+}
+
+test "RFC 9001 appendix A.2 client Initial, read and rebuilt" {
+    let payload = std.enc.hex_decode_vec(client_frames())?
+    while payload.len() < 1162 { payload.push(0) }
+    let dcid = id_of(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    let secrets = InitialSecrets.new(dcid.view_of())
+    defer secrets.wipe()
+    let h = PacketHeader { kind: .Initial, dcid, scid: id_of(b""), number: 2, number_len: 4 }
+    // It is already 1200 bytes, so ending the datagram adds nothing.
+    check_flow(secrets.client, std.enc.hex_decode_vec(client_packet())?, h, .None, payload, .Some(peer()))?
+}
+
+test "RFC 9001 appendix A.3 server Initial, read and rebuilt" {
+    let secrets = InitialSecrets.new(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    defer secrets.wipe()
+    let h = PacketHeader { kind: .Initial, dcid: id_of(b""), scid: id_of(b"\xf0\x67\xa5\x50\x2a\x42\x62\xb5"), number: 1, number_len: 2 }
+    // The example isn't padded, so leave the datagram unfinished.
+    check_flow(secrets.server, std.enc.hex_decode_vec(server_packet())?, h, .None, std.enc.hex_decode_vec(server_frames())?, .None)?
+}
+
+test "RFC 9001 appendix A.5 short header packet, read and rebuilt" {
+    let raw = std.enc.hex_decode_vec("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")?
+    let s = TrafficSecret.new(.ChaCha20Poly1305Sha256, raw)?
+    defer s.wipe()
+    let wire = std.enc.hex_decode_vec("4cfe4189655e5cd55c41f69080575d7999c25a5bfb")?
+    let h = PacketHeader { kind: .OneRtt, dcid: id_of(b""), scid: id_of(b""), number: 654_360_564, number_len: 3 }
+    check_flow(s, wire, h, .Some(654_360_563), b"\x01", .Some(peer()))?
+}
+
+/// A datagram with one packet of each kind. The last is padded to fill 1200 bytes.
+priv fn one_of_each(keys: FlowKeys, mut spans: Vec<PacketSpan>) -> Vec<u8> fails { Unencodable, Unsampleable } {
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    send(mut w, mut batch, keys, .Initial, 1, b"first", false)?
+    send(mut w, mut batch, keys, .Handshake, 2, b"second", false)?
+    send(mut w, mut batch, keys, .OneRtt, 3, b"third", true)?
+    for level in 0..3 { spans.push(w.bare[level][0]) }
+    protect_all(mut w, mut batch, keys)?
+    batch.bytes.view_of().to_vec()
+}
+
+test "a corrupted packet or a missing key only costs its own packet" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let spans: Vec<PacketSpan> = []
+    let wire = one_of_each(keys, mut spans)?
+    assert wire.len() == 1200
+    let zeros = std.text.from_utf8_lossy(std.bytes.Bytes.zeroed(1200 - spans[2].number_at - 1 - 5 - 16))
+    let good = ["0 PacketKind.Initial 1 first", "0 PacketKind.Handshake 2 second", "0 PacketKind.OneRtt 3 ${zeros}third"]
+    assert receive_all(mut batch_of([wire.clone()]), keys, [true, true, true]) == good
+
+    let kinds = ["Initial", "Handshake", "OneRtt"]
+    for level in 0..3 {
+        let bad = wire.clone()
+        // The packet number, so the damage also passes through header protection.
+        bad[spans[level].number_at] = bad[spans[level].number_at] ^ 1
+        let want = good.clone()
+        want[level] = "0 PacketKind.${kinds[level]} forged"
+        assert receive_all(mut batch_of([bad]), keys, [true, true, true]) == want
+
+        let have = [true, true, true]
+        have[level] = false
+        want[level] = "0 PacketKind.${kinds[level]} no keys"
+        assert receive_all(mut batch_of([wire.clone()]), keys, have) == want
+    }
+}
+
+test "a truncated datagram keeps the packets before the cut, and later datagrams" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let spans: Vec<PacketSpan> = []
+    let wire = one_of_each(keys, mut spans)?
+    let whole = receive_all(mut batch_of([wire.clone()]), keys, [true, true, true])
+    let cut_at = spans[2].number_at
+    // The cut, how many packets are still whole, and what the 1-RTT packet turns into, if anything.
+    let cuts: [(u64, u64, str); 6] = [
+        (spans[0].end - 1, 0, ""), (spans[1].end - 1, 1, ""), (spans[1].end, 2, ""),
+        (cut_at, 2, "dropped"), (cut_at + 19, 2, "dropped"), (1199, 2, "forged"),
+    ]
+    for (len, kept, last) in cuts {
+        let batch = batch_of([wire.view_of()[..len].to_vec(), wire.clone()])
+        let got = receive_all(mut batch, keys, [true, true, true])
+        let want = whole.slice(0, kept)
+        if !last.is_empty() { want.push("0 PacketKind.OneRtt $last") }
+        for line in whole { want.push(line.replace("0 PacketKind", "1 PacketKind")) }
+        assert got == want
+    }
+}
+
+test "a packet can use keys that arrived after an earlier one was skipped" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    for n in 0..3 { send(mut w, mut batch, keys, .Handshake, n, b"data", true)? }
+    protect_all(mut w, mut batch, keys)?
+    let wire = batch.bytes.clone()
+    let r = PacketReader {}
+    for d in 0..3 { find_packets(mut r, batch, d, 4) }
+    let plain = std.bytes.Bytes.new()
+    // Packet 0 came before the keys. Packets 1 and 2 are read, then 0 is still as it arrived.
+    for i in 1..3 {
+        let .Some(h) = uncover_packet(mut r, mut batch, i, keys.at(1).header, .None) else { fail NotFound {} }
+        open_packet(r, batch, i, h, keys.at(1).packet, mut plain)?
+        assert h.number == i && plain.view_of().eq(b"data")
+    }
+    assert datagram_bytes(batch, 0).eq(wire.view_of()[..batch.items[0].len])
+    let .Some(h) = uncover_packet(mut r, mut batch, 0, keys.at(1).header, .Some(2)) else { fail NotFound {} }
+    open_packet(r, batch, 0, h, keys.at(1).packet, mut plain)?
+    assert h.number == 0
+}
+
+test "40 datagrams with mixed keys are all protected and all read, in order" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    // Two runs, to show the second starts afresh.
+    for run in 0..2 {
+        for n in 20 * run..20 * run + 20 {
+            if n % 3 == 0 { send(mut w, mut batch, keys, .Handshake, n, b"tls", false)? }
+            send(mut w, mut batch, keys, .OneRtt, n, b"app", true)?
+        }
+        protect_all(mut w, mut batch, keys)?
+    }
+    let want: Vec<str> = []
+    for n in 0..40 {
+        if n % 3 == 0 { want.push("$n PacketKind.Handshake $n tls") }
+        want.push("$n PacketKind.OneRtt $n app")
+    }
+    assert receive_all(mut batch, keys, [true, true, true]) == want
+}
+
+test "short packet numbers are read against the largest authentic one" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    // One byte each. 300 only works after 227, and 110 only if it isn't taken for 366. The forged
+    // packet claims 90, or 346 once 227 is the largest, which must not count.
+    let numbers = [100u64, 90, 227, 90, 110, 300]
+    for n in numbers { send(mut w, mut batch, keys, .OneRtt, n, b"data", true)? }
+    let forged = batch.items[3]
+    batch.bytes.set(forged.at + forged.len - 1, batch.bytes.byte(forged.at + forged.len - 1) ^ 1)
+    protect_all(mut w, mut batch, keys)?
+    let want: Vec<str> = []
+    for i in 0..6 { want.push(if i == 3 { "3 PacketKind.OneRtt forged" } else { "$i PacketKind.OneRtt ${numbers[i]} data" }) }
+    assert receive_all(mut batch, keys, [true, true, true]) == want
+}
+
+test "reserved bits only matter in a packet that opens" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    for (forge, want) in [(false, Option<TransportError>.Some(.ProtocolViolation)), (true, .None)] {
+        let header = b"\x58\x01\x02\x03\x04\x00"
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(header)
+        keys.at(2).packet.seal(0, header, b"data", b"", b"", mut wire)?
+        let len = wire.len()
+        if forge { wire.set(len - 1, wire.byte(len - 1) ^ 1) }
+        keys.at(2).header.protect(mut wire.slice_mut(0, len), [PacketSpan { start: 0, number_at: 5, end: len }])?
+        let batch = batch_of([wire.view_of().to_vec()])
+        let r = PacketReader {}
+        find_packets(mut r, batch, 0, 4)
+        let .Some(h) = uncover_packet(mut r, mut batch, 0, keys.at(2).header, .None) else { fail NotFound {} }
+        let plain = std.bytes.Bytes.new()
+        let got = try { open_packet(r, batch, 0, h, keys.at(2).packet, mut plain)?; Option<TransportError>.None } catch {
+            OpenFailed {} => { assert forge; .None }
+            e => .Some(e)
+        }
+        assert got == want
+    }
+}
+
+test "the key phase and spin bits survive, and the header key outlives a key update" {
+    let s = sample_secret(.Aes128GcmSha256)?
+    defer s.wipe()
+    let next = s.next()
+    defer next.wipe()
+    let header_key = s.header_key()
+    defer header_key.wipe()
+    let old_key = s.packet_key()
+    defer old_key.wipe()
+    let new_key = next.packet_key()
+    defer new_key.wipe()
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    let h = plain_header(.OneRtt, 0)
+    seal_packet(mut w, mut batch, PacketHeader { spin: true, ..h }, b"", old_key, b"old", b"", b"", .Some(peer()))?
+    seal_packet(mut w, mut batch, PacketHeader { number: 1, key_phase: true, ..h }, b"", new_key, b"new", b"", b"", .Some(peer()))?
+    protect_packets(mut w, mut batch, .OneRtt, header_key)?
+    let r = PacketReader {}
+    for d in 0..2 { find_packets(mut r, batch, d, 4) }
+    let plain = std.bytes.Bytes.new()
+    let .Some(first) = uncover_packet(mut r, mut batch, 0, header_key, .None) else { fail NotFound {} }
+    assert first.spin && !first.key_phase
+    open_packet(r, batch, 0, first, old_key, mut plain)?
+    let .Some(second) = uncover_packet(mut r, mut batch, 1, header_key, .Some(0)) else { fail NotFound {} }
+    assert !second.spin && second.key_phase
+    open_packet(r, batch, 1, second, new_key, mut plain)?
+    assert plain.view_of().eq(b"new")
+}
+
+test "tiny packets are padded without adding to an open-ended stream frame" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    // A STREAM frame with no length: type, stream 0, then the data.
+    for (number_len, data, pad) in [(1u64, b"x"[..], 0u64), (1, NO_BYTES[..], 1), (2, NO_BYTES[..], 0), (4, NO_BYTES[..], 0)] {
+        let w = PacketWriter {}
+        let batch = Batch.new()
+        let h = PacketHeader { number_len, ..plain_header(.OneRtt, 0) }
+        seal_packet(mut w, mut batch, h, b"", keys.at(2).packet, b"\x09\x00", data, b"", .Some(peer()))?
+        assert batch.bytes.len() == 5 + number_len + pad + 2 + data.len() + 16
+        protect_all(mut w, mut batch, keys)?
+        let r = PacketReader {}
+        find_packets(mut r, batch, 0, 4)
+        let .Some(got) = uncover_packet(mut r, mut batch, 0, keys.at(2).header, .None) else { fail NotFound {} }
+        let plain = std.bytes.Bytes.new()
+        open_packet(r, batch, 0, got, keys.at(2).packet, mut plain)?
+        let at: u64 = 0
+        if pad > 0 { assert next_frame(plain, mut at, .OneRtt)? == .Some(.Padding { len: pad }) }
+        let .Some(.Stream { data: got_data, fin, .. }) = next_frame(plain, mut at, .OneRtt)? else { fail NotFound {} }
+        assert fin && chunk_bytes(plain, got_data).eq(data)
+    }
+}
+
+test "only datagrams with an Initial are padded to 1200 bytes, whatever comes last" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    send(mut w, mut batch, keys, .Initial, 0, b"a", true)?
+    send(mut w, mut batch, keys, .Initial, 1, b"a", false)?
+    send(mut w, mut batch, keys, .Handshake, 0, b"a", true)?
+    send(mut w, mut batch, keys, .Initial, 2, b"a", false)?
+    send(mut w, mut batch, keys, .OneRtt, 0, b"a", true)?
+    send(mut w, mut batch, keys, .Handshake, 1, b"data", false)?
+    send(mut w, mut batch, keys, .OneRtt, 1, b"data", true)?
+    send(mut w, mut batch, keys, .Initial, 3, std.bytes.Bytes.zeroed(1300), true)?
+    let sizes = [d.len for d in batch.items]
+    assert sizes == [1200, 1200, 1200, 35 + 26, 1300 + 32]
+    let at: u64 = 0
+    for d in batch.items {
+        assert d.at == at && d.peer == peer()
+        at += d.len
+    }
+    assert at == batch.bytes.len()
+}
+
+test "a payload as long as the room given fills the datagram exactly" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    for kind in [PacketKind.Initial, PacketKind.Handshake, PacketKind.OneRtt] {
+        let level = sending_index(kind) ?? fail NotFound {}
+        let token: [u8] = if kind is .Initial { b"token" } else { b"" }
+        for coalesced in [false, true] {
+            let w = PacketWriter {}
+            let batch = Batch.new()
+            send(mut w, mut batch, keys, .Handshake, 0, b"earlier", true)?
+            if coalesced { send(mut w, mut batch, keys, .Handshake, 1, b"data", false)? }
+            let h = PacketHeader { number_len: 2, ..plain_header(kind, 2) }
+            let room = packet_room(w, batch, h, token.len(), 1350)?
+            seal_packet(mut w, mut batch, h, token, keys.at(level).packet, std.bytes.Bytes.zeroed(room), b"", b"", .Some(peer()))?
+            assert batch.items[1].len == 1350
+        }
+    }
+    // A header and tag take 22 bytes here. Two bytes of payload would be padded to three.
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    let rooms = [packet_room(w, batch, plain_header(.OneRtt, 0), 0, limit)? for limit in [0u64, 22, 24, 25, 65_535]]
+    assert rooms == [0, 0, 0, 3, 65_513]
+    // The Length field stops at 16383.
+    let h = plain_header(.Handshake, 0)
+    let room = packet_room(w, batch, h, 0, 65_535)?
+    seal_packet(mut w, mut batch, h, b"", keys.at(1).packet, std.bytes.Bytes.zeroed(room), b"", b"", .None)?
+    assert (try seal_packet(mut w, mut batch, h, b"", keys.at(1).packet, std.bytes.Bytes.zeroed(room + 1), b"", b"", .None)).is_err()
+}
+
+test "a packet that can't be sealed changes nothing" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    send(mut w, mut batch, keys, .Handshake, 0, b"data", false)?
+    let before = batch.bytes.clone()
+    let h = plain_header(.OneRtt, 1)
+    assert (try send(mut w, mut batch, keys, .OneRtt, 1, b"", true)).is_err()
+    assert (try send(mut w, mut batch, keys, .ZeroRtt, 1, b"data", true)).is_err()
+    assert (try send(mut w, mut batch, keys, .Initial, MAX_VARINT + 1, b"data", true)).is_err()
+    assert (try seal_packet(mut w, mut batch, h, b"token", keys.at(2).packet, b"data", b"", b"", .Some(peer()))).is_err()
+    assert (try seal_packet(mut w, mut batch, PacketHeader { number_len: 5, ..h }, b"", keys.at(2).packet, b"data", b"", b"", .Some(peer()))).is_err()
+    assert batch.bytes.view_of().eq(before) && batch.items.is_empty()
+    // The failed Initial must not make this datagram 1200 bytes.
+    send(mut w, mut batch, keys, .OneRtt, 1, b"data", true)?
+    assert batch.items[0].at == 0 && batch.items[0].len == 35 + 26
+    protect_all(mut w, mut batch, keys)?
+    assert receive_all(mut batch, keys, [true, true, true]) == ["0 PacketKind.Handshake 0 data", "0 PacketKind.OneRtt 1 data"]
+}
+
+test "a datagram stuffed with tiny packets can't fill the list" {
+    let d = std.bytes.Bytes.new()
+    for _ in 0..8000 { d.push_bytes(b"\xe0\x00\x00\x00\x01\x00\x00\x00") }
+    let batch = batch_of([d.view_of().to_vec(), d.view_of().to_vec()])
+    let r = PacketReader {}
+    for i in 0..2 { find_packets(mut r, batch, i, 4) }
+    assert r.packets.len() == 2 * MAX_PACKETS_PER_DATAGRAM
+}
+
+test "random and damaged datagrams never trap, and never disturb a good one" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    let spans: Vec<PacketSpan> = []
+    let wire = one_of_each(keys, mut spans)?
+    let good = receive_all(mut batch_of([wire.clone()]), keys, [true, true, true])
+    verify.property(seed: 174, trials: 1500) { mut t =>
+        let batch = Batch.new()
+        let count = 1 + t.pick(20)
+        let place = t.pick(count)
+        for i in 0..count {
+            let d = std.bytes.Bytes.new()
+            if i == place {
+                d.push_bytes(wire)
+            } else if t.pick(2) == 0 {
+                // A real datagram, cut short and with a few bytes changed.
+                d.push_bytes(wire.view_of()[..t.pick(1201)])
+                for _ in 0..t.pick(4) {
+                    if d.len() > 0 { d.set(t.pick(std.num.min<u64>(d.len(), 120)), t.draw<u8>()) }
+                }
+            } else {
+                for _ in 0..t.pick(3) {
+                    d.push_byte(t.draw<u8>() | 0xc0)
+                    d.push_u32_be(t.pick(4).to_u32() & 1)
+                    d.push_byte(t.pick(22).to_u8())
+                    d.push_bytes(t.bytes(60))
+                }
+                d.push_bytes(t.bytes(60))
+            }
+            batch.items.push(Datagram { at: batch.bytes.len(), len: d.len(), peer: peer() })
+            batch.bytes.push_bytes(d)
+        }
+        let seen = receive_all(mut batch, keys, [true, true, true])
+        let mine = seen.filter { line => line.starts_with("$place Packet") }
+        if mine.len() != 3 { return false }
+        for i in 0..3 {
+            if mine[i] != good[i].replace("0 PacketKind", "$place PacketKind") { return false }
+        }
+        true
+    }
+}
+
+/// Sends and reads 20 datagrams, and returns how many packets opened.
+@budget(max_heap_allocs: 0)
+priv fn exchange(mut w: PacketWriter, mut r: PacketReader, mut batch: Batch, mut payload: std.bytes.Bytes, keys: FlowKeys, data: [u8]) -> u64 fails { Unencodable, Unsampleable } {
+    batch.bytes.clear()
+    batch.items.clear()
+    r.packets.clear()
+    for n in 0..20 {
+        // Every other datagram also needs the padding path.
+        if n % 2 == 0 { send(mut w, mut batch, keys, .Initial, n, b"data", false)? }
+        send(mut w, mut batch, keys, .Handshake, n, b"data", false)?
+        seal_packet(mut w, mut batch, plain_header(.OneRtt, n), b"", keys.at(2).packet, b"\x08\x00", data[..100], data[100..], .Some(peer()))?
+    }
+    protect_all(mut w, mut batch, keys)?
+    for d in 0..batch.items.len() { find_packets(mut r, batch, d, 4) }
+    let opened: u64 = 0
+    for i in 0..r.packets.len() {
+        let .Protected(p) = r.packets[i].packet else { continue }
+        let .Some(level) = sending_index(p.kind) else { continue }
+        let .Some(h) = uncover_packet(mut r, mut batch, i, keys.at(level).header, .None) else { continue }
+        let ok: Option<()> = try open_packet(r, batch, i, h, keys.at(level).packet, mut payload)
+        if ok.is_some() { opened += 1 }
+    }
+    opened
+}
+
+test "sending and reading packets don't allocate once warm" {
+    let keys = flow_keys()?
+    defer keys.wipe()
+    // Growing a buffer would trip the budget, so size them up front.
+    let w = PacketWriter { scratch: std.bytes.Bytes.with_capacity(1500) }
+    for level in 0..3 { w.bare[level].reserve(20) }
+    let r = PacketReader { packets: Vec.with_capacity(60), spans: Vec.with_capacity(60) }
+    let batch = Batch { bytes: std.bytes.Bytes.with_capacity(40_000), items: Vec.with_capacity(20) }
+    let payload = std.bytes.Bytes.with_capacity(1500)
+    let data: [u8; 1000] = [7; 1000]
+    for _ in 0..3 { assert exchange(mut w, mut r, mut batch, mut payload, keys, data)? == 50 }
+}
