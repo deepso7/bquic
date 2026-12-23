@@ -39,6 +39,10 @@ while server.next()? is .Some(e) {
 
 This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write. It has no answer for a stream that only the client can write to, so the server allows none: [examples/server](examples/server/main.blood) has them. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be. For speed on Linux, see `Server.socket` about larger buffers.
 
+### Datagram size
+
+Datagrams start at 1200 bytes and grow to 1452 if the path carries that. `max_datagram`, in both configs, changes the limit. Set it to 1200 if this machine reaches its peers through a VPN or another link that takes less than 1500 bytes: `std` can't forbid IP to split datagrams, which works but is slower. Raise it, up to 8952, only on loopback or where every link carries jumbo frames. [PLAN.md](PLAN.md#datagram-size) says how the search works.
+
 ### In your package
 
 `bquic` isn't released, so depend on a commit. In your `package.blood`:
