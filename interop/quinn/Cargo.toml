@@ -1,0 +1,16 @@
+# A QUIC server built on quinn, to test `bquic` against.
+[package]
+name = "quinn-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+quinn = { version = "=0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls-pemfile = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util"] }
+
+[profile.release]
+debug = false
