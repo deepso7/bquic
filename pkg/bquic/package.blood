@@ -1,0 +1,10 @@
+/// EXPERIMENTAL and UNAUDITED. Do not use in production.
+///
+/// `bquic`: the sans-I/O QUIC v1 engine. `.Fs` is allowed only because `tls` declares it for
+/// `TrustStore.system()`; every function here has `needs {}`.
+Package {
+    name: "bquic"
+    caps: [.Fs]
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

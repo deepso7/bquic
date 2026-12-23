@@ -1,0 +1,67 @@
+namespace bquic
+
+/// Encodes `value`, checks the exact length, and checks that every shorter prefix is refused.
+priv fn check_round_trip(value: u64, len: u64) needs { std.test.Asserts } fails { VarintTooLarge } {
+    let out = std.bytes.Bytes.new()
+    encode_varint(value, mut out)?
+    assert varint_len(value)? == len
+    assert out.len() == len
+    assert decode_varint(out) == .Some(Varint { value, len })
+    for n in 0..len { assert decode_varint(out.view_of()[..n]) is .None }
+}
+
+/// Encodes `value` and compares it with `wire`, which also decodes back with a byte after it.
+priv fn check_vector(wire: [u8], value: u64) needs { std.test.Asserts } fails { VarintTooLarge } {
+    let out = std.bytes.Bytes.new()
+    encode_varint(value, mut out)?
+    assert out.view_of().eq(wire)
+    out.push_byte(0xff)
+    assert decode_varint(out) == .Some(Varint { value, len: wire.len() })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_without_allocating(src: [u8]) -> Option<Varint> { decode_varint(src) }
+
+test "RFC 9000 appendix A.1 examples" {
+    check_vector(b"\xc2\x19\x7c\x5e\xff\x14\xe8\x8c", 151_288_809_941_952_652)?
+    check_vector(b"\x9d\x7f\x3e\x7d", 494_878_333)?
+    check_vector(b"\x7b\xbd", 15_293)?
+    check_vector(b"\x25", 37)?
+    assert decode_varint(b"\x40\x25") == .Some(Varint { value: 37, len: 2 })
+}
+
+test "varint length changes exactly at each boundary" {
+    check_round_trip(0, 1)?
+    check_round_trip(63, 1)?
+    check_round_trip(64, 2)?
+    check_round_trip(16_383, 2)?
+    check_round_trip(16_384, 4)?
+    check_round_trip(1_073_741_823, 4)?
+    check_round_trip(1_073_741_824, 8)?
+    check_round_trip(MAX_VARINT, 8)?
+}
+
+test "values over MAX_VARINT are refused and write nothing" {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(7)
+    for value in [MAX_VARINT + 1, std.u64.MAX] {
+        assert (try varint_len(value)) == .Err(VarintTooLarge { value })
+        assert (try encode_varint(value, mut out)) is .Err(VarintTooLarge { .. })
+    }
+    assert out.view_of().eq(b"\x07")
+}
+
+test "decoding a varint does not allocate" {
+    let got = decode_without_allocating(b"\xff\xff\xff\xff\xff\xff\xff\xff")
+    assert got == .Some(Varint { value: MAX_VARINT, len: 8 })
+}
+
+test "every varint round-trips at every size" {
+    verify.property(seed: 9000, trials: 1000) { mut t =>
+        // The shift makes short encodings as likely as long ones.
+        let value = (t.draw<u64>() & MAX_VARINT) >> t.uint_span(0, 61)
+        let out = std.bytes.Bytes.new()
+        encode_varint(value, mut out) catch { VarintTooLarge { .. } => return false }
+        decode_varint(out) == .Some(Varint { value, len: out.len() })
+    }
+}
