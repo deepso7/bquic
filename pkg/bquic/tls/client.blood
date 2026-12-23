@@ -438,10 +438,9 @@ priv fn on_server_hello(mut st: State, msg: [u8]) fails { HandshakeError } {
     }
     let hellos = std.mem.replace(mut st.hellos, std.bytes.Bytes.new())
     st.transcript.update(hellos)
-    let shared = shared_secret(st.seed, st.group, share)?
+    enter_handshake(mut st.schedule, st.seed, st.group, share)?
     // The seed's last use.
     std.mem.volatile_zero(mut st.seed)
-    st.schedule.enter_handshake(move shared)
     derive_pair(st.schedule, st.transcript, "c hs traffic", "s hs traffic", mut st.client_secret, mut st.server_secret)
     st.schedule.enter_master()
     let pair = level_secrets(hello.suite, st.client_secret, st.server_secret)?
@@ -478,8 +477,10 @@ priv fn on_retry_request(mut st: State, hello: ServerHello, msg: [u8]) fails { H
     send_client_hello(mut st, cookie)
 }
 
-/// The (EC)DHE secret (RFC 8446 section 7.4).
-priv fn shared_secret(seed: [u8; 32], group: tls.Group, share: [u8]) -> tls.Secret32 fails { HandshakeError } {
+/// Moves the schedule to the Handshake Secret with the (EC)DHE secret (RFC 8446 sections 7.1 and
+/// 7.4). It doesn't return that secret: Blood leaves a copy behind when a function that can fail
+/// returns one by value.
+priv fn enter_handshake(mut schedule: tls.KeySchedule, seed: [u8; 32], group: tls.Group, share: [u8]) fails { HandshakeError } {
     if share.len() != group.share_len() { fail broken(.BadKeyShare) }
     let key: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut key)
@@ -493,9 +494,11 @@ priv fn shared_secret(seed: [u8; 32], group: tls.Group, share: [u8]) -> tls.Secr
         } catch {
             _ => fail broken(.BadKeyShare)
         }
-        tls.Secret32.from_array(out)
+        schedule.enter_handshake(tls.Secret32.from_array(out))
     } else {
-        try { tls.p256_shared(key, share)? } catch { tls.BadKeyShare { .. } => fail broken(.BadKeyShare) }
+        // `tls` has no public form of this that writes in place.
+        let shared = try { tls.p256_shared(key, share)? } catch { tls.BadKeyShare { .. } => fail broken(.BadKeyShare) }
+        schedule.enter_handshake(move shared)
     }
 }
 
