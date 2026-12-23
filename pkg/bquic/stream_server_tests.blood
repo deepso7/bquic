@@ -367,6 +367,8 @@ priv struct App {
     /// How many of the server's streams it expects.
     pub served: u64 = 0
     pub served_len: u64 = 0
+    /// Whether the server stops streams. One that is finished isn't told, but its echo is short.
+    pub is_stopped: bool = false
     pub faults: Vec<str> = []
     pub open: Vec<AppStream> = []
     pub closed: u64 = 0
@@ -456,7 +458,7 @@ priv fn app_pumps(mut a: App, mut c: Connection, n: u64) -> bool {
         a.open[n].read += r.len
         if r.fin {
             a.open[n].ended = true
-            if a.open[n].read != a.open[n].down && !(a.open[n].is_cut && a.open[n].read < a.open[n].down) { a.faults.push("${a.open[n].read} bytes instead of ${a.open[n].down}") }
+            if a.open[n].read != a.open[n].down && !((a.open[n].is_cut || a.is_stopped) && a.open[n].read < a.open[n].down) { a.faults.push("${a.open[n].read} bytes instead of ${a.open[n].down}") }
         }
         if r.len == 0 { break }
     }

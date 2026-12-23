@@ -475,7 +475,12 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                     served[kind] += 1
                 }
             }
-            20 => if s.confirmed && s.streams.all.len() > 0 { server_cuts(mut s, t.pick(s.streams.all.len()), t.bool()) }
+            20 => if s.confirmed && s.streams.all.len() > 0 {
+                let n = t.pick(s.streams.all.len())
+                let stops = t.bool()
+                if stops { w.app.is_stopped = true }
+                server_cuts(mut s, n, stops)
+            }
             21 => ms += t.pick(100_000)
             22 => {
                 // The peer closes, often while something waits for the socket.
