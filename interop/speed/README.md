@@ -25,10 +25,10 @@ rm -r /tmp/bquic-speed
 
 It prints the median and the range of `--rounds` runs, and the CPU time of the server. Each run has a new server, and a small echo before the clock starts. Over loopback, runs go one after another, with the libraries in turn, and a first round doesn't count. The others go through a relay, `--parallel` at a time, and each round has another seed for what is lost. MB is a million bytes.
 
-- Numbers are only worth something on a quiet machine. It says how much CPU other programs used, the kernel's own work included, and warns if that is much.
-- `/tmp/bquic-bench.lock` exists during each round, so that copies of this take turns. If one was killed, remove it with `rmdir`.
+- Numbers are only worth something on a quiet machine. It waits for one, and repeats rounds in which others used more than 35% of the CPU, for `--patience` seconds in all. Then it takes what it gets, and warns. The kernel's own work counts as others'.
+- `/tmp/bquic-bench.lock` exists during each round, so that copies of this take turns. If one was killed with `kill -9`, remove it with `rmdir`.
 - Nothing that arrives is checked but its length. `interop/run.py` does that.
-- On Linux it also says how many datagrams were dropped because a socket's buffer was full, by the relay's sockets too.
+- On Linux it also says how many datagrams were dropped because a socket's buffer was full. With the relay, some of those sockets are the relay's.
 - A bquic commit is built with the program from this checkout, so its API has to fit.
 
 `bquic/`, `ngtcp2/`, `go/` and `rust/` are the programs, and `go/` has the relay. `run.py` builds and compares, and `measure.py` runs one round. CI doesn't run any of this.

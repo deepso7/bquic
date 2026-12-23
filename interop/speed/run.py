@@ -11,6 +11,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -21,6 +22,8 @@ import psutil
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 IMAGE = "bquic-speed"
+# How much of the CPU others may use while we measure.
+QUIET = 0.35
 LOCK = pathlib.Path("/tmp/bquic-bench.lock")
 OTHERS = {"quinn": ["speed-rust", "quinn"], "s2n-quic": ["speed-rust", "s2n"], "quic-go": ["speed-go"], "ngtcp2": ["speed-ngtcp2"]}
 
@@ -110,45 +113,80 @@ def turn():
             if not waited:
                 say(f"waiting for {LOCK}")
             waited = True
-            time.sleep(1)
+            time.sleep(0.1)
     try:
         yield
     finally:
         LOCK.rmdir()
+        time.sleep(0.5)  # For whoever else waits.
 
 
-class Load:
-    """What else the machine did while we measured."""
+def run_group(command):
+    """Runs a command and returns what it prints. If we are stopped, so is all that it started."""
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        output = process.communicate()[0]
+    except BaseException:
+        os.killpg(process.pid, signal.SIGKILL)
+        raise
+    if process.returncode != 0:
+        raise SystemExit("measure.py failed")
+    return output
 
-    def __init__(self):
-        self.shares, self.dropped = [], 0
 
-    def measure(self, batch, inside):
-        """Runs a batch in `measure.py`, and returns its results."""
-        script = ["python3", "/speed/measure.py"] if inside else [sys.executable, HERE / "measure.py"]
-        with turn():
+class Meter:
+    """Runs batches while the machine is quiet, if it is in time, and keeps account of what else went on."""
+
+    def __init__(self, folder, inside, patience):
+        self.folder, self.inside, self.patience = folder, inside, patience
+        self.cores = psutil.cpu_count()
+        self.shares, self.repeated = [], 0
+
+    def measure(self, runs, parallel, counts):
+        """Runs a batch in `measure.py`, and returns its results and how many datagrams the kernel dropped. If it
+        doesn't count, it matters less what else goes on."""
+        batch = {"folder": str(self.folder), "parallel": parallel, "runs": runs}
+        script = ["python3", "/speed/measure.py"] if self.inside else [sys.executable, HERE / "measure.py"]
+        while True:
+            if counts:
+                self.wait()
+            with turn():
+                busy, started = self.busy(), time.monotonic()
+                output = run_group([*self.inside, *script, json.dumps(batch)])
+                busy, passed = self.busy() - busy, time.monotonic() - started
+            output = json.loads(output)
+            if not counts:
+                return output["results"], output["dropped"]
+            share = max(0, busy - output["cpu"]) / passed / self.cores
+            if share < QUIET or self.patience <= 0:
+                self.shares.append(share)
+                return output["results"], output["dropped"]
+            self.patience -= passed
+            self.repeated += 1
+
+    def wait(self):
+        """Until others use little of the CPU, or the patience is gone."""
+        while self.patience > 0:
             busy, started = self.busy(), time.monotonic()
-            output = subprocess.run([*inside, *script, json.dumps(batch)], check=True, stdout=subprocess.PIPE, text=True).stdout
-            busy, passed = self.busy() - busy, time.monotonic() - started
-        output = json.loads(output)
-        self.shares.append(max(0, busy - output["cpu"]) / passed)
-        self.dropped = None if output["dropped"] is None else self.dropped + output["dropped"]
-        return output["results"]
+            time.sleep(0.5)
+            passed = time.monotonic() - started
+            if (self.busy() - busy) / passed / self.cores < QUIET:
+                return
+            self.patience -= passed
 
     def busy(self):
         times = psutil.cpu_times()
         return sum(times) - times.idle - getattr(times, "iowait", 0)
 
     def report(self):
-        cores = psutil.cpu_count()
-        say(f"\nOther programs used {statistics.median(self.shares):.1f} of {cores} cores, at most {max(self.shares):.1f}.")
-        if max(self.shares) > cores / 5:
-            say("WARNING: that is much, so don't trust the numbers.")
-        if self.dropped is not None:
-            say(f"The kernel dropped {self.dropped} datagrams for lack of room in a socket's buffer.")
+        say(f"\nOther programs and the system used {statistics.median(self.shares):.0%} of {self.cores} cores, at most {max(self.shares):.0%}.")
+        if self.repeated:
+            say(f"{self.repeated} rounds were run again, because it was more than {QUIET:.0%}.")
+        if noisy := sum(share >= QUIET for share in self.shares):
+            say(f"WARNING: it was more in {noisy} of the {len(self.shares)} rounds that count, so don't trust the numbers.")
 
 
-def show(case, results):
+def show(case, results, dropped):
     task, count, relay = CASES[case]
     say(f"\n{case}: {task} {count:,}{'' if relay is None else ' ' + ' '.join(relay)}")
     for name, runs in results.items():
@@ -161,31 +199,43 @@ def show(case, results):
             text = f"{statistics.median(speeds):8.1f} {unit}  ({min(speeds):.1f} to {max(speeds):.1f})  server CPU {cpu * 1000:.0f} ms"
         failed = [run["error"] for run in runs if "us" not in run]
         say(f"  {name:20}{text}{f'  {len(failed)} FAILED: {failed[0]}' if failed else ''}")
+    if dropped:
+        say(f"  full sockets dropped {dropped} datagrams")
 
 
 def compare(args, folder, inside):
     programs = build(args, folder, inside)
-    load = Load()
-    run = lambda name, case, port, more=(): dict(
-        program=programs[name], task=CASES[case][0], count=CASES[case][1], port=port, relay=None if CASES[case][2] is None else [*CASES[case][2], *more]
-    )
+    meter = Meter(folder, inside, args.patience)
     results = {case: {name: [] for name in programs} for case in args.cases}
-    direct = [(case, name) for case in args.cases if CASES[case][2] is None for name in programs]
-    relayed = [(case, name) for case in args.cases if CASES[case][2] is not None for name in programs]
+    dropped = dict.fromkeys(args.cases, 0)
+    relayed = [case for case in args.cases if CASES[case][2] is not None]
+    # The runs through the relay share a batch, since they mostly wait.
+    batches = [[case] for case in args.cases if case not in relayed] + ([relayed] if relayed else [])
+    relay_dropped = 0
     for nth in range(args.rounds + 1):
-        if direct:
-            batch = {"folder": str(folder), "parallel": 1, "runs": [run(name, case, args.port) for case, name in direct]}
-            for (case, name), result in zip(direct, load.measure(batch, inside)):
-                if nth > 0:  # The first round only warms up.
-                    results[case][name].append(result)
-        if relayed and nth > 0:
-            runs = [run(name, case, args.port + 2 * i, ("-seed", str(nth))) for i, (case, name) in enumerate(relayed)]
-            batch = {"folder": str(folder), "parallel": args.parallel, "runs": runs}
-            for (case, name), result in zip(relayed, load.measure(batch, inside)):
+        for cases in batches:
+            if nth == 0 and cases == relayed:
+                continue
+            keys = [(case, name) for case in cases for name in programs]
+            runs = []
+            for i, (case, name) in enumerate(keys):
+                task, count, relay = CASES[case]
+                relay = relay and [*relay, "-seed", str(nth)]
+                runs.append({"program": programs[name], "task": task, "count": count, "port": args.port + 2 * i, "relay": relay})
+            batch, lost = meter.measure(runs, args.parallel if cases == relayed else 1, counts=nth > 0)
+            if nth == 0:  # It only warms up.
+                continue
+            for (case, name), result in zip(keys, batch):
                 results[case][name].append(result)
+            if cases == relayed:
+                relay_dropped += lost or 0
+            else:
+                dropped[cases[0]] += lost or 0
     for case in args.cases:
-        show(case, results[case])
-    load.report()
+        show(case, results[case], dropped[case])
+    if relay_dropped:
+        say(f"\nWith the relay, full sockets dropped {relay_dropped} datagrams.")
+    meter.report()
 
 
 def main():
@@ -196,10 +246,12 @@ def main():
     parser.add_argument("--bquic", action="append", help="a commit or branch to build bquic from, or . for this checkout, which is the default; can be repeated")
     parser.add_argument("--rounds", type=int, default=5, help="how many runs count of each, with other seeds")
     parser.add_argument("--parallel", type=int, default=6, help="how many runs through the relay go side by side")
+    parser.add_argument("--patience", type=float, default=60, help="how many seconds to spend on waiting for a quiet machine and on rounds that others disturbed")
     # Below the ports that Linux gives out, which OrbStack also takes on this side for what its containers send.
     parser.add_argument("--port", type=int, default=25000, help="the first of the ports to use")
     parser.add_argument("--folder", type=pathlib.Path, default=pathlib.Path("/tmp/bquic-speed") / ROOT.name, help="where to build")
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # So that the lock and the container go.
     args.cases, args.bquic = args.cases or list(CASES), args.bquic or ["."]
     args.libraries = args.libraries or ["bquic", *(name for name in OTHERS if name != "ngtcp2" or args.linux)]
     if unknown := {*args.cases} - CASES.keys() | {*args.libraries} - {"bquic", *OTHERS}:
