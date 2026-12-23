@@ -1,0 +1,115 @@
+/// The end of a `Connection` (RFC 9000 section 10).
+namespace bquic
+
+/// The longest reason sent, in bytes.
+priv const MAX_REASON_LEN: u64 = 256
+
+/// What our CONNECTION_CLOSE says, and whether to send one.
+priv struct CloseMessage {
+    /// The application's code, or `.None` if QUIC itself closes.
+    priv application: Option<u64> = .None
+    priv error: TransportError = .NoError
+    priv frame_type: u64 = 0
+    /// The application's, so it never leaves in a packet others can read.
+    priv reason: str = ""
+    priv due: bool = false
+    /// How many packets have arrived since we closed.
+    priv answered: u64 = 0
+}
+
+/// Closes the connection with an application's code, up to 2^62 - 1, and a reason of which up to 256
+/// bytes are sent. It does nothing if the connection has already ended.
+///
+/// One `transmit` sends the news. Drive the connection until it is over to answer late packets too.
+pub fn Connection.close(mut c: Connection, code: u64, reason: str, now: std.time.Instant) requires code <= MAX_VARINT {
+    advance_clock(mut c, now)
+    let end = reason.floor_char_boundary(std.num.min<u64>(reason.len(), MAX_REASON_LEN))
+    let kept: view str = reason[..end]
+    start_closing(mut c, CloseMessage { application: .Some(code), reason: kept.to_owned() }, .Local)
+}
+
+/// Closes because the peer broke a rule. `frame_type` is the frame at fault, or 0.
+priv fn close_for(mut c: Connection, error: TransportError, frame_type: u64) {
+    start_closing(mut c, CloseMessage { error, frame_type }, .Transport { error, reason: "", by_peer: false })
+}
+
+/// Closes because TLS refused what the server said (RFC 9001 section 4.8).
+priv fn refuse_handshake(mut c: Connection, error: bquic.tls.HandshakeError) {
+    // The frame at fault was CRYPTO.
+    start_closing(mut c, CloseMessage { error: error.transport_error(), frame_type: 0x06 }, .Tls(error))
+}
+
+/// Enters the closing state (RFC 9000 section 10.2.1).
+priv fn start_closing(mut c: Connection, move message: CloseMessage, move cause: CloseCause) {
+    if !(c.phase is .Open) { return }
+    // If nothing has gone out, there is nobody to tell.
+    if c.recovery.spaces[0].largest_sent is .None { return end_silently(mut c, move cause) }
+    c.events.push(.Closed(cause))
+    c.closing = message
+    c.closing.due = true
+    c.phase = .Closing(later(c.clock, three_ptos(c)))
+    abandon_unsent(mut c.recovery)
+}
+
+/// Enters the draining state (RFC 9000 section 10.2.2). It ends when a closing state would have.
+priv fn start_draining(mut c: Connection, move cause: CloseCause) {
+    match c.phase {
+        .Open => {
+            c.events.push(.Closed(cause))
+            c.phase = .Draining(later(c.clock, three_ptos(c)))
+        }
+        .Closing(until) => c.phase = .Draining(until)
+        .Draining(_) | .Over => return
+    }
+    abandon_unsent(mut c.recovery)
+}
+
+/// Ends the connection at once, telling nobody.
+priv fn end_silently(mut c: Connection, move cause: CloseCause) {
+    if c.phase is .Open { c.events.push(.Closed(cause)) }
+    c.phase = .Over
+    abandon_unsent(mut c.recovery)
+}
+
+/// Deals with an authentic packet, whose frames are in `c.payload`, after we closed. If the peer
+/// closed too, that's all. Otherwise it may have missed our CONNECTION_CLOSE, which is sent again
+/// after 1, 2, 4, 8 and so on packets, so that two peers can't keep each other busy.
+priv fn answer_while_closing(mut c: Connection, kind: PacketKind) {
+    let at: u64 = 0
+    while (try next_frame(c.payload, mut at, kind)) is .Ok(.Some(frame)) {
+        if frame is .Close { .. } | .ApplicationClose { .. } { return start_draining(mut c, .Local) }
+    }
+    c.closing.answered += 1
+    if c.closing.answered & (c.closing.answered - 1) == 0 { c.closing.due = true }
+}
+
+/// Builds a datagram with our CONNECTION_CLOSE at every level the server might need it at (RFC 9000
+/// section 10.2.3).
+///
+/// That is the highest one. A server that hasn't seen our Finished can't read 1-RTT packets, so until
+/// the handshake is confirmed a Handshake packet says it too. An Initial never needs to join them: we
+/// have Handshake keys only once the server does.
+priv fn build_close(mut c: Connection, mut batch: Batch) fails { Unencodable } {
+    c.closing.due = false
+    let top: u64 = if c.keys[2] is .Some(_) { 2 } else if c.keys[1] is .Some(_) { 1 } else { 0 }
+    let first: u64 = if top == 2 && c.keys[1] is .Some(_) { 1 } else { top }
+    for s in first..=top {
+        if !can_seal(c, s, 1) { return }
+    }
+    for s in first..=top {
+        let h = next_header(c, SPACES[s])?
+        let room = packet_room(c.writer, batch, h, initial_token(c.token, s).len(), MAX_DATAGRAM)?
+        c.frames.clear()
+        c.sent_frames.clear()
+        let reason = Chunk { at: 0, len: c.closing.reason.len() }
+        let source = std.bytes.of_str(c.closing.reason)
+        let frame: Frame = if c.closing.application is .Some(code) {
+            // Others could read an application's code in a lower level (RFC 9000 section 10.2.3).
+            if s == 2 { .ApplicationClose { code, reason } } else { .Close { error: .ApplicationError, frame_type: 0, reason: Chunk {} } }
+        } else {
+            .Close { error: c.closing.error, frame_type: c.closing.frame_type, reason: Chunk {} }
+        }
+        write_frame(mut c.frames, frame, source)?
+        seal_frames(mut c, mut batch, h, room, false, s == top)?
+    }
+}

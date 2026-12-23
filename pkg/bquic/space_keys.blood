@@ -1,0 +1,74 @@
+/// The keys of one packet number space, and what goes with a space in packets and in TLS.
+namespace bquic
+
+/// Both directions' keys for one packet number space, as a client has them.
+priv linear struct SpaceKeys {
+    pub suite: tls.CipherSuite
+    pub seal: PacketKey
+    pub seal_header: HeaderKey
+    pub open: PacketKey
+    pub open_header: HeaderKey
+}
+
+/// Derives a client's keys. Both secrets still have to be wiped.
+priv fn client_keys(client: TrafficSecret, server: TrafficSecret) -> SpaceKeys {
+    SpaceKeys {
+        suite: client.suite(),
+        seal: client.packet_key(),
+        seal_header: client.header_key(),
+        open: server.packet_key(),
+        open_header: server.header_key(),
+    }
+}
+
+/// A client's Initial keys, from the first Destination Connection ID it sent or the one a Retry gave
+/// it (RFC 9001 section 5.2).
+priv fn client_initial_keys(dcid: ConnectionId) -> SpaceKeys {
+    let (client, server) = InitialSecrets.new(dcid.view_of()).into_parts()
+    let keys = client_keys(client, server)
+    client.wipe()
+    server.wipe()
+    keys
+}
+
+/// Zeroes the keys, if there are any.
+priv fn wipe_keys(move keys: Option<SpaceKeys>) {
+    match move keys {
+        .Some(k) => {
+            let SpaceKeys { suite: _, seal, seal_header, open, open_header } = k
+            seal.wipe()
+            seal_header.wipe()
+            open.wipe()
+            open_header.wipe()
+        }
+        .None => {}
+    }
+}
+
+/// The space a packet belongs to. `.None` for 0-RTT, which only a server receives.
+priv fn received_space(kind: PacketKind) -> Option<Space> {
+    match kind {
+        .Initial => .Some(.Initial)
+        .Handshake => .Some(.Handshake)
+        .OneRtt => .Some(.Application)
+        .ZeroRtt => .None
+    }
+}
+
+/// The packets we send in `space`.
+priv fn sending_kind(space: Space) -> PacketKind {
+    match space {
+        .Initial => .Initial
+        .Handshake => .Handshake
+        .Application => .OneRtt
+    }
+}
+
+/// The level of the CRYPTO data in `space`.
+priv fn crypto_level(space: Space) -> bquic.tls.Level {
+    match space {
+        .Initial => .Initial
+        .Handshake => .Handshake
+        .Application => .OneRtt
+    }
+}
