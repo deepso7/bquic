@@ -5,7 +5,7 @@
 /// update only moves keys that are there already: how long a packet takes to process doesn't tell which
 /// key it needed (RFC 9001 sections 6.3 and 9.5).
 ///
-/// - `start_updates` when the first 1-RTT keys come.
+/// - `start_updates` when the first 1-RTT keys come, or `begin_updates` and `complete_updates`.
 /// - A packet is opened with the key that `choose_key` names, and only that one. Then call
 ///   `follow_update` if that was the next key and `packet_opened` if not, and `ack_taken` for every ACK
 ///   frame in it.
@@ -59,6 +59,15 @@ priv fn no_updates() -> KeyUpdates {
     KeyUpdates { seal_secret: .None, open_secret: .None, next_seal: .None, next_open: .None, old_open: .None }
 }
 
+/// Starts with the secret that a server seals with. The other follows with `complete_updates`.
+priv fn begin_updates(mut u: KeyUpdates, move seal: TrafficSecret) { wipe_secret(std.mem.replace(mut u.seal_secret, .Some(move seal))) }
+
+/// Prepares the first update, once a server has the client's secret too.
+priv fn complete_updates(mut u: KeyUpdates, move open: TrafficSecret) {
+    wipe_secret(std.mem.replace(mut u.open_secret, .Some(move open)))
+    prepare_keys(mut u)
+}
+
 /// Prepares the first update. `seal` and `open` are the secrets of generation 0, which still have to be
 /// wiped.
 priv fn start_updates(mut u: KeyUpdates, seal: TrafficSecret, open: TrafficSecret) {
@@ -80,6 +89,8 @@ priv fn next_generation(s: TrafficSecret) -> (TrafficSecret, PacketKey) {
 /// measure, so call it when nothing depends on a packet that has just arrived (RFC 9001 section 9.5).
 priv fn prepare_keys(mut u: KeyUpdates) {
     if u.next_seal is .Some(_) || u.next_open is .Some(_) { return }
+    // A server gets them one after the other.
+    if u.seal_secret is .None || u.open_secret is .None { return }
     let seal = std.mem.replace(mut u.seal_secret, .None)
     let open = std.mem.replace(mut u.open_secret, .None)
     if seal is .Some(s) && open is .Some(o) { start_updates(mut u, s, o) }
@@ -176,7 +187,7 @@ priv fn follow_update(mut keys: SpaceKeys, mut u: KeyUpdates, number: u64, next_
     let is_peers = u.sealing == u.opening
     if is_peers && u.opening > 0 && !u.is_answered { fail .KeyUpdateError }
     let .Some(next) = std.mem.replace(mut u.next_open, .None) else { fail .InternalError }
-    wipe_key(std.mem.replace(mut u.old_open, .Some(std.mem.replace(mut keys.open, move next))))
+    wipe_key(std.mem.replace(mut u.old_open, std.mem.replace(mut keys.open, .Some(move next))))
     u.old_until = .Some(later(at, three_ptos))
     u.opening += 1
     u.packet = u.opening

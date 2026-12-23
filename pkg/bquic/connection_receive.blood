@@ -1,10 +1,10 @@
 /// The receiving half of a `Connection`: datagrams, packets and frames.
 namespace bquic
 
-/// The most packets kept until their keys come, which is more than a server's first flight.
+/// The most packets kept until their keys come, which is more than either side's first flight.
 priv const MAX_EARLY_PACKETS: u64 = 16
 
-/// The longest of them. Longer packets are dropped, and the server sends them again.
+/// The longest of them. Longer packets are dropped, and the peer sends them again.
 priv const MAX_EARLY_LEN: u64 = 2048
 
 /// The most PATH_CHALLENGE frames answered in one go.
@@ -38,18 +38,27 @@ pub fn Connection.receive(mut c: Connection, mut batch: Batch, now: std.time.Ins
 priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant) {
     let reader = std.mem.replace(mut c.reader, PacketReader {})
     reader.packets.clear()
+    // A client may only move once the handshake is confirmed (RFC 9000 section 9).
+    let may_move = is_server(c) && c.confirmed
     for d in 0..batch.items.len() {
-        if batch.items[d].peer == c.address { find_packets(mut reader, batch, d, LOCAL_ID_LEN) }
+        if may_move || batch.items[d].peer == c.path.address { find_packets(mut reader, batch, d, LOCAL_ID_LEN) }
     }
     let i: u64 = 0
     for d in 0..batch.items.len() {
-        if batch.items[d].peer != c.address { continue }
+        let is_here = batch.items[d].peer == c.path.address
+        if is_here {
+            // Whatever is in it (RFC 9000 section 8.1).
+            c.path.received += batch.items[d].len
+            heed_limit(mut c)
+        } else if !may_move {
+            continue
+        }
         let good = false
         while i < reader.packets.len() && reader.packets[i].datagram == d {
             if read_packet(mut c, mut reader, mut batch, i, at) { good = true }
             i += 1
         }
-        if !good { check_stateless_reset(mut c, datagram_bytes(batch, d)) }
+        if !good && is_here { check_stateless_reset(mut c, datagram_bytes(batch, d)) }
     }
     c.reader = move reader
 }
@@ -69,24 +78,41 @@ priv fn read_packet(mut c: Connection, mut reader: PacketReader, mut batch: Batc
     }
     let .Some(space) = received_space(p.kind) else { return false }
     let s = space_index(space)
-    if p.dcid != c.local_id { return false }
-    // Only a client sends tokens (RFC 9000 section 17.2.2).
-    if p.token.len != 0 { return false }
-    if !(p.kind is .OneRtt) && c.server_id is .Some(id) && p.scid != id { return false }
-    if c.keys[s] is .None {
+    if is_server(c) {
+        // A client uses the ID it made up until it knows ours (RFC 9000 section 7.2). A token can only be
+        // from a server before this one, and then it means nothing (section 8.1.3).
+        if p.dcid != c.local_id && !(s == 0 && p.dcid == c.original_id) { return false }
+        // RFC 9000 section 14.1.
+        if s == 0 && batch.items[d].len < MIN_INITIAL_DATAGRAM { return false }
+    } else {
+        // Only a client sends tokens (RFC 9000 section 17.2.2).
+        if p.dcid != c.local_id || p.token.len != 0 { return false }
+    }
+    if !(p.kind is .OneRtt) && c.peer_id is .Some(id) && p.scid != id { return false }
+    if !can_open(c, s) {
         keep_early(mut c, space, datagram_bytes(batch, d)[p.start..p.end], at)
         return false
     }
     let .Some(number) = open_received(mut c, mut reader, mut batch, i, s, at) else { return false }
 
+    // It has read our Initial, so it is where it says, and needs no more of those (RFC 9000 section 8.1,
+    // RFC 9001 section 4.9.1).
+    if is_server(c) && s == 1 && !c.path.validated {
+        c.path.validated = true
+        heed_limit(mut c)
+        discard_keys(mut c, .Initial, at)
+    }
+    c.is_stray = batch.items[d].peer != c.path.address
     if c.phase is .Closing(_) {
-        answer_while_closing(mut c, p.kind)
+        // Nothing goes to an address we don't know (RFC 9000 section 10.2.1).
+        if !c.is_stray { answer_while_closing(mut c, p.kind) }
         return true
     }
     if !(c.phase is .Open) || !is_new_number(c.seen[s], number) { return true }
-    // The server's first Initial settles which ID we send to (RFC 9000 section 7.2).
-    if c.server_id is .None {
-        c.server_id = .Some(p.scid)
+    if c.is_stray && !heed_stray(mut c, number, batch.items[d]) { return true }
+    // The peer's first Initial settles which ID we send to (RFC 9000 section 7.2).
+    if c.peer_id is .None {
+        c.peer_id = .Some(p.scid)
         c.peer_ids.active[0].id = p.scid
     }
     let payload = std.mem.replace(mut c.payload, std.bytes.Bytes.new())
@@ -102,12 +128,16 @@ priv fn read_packet(mut c: Connection, mut reader: PacketReader, mut batch: Batc
     }
     c.payload = move payload
     if c.phase is .Open {
-        record_received(mut c.seen[s], number, eliciting, at)
+        // Unless it made its own keys obsolete.
+        if can_open(c, s) { record_received(mut c.seen[s], number, eliciting, at) }
         c.active_at = std.num.max<std.time.Instant>(c.active_at, at)
         c.asked = false
     }
     true
 }
+
+/// Whether there are keys to read packets in the space with this index.
+priv fn can_open(c: Connection, s: u64) -> bool { c.keys[s] is .Some(keys) && keys.open is .Some(_) }
 
 /// Keeps a packet whose keys haven't come yet, if it is reasonable to (RFC 9001 section 5.7).
 priv fn keep_early(mut c: Connection, space: Space, bytes: [u8], at: std.time.Instant) {
@@ -120,7 +150,7 @@ priv fn keep_early(mut c: Connection, space: Space, bytes: [u8], at: std.time.In
     if c.early.len() == MAX_EARLY_PACKETS || bytes.len() > MAX_EARLY_LEN { return }
     let batch = Batch.new()
     batch.bytes.push_bytes(bytes)
-    batch.items.push(Datagram { at: 0, len: bytes.len(), peer: c.address })
+    batch.items.push(Datagram { at: 0, len: bytes.len(), peer: c.path.address })
     c.early.push(EarlyPacket { batch, at })
 }
 
@@ -129,10 +159,12 @@ priv fn open_received(mut c: Connection, mut reader: PacketReader, mut batch: Ba
     let .Some(keys) = c.keys[s] else { return .None }
     let limit = integrity_limit(keys.suite)
     if c.forged > limit { return .None }
-    let h = uncover_packet(mut reader, mut batch, i, keys.open_header, c.seen[s].largest)?
+    let .Some(open) = keys.open else { return .None }
+    let .Some(open_header) = keys.open_header else { return .None }
+    let h = uncover_packet(mut reader, mut batch, i, open_header, c.seen[s].largest)?
     let choice: KeyChoice = if s == 2 { choose_key(c.updates, h.key_phase, h.number) } else { .Current }
     try {
-        open_with_choice(c.updates, keys.open, choice, reader, batch, i, h, mut c.payload)?
+        open_with_choice(c.updates, open, choice, reader, batch, i, h, mut c.payload)?
         if choice is .Next {
             follow_peer(mut c, h.number, at)?
         } else if s == 2 {
@@ -185,6 +217,8 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
             if space is .Application { ack_taken(mut c.updates, largest, at) catch { error => fail FrameError { error, frame_type } } }
         }
         .Crypto { offset, data } => take_crypto(mut c, space, offset, chunk_bytes(payload, data))?
+        // Only a server sends these (RFC 9000 sections 19.7 and 19.20).
+        .NewToken(_) | .HandshakeDone if is_server(c) => fail FrameError { error: .ProtocolViolation, frame_type }
         // Tokens for later connections. We don't keep any, and need not (RFC 9000 section 8.1.3).
         .NewToken(_) => {}
         // Lower limits than before mean nothing (RFC 9000 sections 4.1 and 4.6).
@@ -207,16 +241,16 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         }
         // We issue one ID, which the packet with this frame was sent to (RFC 9000 section 19.16).
         .RetireConnectionId(_) => fail FrameError { error: .ProtocolViolation, frame_type }
-        // One that is left out can be asked again (RFC 9000 section 8.2.2).
-        .PathChallenge(data) => {
+        // One that is left out can be asked again (RFC 9000 section 8.2.2). The answer has to go where the
+        // question came from.
+        .PathChallenge(data) => if !c.is_stray {
             // Any older ones are acknowledged or lost by now, or soon will be.
             let known = c.recovery.spaces[2].largest_acked
             c.answers.retain { number => !(known is .Some(top) && number <= top) }
             let is_flood = c.challenges.len() == MAX_CHALLENGES || c.answers.len() >= MAX_UNACKED_FOR_CHALLENGES
             if !is_flood { c.challenges.push(data) }
         }
-        // We never ask, so it answers nothing (RFC 9000 section 19.18).
-        .PathResponse(_) => {}
+        .PathResponse(data) => take_path_response(mut c, data)
         .Close { error, reason, .. } => {
             start_draining(mut c, .Transport { error, reason: std.text.from_utf8_lossy(chunk_bytes(payload, reason)), by_peer: true })
         }
