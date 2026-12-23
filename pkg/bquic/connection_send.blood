@@ -304,8 +304,7 @@ priv fn answer_challenges(mut c: Connection, room: u64) fails { Unencodable } {
 /// go out even if the congestion window is full, and have timers of their own. So a client that keeps moving
 /// and acknowledges nothing would add one each time.
 priv fn is_spare(c: Connection) -> bool {
-    let remembered = bytes_in_flight(c.recovery) + c.recovery.spaces[2].bytes_behind
-    if c.probing || remembered < 2 * c.recovery.window.size { return false }
+    if c.probing || bytes_in_flight(c.recovery) < 2 * c.recovery.window.size { return false }
     // PATH_CHALLENGE, PATH_RESPONSE and PING frames aren't listed.
     for f in c.work.sent_frames { if !(f is .Ack(_)) { return false } }
     true

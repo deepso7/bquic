@@ -79,7 +79,9 @@ priv struct Recovery {
     pub patience: Patience = Patience {}
     /// The window as it was before the last recovery period, for as long as that may have been a mistake.
     priv window_before: Option<Window> = .None
-    /// How many packets were lost since that period began, and haven't been acknowledged after all.
+    /// The number of that period.
+    priv period: u64 = 0
+    /// How many packets were lost since it began, and haven't been acknowledged after all.
     priv still_lost: u64 = 0
     /// Those that the last ACK frame acknowledged after all.
     priv late: Vec<LostPacket> = []
@@ -95,9 +97,6 @@ priv struct Recovery {
     priv confirmed: bool = false
     /// Whether the amplification limit lets nothing out (RFC 9000 section 8). Set it with `set_blocked`.
     priv is_blocked: bool = false
-    /// When the path last changed. What was sent up to then says nothing about it (RFC 9000 section
-    /// 9.4).
-    priv path_since: Option<std.time.Instant> = .None
     /// Whether the peer has acknowledged a Handshake packet.
     priv handshake_acked: bool = false
     /// The peer's transport parameters, or their defaults (RFC 9000 section 18.2).
@@ -210,7 +209,7 @@ priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64,
     take_late(mut r.spaces[i], payload, ranges, mut r.late)
     if !r.late.is_empty() { learn_patience(mut r, i, now) }
     if !found.any && r.late.is_empty() { return }
-    if found.rtt_from is .Some(sent_at) && !(r.path_since is .Some(since) && sent_at <= since) {
+    if found.rtt_from is .Some(sent_at) {
         let latest = std.num.max<i64>(std.time.since(sent_at, now).ns, 0)
         add_rtt_sample(mut r.rtt, std.time.Duration { ns: latest }, peer_ack_delay(r, space, delay))
         if r.sampled_at is .None { r.sampled_at = .Some(now) }
@@ -227,10 +226,9 @@ priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64,
 priv fn learn_patience(mut r: Recovery, i: u64, now: std.time.Instant) {
     let top = r.spaces[i].largest_acked ?? 0
     for p in r.late {
-        if r.path_since is .Some(since) && p.sent_at <= since { continue }
         r.patience.packets = std.num.max<u64>(r.patience.packets, std.num.min<u64>(top - p.number + 1, MAX_PACKET_THRESHOLD))
         while r.patience.eighths < MAX_EIGHTHS && later(p.sent_at, loss_delay(r.rtt, r.patience.eighths)) <= now { r.patience.eighths *= 2 }
-        if r.window.recovery_from is .Some(from) && p.lost_at >= from { r.still_lost = r.still_lost.saturating_sub(1) }
+        if p.period == r.period { r.still_lost = r.still_lost.saturating_sub(1) }
     }
     if r.still_lost > 0 { return }
     let .Some(before) = r.window_before else { return }
@@ -248,9 +246,12 @@ priv fn find_losses(mut r: Recovery, i: u64, now: std.time.Instant) -> bool {
     if shrunk {
         r.is_recovering = true
         r.window_before = .Some(before)
+        r.period += 1
         r.still_lost = 0
     }
     r.still_lost += found.count
+    let known = r.spaces[i].lost.len()
+    for k in known.saturating_sub(found.count)..known { r.spaces[i].lost[k].period = r.period }
     // max_ack_delay counts in every space here (RFC 9002 section 7.6.1).
     let limit = pto_interval(r, .Application).ns.to_u64().saturating_mul(PERSISTENT_CONGESTION_THRESHOLD)
     if found.span.ns.to_u64() <= limit { return shrunk }
@@ -370,17 +371,19 @@ priv fn set_blocked(mut r: Recovery, is_blocked: bool, now: std.time.Instant) {
     arm_timer(mut r, now)
 }
 
-/// Starts anew on a path with nothing in common with the one before (RFC 9000 section 9.4). Packets sent
-/// up to now are still acknowledged and lost, but neither moves the window or the RTT, nor do they take up
-/// room in the window.
-priv fn change_path(mut r: Recovery, now: std.time.Instant) {
+/// Starts anew on a path with nothing in common with the one before (RFC 9000 section 9.4), on which 1-RTT
+/// packet `first` was the first. Those before it went elsewhere, so they are forgotten. Their frames are in
+/// `resend`. Were they kept, a client could make them pile up by moving again and again.
+priv fn change_path(mut r: Recovery, first: u64, now: std.time.Instant) {
     r.rtt = RttEstimator {}
-    r.window = Window { recovery_from: .Some(now) }
+    r.window = Window {}
     r.pacer = Pacer { filled_at: now }
     r.patience = Patience {}
     r.window_before = .None
-    r.path_since = .Some(now)
-    for i in 0..3 { leave_path(mut r.spaces[i]) }
+    r.still_lost = 0
+    r.acked.clear()
+    r.resend.clear()
+    forget_before(mut r.spaces[2], first, mut r.resend)
     r.sampled_at = .None
     r.pto_count = 0
     arm_timer(mut r, now)
