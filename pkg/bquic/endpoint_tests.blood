@@ -483,8 +483,8 @@ test "clients over the limits are refused or ignored" {
     pass_time(mut n, 100)
     assert n.guests[refused].events == [.Closed(.Transport { error: .ConnectionRefused, reason: "", by_peer: true })]
     assert n.server.connection_count() == 3 && n.host.connected.len() == 3
-    // The refusal takes 1200 bytes, so it isn't for less.
-    assert total_len(answer_to(mut n, hollow_initial(b"12345678", 1200)?, client_address(9))) == 1200
+    // The refusal isn't padded, and a datagram that is too short gets none.
+    assert total_len(answer_to(mut n, hollow_initial(b"12345678", 1200)?, client_address(9))) < 60
     assert answer_to(mut n, hollow_initial(b"12345678", 1199)?, client_address(9)) == []
 }
 
@@ -761,4 +761,38 @@ test "a connection that can't build a packet leaves the datagrams of the next al
     n.server.transmit(mut batch, at_ms(n.ms))
     assert n.server.slots[first].connection[0].close_cause() is .Some(_) && batch.items.len() == 16
     for d in 0..16 { assert frames_for_guest(n, 1 - first, datagram_bytes(batch, d)).len() > 0 }
+}
+
+/// How many datagrams follow when a server gets `first`, which claims to come from another server or from itself.
+/// Those take no clients if `is_full`.
+priv fn echoes(first: [u8], from_itself: bool, is_full: bool) -> u64 fails { bquic.tls.PlanFailed, BadServerConfig } {
+    let a = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, ..test_server_config()? })?
+    defer wipe_net(move a)
+    let b = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, ..test_server_config()? })?
+    defer wipe_net(move b)
+    // Whom a datagram is to, and what is in it.
+    let air: Vec<(u64, Vec<u8>)> = [(0, first.to_vec())]
+    let count: u64 = 0
+    while air.len() > 0 && count < 1000 {
+        let (to, bytes) = air.try_remove(0) ?? break
+        let from = if from_itself { to } else { 1 - to }
+        let said = if to == 0 { answer_to(mut a, bytes, client_address(from)) } else { answer_to(mut b, bytes, client_address(from)) }
+        for d in said { air.push((from, d.clone())) }
+        count += said.len()
+    }
+    count
+}
+
+test "two servers don't go on answering each other, nor one itself" {
+    let long: Vec<u8> = Vec.filled(200, 7u8)
+    let firsts: Vec<Vec<u8>> = [
+        hollow_initial(b"12345678", 1200)?, long_header(1, 0xc0, b"12345678", b"abcdefgh", 1200)?, long_header(9, 0xc0, b"12345678", b"abcdefgh", 1200)?,
+        long_header(9, 0xc0, long, long, 1200)?, long_header(0, 0xc0, b"12345678", b"abcdefgh", 1200)?, first_datagrams(0, 0)?[0].clone(), Vec.filled(1200, 0x41u8),
+    ]
+    for first in firsts {
+        for (from_itself, is_full) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Each Stateless Reset is a byte shorter than the one before.
+            assert echoes(first, from_itself, is_full)? <= 25
+        }
+    }
 }

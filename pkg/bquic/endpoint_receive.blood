@@ -141,6 +141,10 @@ priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: ConnectionId, re
 }
 
 /// Turns a client away (RFC 9000 section 5.2.2), without keeping anything of it.
+///
+/// Nobody knows yet whether it is a client. So the answer isn't padded, which only ack-eliciting packets
+/// have to be (RFC 9000 section 14.1): in 1200 bytes, another server that is full would refuse it in turn,
+/// and so on for ever.
 priv fn refuse_client(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr) {
     if e.loose.items.len() >= MAX_LOOSE { return }
     let at = e.loose.bytes.len()
@@ -150,8 +154,10 @@ priv fn refuse_client(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAdd
     let frames = std.bytes.Bytes.new()
     try {
         write_frame(mut frames, .Close { error: .ConnectionRefused, frame_type: 0, reason: Chunk {} }, b"")?
-        seal_packet(mut writer, mut e.loose, h, b"", keys.seal, frames, b"", b"", .Some(to))?
+        // As if more would follow, or it would be padded.
+        seal_packet(mut writer, mut e.loose, h, b"", keys.seal, frames, b"", b"", .None)?
         protect_packets(mut writer, mut e.loose, .Initial, keys.seal_header)?
+        e.loose.items.push(Datagram { at, len: e.loose.bytes.len() - at, peer: to })
     } catch {
         Unencodable {} | Unsampleable {} => e.loose.bytes.truncate(at)
     }
