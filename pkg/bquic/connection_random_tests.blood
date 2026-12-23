@@ -102,7 +102,7 @@ priv fn client_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air:
     }
     take_events(mut w, mut c)
     c.sent(mut unsent, 0, now)
-    if c.phase is .Draining(_) && !unsent.items.is_empty() { blame(mut w, "kept something to send after the end") }
+    if c.phase is .Draining(_) | .Over && !unsent.items.is_empty() { blame(mut w, "kept something to send after the end") }
     let was_empty = unsent.items.is_empty()
     let any = c.transmit(mut unsent, now)
     if any == unsent.items.is_empty() { blame(mut w, "transmit said the wrong thing") }
@@ -149,7 +149,7 @@ priv fn server_turn(mut w: Watch, mut s: TestServer, mut air: Vec<Travelling>, m
 priv fn draw_script(mut t: std.Tape, hostile: bool) -> ServerScript {
     let script = usual_server()
     if t.pick(3) == 1 { script.plan.group = .Secp256r1 }
-    let token_len = [0u64, 0, 20, 600, if hostile { 600 } else { MAX_TOKEN_LEN }][t.pick(5)]
+    let token_len = [0u64, 0, 20, 600, MAX_TOKEN_LEN][t.pick(5)]
     script.retry_token = Vec.filled(token_len, 5u8)
     script.id = [id_of(b"server-1"), id_of(b""), id_of(b"a server ID 20 long!")][t.pick(3)]
     script.plan.parameters.max_ack_delay_ms = [25u64, 0, 16383][t.pick(3)]
