@@ -244,7 +244,7 @@ pub fn Connection.deadline(c: Connection) -> Option<std.time.Instant> {
     for s in c.seen {
         if s.ack_at is .Some(due) && due > c.clock { at = std.num.min<std.time.Instant>(at, due) }
     }
-    // Congestion: when pacing allows the next packet.
+    if pacing_deadline(c) is .Some(due) && due > c.clock { at = std.num.min<std.time.Instant>(at, due) }
     .Some(at)
 }
 

@@ -126,14 +126,18 @@ priv struct NewlyAcked {
     pub any: bool = false
     /// When the packet to measure the RTT with was sent, if there is one (RFC 9002 section 5.1).
     pub rtt_from: Option<std.time.Instant> = .None
+    /// The size of those that were in flight and sent after `take_ack`'s `since`.
+    pub bytes: u64 = 0
 }
 
 /// Processes the `largest` and `ranges` of an ACK frame in `payload`, and adds the frames of the
-/// packets it newly acknowledges to `acked`. `detect_lost` must follow if there were any.
+/// packets it newly acknowledges to `acked`. `detect_lost` must follow if there were any. `since` is
+/// when the last recovery period began: packets sent up to then don't count in `bytes`.
 ///
 /// Acknowledging a packet that wasn't sent, or not yet, is a `ProtocolViolation` (RFC 9000 section
 /// 13.1). Nothing has changed then.
-priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRanges, mut acked: Vec<SentFrame>) -> NewlyAcked fails { TransportError } {
+priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRanges, since: Option<std.time.Instant>, mut acked: Vec<SentFrame>) -> NewlyAcked
+    fails { TransportError } {
     if !(s.largest_sent is .Some(top) && largest <= top) { fail .ProtocolViolation }
     // A new largest number counts even if its packet was over MAX_PASSIVE_PACKETS: older ones may be
     // lost now.
@@ -157,6 +161,7 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
         copy_frames(s, p, mut acked)
         result.any = true
         if p.kind is .Eliciting { eliciting = true }
+        if !(p.kind is .Passive) && !(since is .Some(from) && p.sent_at <= from) { result.bytes += p.bytes.to_u64() }
         if p.number == largest { largest_at = .Some(p.sent_at) }
     }
     if eliciting { result.rtt_from = largest_at }
@@ -170,11 +175,27 @@ priv fn packets_through(s: SentPackets, number: u64) -> u64 {
     i
 }
 
+/// What the loss of packets says about the path.
+@derive(Copy, Eq, Show)
+priv struct NewlyLost {
+    /// When the last of them was sent, not counting those that weren't in flight.
+    pub latest: Option<std.time.Instant> = .None
+    /// The longest time between two ack-eliciting ones such that everything sent in between was lost
+    /// too (RFC 9002 section 7.6.2).
+    pub span: std.time.Duration = std.time.Duration { ns: 0 }
+}
+
 /// Removes the packets that are lost, and adds their frames to `lost` (RFC 9002 section 6.1). Sets
-/// `loss_at` if others will be.
-priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, now: std.time.Instant, mut lost: Vec<SentFrame>) {
+/// `loss_at` if others will be. Only packets sent after `sampled_at`, the time of the first RTT
+/// sample, count for the `span` of the result.
+priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, sampled_at: Option<std.time.Instant>, now: std.time.Instant, mut lost: Vec<SentFrame>) -> NewlyLost {
     s.loss_at = .None
-    let .Some(top) = s.largest_acked else { return }
+    let result = NewlyLost {}
+    let .Some(top) = s.largest_acked else { return result }
+    // The run of lost packets that the walk is in: its lowest number so far, and when its last
+    // ack-eliciting packet was sent.
+    let run_from: Option<u64> = .None
+    let run_end: Option<std.time.Instant> = .None
     let i = packets_through(s, top)
     // Those that stay are moved up against the later ones, so that the rest can be dropped.
     let gone = i
@@ -185,8 +206,17 @@ priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, now: std.time.
         let due = later(p.sent_at, delay)
         if top - p.number >= PACKET_THRESHOLD || due <= now {
             leave_flight(mut s, p)
+            // A missing number may have been acknowledged before.
+            if run_from != .Some(p.number + 1) { run_end = .None }
+            run_from = .Some(p.number)
+            if p.kind is .Eliciting && sampled_at is .Some(from) && p.sent_at > from {
+                if run_end is .None { run_end = .Some(p.sent_at) }
+                if run_end is .Some(end) { result.span = std.num.max<std.time.Duration>(result.span, std.time.since(p.sent_at, end)) }
+            }
             // Only packets in flight can be lost. The others are just forgotten.
-            if !(p.kind is .Passive) { copy_frames(s, p, mut lost) }
+            if p.kind is .Passive { continue }
+            copy_frames(s, p, mut lost)
+            if result.latest is .None { result.latest = .Some(p.sent_at) }
             continue
         }
         // The last one set is the earliest, since packets are sent in order.
@@ -199,7 +229,11 @@ priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, now: std.time.
     let first = if queue_len(s.packets) > 0 { s.packets.items[s.packets.head].first_frame } else { s.frames_gone + queue_len(s.frames) }
     drop_queued(mut s.frames, first - s.frames_gone)
     s.frames_gone = first
+    result
 }
+
+/// Whether an ack-eliciting packet is in flight or was built.
+priv fn has_eliciting(s: SentPackets) -> bool { queue_len(s.packets) > s.passive }
 
 /// Stops counting a packet that was sent.
 priv fn leave_flight(mut s: SentPackets, p: SentPacket) {

@@ -1,0 +1,126 @@
+/// Congestion control and pacing (RFC 9002 section 7): how much may be in flight, and how fast it
+/// goes out.
+///
+/// `Window` is NewReno. Another controller would replace it alone: `Pacer` only needs the size of the
+/// window. `Recovery` feeds both, and `send_allowance` there combines them.
+namespace bquic
+
+/// kInitialWindow: ten datagrams (RFC 9002 section 7.2).
+priv const INITIAL_WINDOW: u64 = 10 * MAX_DATAGRAM
+
+/// kMinimumWindow (RFC 9002 section 7.2).
+priv const MIN_WINDOW: u64 = 2 * MAX_DATAGRAM
+
+/// The congestion window, which starts in slow start.
+@derive(Copy, Eq, Show)
+priv struct Window {
+    /// The most bytes that may be in flight.
+    pub size: u64 = INITIAL_WINDOW
+    /// ssthresh. Below it the window is in slow start.
+    priv threshold: u64 = std.u64.MAX
+    /// When the last recovery period began. It lasts until a packet sent later is acknowledged.
+    priv recovery_from: Option<std.time.Instant> = .None
+    /// Bytes acknowledged in congestion avoidance that haven't counted towards growth yet.
+    priv credit: u64 = 0
+}
+
+/// Grows the window for `bytes` newly acknowledged, of packets that were in flight and sent after
+/// `recovery_from`. Not to be called while the window is underused (RFC 9002 section 7.8).
+priv fn grow_window(mut w: Window, bytes: u64) {
+    if w.size < w.threshold {
+        w.size += bytes
+        return
+    }
+    // One datagram for each whole window acknowledged (RFC 9002 section 7.3.3).
+    w.credit += bytes
+    if w.credit >= w.size {
+        w.credit -= w.size
+        w.size += MAX_DATAGRAM
+    }
+}
+
+/// Reacts to the loss of packets in flight, the last of which was sent at `sent_at`. Returns whether
+/// this began a recovery period: losses from before the current one change nothing (RFC 9002 section
+/// 7.3.2).
+priv fn shrink_window(mut w: Window, sent_at: std.time.Instant, now: std.time.Instant) -> bool {
+    let is_old = w.recovery_from is .Some(from) && sent_at <= from
+    if is_old { return false }
+    w.recovery_from = .Some(now)
+    w.threshold = w.size / 2
+    w.size = std.num.max<u64>(w.threshold, MIN_WINDOW)
+    w.credit = 0
+    true
+}
+
+/// Starts again from the smallest window, after persistent congestion (RFC 9002 section 7.6.2).
+priv fn collapse_window(mut w: Window) {
+    w.size = MIN_WINDOW
+    w.recovery_from = .None
+    w.credit = 0
+}
+
+/// What a pause of the pacer is worth at most, unless a millisecond is worth more. Sixteen packets share
+/// one round of header protection.
+priv const PACED_BATCH: u64 = 16 * MAX_DATAGRAM
+
+/// The shortest pause, and how late a driver may wake up without losing any speed.
+priv const TIMER_SLACK_NS: u64 = 1_000_000
+
+/// A bucket of bytes that may be sent. It fills at 5/4 of a window per RTT (RFC 9002 section 7.7).
+///
+/// After sending, it lets nothing through for a while if it can't pay for another datagram, or if more
+/// is waiting for the window. Otherwise every ACK would release a datagram or two, and there would be
+/// no batches.
+@derive(Copy, Eq, Show)
+priv struct Pacer {
+    /// What is left to send, as of `filled_at`.
+    pub budget: u64 = INITIAL_WINDOW
+    priv filled_at: std.time.Instant = std.time.Instant { ns: 0 }
+    /// Whether to wait for `pause_end`.
+    pub paused: bool = false
+    /// Whether anything was sent since it was last filled.
+    priv used: bool = false
+}
+
+/// How many bytes `ns` nanoseconds are worth.
+priv fn paced_bytes(window: u64, rtt: std.time.Duration, ns: u64) -> u64 {
+    ns.saturating_mul(window.saturating_mul(5)) / (4 * std.num.max<u64>(rtt.ns.to_u64(), 1))
+}
+
+/// How long a pause lasts: a sixteenth of an RTT, less if that is worth more than `PACED_BATCH` and
+/// more if it isn't worth a datagram.
+priv fn pause_ns(window: u64, rtt: std.time.Duration) -> u64 {
+    let batch = std.num.clamp<u64>(window / 64 * 5, MAX_DATAGRAM, PACED_BATCH)
+    let rate = window.saturating_mul(5)
+    // Rounded up, so that the pause is worth the batch.
+    let ns = rtt.ns.to_u64().saturating_mul(4 * batch).saturating_add(rate - 1) / rate
+    std.num.max<u64>(ns, TIMER_SLACK_NS)
+}
+
+/// The most the bucket holds, and so the longest burst. That is the initial window, unless a pause
+/// and a late timer are worth more.
+priv fn most_paced(window: u64, rtt: std.time.Duration) -> u64 {
+    std.num.max<u64>(INITIAL_WINDOW, paced_bytes(window, rtt, pause_ns(window, rtt) + TIMER_SLACK_NS))
+}
+
+/// When a pause ends.
+priv fn pause_end(p: Pacer, window: u64, rtt: std.time.Duration) -> std.time.Instant {
+    later(p.filled_at, std.time.nanos(pause_ns(window, rtt)))
+}
+
+/// Fills the bucket, unless there is a pause that isn't over.
+priv fn fill_pacer(mut p: Pacer, window: u64, rtt: std.time.Duration, now: std.time.Instant) {
+    if p.paused && now < pause_end(p, window, rtt) { return }
+    let ns = now.ns.saturating_sub(p.filled_at.ns)
+    p.budget = std.num.min<u64>(p.budget.saturating_add(paced_bytes(window, rtt, ns)), most_paced(window, rtt))
+    p.filled_at = now
+    p.paused = false
+    p.used = false
+}
+
+/// Takes a packet of `bytes` out of the bucket. A probe may take more than there is.
+priv fn spend_paced(mut p: Pacer, bytes: u64) {
+    p.budget = p.budget.saturating_sub(bytes)
+    p.used = true
+    if p.budget < MAX_DATAGRAM { p.paused = true }
+}

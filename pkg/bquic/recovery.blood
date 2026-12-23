@@ -1,15 +1,11 @@
-/// Loss recovery for a connection (RFC 9002): what was sent in every packet number space, the RTT
-/// and the one timer.
+/// Loss recovery for a connection (RFC 9002): what was sent in every packet number space, the RTT,
+/// the one timer, and the congestion window and pacer that all spaces share.
 ///
-/// - Sending: seal a packet numbered `next_number`, then call `packet_built`. Once the socket has
-///   taken datagrams, call `datagrams_sent`: only that starts any clocks.
+/// - Sending: call `begin_sending`. While `send_allowance` isn't 0, seal a packet numbered
+///   `next_number` and call `packet_built`. Then call `end_sending`. Once the socket has taken
+///   datagrams, call `datagrams_sent`: only that starts any clocks.
 /// - After `ack_received`, handle `acked` and `resend`.
 /// - At `timer`, call `timer_fired`.
-///
-/// Milestone 3 adds congestion control here, since it is per path like the RTT. It learns of
-/// packets sent, acknowledged and lost at the places marked "Congestion". Until the handshake is
-/// confirmed, 1-RTT data must leave room in the window for Handshake data. No timer covers it then,
-/// so if it fills the window while Handshake data has to be sent again, nothing ever moves.
 namespace bquic
 
 /// A packet number space (RFC 9000 section 12.3).
@@ -50,6 +46,12 @@ priv enum TimerEvent {
     Probe { space: Space }
 }
 
+/// What 1-RTT packets leave of the window for Handshake data until the handshake is confirmed.
+priv const HANDSHAKE_ROOM: u64 = 2 * MAX_DATAGRAM
+
+/// kPersistentCongestionThreshold (RFC 9002 section 7.6.1).
+priv const PERSISTENT_CONGESTION_THRESHOLD: u64 = 3
+
 /// When to probe, and in which space.
 @derive(Copy)
 priv struct ProbeTime {
@@ -64,6 +66,8 @@ priv struct Recovery {
     /// 6.2.2.1).
     pub has_handshake_keys: bool = false
     pub rtt: RttEstimator = RttEstimator {}
+    pub window: Window = Window {}
+    pub pacer: Pacer = Pacer {}
     /// Indexed by `space_index`.
     pub spaces: [SentPackets; 3] = [SentPackets {}, SentPackets {}, SentPackets {}]
     /// When to call `timer_fired`.
@@ -74,6 +78,13 @@ priv struct Recovery {
     pub resend: Vec<SentFrame> = []
     /// How often the probe timeout has passed since the peer was last heard from.
     priv pto_count: u64 = 0
+    /// When the RTT was first measured.
+    priv sampled_at: Option<std.time.Instant> = .None
+    /// Whether the window or the pacer held something back when we last sent.
+    priv is_held: bool = false
+    /// Whether one datagram may go beyond the window, because a recovery period began (RFC 9002
+    /// section 7.3.2).
+    priv is_recovering: bool = false
     priv confirmed: bool = false
     /// Whether the peer has acknowledged a Handshake packet.
     priv handshake_acked: bool = false
@@ -101,6 +112,49 @@ priv fn packet_built(mut r: Recovery, space: Space, kind: SentKind, bytes: u64, 
     r.datagram_open = !last
     r.unsent[r.unsent.len() - 1].numbers[i] = .Some(r.spaces[i].next_number)
     add_built(mut r.spaces[i], kind, bytes, frames)
+    if kind is .Passive { return }
+    spend_paced(mut r.pacer, bytes)
+    r.is_recovering = false
+}
+
+/// Call this before building packets, or `send_allowance` stays what it was.
+priv fn begin_sending(mut r: Recovery, now: std.time.Instant) { fill_pacer(mut r.pacer, r.window.size, r.rtt.smoothed, now) }
+
+/// How many bytes may be sent now in ack-eliciting packets of `space`, headers included. It is 0 if
+/// that is less than a full datagram, so a packet of any size can go while it isn't.
+///
+/// Probes, and packets with nothing but ACK or CONNECTION_CLOSE frames, needn't ask (RFC 9002 sections
+/// 7, 7.5 and 7.7).
+priv fn send_allowance(r: Recovery, space: Space) -> u64 {
+    let bytes = if r.pacer.paused { 0 } else { std.num.min<u64>(window_room(r, space), r.pacer.budget) }
+    if bytes >= MAX_DATAGRAM { return bytes }
+    if holds_up_handshake(r, space) { MAX_DATAGRAM } else { 0 }
+}
+
+/// Whether handshake data must go whatever the window says. No timer covers 1-RTT packets until the
+/// handshake is confirmed, so if they fill a window that has shrunk, nothing else would ever move.
+priv fn holds_up_handshake(r: Recovery, space: Space) -> bool {
+    !(space is .Application) && !has_eliciting(r.spaces[0]) && !has_eliciting(r.spaces[1])
+}
+
+/// What the window leaves for packets of `space`.
+priv fn window_room(r: Recovery, space: Space) -> u64 {
+    let kept = if space is .Application && !r.confirmed { HANDSHAKE_ROOM } else { 0 }
+    let room = r.window.size.saturating_sub(bytes_in_flight(r) + kept)
+    if r.is_recovering { std.num.max<u64>(room, MAX_DATAGRAM) } else { room }
+}
+
+/// When `send_allowance` stops being 0, if only the pacer is in the way.
+priv fn pacer_opens(r: Recovery, space: Space) -> Option<std.time.Instant> {
+    if !r.pacer.paused || window_room(r, space) < MAX_DATAGRAM { return .None }
+    .Some(pause_end(r.pacer, r.window.size, r.rtt.smoothed))
+}
+
+/// Call this after building packets. `is_waiting` says whether anything ack-eliciting is left to send.
+/// If not, and there was still room, the window doesn't grow (RFC 9002 section 7.8).
+priv fn end_sending(mut r: Recovery, is_waiting: bool) {
+    r.is_held = is_waiting || bytes_in_flight(r) + MAX_DATAGRAM > r.window.size
+    if is_waiting && r.pacer.used { r.pacer.paused = true }
 }
 
 /// The first `count` unsent datagrams went out, or failed for good.
@@ -113,7 +167,6 @@ priv fn datagrams_sent(mut r: Recovery, count: u64, now: std.time.Instant) {
         }
     }
     r.unsent.drop_front(taken)
-    // Congestion: packets sent.
     arm_timer(mut r, now)
 }
 
@@ -140,17 +193,31 @@ priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64,
     let i = space_index(space)
     r.acked.clear()
     r.resend.clear()
-    let found = take_ack(mut r.spaces[i], payload, largest, ranges, mut r.acked)?
+    let found = take_ack(mut r.spaces[i], payload, largest, ranges, r.window.recovery_from, mut r.acked)?
     if !found.any { return }
     if found.rtt_from is .Some(sent_at) {
         let latest = std.num.max<i64>(std.time.since(sent_at, now).ns, 0)
         add_rtt_sample(mut r.rtt, std.time.Duration { ns: latest }, peer_ack_delay(r, space, delay))
+        if r.sampled_at is .None { r.sampled_at = .Some(now) }
     }
-    detect_lost(mut r.spaces[i], loss_delay(r.rtt), now, mut r.resend)
-    // Congestion: packets acknowledged and lost.
+    let shrunk = find_losses(mut r, i, now)
+    if r.is_held && !shrunk { grow_window(mut r.window, found.bytes) }
     if space is .Handshake { r.handshake_acked = true }
     if knows_client_validated(r) { r.pto_count = 0 }
     arm_timer(mut r, now)
+}
+
+/// Moves the frames of lost packets to `resend`. Returns whether the window shrank.
+priv fn find_losses(mut r: Recovery, i: u64, now: std.time.Instant) -> bool {
+    let found = detect_lost(mut r.spaces[i], loss_delay(r.rtt), r.sampled_at, now, mut r.resend)
+    let .Some(sent_at) = found.latest else { return false }
+    let shrunk = shrink_window(mut r.window, sent_at, now)
+    if shrunk { r.is_recovering = true }
+    // max_ack_delay counts in every space here (RFC 9002 section 7.6.1).
+    let limit = pto_interval(r, .Application).ns.to_u64().saturating_mul(PERSISTENT_CONGESTION_THRESHOLD)
+    if found.span.ns.to_u64() <= limit { return shrunk }
+    collapse_window(mut r.window)
+    true
 }
 
 /// The delay in an ACK frame, as far as it may be believed (RFC 9002 section 5.3).
@@ -221,8 +288,7 @@ priv fn timer_fired(mut r: Recovery, now: std.time.Instant) -> Option<TimerEvent
         let i = space_index(space)
         // Only the earliest loss time can equal the timer: a probe is never armed beside one.
         if r.spaces[i].loss_at is .None || r.spaces[i].loss_at != r.timer { continue }
-        detect_lost(mut r.spaces[i], loss_delay(r.rtt), now, mut r.resend)
-        // Congestion: packets lost.
+        find_losses(mut r, i, now)
         arm_timer(mut r, now)
         return .Some(.Lost(space))
     }
