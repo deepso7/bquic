@@ -1,0 +1,226 @@
+# bquic plan
+
+QUIC v1 in pure Blood: a sans-I/O engine, plus a small UDP driver so ordinary programs never see the engine's loop.
+
+Status: plan only. Blood 0.0.19, pre-alpha. Blood's crypto is unaudited, so bquic is experimental too.
+
+## Goals
+
+1. **Sans-I/O.** Engine functions have `needs {}`: no sockets, clock or randomness. Time and a seed are arguments, so a run can be replayed exactly.
+2. **Easy to use.** A client is a few lines, and the obvious code is correct under backpressure. Certificates are always verified by default, and ALPN is required.
+3. **Fast.** Batched packets, no heap allocation per packet once warm, and stream data encrypted straight from its buffer.
+4. **Small.** One way to do each thing. No C.
+
+**Not in v1:** 0-RTT, resumption, client certificates, active migration, path MTU probing, server-issued Retry, datagrams, CUBIC, HTTP/3, QUIC v2, Windows. See [Later](#later).
+
+## Layers
+
+| Namespace | Job | Needs |
+|---|---|---|
+| `bquic` | `Connection`, `Endpoint`, streams, recovery, packets | nothing |
+| `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
+| `bquic.io` | `Client` and `Server` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots` |
+
+`bquic` and `bquic.io` are separate packages, like `tls` and `tls.io`, so using only the engine never means granting network access. Both manifests must allow `.Fs`, because `pkg/tls` declares it and a `caps: []` package can't depend on it. Engine functions still need nothing.
+
+## Using it
+
+### Client
+
+```blood
+let c = bquic.io.connect("example.com:443", Config { alpn: ["echo"] })?
+defer c.close()
+let reply = c.request("hello", 65536)?
+```
+
+`connect` resolves the host and checks the certificate against the same name. `request` opens a stream, sends everything, finishes, and reads the reply up to a limit. It reads while it writes: sending it all first can deadlock against a peer that is waiting for us to read. The rules:
+
+- One deadline, `Config.timeout`, covers everything, including waiting for the peer to allow another stream.
+- It never takes events out of the queue, so other streams' events keep their place whether it succeeds or fails. Its own stream's events are removed.
+- If the reply ends before we've sent everything, it returns the reply and resets our half.
+- If the peer asks us to stop sending, it stops and keeps reading, since a full reply may still be coming.
+- A reply over the limit fails with `TooLarge`. On any failure both halves are abandoned.
+
+For anything else, use streams and events, which work the same on client and server.
+
+### Server
+
+```blood
+let identity = tls.ServerIdentity.from_pem(chain, key, [])?
+let server = bquic.io.listen(addr, ServerConfig { identities: [move identity], alpn: ["echo"] })?
+defer server.close()
+
+while server.next()? is .Some(e) {
+    match e {
+        .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
+        _ => {}
+    }
+}
+
+fn echo(mut server: Server, s: Stream, mut buf: Bytes) fails { Error } {
+    loop {
+        buf.clear()
+        let room = server.writable(s)?
+        let r = server.read(s, mut buf, room)?   // take only what we can send
+        server.write(s, buf)?
+        if r.fin { server.finish(s)?; return }
+        if r.len == 0 { return }                 // an event will bring us back
+    }
+}
+```
+
+Reading only what can be written means there is never leftover data to keep. Unread bytes stay in the stream, and flow control slows the peer. If one stream fails, the handler abandons it and the server carries on.
+
+With one identity, the server uses it whatever name the client asks for. With several, it picks by name and refuses unknown ones.
+
+### Streams
+
+| Call | Behaviour |
+|---|---|
+| `open(.Bidi)`, `open(.Uni)` | Fails with `StreamLimit` when the peer allows no more |
+| `write(s, data) -> u64` | Bytes accepted. Less than asked, including 0, means it's full |
+| `writable(s) -> u64` | How much `write` accepts now. 0 after `finish` |
+| `read(s, mut out, max) -> Read` | Appends up to `max` bytes. `Read { len, fin }`. With `max` 0 it still reports `fin`, and keeps reporting it |
+| `finish(s)` | No more data from us. Calling it again does nothing |
+| `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone |
+| `abandon(s, code)` | Both of those |
+
+A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`. A stream error never means the connection failed.
+
+**Events.** `Connected`, `Opened`, `StreamsAvailable`, `Wake` and `Closed` each report something that happened. Two are about readiness, and fire once per change:
+
+- `Readable(s)`: new in-order data or the end of the stream arrived, or the peer reset it. After a reset, `read` fails with `StreamReset`.
+- `Writable(s)`: there's room again, sent only if `write` came up short or `writable` returned 0 since the last one. It also fires if the peer asks us to stop, and then `write` and `writable` fail with `StreamStopped`.
+
+There are no separate reset or stop events, so a handler that only knows how to read and write still finds out and cleans up. Queued readiness is dropped once it's stale: `Writable` on `finish` or `reset`, `Readable` once everything is read. Handling an event for a finished stream does nothing.
+
+`StreamsAvailable(dir)` fires only after `open` failed with `StreamLimit`. On a server, it, `Connected` and `Closed` carry a `ConnId`.
+
+So handlers loop until they make no progress, as `echo` does. Nothing fires repeatedly while nothing changes, and idle streams aren't woken. At most one of each is queued per stream, so the queue is bounded.
+
+A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` it also carries its `ConnId`, which is what `open`, `disconnect`, `alpn` and `stats` take on a server.
+
+### Time, cancellation, closing
+
+- `next()` waits. A connection ending is a `Closed` event with its cause, on client and server alike: `Application { code, reason }`, `Transport { code, reason }`, `IdleTimeout`, `StatelessReset` or `Local`. Application and transport codes are separate number spaces, so they're never mixed. After that a client returns `.None`; a server does so only when it's shut down itself.
+- `next_within(std.time.millis(50))` fails with `Timeout`. Every public wait takes a `std.time.Duration`, so units can't be mixed up. Time and cancellation are checked even while events keep coming.
+- `request` and `connect` use `Config.timeout`. One exception: the system DNS lookup can't be interrupted, so a slow resolver can make `connect` overrun. `connect_addr(addr, name, config)` skips DNS.
+- A `Client` or `Server` belongs to the task that creates it: Blood won't move a linear value into a `fork`. Other tasks send work over a bounded `Channel` and call `wake()` on a waker, which arrives as a `Wake` event:
+
+```blood
+let stop = server.waker()?
+defer stop.release()
+scope {
+    let t = fork { defer stop.wake(); run_client(port) }
+    let served = try serve(mut server)   // on .Wake: drain the channel, or server.shutdown(..)
+    t.join_ok()
+    served?
+}
+```
+
+- If the task's scope is cancelled, waits fail with `Cancelled`. `Poll.wait` returns silently in that case, so the driver checks.
+- `disconnect(code, reason)` closes with an application error. On a server it takes a `ConnId`.
+- `shutdown(std.time.seconds(5))` stops accepting, waits for sent data to be acknowledged, then closes. It fails with `Timeout` if time runs out first, having closed anyway. Either way `close()` is still what frees it, so a deferred `close()` is always right.
+- `close()` consumes the client or server without waiting, so it's safe in `defer`. It tries once to send CONNECTION_CLOSE, which a blocked socket can prevent.
+
+## Engine interface
+
+`Connection` and `Endpoint` share the same loop:
+
+| Call | Purpose |
+|---|---|
+| `receive(batch, now)` | Datagrams in |
+| `transmit(mut batch, now) -> bool` | Datagrams out |
+| `sent(mut batch, n, now)` | The first `n` went out, or failed for good |
+| `deadline() -> Option<Instant>` | Next wake-up, including pacing |
+| `expire(now)` | Run timers |
+
+```blood
+pub struct Batch { pub bytes: Bytes, pub items: Vec<Datagram> }
+pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: Option<Ecn> = .None }
+```
+
+- **Honest metadata.** `ecn` is `.None` when the driver can't know, which is always the case with `std.sys.Net` today.
+- **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total.
+- **Storage.** Connections sit in a linear `Vec`, found through `SecureMap<ConnectionId, u64>`, since maps can't hold linear values.
+- **Two clocks, two types.** `now` is a monotonic `std.time.Instant`. Certificate checks take a wall-clock `std.time.Timestamp`, passed once at creation.
+- **Packets count as sent when they are.** `transmit` uses up packet numbers and reserves congestion and amplification budget. `sent` starts their recovery clocks and removes them from the batch. A packet number is never reused.
+- **Stale packets.** `sent` also drops anything no longer allowed out: packets whose keys are gone, everything if draining, and everything but the close packet if closing. Their data is requeued without counting as loss.
+- **A blocked socket.** The driver keeps the rest of the batch, polls for writability, and doesn't call `transmit` again until the batch is empty. Before each retry it calls `sent` with 0, so a peer's close is respected.
+- **A send that fails for one peer,** such as an unreachable host, counts as sent and is treated as lost in the network. The usual timers then back off, instead of retrying in a loop, and other peers carry on. Errors in our own socket are different: they fail the client or server. An oversized incoming datagram is dropped.
+- **Fairness.** The driver reads until the socket is empty or it hits a per-turn limit, then sends.
+- `Connection` is `linear`, because the TLS key types in `pkg/tls` are. Hash keys come from the seed through `SecureMap.with_key`.
+
+**Tested on 0.0.19, with stand-ins for the QUIC engine:**
+
+- Over real loopback UDP: the client, the echo server, `request`, `TooLarge`, `next_within` timing out, a stop through a waker from another task, and a timed-out `request` leaving other events in order.
+- Event rules: 500 random mixes of data, credit and polling, plus a finish with no room to write, a finish with `Writable` already queued, an event handled after finish, and a reset or stop arriving while blocked or idle.
+- `sent`: 200 random blocked-socket runs keep order, stay within the window and record true send times; 500 runs with failing sends reuse no number and lose no data; an unreachable peer is retried by timer. A peer close while blocked sends nothing more.
+- Linear connections in a `Vec` found through `SecureMap`, and `pkg/tls` key functions called from an outside package.
+
+Not tested: cancellation, DNS, waiting for stream credit, an early reply, TLS setup, and `Endpoint` with many connections.
+
+## Performance
+
+Measured on this M2 Pro with `blood bench`, for a 1200-byte payload:
+
+| Operation | Median |
+|---|---|
+| AES-128-GCM seal, one slice / three slices | 237 / 251 ns |
+| AES-128-GCM open | 280 ns |
+| ChaCha20-Poly1305 seal | 830 ns |
+| ChaCha20 block (header protection) | 142 ns |
+| Software AES, 1 to 16 blocks per call | 368 ns |
+
+- **Batch header protection per key.** Blood's hardware AES block isn't public, so we vendor its software AES, which does 16 blocks under one key. Receiving, we group samples by connection and key, unmask each group, then process packets in order. We never wait to fill a group.
+- **It only helps busy connections.** Send crypto is about 274 ns a packet with 16 in a group (35 Gbit/s on one core) and 619 ns alone (15.5 Gbit/s). Many quiet connections get the second number. Both are crypto ceilings, not throughput predictions.
+- **Encrypt from the stream buffer.** `seal_spans` takes three slices: frame headers and a wrapped ring's two halves. Packets with several stream frames are gathered into a scratch buffer first.
+- **No per-packet heap allocation**, checked with `std.perf.heap_allocs()` after warm-up, from milestone 3 on.
+- **Syscalls will probably be the real limit.** `std` moves one datagram per call. `pkg/quic` batches both ways in C, so expect it to win over real UDP until blood#1132 lands.
+
+## Protocol rules that are easy to miss
+
+- Client Initials padded to 1200 bytes; servers drop smaller ones before anything else, including Version Negotiation.
+- Handshake complete and handshake confirmed are different. Keys are discarded at the points RFC 9001 §4.9 gives, which differ by role: a client drops Initial keys when it first sends a Handshake packet, a server only when it first processes one. Any earlier and a server can't resend a lost first flight.
+- Connection IDs in transport parameters must match the ones used on the wire (RFC 9000 §7.3).
+- 3x amplification limit until the address is validated.
+- Peer key updates, and AEAD usage limits, from the first 1-RTT packet.
+- Answer PATH_CHALLENGE and survive a NAT rebinding, even without active migration.
+- Closing and draining last three PTOs, and nothing is sent while draining. Detect Stateless Resets; only send one in reply to a short header, and shorter than what triggered it.
+- No application CONNECTION_CLOSE in Initial or Handshake packets.
+- Bursts are limited from the start, as NewReno requires. Pacing uses `deadline()`.
+- Every peer-driven buffer is capped: CRYPTO data, reassembly gaps, ACK ranges, connection IDs, streams, events.
+
+## TLS
+
+Depend on `pkg/tls` for its public parts: key schedule, hashes, certificate checks, identities and signing. Write our own handshake, `bquic.tls`, adapting its MIT-licensed message code and keeping the notice. `pkg/tls` can't be used directly: it only speaks TLS records, keeps traffic secrets private and rejects the transport parameters extension.
+
+While adapting: send an empty legacy session ID, no ChangeCipherSpec, treat a TLS KeyUpdate as an error, ignore session tickets, and fail if no ALPN is agreed.
+
+The repo doesn't take outside PRs, so we'll suggest a QUIC mode and a public AES block in an issue, and drop our copies if they land.
+
+## Milestones
+
+| # | Build | Done when |
+|---|---|---|
+| 1 | Varints, headers, frames, coalesced packets, Initial keys, packet and header protection | RFC 9001 Appendix A vectors pass; codecs survive generated input |
+| 2 | Client handshake, with what it needs: CRYPTO reassembly, three packet number spaces, ACKs, PTO, key discard, transport parameters, received Retry | It completes against `pkg/quic`, and when any single handshake datagram is dropped, including the server's first. A socket blocked through a PTO or a peer close behaves. Bad certificate, wrong ALPN, bad parameters and mismatched connection IDs are refused |
+| 3 | Streams, flow control, loss recovery, NewReno with pacing, key updates, path validation, close and drain | 10 MB crosses a simulated network with loss, reordering and duplication, and replays exactly from its seed |
+| 4 | `bquic.io` client | The client example runs against quinn |
+| 5 | Server handshake, `Endpoint`, Version Negotiation, amplification limit | bquic talks to itself, `pkg/quic` and quinn in both roles, and passes milestone 2's drop tests as a server; the echo example passes with slow readers |
+| 6 | Speed: allocations, batching, copies | Engine benchmarked against `pkg/quic`'s engine, and separately over UDP, with 1 to 16 packets per group and many connections |
+
+Milestones 1 and 2 decide whether to go on.
+
+## Later
+
+In rough order: server-issued Retry, CUBIC, datagrams, HTTP/3, interop runner, path MTU probing (`std` has no don't-fragment option).
+
+HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
+
+## Testing
+
+- **Vectors:** RFC 9001 Appendix A, and FIPS 197 and SP 800-38A single-block vectors for the vendored AES, which only does header protection.
+- **Simulation:** `std.sim.NetEnv` for drop, delay, jitter and partitions. Our harness adds duplication and corruption.
+- **Models:** `pkg/verify` for the stream state machine and ACK ranges.
+- **Other stacks:** `pkg/quic` from milestone 2, quinn from milestone 4.
