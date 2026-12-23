@@ -1,0 +1,9 @@
+/// EXPERIMENTAL and UNAUDITED. Do not use in production.
+///
+/// `bquic.io`: the UDP driver for `bquic`. It has no API yet, so it allows only the `.Fs` that
+/// `bquic` declares; network, clock and randomness access arrive with the code that uses them.
+Package {
+    name: "bquic.io"
+    caps: [.Fs]
+    deps: [Dep { name: "bquic", caps: [.Fs] }]
+}
