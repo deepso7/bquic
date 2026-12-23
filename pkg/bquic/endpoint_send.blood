@@ -28,7 +28,9 @@ pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instan
         e.slots[i].is_sending = false
         if e.slots[i].connection.is_empty() { continue }
         let before = batch.items.len()
+        std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
         if add_datagrams(mut e.slots[i].connection[0], mut batch, DATAGRAMS_PER_TURN, now) { again.push(i) }
+        std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
         let count = batch.items.len() - before
         if count > 0 { e.runs.push(Run { of: .Some(ConnId { slot: i, serial: e.slots[i].serial }), count }) }
         heed(mut e, i)

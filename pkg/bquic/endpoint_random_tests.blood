@@ -93,6 +93,7 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
                 n.ledgers[l].proven = true
             }
         }
+        act(mut t, mut n)
         if is_settled(n) { break }
         // The server gives up on an address after three seconds without an answer, as when the client's socket
         // is blocked. A client that waits for something has to ask now and then.

@@ -19,6 +19,8 @@
 /// - Take up `ServerConfig.max_handshakes` connections. Past that their packets are dropped, unread but
 ///   for the header. So no more than that many handshakes are begun in each `handshake_timeout`, and
 ///   those are all the keys and signatures there are to compute.
+/// - Have us try an Initial that turns out not to be one. That takes the keys to try it with, and leaves
+///   nothing.
 /// - Have each of those send three times what it received, and then nothing.
 /// - Have up to `MAX_LOOSE` short answers wait to be sent, none longer than what it answers.
 ///
@@ -101,6 +103,8 @@ pub linear struct Endpoint {
     /// For `receive`: which slot each datagram is for, and those of one slot.
     priv arrived: Vec<Arrived> = []
     priv group: Batch
+    /// Lent to the connection that reads or builds packets, so that the others don't each need one.
+    priv work: Workspace = Workspace {}
 }
 
 /// Starts a server without any connections.
@@ -297,7 +301,7 @@ priv fn sweep(mut e: Endpoint) {
 
 priv fn add_connection(mut e: Endpoint, move c: Connection) -> u64 {
     let i = e.slots.len()
-    if e.free.try_pop() is .Some(old) { i = old } else { e.slots.push_linear(Slot { connection: Vec.new_linear() }) }
+    if e.free.try_pop() is .Some(old) { i = old } else { e.slots.push_linear(Slot { connection: Vec.with_capacity(1) }) }
     e.begun += 1
     e.handshakes += 1
     e.routes.insert(c.local_id, i)

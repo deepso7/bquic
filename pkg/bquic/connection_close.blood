@@ -77,12 +77,12 @@ priv fn end_silently(mut c: Connection, move cause: CloseCause) {
     abandon_unsent(mut c.recovery)
 }
 
-/// Deals with an authentic packet, whose frames are in `c.payload`, after we closed. If the peer
+/// Deals with an authentic packet, whose frames are in `c.work.payload`, after we closed. If the peer
 /// closed too, that's all. Otherwise it may have missed our CONNECTION_CLOSE, which is sent again
 /// after 1, 2, 4, 8 and so on packets, so that two peers can't keep each other busy.
 priv fn answer_while_closing(mut c: Connection, kind: PacketKind) {
     let at: u64 = 0
-    while (try next_frame(c.payload, mut at, kind)) is .Ok(.Some(frame)) {
+    while (try next_frame(c.work.payload, mut at, kind)) is .Ok(.Some(frame)) {
         if frame is .Close { .. } | .ApplicationClose { .. } { return start_draining(mut c, .Local) }
     }
     c.closing.answered += 1
@@ -109,9 +109,9 @@ priv fn build_close(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     }
     for s in first..=top {
         let h = next_header(c, SPACES[s])?
-        let room = packet_room(c.writer, batch, h, initial_token(c.token, s).len(), limit)?
-        c.frames.clear()
-        c.sent_frames.clear()
+        let room = packet_room(c.work.writer, batch, h, initial_token(c.token, s).len(), limit)?
+        c.work.frames.clear()
+        c.work.sent_frames.clear()
         // Besides the reason it can take 11 bytes.
         let reason = Chunk { at: 0, len: if c.closing.reason.len() + 11 <= room { c.closing.reason.len() } else { 0 } }
         let source = std.bytes.of_str(c.closing.reason)
@@ -121,7 +121,7 @@ priv fn build_close(mut c: Connection, mut batch: Batch) fails { Unencodable } {
         } else {
             .Close { error: c.closing.error, frame_type: c.closing.frame_type, reason: Chunk {} }
         }
-        write_frame(mut c.frames, frame, source)?
+        write_frame(mut c.work.frames, frame, source)?
         seal_frames(mut c, mut batch, h, room, limit, false, s == top)?
     }
 }

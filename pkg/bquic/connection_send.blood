@@ -60,6 +60,7 @@ pub fn Connection.sent(mut c: Connection, mut batch: Batch, count: u64, now: std
 /// follow.
 priv fn note_sent(mut c: Connection, gone: u64, now: std.time.Instant) {
     advance_clock(mut c, now)
+    c.datagrams_sent += gone
     if gone > 0 && c.phase is .Open {
         let before = eliciting_sent(c.recovery)
         datagrams_sent(mut c.recovery, gone, c.clock)
@@ -99,7 +100,7 @@ priv fn build_batch(mut c: Connection, mut batch: Batch, most: u64) -> bool fail
     if c.phase is .Closing(_) && c.closing.due { build_close(mut c, mut batch)? }
     heed_limit(mut c)
     for space in SPACES {
-        if c.keys[space_index(space)] is .Some(keys) { protect_packets(mut c.writer, mut batch, sending_kind(space), keys.seal_header)? }
+        if c.keys[space_index(space)] is .Some(keys) { protect_packets(mut c.work.writer, mut batch, sending_kind(space), keys.seal_header)? }
     }
     is_cut
 }
@@ -142,10 +143,10 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
     for s in 0..3 {
         if !wanted[s] { continue }
         let h = next_header(c, SPACES[s])?
-        let room = packet_room(c.writer, batch, h, initial_token(c.token, s).len(), limit)?
+        let room = packet_room(c.work.writer, batch, h, initial_token(c.token, s).len(), limit)?
         let eliciting = fill_packet(mut c, SPACES[s], room, allowed[s], limit)?
         let more = (s < 1 && wanted[1]) || (s < 2 && wanted[2])
-        let last = !more || room - c.frames.len() < MIN_PACKET_ROOM
+        let last = !more || room - c.work.frames.len() < MIN_PACKET_ROOM
         seal_frames(mut c, mut batch, h, room, limit, eliciting, last)?
         if last { return true }
     }
@@ -219,13 +220,13 @@ priv fn next_header(c: Connection, space: Space) -> PacketHeader fails { Unencod
 /// The token for a packet in this space: a Retry's goes in every Initial (RFC 9000 section 8.1.2).
 priv fn initial_token(token: [u8], s: u64) -> [u8] { if s == 0 { token } else { token[..0] } }
 
-/// Fills `c.frames` and `c.tail` with up to `room` bytes, and `c.sent_frames` to match. Returns
+/// Fills `c.work.frames` and `c.tail` with up to `room` bytes, and `c.work.sent_frames` to match. Returns
 /// whether they are ack-eliciting, which they may only be if `allowed`. The datagram may hold `limit`
 /// bytes.
 priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool, limit: u64) -> bool fails { Unencodable } {
     let s = space_index(space)
-    c.frames.clear()
-    c.sent_frames.clear()
+    c.work.frames.clear()
+    c.work.sent_frames.clear()
     // During the handshake every packet repeats what arrived, in case an ACK was lost.
     if c.seen[s].ack_at is .Some(_) || !(space is .Application) {
         // Beside a long token, a long ACK would leave no room for the data, and `transmit` would never
@@ -233,25 +234,25 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool, l
         let ack_room = if has_data_to_send(c.output[s]) { room / 2 } else { room }
         // Nor for a PATH_CHALLENGE in a short datagram.
         if limit < MAX_DATAGRAM && is_challenge_due(c) { ack_room = room - 9 }
-        if write_received_ack(mut c.seen[s], mut c.frames, c.clock, ack_room)? is .Some(largest) { c.sent_frames.push(.Ack(largest)) }
+        if write_received_ack(mut c.seen[s], mut c.work.frames, c.clock, ack_room)? is .Some(largest) { c.work.sent_frames.push(.Ack(largest)) }
     }
-    let quiet = c.frames.len()
+    let quiet = c.work.frames.len()
     if !allowed && limit == MAX_DATAGRAM { return false }
     if space is .Application { fill_control_frames(mut c, room, limit)? }
     // A CRYPTO frame takes up to 11 bytes besides its data.
-    while limit == MAX_DATAGRAM && c.frames.len() + 11 < room {
-        let range = take_to_send(mut c.output[s], room - c.frames.len() - 11) ?? break
-        write_crypto_header(mut c.frames, range.start, range.end - range.start)?
+    while limit == MAX_DATAGRAM && c.work.frames.len() + 11 < room {
+        let range = take_to_send(mut c.output[s], room - c.work.frames.len() - 11) ?? break
+        write_crypto_header(mut c.work.frames, range.start, range.end - range.start)?
         let run = ring_run(c.output[s].ring, range)
         let start = range.start + run.len()
-        c.frames.push_bytes(run)
-        c.frames.push_bytes(ring_run(c.output[s].ring, ByteRange { start, end: range.end }))
-        c.sent_frames.push(.Crypto(range))
+        c.work.frames.push_bytes(run)
+        c.work.frames.push_bytes(ring_run(c.output[s].ring, ByteRange { start, end: range.end }))
+        c.work.sent_frames.push(.Crypto(range))
     }
     if space is .Application && limit == MAX_DATAGRAM { fill_stream_frames(mut c, room)? }
-    if c.probe[s] && c.frames.len() == quiet && quiet < room { c.frames.push_byte(0x01) }
+    if c.probe[s] && c.work.frames.len() == quiet && quiet < room { c.work.frames.push_byte(0x01) }
     c.probe[s] = false
-    c.frames.len() > quiet
+    c.work.frames.len() > quiet
 }
 
 /// Adds the small frames of 1-RTT packets, none of which takes more than 9 bytes.
@@ -259,46 +260,46 @@ priv fn fill_control_frames(mut c: Connection, room: u64, limit: u64) fails { Un
     // These two show that the path carries full-sized datagrams, if the amplification limit allows one
     // (RFC 9000 sections 8.2.1 and 8.2.2).
     let is_full = limit == MAX_DATAGRAM
-    let asks = is_challenge_due(c) && c.frames.len() + 9 <= room
+    let asks = is_challenge_due(c) && c.work.frames.len() + 9 <= room
     if asks { write_challenge(mut c, is_full)? }
     if !is_full { return answer_challenges(mut c, room)? }
-    if c.done_due && c.frames.len() < room {
+    if c.done_due && c.work.frames.len() < room {
         c.done_due = false
-        c.frames.push_byte(0x1e)
-        c.sent_frames.push(.HandshakeDone)
+        c.work.frames.push_byte(0x1e)
+        c.work.sent_frames.push(.HandshakeDone)
     }
-    if c.ping && c.frames.len() < room {
+    if c.ping && c.work.frames.len() < room {
         c.ping = false
-        c.frames.push_byte(0x01)
+        c.work.frames.push_byte(0x01)
     }
-    while has_id_to_retire(c.peer_ids) && c.frames.len() + 9 <= room {
+    while has_id_to_retire(c.peer_ids) && c.work.frames.len() + 9 <= room {
         let sequence = take_id_to_retire(mut c.peer_ids) ?? break
-        write_frame(mut c.frames, .RetireConnectionId { sequence }, b"")?
-        c.sent_frames.push(.RetireConnectionId(sequence))
+        write_frame(mut c.work.frames, .RetireConnectionId { sequence }, b"")?
+        c.work.sent_frames.push(.RetireConnectionId(sequence))
     }
-    let answers = !c.challenges.is_empty() && c.frames.len() + 9 <= room
+    let answers = !c.challenges.is_empty() && c.work.frames.len() + 9 <= room
     answer_challenges(mut c, room)?
     // These bytes are PADDING frames.
-    if asks || answers { c.frames.resize(room, 0) }
+    if asks || answers { c.work.frames.resize(room, 0) }
 }
 
 priv fn answer_challenges(mut c: Connection, room: u64) fails { Unencodable } {
     let answered: u64 = 0
-    while answered < c.challenges.len() && c.frames.len() + 9 <= room {
-        write_frame(mut c.frames, .PathResponse { data: c.challenges[answered] }, b"")?
+    while answered < c.challenges.len() && c.work.frames.len() + 9 <= room {
+        write_frame(mut c.work.frames, .PathResponse { data: c.challenges[answered] }, b"")?
         answered += 1
     }
     if answered > 0 { c.answers.push(c.recovery.spaces[2].next_number) }
     c.challenges.drop_front(answered)
 }
 
-/// Seals `c.frames` and `c.tail` into a packet and records it. `room` is what `packet_room` gave for
+/// Seals `c.work.frames` and `c.tail` into a packet and records it. `room` is what `packet_room` gave for
 /// `limit`, and `last` ends the datagram.
 priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: u64, limit: u64, eliciting: bool, last: bool) fails { Unencodable } {
     let space = received_space(h.kind) ?? fail Unencodable {}
     let s = space_index(space)
     let start = batch.bytes.len()
-    let datagram_at = c.writer.open_at ?? start
+    let datagram_at = c.work.writer.open_at ?? start
     let tail = c.tail ?? StreamTail { slot: 0, range: ByteRange { start: 0, end: 0 } }
     let tail_len = tail.range.end - tail.range.start
     c.tail = .None
@@ -309,13 +310,13 @@ priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: 
         let a: [u8] = if tail_len > 0 { ring_run(c.streams.slots[tail.slot].send.data.ring, tail.range) } else { b"" }
         let rest = ByteRange { start: tail.range.start + a.len(), end: tail.range.end }
         let b: [u8] = if a.len() < tail_len { ring_run(c.streams.slots[tail.slot].send.data.ring, rest) } else { b"" }
-        seal_packet(mut c.writer, mut batch, h, initial_token(c.token, s), keys.seal, c.frames, a, b, to)?
+        seal_packet(mut c.work.writer, mut batch, h, initial_token(c.token, s), keys.seal, c.work.frames, a, b, to)?
     }
     c.sealed[s] += 1
     if last { c.path.sent += batch.bytes.len() - datagram_at }
-    if s == 2 { for frame in c.sent_frames { if frame is .Ack(largest) { ack_written(mut c.updates, largest) } } }
+    if s == 2 { for frame in c.work.sent_frames { if frame is .Ack(largest) { ack_written(mut c.updates, largest) } } }
     // Without padding this much of the datagram would be left.
-    let padded = batch.bytes.len() - datagram_at > limit - (room - c.frames.len() - tail_len)
+    let padded = batch.bytes.len() - datagram_at > limit - (room - c.work.frames.len() - tail_len)
     let kind: SentKind = if eliciting { .Eliciting } else if padded { .Padded } else { .Passive }
-    packet_built(mut c.recovery, space, kind, batch.bytes.len() - start, c.sent_frames, last)
+    packet_built(mut c.recovery, space, kind, batch.bytes.len() - start, c.work.sent_frames, last)
 }

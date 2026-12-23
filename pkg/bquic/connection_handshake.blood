@@ -16,13 +16,13 @@ priv linear struct Handshake {
 }
 
 priv fn client_handshake(move h: bquic.tls.ClientHandshake) -> Handshake {
-    let client: Vec<bquic.tls.ClientHandshake> = Vec.new_linear()
+    let client: Vec<bquic.tls.ClientHandshake> = Vec.with_capacity(1)
     client.push_linear(move h)
     Handshake { client, server: Vec.new_linear() }
 }
 
 priv fn server_handshake(move h: bquic.tls.ServerHandshake) -> Handshake {
-    let server: Vec<bquic.tls.ServerHandshake> = Vec.new_linear()
+    let server: Vec<bquic.tls.ServerHandshake> = Vec.with_capacity(1)
     server.push_linear(move h)
     Handshake { client: Vec.new_linear(), server }
 }

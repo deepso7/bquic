@@ -88,7 +88,7 @@ pub linear struct ServerHandshake {
 pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: TransportParameters, seed: [u8; 32]) -> ServerHandshake fails { ParameterError } {
     let encoded = std.bytes.Bytes.new()
     transport_parameters.encode(.Server, mut encoded)?
-    let slot: Vec<ServerState> = Vec.new_linear()
+    let slot: Vec<ServerState> = Vec.with_capacity(1)
     slot.push_linear(ServerState {
         phase: .ClientHello,
         config: .Some(config.share()),

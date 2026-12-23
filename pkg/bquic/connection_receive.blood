@@ -36,7 +36,7 @@ pub fn Connection.receive(mut c: Connection, mut batch: Batch, now: std.time.Ins
 
 /// Reads datagrams that arrived at `at`.
 priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant) {
-    let reader = std.mem.replace(mut c.reader, PacketReader {})
+    let reader = std.mem.replace(mut c.work.reader, PacketReader {})
     reader.packets.clear()
     // A client may only move once the handshake is confirmed (RFC 9000 section 9).
     let may_move = is_server(c) && c.confirmed
@@ -53,6 +53,7 @@ priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant) {
         } else if !may_move {
             continue
         }
+        c.datagrams_received += 1
         let good = false
         while i < reader.packets.len() && reader.packets[i].datagram == d {
             if read_packet(mut c, mut reader, mut batch, i, at) { good = true }
@@ -60,7 +61,7 @@ priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant) {
         }
         if !good && is_here { check_stateless_reset(mut c, datagram_bytes(batch, d)) }
     }
-    c.reader = move reader
+    c.work.reader = move reader
 }
 
 /// Reads one packet. Returns whether it is known to come from the peer.
@@ -115,7 +116,7 @@ priv fn read_packet(mut c: Connection, mut reader: PacketReader, mut batch: Batc
         c.peer_id = .Some(p.scid)
         c.peer_ids.active[0].id = p.scid
     }
-    let payload = std.mem.replace(mut c.payload, std.bytes.Bytes.new())
+    let payload = std.mem.replace(mut c.work.payload, std.bytes.Bytes.new())
     let eliciting = try { take_frames(mut c, payload, p.kind, space, at)? } catch {
         FrameError { error, frame_type } => {
             close_for(mut c, error, frame_type)
@@ -126,7 +127,7 @@ priv fn read_packet(mut c: Connection, mut reader: PacketReader, mut batch: Batc
             false
         }
     }
-    c.payload = move payload
+    c.work.payload = move payload
     if c.phase is .Open {
         // Unless it made its own keys obsolete.
         if can_open(c, s) { record_received(mut c.seen[s], number, eliciting, at) }
@@ -154,7 +155,7 @@ priv fn keep_early(mut c: Connection, space: Space, bytes: [u8], at: std.time.In
     c.early.push(EarlyPacket { batch, at })
 }
 
-/// Decrypts packet `i` into `c.payload` and returns its number. `.None` means drop it.
+/// Decrypts packet `i` into `c.work.payload` and returns its number. `.None` means drop it.
 priv fn open_received(mut c: Connection, mut reader: PacketReader, mut batch: Batch, i: u64, s: u64, at: std.time.Instant) -> Option<u64> {
     let .Some(keys) = c.keys[s] else { return .None }
     let limit = integrity_limit(keys.suite)
@@ -164,7 +165,7 @@ priv fn open_received(mut c: Connection, mut reader: PacketReader, mut batch: Ba
     let h = uncover_packet(mut reader, mut batch, i, open_header, c.seen[s].largest)?
     let choice: KeyChoice = if s == 2 { choose_key(c.updates, h.key_phase, h.number) } else { .Current }
     try {
-        open_with_choice(c.updates, open, choice, reader, batch, i, h, mut c.payload)?
+        open_with_choice(c.updates, open, choice, reader, batch, i, h, mut c.work.payload)?
         if choice is .Next {
             follow_peer(mut c, h.number, at)?
         } else if s == 2 {
