@@ -257,6 +257,12 @@ test "streams that run out are announced once there are more" {
     tell_frames(mut p, [.MaxStreams { dir: .Bidi, max: 2 }, .MaxStreams { dir: .Bidi, max: 3 }])?
     assert all_events(mut p.client) == [.StreamsAvailable(.Bidi)]
     assert p.client.open(.Bidi)?.id() == 4
+    // An application that doesn't look at its events has one waiting at most.
+    for max in 4..8 {
+        while !is_refused(mut p.client, .Bidi) {}
+        tell_frames(mut p, [.MaxStreams { dir: .Bidi, max }])?
+    }
+    assert all_events(mut p.client) == [.StreamsAvailable(.Bidi)]
 
     // Before the handshake there are none.
     let c = test_client(30_000)?

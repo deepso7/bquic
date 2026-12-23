@@ -219,12 +219,13 @@ priv fn drop_writable(mut s: StreamState, mut events: Vec<Event>) {
     events.retain { e => e != .Writable(stream) }
 }
 
-/// Queues `StreamsAvailable` where it is owed.
+/// Queues `StreamsAvailable` where it is owed, unless it is queued already.
 priv fn announce_streams(mut st: Streams, mut events: Vec<Event>) {
     for kind in 0..4 {
         if !st.kinds[kind].refused || st.kinds[kind].opened >= st.kinds[kind].limit { continue }
         st.kinds[kind].refused = false
-        events.push(.StreamsAvailable(kind_dir(kind)))
+        let event: Event = .StreamsAvailable(kind_dir(kind))
+        if !events.contains(event) { events.push(event) }
     }
 }
 
