@@ -1,0 +1,694 @@
+/// Streams between an application that does as it likes and a server that is hostile but breaks no rule.
+/// So the connection must stay open, and everything must come out right in the end.
+namespace bquic
+
+/// What the server sends on one stream.
+@derive(Copy)
+priv struct FoeStream {
+    priv id: Stream
+    /// The client's MAX_STREAM_DATA.
+    priv limit: u64
+    priv highest: u64 = 0
+    priv ended: bool = false
+    priv cut: bool = false
+}
+
+/// A server that sends what it likes within the client's limits. `TestServer` judges what it gets.
+priv struct Foe {
+    priv streams: Vec<FoeStream> = []
+    /// The client's MAX_DATA, how much of it is used, and its MAX_STREAMS by direction.
+    priv limit: u64
+    priv used: u64 = 0
+    priv allowed: [u64; 2]
+    priv opened: [u64; 2] = [0, 0]
+    /// How many of `TestServer.frames` it has dealt with.
+    priv heard: u64 = 0
+    priv windows: Limits
+}
+
+/// What `read` can say about a stream.
+@derive(Copy, Eq, Show)
+priv struct Seen {
+    priv at: u64 = 0
+    priv ended: bool = false
+    priv cut: bool = false
+}
+
+/// A stream as the application knows it.
+@derive(Copy)
+priv struct OddStream {
+    priv id: Stream
+    /// Whether `echo` has it, from `Opened` on.
+    priv echoes: bool = false
+    priv written: u64 = 0
+    /// Whether it called `finish`, and whether it or the server gave up.
+    priv finished: bool = false
+    priv cut: bool = false
+    priv read: u64 = 0
+    priv read_over: bool = false
+    priv stopped: bool = false
+    /// Whether a `Writable` is owed once there is room.
+    priv wants: bool = false
+    /// What was true at the last `Readable`, and at that or a later `read`.
+    priv told: Seen = Seen {}
+    priv seen: Seen = Seen {}
+}
+
+priv struct OddApp {
+    priv streams: Vec<OddStream> = []
+    /// Whether `open` failed, by direction, and no event came since.
+    priv refused: [bool; 2] = [false, false]
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv const FOE_STOPS: u64 = 77
+priv const FOE_RESETS: u64 = 78
+
+/// Gives the client a packet with one frame.
+priv fn foe_says(mut c: Connection, mut s: TestServer, frame: Frame, ms: u64) fails { ServerBroken, Unencodable, Unsampleable } {
+    let out = std.bytes.Bytes.new()
+    if frame is .Stream { stream, offset, data, fin } {
+        write_stream_header(mut out, stream, offset, data.len, fin, false)?
+        out.push_bytes(flow_bytes(stream, offset, data.len))
+    } else {
+        write_frame(mut out, frame, b"")?
+    }
+    c.receive(mut one_datagram(forge_packet(mut s, .Application, out)?), at_ms(ms))
+}
+
+/// Reads what the client said, and checks the data that came.
+priv fn foe_hears(mut f: Foe, mut s: TestServer, mut w: Watch) {
+    while f.heard < s.frames.len() {
+        match s.frames[f.heard].frame {
+            .MaxData(max) => f.limit = std.num.max<u64>(f.limit, max)
+            .MaxStreams { dir, max } => {
+                let d: u64 = if dir is .Uni { 1 } else { 0 }
+                f.allowed[d] = std.num.max<u64>(f.allowed[d], max)
+            }
+            .MaxStreamData { stream, max } => {
+                for one in mut f.streams { if one.id == stream { one.limit = std.num.max<u64>(one.limit, max) } }
+            }
+            // With a window of 0 it is the first word of a stream.
+            .StreamDataBlocked { stream, .. } => { let _ = server_stream(mut s, stream) }
+            .Close { .. } | .ApplicationClose { .. } => blame(mut w, "closed for no reason")
+            _ => {}
+        }
+        f.heard += 1
+    }
+    for n in 0..s.streams.all.len() {
+        let id = s.streams.all[n].id
+        let out = std.bytes.Bytes.new()
+        let len = read_in_order(mut s.streams.all[n].input, mut out, std.u64.MAX)
+        if !out.view_of().eq(flow_bytes(id, s.streams.all[n].got, len)) { blame(mut w, "wrong bytes sent") }
+        s.streams.all[n].got += len
+        if id.initiator() is .Client && id.dir() is .Bidi && !f.streams.any({ one => one.id == id }) {
+            f.streams.push(FoeStream { id, limit: f.windows.stream_window })
+        }
+    }
+    for fault in s.faults { blame(mut w, fault) }
+}
+
+/// Everything the client has to say, of which the server gets what `t` lets through.
+priv fn odd_turn(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestServer, mut f: Foe, mut unsent: Batch, ms: u64, lossy: bool) {
+    let now = at_ms(ms)
+    for round in 0..6 {
+        if c.deadline() is .Some(at) && at <= now {
+            c.expire(now)
+            if is_late(c, now) { blame(mut w, "a deadline in the past after expire") }
+        }
+        c.sent(mut unsent, 0, now)
+        let was_empty = unsent.items.is_empty()
+        let before = c.in_flight()
+        let any = c.transmit(mut unsent, now)
+        let added = c.in_flight() - std.num.min<u64>(before, c.in_flight())
+        if added > c.recovery.window.size.saturating_sub(before) + 2 * MAX_DATAGRAM { blame(mut w, "more than the window allows") }
+        if !any {
+            if is_late(c, now) { blame(mut w, "a deadline in the past after a turn") }
+            let is_stuck = has_eliciting_to_send(c, 2) && c.in_flight() == 0 && pacing_deadline(c) is .None
+            if is_stuck { blame(mut w, "something to send, but nothing to wait for") }
+            break
+        }
+        if was_empty { inspect_batch(mut w, c, unsent) }
+        let count = unsent.items.len()
+        let blocked = lossy && t.pick(4) == 3
+        if blocked { count = t.pick(count + 1) }
+        for d in 0..count {
+            if lossy && t.bool() { continue }
+            let ok: Option<()> = try server_receive(mut s, datagram_bytes(unsent, d), now)
+            if ok is .None { blame(mut w, "the server couldn't read something") }
+        }
+        c.sent(mut unsent, count, now)
+        foe_hears(mut f, mut s, mut w)
+        // The credit that `TestServer` gives of its own accord. The rest of what it would say is for `Foe` to decide.
+        for n in 0..s.extras.len() {
+            if !s.due[n] { continue }
+            s.due[n] = false
+            let is_credit = s.extras[n][0] >= 0x10 && s.extras[n][0] <= 0x13
+            let packet: Option<Vec<u8>> = if is_credit { try forge_packet(mut s, .Application, s.extras[n].clone()) } else { .None }
+            if packet is .Some(bytes) { c.receive(mut one_datagram(bytes), now) }
+        }
+        if blocked { break }
+        if round == 5 { blame(mut w, "never stops sending") }
+    }
+    check_sizes(mut w, c)
+}
+
+/// An ACK of what came, or of only some.
+priv fn foe_acks(mut t: std.Tape, mut c: Connection, mut s: TestServer, ms: u64, all: bool) fails { ServerBroken, Unencodable, Unsampleable } {
+    let ranges = s.seen[2].ranges.clone()
+    if ranges.is_empty() { return }
+    if !all {
+        let r = ranges[t.pick(ranges.len())]
+        let largest = r.largest - t.pick(std.num.min<u64>(r.largest - r.smallest, 9) + 1)
+        ranges = [AckRange { smallest: largest - t.pick(std.num.min<u64>(largest - r.smallest, 4) + 1), largest }]
+    }
+    if ranges[ranges.len() - 1].largest >= s.first_opened { s.answered = true }
+    let out = std.bytes.Bytes.new()
+    write_ack(mut out, ranges, 0, .None)?
+    c.receive(mut one_datagram(forge_packet(mut s, .Application, out)?), at_ms(ms))
+}
+
+priv fn foe_can_send(f: Foe, n: u64) -> u64 {
+    std.num.min<u64>(f.streams[n].limit - f.streams[n].highest, f.limit - f.used)
+}
+
+/// Sends `len` bytes from `offset`, as far as the limits allow, or up to the end if there is one.
+priv fn foe_sends(mut c: Connection, mut s: TestServer, mut f: Foe, n: u64, offset: u64, len: u64, fin: bool, ms: u64) fails { ServerBroken, Unencodable, Unsampleable } {
+    let one = f.streams[n]
+    let most = if one.ended || one.cut { one.highest } else { one.highest + foe_can_send(f, n) }
+    let start = std.num.min<u64>(offset, most)
+    let end = std.num.min<u64>(start + len, most)
+    let is_end = if one.ended || one.cut { end == one.highest && fin && !one.cut } else { fin && end >= one.highest }
+    let end = if is_end || end > one.highest { end } else { std.num.min<u64>(end, one.highest) }
+    f.used += end.saturating_sub(one.highest)
+    f.streams[n].highest = std.num.max<u64>(one.highest, end)
+    if is_end { f.streams[n].ended = true }
+    foe_says(mut c, mut s, data_frame(one.id, start, end - start, is_end), ms)?
+}
+
+priv fn foe_resets(mut c: Connection, mut s: TestServer, mut f: Foe, n: u64, more: u64, ms: u64) fails { ServerBroken, Unencodable, Unsampleable } {
+    let extra = if f.streams[n].ended || f.streams[n].cut { 0 } else { std.num.min<u64>(more, foe_can_send(f, n)) }
+    f.used += extra
+    f.streams[n].highest += extra
+    f.streams[n].cut = true
+    foe_says(mut c, mut s, .ResetStream { stream: f.streams[n].id, code: FOE_RESETS, final_size: f.streams[n].highest }, ms)?
+}
+
+/// Whether the server may tell the sender of this stream something.
+priv fn foe_reads(id: Stream) -> bool { id.dir() is .Bidi || id.initiator() is .Client }
+
+priv fn foe_acts(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut f: Foe, ms: u64) fails { ServerBroken, Unencodable, Unsampleable, NotFound } {
+    let action = t.pick(11)
+    match action {
+        0 => foe_acks(mut t, mut c, mut s, ms, t.bool())?
+        1 | 2 | 3 => if !f.streams.is_empty() {
+            let n = t.pick(f.streams.len())
+            let high = f.streams[n].highest
+            let offset = [high, 0, high.saturating_sub(5), high + 3, high + 900][t.pick(5)]
+            foe_sends(mut c, mut s, mut f, n, offset, [1u64, 0, 20, 1000][t.pick(4)], t.pick(5) == 4, ms)?
+        }
+        4 => if !f.streams.is_empty() { foe_resets(mut c, mut s, mut f, t.pick(f.streams.len()), [0u64, 1, 1 << 40][t.pick(3)], ms)? }
+        5 => {
+            let d = t.pick(2)
+            if f.opened[d] < f.allowed[d] {
+                let index = f.opened[d] + t.pick(std.num.min<u64>(f.allowed[d] - f.opened[d], 5))
+                while f.opened[d] <= index {
+                    let id = nth_stream(.Server, [Dir.Bidi, .Uni][d], f.opened[d]) ?? fail NotFound {}
+                    add_server_stream(mut s.streams, id)
+                    f.streams.push(FoeStream { id, limit: f.windows.stream_window })
+                    f.opened[d] += 1
+                }
+                foe_sends(mut c, mut s, mut f, f.streams.len() - 1, 0, t.pick(3) * 10, t.bool(), ms)?
+            }
+        }
+        6 => {
+            s.streams.allowed += [1u64, 0, 1000, 1 << 30][t.pick(4)]
+            foe_says(mut c, mut s, .MaxData { max: s.streams.allowed }, ms)?
+        }
+        7 => if !s.streams.all.is_empty() {
+            let n = t.pick(s.streams.all.len())
+            let id = s.streams.all[n].id
+            if foe_reads(id) {
+                s.streams.all[n].allowed += [1u64, 0, 1000, 1 << 30][t.pick(4)]
+                foe_says(mut c, mut s, .MaxStreamData { stream: id, max: s.streams.all[n].allowed }, ms)?
+            }
+        }
+        8 => {
+            let d = t.pick(2)
+            s.streams.allowed_streams[d] += t.pick(3)
+            foe_says(mut c, mut s, .MaxStreams { dir: [Dir.Bidi, .Uni][d], max: s.streams.allowed_streams[d] }, ms)?
+        }
+        9 => {
+            // Old news that arrives late.
+            foe_says(mut c, mut s, .MaxData { max: s.streams.allowed / 2 }, ms)?
+            foe_says(mut c, mut s, .MaxStreams { dir: .Bidi, max: s.streams.allowed_streams[0] / 2 }, ms)?
+            if !s.streams.all.is_empty() {
+                let one = t.pick(s.streams.all.len())
+                let stream = s.streams.all[one].id
+                if foe_reads(stream) { foe_says(mut c, mut s, .MaxStreamData { stream, max: s.streams.all[one].allowed / 2 }, ms)? }
+            }
+        }
+        _ => if !s.streams.all.is_empty() {
+            let id = s.streams.all[t.pick(s.streams.all.len())].id
+            if foe_reads(id) { foe_says(mut c, mut s, .StopSending { stream: id, code: FOE_STOPS }, ms)? }
+        }
+    }
+}
+
+/// What `read` would find now.
+priv fn seen_now(c: Connection, id: Stream) -> Option<Seen> {
+    let i = find_slot(c.streams, id)?
+    let r = c.streams.slots[i].receive
+    if r.over || r.stopped is .Some(_) { return .None }
+    if r.reset is .Some(_) { return .Some(Seen { cut: true }) }
+    .Some(Seen { at: in_order_end(r), ended: has_everything(r) })
+}
+
+priv fn odd_reads(mut w: Watch, mut a: OddApp, mut c: Connection, f: Foe, n: u64, max: u64) -> u64 {
+    let id = a.streams[n].id
+    a.buf.clear()
+    let before = a.streams[n]
+    if seen_now(c, id) is .Some(now) { a.streams[n].seen = now }
+    let r = c.read(id, mut a.buf, max) catch { StreamReset { code } => {
+        let is_cut = f.streams.any({ one => one.id == id && one.cut })
+        if code != FOE_RESETS || !is_cut || before.stopped { blame(mut w, "a reset out of nowhere") }
+        a.streams[n].read_over = true
+        return 0
+    } }
+    if r.len != a.buf.len() || r.len > max { blame(mut w, "read miscounted") }
+    if !a.buf.view_of().eq(flow_bytes(id, before.read, r.len)) { blame(mut w, "wrong bytes read") }
+    if (before.read_over || before.stopped) && (r.len > 0 || !r.fin) { blame(mut w, "read on after the end") }
+    a.streams[n].read += r.len
+    if r.fin && !before.read_over && !before.stopped {
+        let is_end = f.streams.any({ one => one.id == id && one.ended && one.highest == before.read + r.len })
+        let is_one_way = id.dir() is .Uni && id.initiator() is .Client
+        if !is_end && !is_one_way { blame(mut w, "an end that isn't") }
+        a.streams[n].read_over = true
+    }
+    r.len
+}
+
+/// Notes that the server asked to stop.
+priv fn odd_stopped(mut w: Watch, mut a: OddApp, n: u64, code: u64) {
+    if code != FOE_STOPS || (a.streams[n].finished && !a.streams[n].cut) { blame(mut w, "a stop out of nowhere") }
+    a.streams[n].cut = true
+    a.streams[n].wants = false
+}
+
+priv fn odd_writes(mut w: Watch, mut a: OddApp, mut c: Connection, n: u64, len: u64) -> u64 {
+    let one = a.streams[n]
+    let took = c.write(one.id, flow_bytes(one.id, one.written, len)) catch { StreamStopped { code } => {
+        odd_stopped(mut w, mut a, n, code)
+        return 0
+    } }
+    if took > len || ((one.finished || one.cut) && took > 0) { blame(mut w, "took more than it should") }
+    a.streams[n].written += took
+    if took < len && !one.finished && !one.cut && writes(one.id) { a.streams[n].wants = true }
+    took
+}
+
+/// Whether the client sends on it.
+priv fn writes(id: Stream) -> bool { id.dir() is .Bidi || id.initiator() is .Client }
+
+priv fn odd_opens(mut a: OddApp, mut c: Connection, dir: Dir) -> bool {
+    let id = c.open(dir) catch { StreamLimit {} | Closed {} => {
+        a.refused[if dir is .Uni { 1 } else { 0 }] = true
+        return false
+    } }
+    a.streams.push(OddStream { id })
+    true
+}
+
+/// Takes the next event, and checks that it is true. Only `echo` acts on it at once.
+priv fn odd_event(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connection) -> Option<Event> {
+    let e = c.event()?
+    match e {
+        .Opened(id) => {
+            if a.streams.any({ one => one.id == id }) { blame(mut w, "opened twice") }
+            a.streams.push(OddStream { id, echoes: id.dir() is .Bidi && t.bool() })
+        }
+        .Readable(id) => {
+            let .Some(n) = a.streams.find_index({ one => one.id == id }) else {
+                blame(mut w, "Readable before Opened")
+                return .Some(e)
+            }
+            let now = seen_now(c, id)
+            if now is .None { blame(mut w, "Readable for a stream that is over") }
+            if now is .Some(x) && !x.cut && !x.ended && x.at == a.streams[n].read && !a.streams[n].echoes { blame(mut w, "nothing to read") }
+            if !a.streams[n].echoes && now == .Some(a.streams[n].told) { blame(mut w, "Readable without a change") }
+            a.streams[n].told = now ?? Seen {}
+            a.streams[n].seen = a.streams[n].told
+            if a.streams[n].echoes { odd_echo(mut w, mut a, mut c, n) }
+        }
+        .Writable(id) => {
+            let .Some(n) = a.streams.find_index({ one => one.id == id }) else {
+                blame(mut w, "Writable before Opened")
+                return .Some(e)
+            }
+            if a.streams[n].echoes {
+                odd_echo(mut w, mut a, mut c, n)
+                return .Some(e)
+            }
+            let .Some(i) = find_slot(c.streams, id) else {
+                blame(mut w, "Writable for a stream that is gone")
+                return .Some(e)
+            }
+            let send = c.streams.slots[i].send
+            if send.stopped is .None && (!a.streams[n].wants || send_room(send, c.streams.limits.send_buffer) == 0) { blame(mut w, "Writable for nothing") }
+            a.streams[n].wants = false
+        }
+        .StreamsAvailable(dir) => {
+            let d: u64 = if dir is .Uni { 1 } else { 0 }
+            if !a.refused[d] { blame(mut w, "StreamsAvailable for nothing") }
+            // `open` may have failed again since the event was queued.
+            a.refused[d] = c.streams.kinds[d * 2].refused
+        }
+        _ => blame(mut w, "an event about the connection")
+    }
+    .Some(e)
+}
+
+priv fn odd_echo(mut w: Watch, mut a: OddApp, mut c: Connection, n: u64) {
+    let id = a.streams[n].id
+    let over = echo(mut c, id, mut a.buf) catch {
+        StreamReset { code } | StreamStopped { code } => {
+            if code != FOE_RESETS && code != FOE_STOPS { blame(mut w, "an echo failed for no reason") }
+            c.abandon(id, 1)
+            a.streams[n].cut = true
+            true
+        }
+    }
+    if over {
+        a.streams[n].finished = true
+        a.streams[n].read_over = true
+    }
+}
+
+priv fn odd_acts(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connection, f: Foe) {
+    let action = t.pick(12)
+    if action == 0 {
+        odd_event(mut t, mut w, mut a, mut c)
+        return
+    }
+    if action == 1 {
+        while odd_event(mut t, mut w, mut a, mut c) is .Some(_) {}
+        return
+    }
+    if action == 2 {
+        odd_opens(mut a, mut c, if t.bool() { .Uni } else { .Bidi })
+        return
+    }
+    if action == 3 {
+        // One that is gone, or never was.
+        let id = Stream { id: t.pick(60) }
+        if find_slot(c.streams, id) is .Some(_) { return }
+        let r: Option<Read> = try c.read(id, mut a.buf, 10)
+        let took: Option<u64> = try c.write(id, b"abc")
+        let room: Option<u64> = try c.writable(id)
+        c.finish(id)
+        c.abandon(id, 3)
+        if r != .Some(Read { len: 0, fin: true }) || took != .Some(0) || room != .Some(0) { blame(mut w, "a ghost answered") }
+        return
+    }
+    if a.streams.is_empty() { return }
+    let n = t.pick(a.streams.len())
+    let id = a.streams[n].id
+    if a.streams[n].echoes { return }
+    match action {
+        4 | 5 => { let _ = odd_writes(mut w, mut a, mut c, n, [1u64, 0, 10, 3000][t.pick(4)]) }
+        6 => {
+            let room = c.writable(id) catch { StreamStopped { code } => {
+                odd_stopped(mut w, mut a, n, code)
+                return
+            } }
+            if room == 0 && writes(id) && !a.streams[n].finished && !a.streams[n].cut { a.streams[n].wants = true }
+        }
+        7 | 8 => { let _ = odd_reads(mut w, mut a, mut c, f, n, [1u64, 0, 100, 1 << 40][t.pick(4)]) }
+        9 => odd_finishes(mut a, mut c, n)
+        10 => {
+            c.reset(id, 5)
+            a.streams[n].cut = true
+            a.streams[n].wants = false
+        }
+        _ => {
+            c.stop(id, 6)
+            // It changes nothing once the end was read.
+            if !a.streams[n].read_over { a.streams[n].stopped = true }
+        }
+    }
+}
+
+priv fn odd_finishes(mut a: OddApp, mut c: Connection, n: u64) {
+    // After a stop that it hasn't heard of, nothing is said about the end.
+    let i = find_slot(c.streams, a.streams[n].id)
+    if i is .Some(i) && c.streams.slots[i].send.stopped is .Some(_) { a.streams[n].cut = true }
+    c.finish(a.streams[n].id)
+    a.streams[n].finished = true
+    a.streams[n].wants = false
+}
+
+/// Every change that the application hasn't seen has its event in the queue, once.
+priv fn check_events(mut w: Watch, a: OddApp, c: Connection) {
+    for one in a.streams {
+        if one.echoes { continue }
+        let .Some(i) = find_slot(c.streams, one.id) else { continue }
+        let state = c.streams.slots[i]
+        if seen_now(c, one.id) is .Some(now) && now != one.seen && !state.readable_queued { blame(mut w, "no Readable for a change") }
+        let has_room = is_writing(state.send) && send_room(state.send, c.streams.limits.send_buffer) > 0
+        let is_stopped = state.send.stopped is .Some(_) && !state.send.told
+        if one.wants && (has_room || is_stopped) && !state.writable_queued { blame(mut w, "no Writable for a change") }
+    }
+    for d in 0..2 {
+        let is_queued = c.events.contains(.StreamsAvailable([Dir.Bidi, .Uni][d]))
+        if a.refused[d] && c.streams.kinds[d * 2].limit > c.streams.kinds[d * 2].opened && !is_queued { blame(mut w, "no StreamsAvailable") }
+    }
+    for k in 0..c.events.len() { for j in 0..k { if c.events[j] == c.events[k] { blame(mut w, "an event queued twice") } } }
+}
+
+/// Reads and writes what can be, and ends the stream.
+priv fn odd_wraps_up(mut w: Watch, mut a: OddApp, mut c: Connection, f: Foe, n: u64) {
+    if a.streams[n].echoes { return }
+    if !a.streams[n].finished { odd_finishes(mut a, mut c, n) }
+    while !a.streams[n].read_over && !a.streams[n].stopped && odd_reads(mut w, mut a, mut c, f, n, 5000) > 0 {}
+}
+
+priv fn odd_run(mut t: std.Tape, steps: u64) -> Vec<str>
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, NotFound } {
+    let limits = draw_limits(mut t)
+    // A few that let hardly anything through.
+    if t.pick(5) == 4 { limits.stream_window = 1 }
+    if t.pick(5) == 4 { limits.connection_window = 1 }
+    if t.pick(5) == 4 { limits.send_buffer = 1 }
+    let theirs = draw_limits(mut t)
+    let p = stream_pair(limits, [theirs.stream_window, 0][t.pick(2)], [theirs.connection_window, 0][t.pick(2)], theirs.bidi_streams)?
+    let Pair { client: c, server: s } = p
+    defer c.wipe()
+    defer wipe_server(move s)
+    s.streams.is_slow = true
+    let w = Watch {}
+    w.last = [.None, .None, c.recovery.spaces[2].largest_sent]
+    let f = Foe { limit: limits.connection_window, allowed: [limits.bidi_streams, limits.uni_streams], windows: limits, heard: s.frames.len() }
+    let a = OddApp {}
+    let unsent = Batch.new()
+    let ms: u64 = 1000
+    let allowed = t.draw<u64>()
+    for _ in 0..steps {
+        let action = t.pick(16)
+        if (allowed >> action) & 1 == 1 { action = 0 }
+        t.show("action", action)
+        match action {
+            0 => {
+                odd_turn(mut t, mut w, mut c, mut s, mut f, mut unsent, ms, false)
+                foe_acks(mut t, mut c, mut s, ms, true)?
+            }
+            1 | 2 => odd_turn(mut t, mut w, mut c, mut s, mut f, mut unsent, ms, true)
+            3 => ms += t.pick([100u64, 10_000][t.pick(2)])
+            4 => if c.deadline() is .Some(at) && ms_until(at) < 500_000 {
+                ms = std.num.max<u64>(ms, ms_until(at))
+                c.expire(at_ms(ms))
+            }
+            5 => c.update_keys()
+            6 | 7 | 8 | 9 | 10 => odd_acts(mut t, mut w, mut a, mut c, f)
+            _ => foe_acts(mut t, mut c, mut s, mut f, ms)?
+        }
+        if !(c.phase is .Open) { blame(mut w, "the connection ended") }
+        check_sizes(mut w, c)
+        check_events(mut w, a, c)
+        if !w.faults.is_empty() { break }
+    }
+    if w.faults.is_empty() { odd_ends(mut t, mut w, mut c, mut s, mut f, mut a, mut unsent, ms)? }
+    t.show("faults", std.text.join(w.faults, "; "))
+    std.mem.replace(mut w.faults, [])
+}
+
+/// Lets time pass on a good network until everything has been said, and compares notes. What can't move now
+/// waits for the server or the application.
+priv fn odd_rests(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestServer, mut f: Foe, a: OddApp, mut unsent: Batch, mut ms: u64) fails { ServerBroken, Unencodable, Unsampleable } {
+    for _ in 0..80 {
+        odd_turn(mut t, mut w, mut c, mut s, mut f, mut unsent, ms, false)
+        foe_acks(mut t, mut c, mut s, ms, true)?
+        if !w.faults.is_empty() { return }
+        if c.in_flight() == 0 && !has_eliciting_to_send(c, 2) && unsent.items.is_empty() { return check_agreement(mut w, c, s, f, a) }
+        // `transmit` comes first.
+        if has_eliciting_to_send(c, 2) && c.in_flight() == 0 && pacing_deadline(c) is .None { continue }
+        if c.deadline() is .Some(at) { ms = std.num.max<u64>(ms, ms_until(at)) }
+    }
+    blame(mut w, "never comes to rest")
+}
+
+priv fn check_agreement(mut w: Watch, c: Connection, s: TestServer, f: Foe, a: OddApp) {
+    let st = c.streams
+    if f.limit != st.limit || f.allowed[0] != st.kinds[1].limit || f.allowed[1] != st.kinds[3].limit { blame(mut w, "the server doesn't know its limits") }
+    if s.streams.allowed != st.send_limit || s.streams.received != st.sent { blame(mut w, "the client doesn't know its limits") }
+    for one in f.streams {
+        let .Some(i) = find_slot(st, one.id) else { continue }
+        let r = st.slots[i].receive
+        if r.final_size is .None && r.stopped is .None && one.limit != r.limit { blame(mut w, "the server doesn't know a stream's limit") }
+        let heard = s.streams.all.any({ x => x.id == one.id && x.stop is .Some(_) })
+        if r.stopped is .Some(_) && !r.over && !heard { blame(mut w, "the server never heard of a stop") }
+    }
+    for one in a.streams {
+        if one.echoes || one.cut || !writes(one.id) { continue }
+        let .Some(i) = find_slot(st, one.id) else { continue }
+        if st.slots[i].send.reset is .Some(_) { continue }
+        let .Some(n) = s.streams.all.find_index({ x => x.id == one.id }) else {
+            // With no credit for the connection at all, it hears only that.
+            if s.streams.allowed > s.streams.received && (one.written > 0 || one.finished) { blame(mut w, "the server never heard of a stream") }
+            continue
+        }
+        let got = s.streams.all[n]
+        if got.got < std.num.min<u64>(one.written, got.allowed) && s.streams.allowed > s.streams.received { blame(mut w, "data that could have gone") }
+        if one.finished && got.got == one.written && got.final_size is .None { blame(mut w, "an end that could have gone") }
+    }
+}
+
+/// The server goes one too far, which must end the connection with the right error (RFC 9000 sections 4 and 19).
+priv fn foe_breaks_a_rule(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestServer, f: Foe, ms: u64) fails { ServerBroken, Unencodable, Unsampleable, NotFound } {
+    let broken: Option<(Frame, TransportError)> = .None
+    let kind = t.pick(8)
+    match kind {
+        0 => broken = .Some((data_frame(nth_stream(.Server, .Uni, f.allowed[1]) ?? fail NotFound {}, 0, 0, false), .StreamLimitError))
+        1 => broken = .Some((.StopSending { stream: THEIR_UNI, code: 0 }, .StreamStateError))
+        2 => broken = .Some((data_frame(Stream { id: 2 }, 0, 1, false), .StreamStateError))
+        3 => broken = .Some((.MaxStreamData { stream: Stream { id: c.streams.kinds[0].opened << 2 }, max: 1 }, .StreamStateError))
+        _ => for one in f.streams {
+            let .Some(i) = find_slot(c.streams, one.id) else { continue }
+            let is_over = c.streams.slots[i].receive.final_size is .Some(_)
+            if kind == 4 && is_over { broken = .Some((data_frame(one.id, one.highest, 1, false), .FinalSizeError)) }
+            if kind == 5 && !is_over && one.highest > 0 { broken = .Some((reset_frame(one.id, one.highest - 1), .FinalSizeError)) }
+            if kind == 6 && !is_over { broken = .Some((data_frame(one.id, one.limit, 1, false), .FlowControlError)) }
+            let left = f.limit - f.used
+            if kind == 7 && !is_over && one.limit - one.highest > left { broken = .Some((reset_frame(one.id, one.highest + left + 1), .FlowControlError)) }
+        }
+    }
+    let .Some((frame, error)) = broken else { return }
+    while c.event() is .Some(_) {}
+    foe_says(mut c, mut s, frame, ms)?
+    if all_events(mut c) != [.Closed(.Transport { error, reason: "", by_peer: false })] {
+        t.show("broken", frame)
+        blame(mut w, "a broken rule wasn't noticed")
+    }
+}
+
+/// From here on the server sends all it promised and gives credit, and the application acts on events alone.
+priv fn odd_ends(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestServer, mut f: Foe, mut a: OddApp, mut unsent: Batch, from_ms: u64)
+    fails { ServerBroken, Unencodable, Unsampleable, NotFound } {
+    let ms = from_ms
+    odd_rests(mut t, mut w, mut c, mut s, mut f, a, mut unsent, mut ms)?
+    if !w.faults.is_empty() { return }
+    match t.pick(8) {
+        5 | 6 => return foe_breaks_a_rule(mut t, mut w, mut c, mut s, f, ms)?
+        7 => return odd_closes(mut t, mut w, mut c, f, mut a, mut unsent, ms)
+        _ => {}
+    }
+    while odd_event(mut t, mut w, mut a, mut c) is .Some(_) {}
+    for n in 0..a.streams.len() { odd_wraps_up(mut w, mut a, mut c, f, n) }
+    // A buffer of one byte takes as many rounds as there are bytes, but every few must get somewhere.
+    let progress: u64 = 0
+    let since: u64 = 0
+    for round in 0..100_000 {
+        let now = c.streams.sent + c.streams.consumed
+        for kind in c.streams.kinds { now += kind.opened - kind.open.len() }
+        if now > progress {
+            progress = now
+            since = round
+        }
+        if round > since + 60 { break }
+        for n in 0..f.streams.len() {
+            let stop = s.streams.all.any({ one => one.id == f.streams[n].id && one.stop is .Some(_) })
+            if f.streams[n].cut || (stop && !f.streams[n].ended) {
+                if !f.streams[n].cut { foe_resets(mut c, mut s, mut f, n, 0, ms)? }
+                continue
+            }
+            if round > 0 && f.streams[n].ended { continue }
+            let at: u64 = 0
+            loop {
+                let end = f.streams[n].highest
+                foe_sends(mut c, mut s, mut f, n, at, std.num.min<u64>(end - at, 1000), end - at <= 1000, ms)?
+                at += 1000
+                if at >= end { break }
+            }
+        }
+        s.streams.allowed += 5000
+        foe_says(mut c, mut s, .MaxData { max: s.streams.allowed }, ms)?
+        for n in 0..s.streams.all.len() {
+            if !foe_reads(s.streams.all[n].id) { continue }
+            s.streams.all[n].allowed += 5000
+            foe_says(mut c, mut s, .MaxStreamData { stream: s.streams.all[n].id, max: s.streams.all[n].allowed }, ms)?
+        }
+        while odd_event(mut t, mut w, mut a, mut c) is .Some(e) {
+            match e {
+                .Opened(id) | .Readable(id) | .Writable(id) => if a.streams.find_index({ one => one.id == id }) is .Some(n) { odd_wraps_up(mut w, mut a, mut c, f, n) }
+                _ => {}
+            }
+        }
+        odd_turn(mut t, mut w, mut c, mut s, mut f, mut unsent, ms, false)
+        foe_acks(mut t, mut c, mut s, ms, true)?
+        if !(c.phase is .Open) { blame(mut w, "the connection ended in the end") }
+        check_sizes(mut w, c)
+        if !w.faults.is_empty() { return }
+        let open: u64 = 0
+        for kind in c.streams.kinds { open += kind.open.len() }
+        if open == 0 && c.in_flight() == 0 && !has_eliciting_to_send(c, 2) && unsent.items.is_empty() { return odd_judges(mut w, c, s, f, a) }
+        ms += 5
+        if round % 8 == 7 && c.deadline() is .Some(at) { ms = std.num.max<u64>(ms, std.num.min<u64>(ms_until(at), ms + 20_000)) }
+    }
+    blame(mut w, "a stream that never ends")
+}
+
+/// The application closes, but goes on as if it hadn't.
+priv fn odd_closes(mut t: std.Tape, mut w: Watch, mut c: Connection, f: Foe, mut a: OddApp, mut unsent: Batch, ms: u64) {
+    while odd_event(mut t, mut w, mut a, mut c) is .Some(_) {}
+    c.close(1, "enough", at_ms(ms))
+    if all_events(mut c) != [.Closed(.Local)] { blame(mut w, "closed otherwise") }
+    for _ in 0..20 { odd_acts(mut t, mut w, mut a, mut c, f) }
+    c.sent(mut unsent, 0, at_ms(ms))
+    c.transmit(mut unsent, at_ms(ms))
+    inspect_batch(mut w, c, unsent)
+    if unsent.items.len() != 1 || c.event() is .Some(_) { blame(mut w, "more after the end than a close") }
+}
+
+/// What was written has arrived, unless someone gave up, and nothing is left behind.
+priv fn odd_judges(mut w: Watch, c: Connection, s: TestServer, f: Foe, a: OddApp) {
+    if c.streams.received != c.streams.consumed || c.streams.received != f.used { blame(mut w, "credit was lost") }
+    if c.streams.ready.len() > 0 || c.events.any({ e => !(e is .StreamsAvailable(_)) }) { blame(mut w, "something is left behind") }
+    for one in a.streams {
+        if !writes(one.id) || one.cut { continue }
+        let .Some(n) = s.streams.all.find_index({ x => x.id == one.id }) else {
+            blame(mut w, "a stream the server never saw")
+            continue
+        }
+        let got = s.streams.all[n]
+        let sent = one.written
+        if one.echoes { for x in f.streams { if x.id == one.id { sent = x.highest } } }
+        let was_stopped = got.reset == .Some(FOE_STOPS)
+        if !was_stopped && (got.got != sent || got.final_size != .Some(sent)) { blame(mut w, "not everything arrived") }
+    }
+}
+
+test "whatever an application and a legal server do, streams come out right" {
+    verify.property(.{ seed: 1, trials: 300, name: "odd" }) { mut t =>
+        let faults: Option<Vec<str>> = try odd_run(mut t, 60)
+        faults == .Some([])
+    }
+}
