@@ -68,6 +68,27 @@ test "both sides change keys during a transfer, over and over" {
     assert is_settled(n) && n.faults == [] && n.guests[0].app.faults == [] && n.guests[0].c.key_updates() > 8
 }
 
+/// Whether the first client and the server have both changed keys so many times.
+priv fn has_updated(n: TestNet, count: u64) -> bool {
+    n.guests[0].c.key_updates() == count && n.server.connection(n.host.connected[0]) is .Some(c) && c.key_updates() == count
+}
+
+test "keys that the application wants changed are, though there is nothing to send" {
+    for is_server in [true, false] {
+        let n = settled_net(test_server_config()?, App {})?
+        defer wipe_net(move n)
+        let id = n.host.connected[0]
+        for count in 1..=3 {
+            if is_server { n.server.with(id) { mut c => c.update_keys() } } else { n.guests[0].c.update_keys() }
+            // Those after the first have to wait, since the one before is less than three probe timeouts old.
+            for _ in 0..1000 { if !has_updated(n, count) { pass_time(mut n, 1) } }
+            assert has_updated(n, count)
+        }
+        pass_time(mut n, 1000)
+        assert n.faults == [] && n.guests[0].c.in_flight() == 0 && has_updated(n, 3)
+    }
+}
+
 /// A net with one client, connected and quiet.
 priv fn settled_net(move config: ServerConfig, app: App) -> TestNet
     needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {

@@ -115,9 +115,12 @@ priv fn build_batch(mut c: Connection, mut batch: Batch, most: u64) -> bool fail
 priv fn start_update(mut c: Connection) {
     // Halfway to the limit there is plenty of time left for the ACK that `may_update` needs.
     let is_worn = c.keys[2] is .Some(keys) && c.sealed[2] >= confidentiality_limit(keys.suite) / 2
+    if !(c.update_asked || is_worn) || !c.confirmed { return }
     // A client that only receives sends nothing but ACKs, which are never acknowledged themselves.
-    if is_worn && c.updates.acked_at is .None && c.recovery.spaces[2].eliciting == 0 { c.ping = true }
-    if !(c.update_asked || is_worn) || !c.confirmed || !may_update(c.updates, c.clock, three_ptos(c)) { return }
+    if c.updates.acked_at is .None && c.recovery.spaces[2].eliciting == 0 { c.ping = true }
+    if !may_update(c.updates, c.clock, three_ptos(c)) { return }
+    // The peer learns of it from a packet, and there may be nothing else to send.
+    if c.update_asked { c.ping = true }
     let .Some(keys) = std.mem.replace(mut c.keys[2], .None) else { return }
     update_sealing(mut keys, mut c.updates, c.recovery.spaces[2].next_number)
     wipe_keys(std.mem.replace(mut c.keys[2], .Some(move keys)))

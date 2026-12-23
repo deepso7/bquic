@@ -348,7 +348,8 @@ pub fn Connection.ping(mut c: Connection) { c.ping = true }
 /// after the handshake is confirmed, the peer has acknowledged a packet with the current keys, and any
 /// update before is three probe timeouts old.
 ///
-/// There is no need to call this: keys are changed in time, and when the peer does it.
+/// A PING tells the peer of it, if nothing else does. There is no need to call this: keys are changed in
+/// time, and when the peer does it.
 pub fn Connection.update_keys(mut c: Connection) { c.update_asked = true }
 
 /// How often both sides have changed to new 1-RTT keys.
@@ -370,6 +371,7 @@ pub fn Connection.deadline(c: Connection) -> Option<std.time.Instant> {
         if s.ack_at is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
     }
     if c.updates.old_until is .Some(due) { at = std.num.min<std.time.Instant>(at, due) }
+    if c.update_asked && update_opens(c.updates, three_ptos(c)) is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
     if pacing_deadline(c) is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
     .Some(at)
 }
