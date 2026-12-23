@@ -1,0 +1,38 @@
+/// Datagrams on their way in or out.
+namespace bquic
+
+/// An ECN mark on an IP packet (RFC 3168 section 5).
+@derive(Copy, Eq, Show)
+pub enum Ecn {
+    Ect0
+    Ect1
+    Ce
+}
+
+/// One UDP datagram of a `Batch`.
+@derive(Copy, Eq, Show)
+pub struct Datagram {
+    /// Its first byte in `Batch.bytes`.
+    pub at: u64
+    pub len: u64
+    /// Who it came from or goes to.
+    pub peer: std.sys.SocketAddr
+    /// `.None` if the driver can't know it.
+    pub ecn: Option<Ecn> = .None
+}
+
+/// Datagrams that travel together. Reuse one, so that its buffers are only allocated once.
+pub struct Batch {
+    pub bytes: std.bytes.Bytes
+    /// They must lie inside `bytes` and not overlap.
+    pub items: Vec<Datagram>
+}
+
+/// An empty batch.
+pub fn Batch.new() -> Batch { Batch { bytes: std.bytes.Bytes.new(), items: [] } }
+
+/// The bytes of datagram `i`. Traps if there's no such datagram.
+priv fn datagram_bytes(b: Batch, i: u64) -> [u8] {
+    let d = b.items[i]
+    b.bytes.view_of()[d.at..d.at + d.len]
+}

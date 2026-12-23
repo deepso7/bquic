@@ -1,0 +1,144 @@
+/// Building datagrams out of sealed packets.
+///
+/// 1. `seal_packet` adds a packet, and closes the datagram after its last one.
+/// 2. Once the whole run is sealed, `protect_packets` hides the headers, one call per kind.
+///    Nothing may be sent before that, and no key discarded.
+namespace bquic
+
+/// The smallest datagram that may carry an Initial packet (RFC 9000 section 14.1).
+priv const MIN_INITIAL_DATAGRAM: u64 = 1200
+
+/// What goes in a packet's header, apart from an Initial's token.
+@derive(Copy, Eq, Show)
+priv struct PacketHeader {
+    pub kind: PacketKind
+    pub dcid: ConnectionId
+    /// Not sent in `OneRtt`.
+    pub scid: ConnectionId
+    pub number: u64
+    /// From `packet_number_len`.
+    pub number_len: u64
+    /// Only sent in `OneRtt`, like `key_phase`.
+    pub spin: bool = false
+    pub key_phase: bool = false
+}
+
+/// The datagram being built, and the packets whose headers are still bare. Keep one per connection.
+priv struct PacketWriter {
+    /// Where the unfinished datagram starts.
+    priv open_at: Option<u64> = .None
+    priv has_initial: bool = false
+    /// Indexed by `sending_index`. Positions are in `Batch.bytes`.
+    priv bare: [Vec<PacketSpan>; 3] = [[], [], []]
+    /// The header, then the padding and frames if there is padding.
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// `.None` for 0-RTT, which we never send.
+priv fn sending_index(kind: PacketKind) -> Option<u64> {
+    match kind {
+        .Initial => .Some(0)
+        .Handshake => .Some(1)
+        .OneRtt => .Some(2)
+        .ZeroRtt => .None
+    }
+}
+
+/// How many bytes of frames fit in a packet with this header, added to the unfinished datagram or
+/// to a new one, if the datagram may hold `limit` bytes. 0 means it isn't worth sending.
+priv fn packet_room(w: PacketWriter, batch: Batch, h: PacketHeader, token_len: u64, limit: u64) -> u64 fails { Unencodable } {
+    let used = batch.bytes.len() - (w.open_at ?? batch.bytes.len())
+    let header_len = if h.kind is .OneRtt {
+        1 + h.dcid.len() + h.number_len
+    } else {
+        long_header_len(h.kind, h.dcid, h.scid, token_len, h.number_len)?
+    }
+    let taken = used + header_len + TAG_LEN
+    if limit <= taken { return 0 }
+    let room = limit - taken
+    if !(h.kind is .OneRtt) { room = std.num.min<u64>(room, 0x3fff - h.number_len - TAG_LEN) }
+    // Anything shorter would be padded past the limit.
+    if h.number_len + room < SAMPLE_SKIP { return 0 }
+    room
+}
+
+/// Seals a packet onto the end of `batch`. Its payload is `frames`, then `a`, then `b`, so stream
+/// data can come straight from the two halves of a ring buffer.
+///
+/// `last` ends the datagram and says where to send it. A datagram with an Initial packet is then
+/// padded to 1200 bytes (RFC 9000 section 14.1), and any packet is padded enough to be sampled (RFC
+/// 9001 section 5.4.2). Padding goes before the frames, since a final STREAM frame without a length
+/// would swallow anything after it.
+///
+/// `h.number` must be new to `key`. On failure nothing has changed.
+priv fn seal_packet(
+    mut w: PacketWriter,
+    mut batch: Batch,
+    h: PacketHeader,
+    token: [u8],
+    key: PacketKey,
+    frames: [u8],
+    a: [u8],
+    b: [u8],
+    last: Option<std.sys.SocketAddr>,
+) fails { Unencodable } {
+    let index = sending_index(h.kind) ?? fail Unencodable {}
+    let len = frames.len() + a.len() + b.len()
+    // A packet must hold at least one frame (RFC 9000 section 12.4).
+    if len == 0 { fail Unencodable {} }
+    let start = batch.bytes.len()
+    let open_at = w.open_at ?? start
+    let has_initial = w.has_initial || h.kind is .Initial
+
+    let pad: u64 = if h.number_len + len < SAMPLE_SKIP { SAMPLE_SKIP - h.number_len - len } else { 0 }
+    w.scratch.clear()
+    if h.kind is .OneRtt {
+        if !token.is_empty() { fail Unencodable {} }
+        write_short_header(mut w.scratch, h.dcid, h.spin, h.key_phase, h.number, h.number_len)?
+    }
+    if last is .Some(_) && has_initial {
+        let header_len = if h.kind is .OneRtt {
+            w.scratch.len()
+        } else {
+            long_header_len(h.kind, h.dcid, h.scid, token.len(), h.number_len)?
+        }
+        let size = start - open_at + header_len + len + TAG_LEN
+        if size + pad < MIN_INITIAL_DATAGRAM { pad = MIN_INITIAL_DATAGRAM - size }
+    }
+    if !(h.kind is .OneRtt) {
+        write_long_header(mut w.scratch, h.kind, h.dcid, h.scid, token, h.number, h.number_len, pad + len + TAG_LEN)?
+    }
+
+    let header_len = w.scratch.len()
+    batch.bytes.push_bytes(w.scratch)
+    if pad > 0 {
+        w.scratch.resize(header_len + pad, 0)
+        w.scratch.push_bytes(frames)
+    }
+    let header = w.scratch.view_of()[..header_len]
+    let front = if pad > 0 { w.scratch.view_of()[header_len..] } else { frames }
+    key.seal(h.number, header, front, a, b, mut batch.bytes) catch { _ => {
+        batch.bytes.truncate(start)
+        fail Unencodable {}
+    } }
+
+    let end = batch.bytes.len()
+    w.bare[index].push(PacketSpan { start, number_at: start + header_len - h.number_len, end })
+    if last is .Some(peer) {
+        batch.items.push(Datagram { at: open_at, len: end - open_at, peer })
+        w.open_at = .None
+        w.has_initial = false
+    } else {
+        w.open_at = .Some(open_at)
+        w.has_initial = has_initial
+    }
+}
+
+/// Protects the header of every packet of this kind sealed since the last call, all at once (RFC
+/// 9001 section 5.4.1). `batch` must still be the one they were sealed into, with nothing moved.
+priv fn protect_packets(mut w: PacketWriter, mut batch: Batch, kind: PacketKind, key: HeaderKey) fails { Unsampleable } {
+    let .Some(index) = sending_index(kind) else { return }
+    let len = batch.bytes.len()
+    key.protect(mut batch.bytes.slice_mut(0, len), w.bare[index])?
+    w.bare[index].clear()
+}
