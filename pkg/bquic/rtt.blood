@@ -17,18 +17,19 @@ priv struct RttEstimator {
 }
 
 /// Takes in a sample, which is never negative. `ack_delay` is what the peer reported, already
-/// limited to its max_ack_delay if the handshake is confirmed (RFC 9002 section 5.3).
+/// limited to its max_ack_delay if the handshake is confirmed (RFC 9002 section 5.3). Returns the sample
+/// without it.
 ///
 /// The variation is updated before the smoothed RTT, as in RFC 9002 appendix A.7 and RFC 6298. The
 /// text of section 5.3 can be read the other way round.
-priv fn add_rtt_sample(mut r: RttEstimator, latest: std.time.Duration, ack_delay: std.time.Duration) {
+priv fn add_rtt_sample(mut r: RttEstimator, latest: std.time.Duration, ack_delay: std.time.Duration) -> std.time.Duration {
     r.latest = latest
     if !r.sampled {
         r.sampled = true
         r.min = latest
         r.smoothed = latest
         r.variation = std.time.Duration { ns: latest.ns / 2 }
-        return
+        return latest
     }
     r.min = std.num.min<std.time.Duration>(r.min, latest)
     // Taking the delay off must not go below the minimum.
@@ -36,6 +37,7 @@ priv fn add_rtt_sample(mut r: RttEstimator, latest: std.time.Duration, ack_delay
     let off = if adjusted > r.smoothed.ns { adjusted - r.smoothed.ns } else { r.smoothed.ns - adjusted }
     r.variation = std.time.Duration { ns: (3 * r.variation.ns + off) / 4 }
     r.smoothed = std.time.Duration { ns: (7 * r.smoothed.ns + adjusted) / 8 }
+    std.time.Duration { ns: adjusted }
 }
 
 /// How long after sending a packet it is lost, if a later one was acknowledged (RFC 9002 section

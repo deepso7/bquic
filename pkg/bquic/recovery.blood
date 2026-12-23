@@ -211,8 +211,8 @@ priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64,
     if !found.any && r.late.is_empty() { return }
     if found.rtt_from is .Some(sent_at) {
         let latest = std.num.max<i64>(std.time.since(sent_at, now).ns, 0)
-        add_rtt_sample(mut r.rtt, std.time.Duration { ns: latest }, peer_ack_delay(r, space, delay))
-        watch_delay(mut r.window, sent_at, r.rtt.latest, now)
+        let on_path = add_rtt_sample(mut r.rtt, std.time.Duration { ns: latest }, peer_ack_delay(r, space, delay))
+        watch_delay(mut r.window, sent_at, on_path, now)
         if r.sampled_at is .None { r.sampled_at = .Some(now) }
     }
     let shrunk = find_losses(mut r, i, now)

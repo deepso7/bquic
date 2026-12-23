@@ -475,6 +475,21 @@ test "a late packet gives back the stage that the window was in, unless it has g
     }
 }
 
+test "a peer that holds back its ACKs doesn't end slow start, but a queue does" {
+    for held in [true, false] {
+        let r = steady()?
+        // Rounds of ten packets. From the third on every ACK comes 20 ms later, and says so if it was held back.
+        for round in 0..6 {
+            let from = 1000 + 200 * round
+            let first = r.spaces[2].next_number
+            for i in 0..10 { send_at(mut r, .Application, .Eliciting, from + i) }
+            let late: u64 = if round < 2 { 0 } else { 20 }
+            for i in 0..10 { ack_at(mut r, .Application, [AckRange { smallest: 0, largest: first + i }], if held { late * 125 } else { 0 }, from + i + 80 + late)? }
+        }
+        assert r.window.start.baseline.is_some() == !held
+    }
+}
+
 test "a cut stands if only the losses before it were delays" {
     let r = overtaken()?
     // Packet 4 is lost in earnest, in the same recovery period.
