@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["aioquic==1.10.0", "cryptography"]
 # ///
-"""Runs the interop client against real servers. See README.md."""
+"""Runs the interop client against real servers, and real clients against the interop server. See README.md."""
 
 import argparse
 import asyncio
@@ -13,6 +13,7 @@ import pathlib
 import random
 import re
 import subprocess
+import sys
 import tempfile
 
 import aioquic
@@ -102,17 +103,21 @@ class Proxy(asyncio.DatagramProtocol):
 
 
 async def run_client(client, root, server, is_lost, mode):
-    """Returns whether it worked, how many datagrams there were, what it said, and whether its close was lost."""
+    """Runs a client, given as the start of a command, through a proxy. Returns whether it worked, how many datagrams there were, what it said, and whether its close was lost."""
     transport, proxy = await asyncio.get_running_loop().create_datagram_endpoint(
         lambda: Proxy(server, is_lost), local_addr=("127.0.0.1", 0)
     )
     host, port = transport.get_extra_info("sockname")
-    process = await asyncio.create_subprocess_exec(
-        client, f"{host}:{port}", root, *mode, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-    )
+    process = await start_client(client, host, port, root, mode)
     output, _ = await process.communicate()
     transport.close()
     return process.returncode == 0, proxy.count, output.decode().strip(), proxy.lost_last
+
+
+def start_client(client, host, port, root, mode):
+    if client[0] == "docker":  # Where this machine and the certificates have other names.
+        host, root = DOCKER_HOST, "/certs/root.pem"
+    return asyncio.create_subprocess_exec(*client, f"{host}:{port}", root, *mode, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
 async def check_server(name, client, root, server, closes, mode=()):
@@ -136,14 +141,12 @@ async def check_server(name, client, root, server, closes, mode=()):
     return all(good for _, good, *_ in results) and closes() == sent
 
 
-async def check_transfers(name, client, root, server):
-    """10 MB each way, and both at once with `Client.request`: straight to the server, and with one datagram
-    in a hundred lost."""
+async def check_transfers(name, client, root, server, both="request"):
+    """10 MB each way, and both at once, for which our client uses `Client.request`: straight to the server, and
+    with one datagram in a hundred lost."""
     good = True
-    for task in ("download", "upload", "request"):
-        process = await asyncio.create_subprocess_exec(
-            client, "%s:%s" % server, root, task, "10000000", stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        )
+    for task in ("download", "upload", both):
+        process = await start_client(client, *server, root, (task, "10000000"))
         output = (await process.communicate())[0].decode().strip()
         dice = random.Random(1)
         ok, count, lossy, _ = await run_client(client, root, server, lambda nth: dice.random() < 0.01, (task, "10000000"))
@@ -165,8 +168,37 @@ async def check_example(name, example, root, port):
     return good
 
 
+async def check_own_server(name, client, folder, port, server, mode=(), updates=False, both="echo"):
+    """Runs a client against the interop server, or the example client against the example server."""
+    with open(folder / f"server-{port}.log", "w+") as log:
+        command = [server, f"127.0.0.1:{port}", folder / "cert.pem", folder / "key.pem", *(["update"] if updates else [])]
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        said = lambda: pathlib.Path(log.name).read_text()
+        try:
+            for _ in range(50):
+                if "listening" in said():
+                    break
+                await asyncio.sleep(0.1)
+            name = f"{name} to our server{describe(mode)}"
+            if "example" in mode:
+                return await check_example(name, client[0], folder / "root.pem", port)
+            if "transfer" in mode:
+                return await check_transfers(name, client, folder / "root.pem", ("127.0.0.1", port), both)
+            closes = lambda: said().count("closed: code 0, done")
+            good = await check_server(name, client, folder / "root.pem", ("127.0.0.1", port), closes, mode)
+            if mode and mode[0] in ("update", "follow"):
+                changed = len(re.findall(r"done, [1-9]\d* key updates", said()))
+                print(f"  {changed} of them after a key update", flush=True)
+                # If it takes a resent datagram to allow our update, the client can be done before that.
+                good = good and changed > closes() // 2
+            return good
+        finally:
+            process.kill()
+            process.wait()
+
+
 def describe(mode):
-    names = {"update": ", the client updates keys", "follow": ", the server updates keys", "echo": ", an echo", "transfer": ""}
+    names = {"update": ", the client updates keys", "follow": ", the server updates keys", "echo": ", an echo", "transfer": "", "example": ""}
     return names[mode[0]] if mode else ""
 
 
@@ -219,6 +251,16 @@ async def check_ngtcp2(client, folder, port, image, mode=()):
         run("rm", "-f", container)
 
 
+def start_container(image, folder):
+    """One in which the ngtcp2 client can be run. It takes this machine for `host.docker.internal`."""
+    global DOCKER_HOST
+    run = lambda *args: subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout
+    add_host = "--add-host=host.docker.internal:host-gateway"
+    container = run("run", "-d", "--rm", add_host, "-v", f"{folder}:/certs:ro", image, "sleep", "3600").strip()
+    DOCKER_HOST = run("exec", container, "getent", "ahostsv4", "host.docker.internal").split()[0]
+    return container
+
+
 async def check_quinn(client, folder, port, server, mode=(), example=None):
     with open(folder / f"quinn-{port}.log", "w+") as log:
         process = subprocess.Popen(
@@ -248,16 +290,19 @@ async def main():
     parser.add_argument("servers", nargs="*", help="which checks to run; all if none is named")
     parser.add_argument("--port", type=int, default=44330, help="the first of the ports the servers use")
     parser.add_argument("--image", default="bquic-interop-ngtcp2", help="the image built from ngtcp2/")
-    parser.add_argument("--quinn", help="the server built from quinn/; without it, quinn isn't checked")
+    parser.add_argument("--quinn", type=pathlib.Path, help="the folder with what was built from quinn/; without it, quinn isn't checked")
     parser.add_argument("--example", help="the built example client; without it, it isn't checked")
+    parser.add_argument("--server", help="the built interop server; without it, only our client is checked")
+    parser.add_argument("--example-server", help="the built example server; without it, it isn't checked")
     args = parser.parse_args()
     ports = itertools.count(args.port)
+    container = None
     with tempfile.TemporaryDirectory(prefix="bquic-interop-") as name:
         folder = pathlib.Path(name).resolve()
         write_certificates(folder)
-        aioquic_with = lambda **options: lambda port: check_aioquic(args.client, folder, port, **options)
-        ngtcp2_with = lambda **options: lambda port: check_ngtcp2(args.client, folder, port, args.image, **options)
-        quinn_with = lambda **options: lambda port: check_quinn(args.client, folder, port, args.quinn, **options)
+        aioquic_with = lambda **options: lambda port: check_aioquic([args.client], folder, port, **options)
+        ngtcp2_with = lambda **options: lambda port: check_ngtcp2([args.client], folder, port, args.image, **options)
+        quinn_with = lambda **options: lambda port: check_quinn([args.client], folder, port, args.quinn / "quinn-server", **options)
         checks = {
             "aioquic": aioquic_with(),
             "aioquic-retry": aioquic_with(retry=True),
@@ -281,8 +326,31 @@ async def main():
             checks["aioquic-example"] = aioquic_with(example=args.example)
             if args.quinn:
                 checks["quinn-example"] = quinn_with(example=args.example)
+        if args.server:
+            own_with = lambda name, client, **options: lambda port: check_own_server(name, client, folder, port, args.server, **options)
+            clients = {"bquic": ("our client", [args.client], "request")}
+            clients["aioquic"] = (f"aioquic {aioquic.__version__}", [sys.executable, pathlib.Path(__file__).parent / "aioquic_client.py"], "echo")
+            if args.quinn:
+                clients["quinn"] = (f"quinn {QUINN_VERSION}", [args.quinn / "quinn-client"], "echo")
+            container = start_container(args.image, folder)
+            clients["ngtcp2"] = ("ngtcp2 (Blood's pkg/quic)", ["docker", "exec", container, "client"], "echo")
+            for key, (name, client, both) in clients.items():
+                checks |= {
+                    f"to-us-{key}": own_with(name, client),
+                    f"to-us-{key}-update": own_with(name, client, mode=["update"]),
+                    f"to-us-{key}-follow": own_with(name, client, mode=["follow"], updates=True),
+                    f"to-us-{key}-echo": own_with(name, client, mode=["echo", "20000"]),
+                    f"to-us-{key}-transfer": own_with(name, client, mode=["transfer"], both=both),
+                }
+            if args.example and args.example_server:
+                example = lambda port: check_own_server("the example client", [args.example], folder, port, args.example_server, mode=["example"])
+                checks["to-us-example"] = example
         # Not in parallel: they would share this process's time.
-        results = [await checks[server](next(ports)) for server in args.servers or checks]
+        try:
+            results = [await checks[server](next(ports)) for server in args.servers or checks]
+        finally:
+            if container:
+                subprocess.run(["docker", "rm", "-f", container], check=True, capture_output=True)
     raise SystemExit(0 if all(results) else 1)
 
 

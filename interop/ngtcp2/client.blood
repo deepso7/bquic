@@ -1,0 +1,112 @@
+/// Usage: `client ADDRESS ROOT.PEM [update | follow | TASK BYTES]`. It does what `interop/client` does, with
+/// Blood's `pkg/quic`: see there.
+namespace client
+
+/// Why the run failed, apart from what `quic` says.
+enum Failed { Usage, TooSlow, WrongReply { after: u64 } }
+
+const LIMIT_NS: u64 = 60_000_000_000
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() < 2 || args.len() > 4 { fail Failed.Usage }
+        let mode = if args.len() > 2 { args[2] } else { "" }
+        let bytes = if args.len() == 4 { std.num.parse_u64(args[3]) ?? fail Failed.Usage } else { 5 }
+        provide { quic.Native } { run(args[0], args[1], mode, bytes)? }
+        0
+    } catch {
+        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | echo BYTES | download BYTES | upload BYTES]")
+        Failed.TooSlow => complain("too slow")
+        Failed.WrongReply(after) => complain("a wrong reply after $after bytes")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        std.Malformed { .. } => complain("the address isn't one")
+        quic.Error.Timeout => complain("too slow")
+        _ => complain("the connection failed")
+    }
+}
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+fn run(address: str, root: str, mode: str, bytes: u64)
+    needs { quic.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio }
+    fails { Failed, quic.Error, std.sys.IoError, std.Malformed } {
+    let config = quic.ClientConfig {
+        server_name: "localhost",
+        alpn: ["echo"],
+        ca_pem: .Some(std.bytes.Bytes.from_vec(std.sys.Fs.read(root)?)),
+    }
+    let c = quic.Client.connect(std.sys.SocketAddr.parse(address)?, config)?
+    defer c.destroy()
+    let is_task = mode == "echo" || mode == "download" || mode == "upload"
+    let kind: u8 = if is_task { mode.byte(0) } else { 'e' }
+    if mode == "update" || mode == "follow" {
+        work(mut c, 'e', 5)?
+        // It is refused until the handshake is confirmed, and a packet acknowledged.
+        let give_up = std.sys.Clock.now() + LIMIT_NS
+        while mode == "update" && (try c.initiate_key_update()).is_err() {
+            if std.sys.Clock.now() > give_up { fail Failed.TooSlow }
+            c.drive_once(5)?
+        }
+    }
+    let before = std.sys.Clock.now()
+    work(mut c, kind, bytes)?
+    let us = std.num.max<u64>((std.sys.Clock.now() - before) / 1000, 1)
+    std.sys.Stdio.write_out("${if is_task { mode } else { "echo" }} of $bytes bytes done in ${us / 1000} ms, ${bytes / us} MB/s\n")?
+    c.send_close(0, "done")
+}
+
+fn pattern(i: u64) -> u8 { (i ^ (i >> 8) ^ (i >> 16)).to_u8() }
+
+fn request_byte(kind: u8, bytes: u64, i: u64) -> u8 {
+    if i == 0 { return kind }
+    if kind == 'd' { (bytes >> (8 * (8 - i))).to_u8() } else { pattern(i - 1) }
+}
+
+fn reply_byte(kind: u8, bytes: u64, i: u64) -> u8 {
+    if kind == 'e' { return request_byte(kind, bytes, i) }
+    if kind == 'd' { pattern(i) } else { (bytes >> (8 * (7 - i))).to_u8() }
+}
+
+/// Writes and reads on one stream until the reply is complete.
+fn work(mut c: quic.Client, kind: u8, bytes: u64) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failed, quic.Error } {
+    let give_up = std.sys.Clock.now() + LIMIT_NS
+    let request = if kind == 'd' { 9 } else { bytes + 1 }
+    let reply = if kind == 'e' { bytes + 1 } else if kind == 'd' { bytes } else { 8 }
+    let s = c.open_bidi_stream()?
+    let buf = std.bytes.Bytes.new()
+    let written: u64 = 0
+    let read: u64 = 0
+    let finished = false
+    loop {
+        while written < request {
+            buf.clear()
+            for i in written..std.num.min<u64>(request, written + 65_536) { buf.push_byte(request_byte(kind, bytes, i)) }
+            let took = c.stream_write(s, buf, false)?
+            written += took
+            if took < buf.len() { break }
+        }
+        if written == request && !finished {
+            c.stream_finish(s)?
+            finished = true
+        }
+        loop {
+            buf.clear()
+            let r = c.stream_read(s, mut buf, 65_536)?
+            for i in 0..r.bytes_read {
+                if read >= reply || buf.byte(i) != reply_byte(kind, bytes, read) { fail Failed.WrongReply(read) }
+                read += 1
+            }
+            if r.fin {
+                if read != reply { fail Failed.WrongReply(read) }
+                return
+            }
+            if r.bytes_read == 0 { break }
+        }
+        if std.sys.Clock.now() > give_up { fail Failed.TooSlow }
+        c.drive_once(20)?
+    }
+}

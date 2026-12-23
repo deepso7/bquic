@@ -1,4 +1,4 @@
-# Blood's `pkg/quic` server, which is ngtcp2 with OpenSSL. The build context is this folder.
+# A server and a client on Blood's `pkg/quic`, which is ngtcp2 with OpenSSL. The build context is this folder.
 FROM debian:sid
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git clang lld libssl-dev libngtcp2-dev libngtcp2-crypto-ossl-dev \
@@ -13,6 +13,8 @@ RUN set -e; case "$(uname -m)" in x86_64) host=linux-x86_64 ;; *) host=linux-arm
     grep "  $file\$" SHA256SUMS.txt | sha256sum -c -; mkdir /opt/blood; tar -xzf "$file" -C /opt/blood; rm "$file"
 ENV PATH=/opt/blood:$PATH
 WORKDIR /server
-COPY package.blood main.blood ./
+COPY package.blood main.blood client.blood ./
 RUN blood pkg lock && blood pkg fetch && blood build --dev -o /usr/local/bin/server
+# Only a package's `entry` may use C.
+RUN sed -i s/server.main/client.main/ package.blood && blood build -o /usr/local/bin/client
 CMD ["server"]

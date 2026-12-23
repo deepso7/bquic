@@ -1,5 +1,7 @@
 /// Accepts connections on port 4433, serves the tasks of `interop/client` on their streams, and says
 /// what becomes of them. The certificate and key are `/certs/cert.pem` and `/certs/key.pem`.
+namespace server
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     try {
         provide { quic.Native } { serve()? }

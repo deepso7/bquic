@@ -1,0 +1,122 @@
+/// Usage: `server ADDRESS CERT.PEM KEY.PEM [update]`, such as `server 127.0.0.1:4433 cert.pem key.pem`.
+///
+/// Serves the tasks of `interop/client` on the streams of each connection, and says how connections end.
+/// With `update` it changes to new keys as soon as a client is connected.
+namespace bquic_interop_server
+
+/// What is left to do on a stream.
+priv struct Job {
+    stream: bquic.io.Stream
+    /// The first byte: `e`, `d` or `u`. 0 until it came.
+    kind: u8 = 0
+    /// Bytes after the first, and how many of them are right.
+    got: u64 = 0
+    right: u64 = 0
+    /// How long a download is, and how much of it was made.
+    size: u64 = 0
+    made: u64 = 0
+    /// What the client sent came to its end.
+    ended: bool = false
+    /// Made, but not taken by the stream yet.
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 3 || args.len() > 4 || (args.len() == 4 && args[3] != "update") {
+        std.sys.Stdio.eprintln("usage: server ADDRESS CERT.PEM KEY.PEM [update]")
+        return 2
+    }
+    try {
+        serve(args[0], args[1], args[2], args.len() == 4)?
+        0
+    } catch {
+        bquic.io.Error.Io(e) => complain("${e.path}: ${e.kind}")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        std.Malformed { .. } => complain("the address isn't one")
+        _ => complain("the server can't start")
+    }
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+priv fn serve(address: str, chain: str, key: str, updates: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
+    let at = std.sys.SocketAddr.parse(address)?
+    let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
+    let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["echo"] })?
+    defer server.close()
+    std.sys.Stdio.write_out("listening\n")?
+    let jobs: Map<bquic.io.Stream, Job> = Map.new()
+    while server.next()? is .Some(e) {
+        match e {
+            .Connected(c) => if updates { server.update_keys(c) }
+            .Opened(s) => jobs.insert(s, Job { stream: s })
+            .Readable(s) | .Writable(s) => {
+                let .Some(job) = jobs.remove(s) else { continue }
+                let done = work(mut server, mut job) catch { _ => {
+                    server.abandon(s, 1)
+                    true
+                } }
+                if !done { jobs.insert(s, move job) }
+            }
+            .Closed { connection, cause } => {
+                jobs.retain { s, _ => s.connection() != connection }
+                let updates = if server.stats(connection) is .Some(stats) { stats.key_updates } else { 0 }
+                match cause {
+                    .Application { code, reason } => std.sys.Stdio.write_out("closed: code $code, $reason, $updates key updates\n")?
+                    other => std.sys.Stdio.write_out("ended: $other\n")?
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn pattern(i: u64) -> u8 { (i ^ (i >> 8) ^ (i >> 16)).to_u8() }
+
+/// Reads, answers and writes until the stream takes or has no more. Returns whether all is done.
+priv fn work(mut server: bquic.io.Server, mut j: Job) -> bool fails { bquic.io.Error } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if !j.waiting.is_empty() {
+            j.waiting.consume(server.write(j.stream, j.waiting)?)
+            if !j.waiting.is_empty() { return false }
+        }
+        if j.ended && j.kind == 'd' && j.made < j.size {
+            let end = std.num.min<u64>(j.size, j.made + 65_536)
+            for i in j.made..end { j.waiting.push_byte(pattern(i)) }
+            j.made = end
+            continue
+        }
+        if j.ended {
+            server.finish(j.stream)
+            return true
+        }
+        buf.clear()
+        let r = server.read(j.stream, mut buf, 65_536)?
+        if r.len == 0 && !r.fin { return false }
+        take(mut j, buf, r.fin)
+    }
+}
+
+/// Takes in what was read.
+priv fn take(mut j: Job, bytes: [u8], ended: bool) {
+    let from: u64 = 0
+    if j.kind == 0 && bytes.len() > 0 {
+        j.kind = bytes[0]
+        from = 1
+    }
+    for b in bytes[from..] {
+        if j.kind == 'd' { j.size = (j.size << 8) | b.to_u64() }
+        if b == pattern(j.got) { j.right += 1 }
+        j.got += 1
+    }
+    if j.kind == 'e' { j.waiting.push_bytes(bytes) }
+    j.ended = ended
+    if ended && j.kind == 'u' { j.waiting.push_u64_be(j.right) }
+}
