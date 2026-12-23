@@ -224,7 +224,8 @@ pub fn Client.shutdown(mut c: Client, limit: std.time.Duration) needs { std.sys.
 
 /// Frees the client. If the connection is still open, it is closed first, and the server told if the
 /// socket takes one more datagram. It never waits, so what wasn't acknowledged may be lost: call
-/// `shutdown` before it if that matters.
+/// `shutdown` before it if that matters. If that datagram is lost, the server learns of the end only from its
+/// idle timeout.
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     c.disconnect(0, "")
     let Client { driver, .. } = c
