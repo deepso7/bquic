@@ -112,5 +112,9 @@ priv fn forget_received(mut r: ReceivedNumbers, largest: u64) {
     let gone = find_received(r, r.floor)
     r.ranges.copy_within(0, gone, r.ranges.len() - gone)
     r.ranges.truncate(r.ranges.len() - gone)
-    if !r.ranges.is_empty() && r.ranges[0].smallest < r.floor { r.ranges[0].smallest = r.floor }
+    if r.ranges.is_empty() {
+        r.ack_at = .None
+    } else if r.ranges[0].smallest < r.floor {
+        r.ranges[0].smallest = r.floor
+    }
 }
