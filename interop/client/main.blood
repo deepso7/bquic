@@ -1,10 +1,12 @@
-/// Usage: `client ADDRESS ROOT.PEM [update | follow | TASK BYTES]`, such as
+/// Usage: `client [tuned] ADDRESS ROOT.PEM [update | follow | TASK BYTES]`, such as
 /// `client 127.0.0.1:4433 root.pem echo 1000`.
 ///
 /// Connects to a server for `localhost` that speaks "echo", waits for it to confirm, has a PING
 /// acknowledged, and closes. With `update` it also changes to new keys before it closes, and with
 /// `follow` it waits for the server to. Then it has another PING acknowledged. It prints what happens and
 /// exits with 0 if all of it did.
+///
+/// With `tuned` it calls `bquic.io.tune`, and says what came of it.
 ///
 /// A task opens a stream, whose first byte says which it is:
 ///
@@ -38,16 +40,18 @@ priv struct Task {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let args = std.os.args()
+    let is_tuned = args.len() > 0 && args[0] == "tuned"
+    if is_tuned { let _ = args.try_remove(0) }
     try {
         if args.len() < 2 || args.len() > 4 { fail Failed.Usage }
         let mode = if args.len() > 2 { args[2] } else { "" }
         let is_task = mode == "echo" || mode == "request" || mode == "download" || mode == "upload"
         if (mode != "" && mode != "update" && mode != "follow" && !is_task) || is_task != (args.len() == 4) { fail Failed.Usage }
         let bytes = if is_task { std.num.parse_u64(args[3]) ?? fail Failed.Usage } else { 0 }
-        run(args[0], args[1], mode, bytes)?
+        provide { std.os.Libc } { run(args[0], args[1], mode, bytes, is_tuned)? }
         0
     } catch {
-        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | echo BYTES | request BYTES | download BYTES | upload BYTES]")
+        Failed.Usage => complain("usage: client [tuned] ADDRESS ROOT.PEM [update | follow | echo BYTES | request BYTES | download BYTES | upload BYTES]")
         Failed.TooSlow => complain("too slow")
         Failed.Ended => complain("the connection ended")
         Failed.BadRoot => complain("the root certificate can't be used")
@@ -69,8 +73,8 @@ priv fn say(started: u64, text: str) needs { std.sys.Clock, std.sys.Stdio } fail
     std.sys.Stdio.write_out("$ms ms: $text\n")?
 }
 
-priv fn run(address_text: str, root: str, mode: str, bytes: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+priv fn run(address_text: str, root: str, mode: str, bytes: u64, is_tuned: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
     fails { Failed, bquic.io.Error, std.sys.IoError, std.Malformed } {
     let address = std.sys.SocketAddr.parse(address_text)?
     let pem = std.sys.Fs.read(root)?
@@ -81,6 +85,7 @@ priv fn run(address_text: str, root: str, mode: str, bytes: u64)
         timeout: std.time.nanos(LIMIT_NS),
     })?
     defer c.close()
+    if is_tuned { say(started, "${bquic.io.tune.client(mut c)}")? }
     if c.peer() is .Some(p) { say(started, "connected: ${p.suite}, ${p.group}, ${p.alpn}")? }
     let give_up = std.sys.Clock.now() + LIMIT_NS
     while !c.stats().confirmed { pause(mut c, give_up)? }

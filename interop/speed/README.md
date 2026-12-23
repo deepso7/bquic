@@ -9,6 +9,7 @@ uv run interop/speed/run.py                                        # everything,
 uv run interop/speed/run.py --linux                                # everything, in a container
 uv run interop/speed/run.py --linux --libraries bquic,quinn download loss-1
 uv run interop/speed/run.py --libraries bquic --bquic main --bquic . clean   # this checkout against main
+uv run interop/speed/run.py --linux --libraries bquic,quinn --tuned          # bquic with `bquic.io.tune` and without
 docker image rm bquic-speed
 rm -r /tmp/bquic-speed
 ```
