@@ -17,7 +17,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     try {
         let address = std.sys.SocketAddr.parse(args[0])?
         let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?, [])?
-        let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
+        // A stream that only the client can write to has no echo, so there are none.
+        let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
         defer server.close()
         std.sys.Stdio.write_out("listening on ${server.address().text()}\n")?
 

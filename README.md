@@ -27,7 +27,7 @@ This opens a connection, checks the server's certificate against the system's ro
 
 ```blood
 let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
+let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
 defer server.close()
 while server.next()? is .Some(e) {
     match e {
@@ -37,7 +37,7 @@ while server.next()? is .Some(e) {
 }
 ```
 
-This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write: [examples/server](examples/server/main.blood) has them. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be.
+This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write. It has no answer for a stream that only the client can write to, so the server allows none: [examples/server](examples/server/main.blood) has them. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be.
 
 ### In your package
 

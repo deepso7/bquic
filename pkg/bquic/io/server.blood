@@ -2,7 +2,7 @@
 ///
 /// ```blood
 /// let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-/// let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
+/// let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
 /// defer server.close()
 /// while server.next()? is .Some(e) {
 ///     match e {
@@ -15,7 +15,8 @@
 /// One task serves every client, and it is idle only in `next`: data moves while that waits, and in
 /// `shutdown`. So do a little for each event and come back. Handlers read and write until neither gets any
 /// further, because another event comes only when something has changed. This echoes a stream, however
-/// slow the client is, and holds nothing itself:
+/// slow the client is, and holds nothing itself. It can't answer a stream that only the client can write
+/// to, where `writable` is always 0, so `uni_streams` is 0 above:
 ///
 /// ```blood
 /// fn echo(mut server: bquic.io.Server, s: bquic.io.Stream, mut buf: std.bytes.Bytes) fails { bquic.io.Error } {
@@ -42,6 +43,9 @@ pub linear struct Server {
 
 /// Starts serving clients at `address`, such as `std.sys.SocketAddr.unspecified(4433)` for every IPv4
 /// address of this machine. With port 0 the system picks one, which `Server.address` tells.
+///
+/// If the machine has several addresses, listen on the one that clients use. Otherwise the system chooses
+/// where replies come from, and clients ignore those from another address than they asked.
 pub fn listen(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { Error } {

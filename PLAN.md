@@ -49,7 +49,7 @@ For anything else, use streams and events, which work the same on client and ser
 
 ```blood
 let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
+let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
 defer server.close()
 
 let buf = std.bytes.Bytes.new()
@@ -72,7 +72,7 @@ fn echo(mut server: bquic.io.Server, s: bquic.io.Stream, mut buf: std.bytes.Byte
 }
 ```
 
-Reading only what can be written means there is never leftover data to keep. Unread bytes stay in the stream, and flow control slows the peer. If one stream fails, the handler abandons it and the server carries on.
+An echo needs streams that go both ways, so `uni_streams` is 0. A server that allows others has to read or stop them, because `writable` is always 0 there and nothing would ever be read. Reading only what can be written means there is never leftover data to keep. Unread bytes stay in the stream, and flow control slows the peer. If one stream fails, the handler abandons it and the server carries on.
 
 `listen` takes a `std.sys.SocketAddr` and the engine's own `bquic.ServerConfig`: unlike a client's, it has nothing that only a driver could supply. `chain` and `key` are the bytes of PEM files.
 

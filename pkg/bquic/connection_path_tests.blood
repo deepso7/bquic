@@ -308,6 +308,29 @@ test "the congestion window and RTT start again on another host, but not for ano
     }
 }
 
+test "a question from before a move isn't answered at the new address" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    // Both arrive together: a PATH_CHALLENGE from the old address, then a PING from the new one.
+    let old = n.guests[0].address
+    let question = forge_from_guest(mut n, 0, b"\x1a12345678", 0)?
+    let ping = forge_from_guest(mut n, 0, b"\x01", 0)?
+    let batch = Batch.new()
+    for (bytes, from) in [(question, old), (ping, new_address(true))] {
+        batch.items.push(Datagram { at: batch.bytes.len(), len: bytes.len(), peer: from })
+        batch.bytes.push_bytes(bytes)
+    }
+    n.server.receive(mut batch, at_ms(n.ms))
+    assert host_side(n, 0).peer_address() == new_address(true)
+    let out = Batch.new()
+    while n.server.transmit(mut out, at_ms(n.ms)) {
+        for d in 0..out.items.len() {
+            for f in frames_for_guest(n, 0, datagram_bytes(out, d)) { assert !(f is .PathResponse(_)) }
+        }
+        n.server.sent(mut out, out.items.len(), at_ms(n.ms))
+    }
+}
+
 test "nobody moves during the handshake" {
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)

@@ -35,7 +35,7 @@ rm -r /tmp/bquic-quinn
 
 - `client/` and `server/` are ours.
 - `quinn/` is a server and a client on quinn. The server's echo reads no more until all it read was taken, so a client that writes everything before it reads gets stuck.
-- `ngtcp2/` is a server and a client on Blood's `pkg/quic`, which is ngtcp2 with OpenSSL. It runs in Docker, because it needs `libngtcp2`.
+- `ngtcp2/` is a server and a client on Blood's `pkg/quic`, which is ngtcp2 with OpenSSL. It runs in Docker, because it needs `libngtcp2`. As a client it has to reach servers on this machine's loopback address, which works with Docker Desktop and OrbStack but not with plain Docker on Linux.
 - `aioquic_client.py` is a client on aioquic. The server on it runs inside `run.py`.
 - `run.py` makes certificates, starts the servers and is the proxy.
 
