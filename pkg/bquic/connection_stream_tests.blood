@@ -231,6 +231,11 @@ test "readiness is told once for each change, and never when it is stale" {
     pass_on(mut p.client, mut p.server, 1000)?
     acknowledge_all(mut p)?
     assert p.client.events == [.Writable(s)]
+    // The same if a write that isn't short takes the last of the room.
+    assert p.client.write(s, flow_bytes(s, 30, 10))? == 10 && all_events(mut p.client) == []
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert p.client.events == [.Writable(s)]
     p.client.finish(s)
     assert all_events(mut p.client) == [] && p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0
     pass_on(mut p.client, mut p.server, 1000)?
