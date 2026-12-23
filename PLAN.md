@@ -11,7 +11,7 @@ Status: plan only. Blood 0.0.20, pre-alpha. Blood's crypto is unaudited, so bqui
 3. **Fast.** Batched packets, no heap allocation per packet once warm, and stream data encrypted straight from its buffer.
 4. **Small.** One way to do each thing. No C.
 
-**Not in v1:** 0-RTT, resumption, client certificates, active migration, path MTU probing, server-issued Retry, datagrams, CUBIC, HTTP/3, QUIC v2, Windows. See [Later](#later).
+**Not in v1:** 0-RTT, resumption, client certificates, active migration, path MTU probing, server-issued Retry, datagrams, HTTP/3, QUIC v2, Windows. See [Later](#later).
 
 ## Layers
 
@@ -191,7 +191,7 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 
 An idle server connection takes 13 KB. Nothing is allocated for a packet once a connection is warm.
 
-**Against `pkg/quic`** (ngtcp2 and OpenSSL), both in one Linux container on that machine, with 1200-byte datagrams and NewReno:
+**Against `pkg/quic`** (ngtcp2 and OpenSSL), both in one Linux container on that machine, with 1200-byte datagrams, measured before CUBIC:
 
 | | bquic | `pkg/quic` |
 |---|---|---|
@@ -205,10 +205,11 @@ An idle server connection takes 13 KB. Nothing is allocated for a packet once a 
 - **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 125 MB/s down and 170 up. On Linux they take 0.4, 0.5 and 0.2 us.
 - **Larger datagrams** would help both: over macOS loopback 1452 bytes gain 20%, and 8192 make downloads 4 times as fast. That needs path MTU probing.
 - **Header protection** goes through a software AES that does 16 blocks at once, because Blood's hardware block isn't public. So 16 packets cost what one does. We never wait to fill a group.
-- **Loss.** With random loss we send as fast as NewReno's window allows, sqrt(1.5 / loss) datagrams per RTT, at every RTT and loss tried. With 1% lost, that is 12 datagrams. CUBIC would be no faster above 0.01% loss or below 40 ms, and at 100 ms 1.5 times as fast with 0.01% lost and 2.7 times with 0.001%. So it stays out of v1.
+- **Loss.** CUBIC (RFC 9438) cuts the window to 0.7 where NewReno halves it. In the long run that makes no difference on short or lossy paths: both keep about sqrt(1.5 / loss) datagrams in flight, 12 with 1% lost and 39 with 0.1%. But most transfers end long before that, and live on what slow start gained. Over 40 ms with 0.1% lost, 10 MB take 1.7 s instead of 4.3, and with 1% lost 3 MB come about a quarter sooner. Only with less loss, or over longer paths, does the cubic curve itself matter.
+- **Slow start** ends when the RTT grows (HyStart++, RFC 9406). In simulation, at 100 Mbit/s and 40 ms, that saves 3700 dropped datagrams if the queue holds 4 MB, and half of 1200 if it holds 500 kB. It costs 10% on a path whose delay jumps by 30 ms.
 - **Reordering.** Packets that turn out to be late rather than lost raise the thresholds for loss, up to 1000 packets and two RTTs, and undo the cut of the window (RFC 9002 section 6.1).
 
-What didn't help: reading 16 or 32 datagrams per turn instead of 64, sending ACKs before the application has its turn, and building batches of 16 or 64.
+What didn't help: pacing at twice the window per RTT in slow start instead of 5/4, which in simulation gains 2% without loss and costs a quarter where the queue is short; reading 16 or 32 datagrams per turn instead of 64, sending ACKs before the application has its turn, and building batches of 16 or 64.
 
 ## Protocol rules that are easy to miss
 
@@ -220,7 +221,7 @@ What didn't help: reading 16 or 32 datagrams per turn instead of 64, sending ACK
 - Answer PATH_CHALLENGE and survive a NAT rebinding, even without active migration. The server follows the newest packet that isn't a probe, asks the new address and the old, and goes back if there's no answer. While the limit leaves less than a datagram, only ACK and path frames go out: otherwise stream data would use it up, and a lost PATH_CHALLENGE could never be sent again.
 - Closing and draining last three PTOs, and nothing is sent while draining. Detect Stateless Resets; only send one in reply to a short header, and shorter than what triggered it.
 - No application CONNECTION_CLOSE in Initial or Handshake packets.
-- Bursts are limited from the start, as NewReno requires. Pacing uses `deadline()`.
+- Bursts are limited from the start (RFC 9002 section 7.7). Pacing uses `deadline()`.
 - Every peer-driven buffer is capped: CRYPTO data, reassembly gaps, ACK ranges, connection IDs, streams, events.
 
 ## TLS
@@ -237,7 +238,7 @@ The repo doesn't take outside PRs, so we'll suggest a QUIC mode and a public AES
 |---|---|---|
 | 1 | Varints, headers, frames, coalesced packets, Initial keys, packet and header protection | RFC 9001 Appendix A vectors pass; codecs survive generated input |
 | 2 | Client handshake, with what it needs: CRYPTO reassembly, three packet number spaces, ACKs, PTO, key discard, transport parameters, received Retry | It completes against `pkg/quic`, and when any single handshake datagram is dropped, including the server's first. A socket blocked through a PTO or a peer close behaves. Bad certificate, wrong ALPN, bad parameters and mismatched connection IDs are refused |
-| 3 | Streams, flow control, loss recovery, NewReno with pacing, key updates, path validation, close and drain | 10 MB crosses a simulated network with loss, reordering and duplication, and replays exactly from its seed |
+| 3 | Streams, flow control, loss recovery, CUBIC with pacing, key updates, path validation, close and drain | 10 MB crosses a simulated network with loss, reordering and duplication, and replays exactly from its seed |
 | 4 | `bquic.io` client | The client example runs against quinn |
 | 5 | Server handshake, `Endpoint`, Version Negotiation, amplification limit | bquic talks to itself, `pkg/quic` and quinn in both roles, and passes milestone 2's drop tests as a server; the echo example passes with slow readers |
 | 6 | Speed: allocations, batching, copies | Engine benchmarked against `pkg/quic`'s engine, and separately over UDP, with 1 to 16 packets per group and many connections |
@@ -246,7 +247,7 @@ Milestones 1 and 2 decide whether to go on.
 
 ## Later
 
-In rough order: server-issued Retry, CUBIC, datagrams, HTTP/3, interop runner, path MTU probing (`std` has no don't-fragment option).
+In rough order: server-issued Retry, datagrams, HTTP/3, interop runner, path MTU probing (`std` has no don't-fragment option).
 
 HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
 
