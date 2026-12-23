@@ -1,0 +1,111 @@
+namespace bquic
+
+/// Compares a secret and what it expands to with hex values. `next` is empty when there's no
+/// vector for it.
+priv fn check_keys(s: TrafficSecret, secret: str, key: str, iv: str, hp: str, next: str)
+    needs { std.test.Asserts } {
+    let suite = s.suite()
+    let len = suite.aead().key_len()
+    assert std.enc.hex_str(s.bytes.expose_bytes()[..suite.hash().len()]) == secret
+    let raw: [u8; 32] = [0; 32]
+    expand_secret(s, "quic key", mut raw[..len])
+    assert std.enc.hex_str(raw[..len]) == key
+
+    let packet = s.packet_key()
+    assert packet.body.with_secret { body => std.enc.hex_str(body.iv) } == iv
+    packet.wipe()
+
+    let header = s.header_key()
+    // An AES schedule starts with the key itself (FIPS 197 section 5.2).
+    let got = header.body.with_secret { body =>
+        if suite is .ChaCha20Poly1305Sha256 { std.enc.hex_str(body.chacha) } else { std.enc.hex_str(body.round_keys[..len]) }
+    }
+    assert got == hp
+    header.wipe()
+
+    if !next.is_empty() {
+        let after = s.next()
+        assert after.suite() == suite
+        assert std.enc.hex_str(after.bytes.expose_bytes()[..suite.hash().len()]) == next
+        after.wipe()
+    }
+}
+
+test "RFC 9001 appendix A.1 Initial keys" {
+    let secrets = InitialSecrets.new(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    defer secrets.wipe()
+    check_keys(
+        secrets.client,
+        "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea",
+        "1f369613dd76d5467730efcbe3b1a22d",
+        "fa044b2f42a3fd3b46fb255c",
+        "9f50449e04a0e810283a1e9933adedd2",
+        "",
+    )
+    check_keys(
+        secrets.server,
+        "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b",
+        "cf3a5331653c364c88f0f379b6067e37",
+        "0ac1493ca1905853b0bba03e",
+        "c206b8d9b9f0f37644430b490eeaa314",
+        "",
+    )
+}
+
+test "RFC 9001 appendix A.5 ChaCha20-Poly1305 keys and key update" {
+    let secret = "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"
+    let s = TrafficSecret.new(.ChaCha20Poly1305Sha256, std.enc.hex_decode_vec(secret)?)?
+    defer s.wipe()
+    check_keys(
+        s,
+        secret,
+        "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8",
+        "e0459b3474bdd0e44a41c144",
+        "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4",
+        "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9",
+    )
+}
+
+// RFC 9001 has no AES-256-GCM vector. These come from Node's crypto module.
+test "AES-256-GCM keys use SHA-384 and a 48-byte secret" {
+    let raw: [u8; 48] = [0; 48]
+    for i in 0..48 { raw[i] = i.to_u8() }
+    let s = TrafficSecret.new(.Aes256GcmSha384, raw)?
+    defer s.wipe()
+    check_keys(
+        s,
+        std.enc.hex_str(raw),
+        "95c517eea81b6469ff8f27a065fd04c1a27b3023591b93e273a9df5f921d1f68",
+        "a8d8316bf5bb0bbfa74cbf17",
+        "307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5",
+        "d21f524277390ba96b86484d9c687f850f1e4d1f997033bba06051129179a762a94067d065f3f715e83d65a7bf8c79b9",
+    )
+}
+
+test "a secret of the wrong length for its hash is refused" {
+    let raw: [u8; 64] = [0; 64]
+    for suite in tls.SUITES {
+        for len in 0..65 {
+            match (try TrafficSecret.new(suite, raw[..len])) {
+                .Ok(s) => { s.wipe(); assert len == suite.hash().len() }
+                .Err(e) => { assert e.len == len && len != suite.hash().len() }
+            }
+        }
+    }
+}
+
+test "wiping a key clears every byte" {
+    let raw: [u8; 48] = [0xa5; 48]
+    for suite in tls.SUITES {
+        let s = TrafficSecret.new(suite, raw[..suite.hash().len()])?
+        let packet = s.packet_key()
+        packet.body.zeroize()
+        assert packet.body.with_secret { b => b.aes.is_wiped() && b.chacha.eq([0u8; 32]) && b.iv.eq([0u8; 12]) }
+        packet.wipe()
+        let header = s.header_key()
+        header.body.zeroize()
+        assert header.body.with_secret { b => b.rounds == 0 && b.round_keys.eq([0u8; 240]) && b.chacha.eq([0u8; 32]) }
+        header.wipe()
+        s.wipe()
+    }
+}
