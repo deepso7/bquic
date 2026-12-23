@@ -1,0 +1,356 @@
+/// The TLS 1.3 server handshake over CRYPTO frames (RFC 9001 section 4).
+///
+/// `ServerHandshake` reads no socket, clock or random source. A connection makes one when it
+/// accepts a client's first Initial, hands it the client's CRYPTO bytes, and after every `receive`
+/// collects what came out:
+///
+/// 1. `take_output(.Initial, ..)` and `take_output(.Handshake, ..)`: CRYPTO bytes to send.
+/// 2. `take_handshake_secrets()`, `take_send_secret()` and `client()`, all there once a ClientHello
+///    is answered. The server may send 1-RTT packets from here on.
+/// 3. `take_receive_secret()`, once the client's Finished is verified and the handshake complete.
+///
+/// Once it's complete, keep passing it 1-RTT CRYPTO bytes, and `wipe` it with the connection. It
+/// sends no session tickets, and never asks for a client certificate.
+///
+/// Adapted from `pkg/tls/handshake/server.blood` in Blood. See THIRD-PARTY-NOTICES.md.
+namespace bquic.tls
+
+/// What the client asked for and got. It's here before the handshake is complete, since a server
+/// may send data that early. Until `is_complete`, nothing proves that the client is really there
+/// or that this is all it said (RFC 9001 section 8.2).
+pub struct ClientInfo {
+    pub suite: tls.CipherSuite
+    pub group: tls.Group
+    /// How we signed the handshake.
+    pub scheme: tls.SigScheme
+    /// The host the client asked for, in lowercase. `.None` if it named none, or an IP address.
+    pub server_name: Option<str>
+    pub alpn: str
+    pub transport_parameters: TransportParameters
+}
+
+/// The message a server handshake waits for.
+@derive(Copy)
+priv enum ServerPhase {
+    ClientHello
+    Finished
+    Complete
+    Failed { error: HandshakeError }
+}
+
+/// What a HelloRetryRequest leaves behind for the second ClientHello.
+priv struct Retry {
+    /// The group we asked for.
+    priv group: tls.Group
+    /// The `hello_fingerprint` of the first ClientHello.
+    priv fingerprint: [u8; 32]
+    /// The transcript so far: a hash in place of the first ClientHello, then our request.
+    priv messages: std.bytes.Bytes
+}
+
+/// Everything a server handshake holds.
+priv linear struct ServerState {
+    priv phase: ServerPhase
+    /// Given up once it has signed, so that a long connection doesn't keep private keys around.
+    priv config: Option<SharedServerConfig>
+    /// Ours, encoded.
+    priv transport_parameters: std.bytes.Bytes
+    /// All our randomness. Wiped once the ClientHello is answered.
+    priv seed: [u8; 32]
+    priv retry: Option<Retry>
+    priv client: Option<ClientInfo>
+    /// The Finished message the client must send.
+    priv finished: std.bytes.Bytes
+    /// One incomplete message, never longer than `max_body_len` allows.
+    priv inbox: std.bytes.Bytes
+    priv initial_output: std.bytes.Bytes
+    priv handshake_output: std.bytes.Bytes
+    priv handshake_secrets: Option<LevelSecrets>
+    priv send_secret: Option<bquic.TrafficSecret>
+    /// Not to be taken before the handshake is complete.
+    priv receive_secret: Option<bquic.TrafficSecret>
+}
+
+/// A server handshake in progress or complete. The compiler refuses to copy or drop one: `wipe`
+/// is the only way to be rid of it.
+pub linear struct ServerHandshake {
+    /// One `ServerState` on the heap, so that moving a handshake leaves no copy of its secrets
+    /// behind.
+    priv slot: Vec<ServerState>
+}
+
+/// Starts waiting for a ClientHello. Make one per connection, when its first Initial arrives: that
+/// packet settles the connection IDs `transport_parameters` must name (RFC 9000 section 7.3), so
+/// they're complete before any TLS is read. They're refused if a client would have to.
+///
+/// `config` stays the caller's. `seed` must be 32 bytes from a cryptographic random source, used for
+/// nothing else and never again.
+pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: TransportParameters, seed: [u8; 32]) -> ServerHandshake fails { ParameterError } {
+    let encoded = std.bytes.Bytes.new()
+    transport_parameters.encode(.Server, mut encoded)?
+    let slot: Vec<ServerState> = Vec.new_linear()
+    slot.push_linear(ServerState {
+        phase: .ClientHello,
+        config: .Some(config.share()),
+        transport_parameters: encoded,
+        seed: [0; 32],
+        retry: .None,
+        client: .None,
+        finished: std.bytes.Bytes.new(),
+        inbox: std.bytes.Bytes.new(),
+        initial_output: std.bytes.Bytes.new(),
+        handshake_output: std.bytes.Bytes.new(),
+        handshake_secrets: .None,
+        send_secret: .None,
+        receive_secret: .None,
+    })
+    // Filled in on the heap, so that no copy stays on the stack.
+    let _ = std.slice.copy_bytes(mut slot[0].seed, seed)
+    ServerHandshake { slot }
+}
+
+/// Gives the handshake the next CRYPTO bytes from the client at `level`, in order and without
+/// repeats, split anywhere (RFC 9001 section 4.1.3). Bytes that arrive for a later level must wait
+/// until the handshake gets there, which `level()` tells.
+///
+/// On failure every secret in here is wiped, including any not yet taken, and the connection must
+/// close with the error's `transport_error`. Later calls fail the same way.
+pub fn ServerHandshake.receive(mut h: ServerHandshake, level: Level, bytes: [u8]) fails { HandshakeError } {
+    if h.slot[0].phase is .Failed(error) { fail error }
+    try {
+        read_client_messages(mut h.slot[0], level, bytes)?
+    } catch {
+        error => {
+            wipe_server_state(mut h.slot[0])
+            h.slot[0].client = .None
+            h.slot[0].phase = .Failed(error)
+            fail error
+        }
+    }
+}
+
+/// The level `receive` takes bytes at now.
+pub fn ServerHandshake.level(h: ServerHandshake) -> Level { client_level(h.slot[0].phase) }
+
+/// Moves the CRYPTO bytes waiting to be sent at `level` to the end of `out`.
+pub fn ServerHandshake.take_output(mut h: ServerHandshake, level: Level, mut out: std.bytes.Bytes) {
+    match level {
+        .Initial => move_bytes(mut h.slot[0].initial_output, mut out)
+        .Handshake => move_bytes(mut h.slot[0].handshake_output, mut out)
+        // Only session tickets would go here.
+        .OneRtt => {}
+    }
+}
+
+/// Takes both sides' Handshake secrets, once, after a ClientHello is answered. Initial secrets come
+/// from `bquic.InitialSecrets`.
+pub fn ServerHandshake.take_handshake_secrets(mut h: ServerHandshake) -> Option<LevelSecrets> {
+    std.mem.replace(mut h.slot[0].handshake_secrets, .None)
+}
+
+/// Takes the secret for the 1-RTT packets we send, once, after a ClientHello is answered.
+pub fn ServerHandshake.take_send_secret(mut h: ServerHandshake) -> Option<bquic.TrafficSecret> {
+    std.mem.replace(mut h.slot[0].send_secret, .None)
+}
+
+/// Takes the secret for the 1-RTT packets the client sends, once. There's none until the handshake
+/// is complete, because a server must not process them sooner (RFC 9001 section 5.7).
+pub fn ServerHandshake.take_receive_secret(mut h: ServerHandshake) -> Option<bquic.TrafficSecret> {
+    if !h.is_complete() { return .None }
+    std.mem.replace(mut h.slot[0].receive_secret, .None)
+}
+
+/// Whether the client's Finished was verified: "handshake complete" in RFC 9001 section 4.1.1. For
+/// a server that is also confirmed, so it sends HANDSHAKE_DONE (section 4.1.2).
+pub fn ServerHandshake.is_complete(h: ServerHandshake) -> bool { h.slot[0].phase is .Complete }
+
+/// What the client asked for and got, once a ClientHello is answered.
+pub fn ServerHandshake.client(h: ServerHandshake) -> Option<view ClientInfo> {
+    if h.slot[0].client is .Some(client) { .Some(client) } else { .None }
+}
+
+/// Zeroes every secret and frees the handshake, finished or not.
+pub fn ServerHandshake.wipe(move h: ServerHandshake) {
+    wipe_server_state(mut h.slot[0])
+    let ServerHandshake { slot } = h
+    slot.drain_with { move state => end_server_state(move state) }
+}
+
+/// Zeroes the secrets in place and lets go of the private keys. The linear parts stay, for
+/// `end_server_state`.
+priv fn wipe_server_state(mut st: ServerState) {
+    std.mem.volatile_zero(mut st.seed)
+    st.finished.zeroize()
+    st.initial_output.clear()
+    st.handshake_output.clear()
+    end_config(std.mem.replace(mut st.config, .None))
+    set_secrets(mut st.handshake_secrets, .None)
+    end_secret(std.mem.replace(mut st.send_secret, .None))
+    end_secret(std.mem.replace(mut st.receive_secret, .None))
+}
+
+/// Consumes the linear parts of a state `wipe_server_state` has emptied.
+priv fn end_server_state(move st: ServerState) {
+    let ServerState { config, handshake_secrets, send_secret, receive_secret, .. } = st
+    end_config(move config)
+    end_secrets(move handshake_secrets)
+    end_secret(move send_secret)
+    end_secret(move receive_secret)
+}
+
+priv fn end_config(move config: Option<SharedServerConfig>) {
+    match move config {
+        .Some(c) => c.release()
+        .None => {}
+    }
+}
+
+priv fn end_secret(move secret: Option<bquic.TrafficSecret>) {
+    match move secret {
+        .Some(s) => s.wipe()
+        .None => {}
+    }
+}
+
+priv fn client_level(phase: ServerPhase) -> Level {
+    match phase {
+        .ClientHello | .Failed(_) => .Initial
+        .Finished => .Handshake
+        .Complete => .OneRtt
+    }
+}
+
+/// Takes `bytes` one message at a time, as `read_messages` does for a client. After Finished a
+/// client has nothing more to say: a TLS KeyUpdate is an unexpected_message in QUIC (RFC 9001
+/// section 6).
+priv fn read_client_messages(mut st: ServerState, level: Level, bytes: [u8]) fails { HandshakeError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        // Also catches bytes left over when a message moved the handshake to the next level.
+        if level != client_level(st.phase) { fail .WrongLevel }
+        let expected = match st.phase {
+            .ClientHello => bytes[at] == CLIENT_HELLO
+            .Finished => bytes[at] == FINISHED
+            .Complete | .Failed(_) => false
+        }
+        if st.inbox.is_empty() && !expected { fail broken(.UnexpectedMessage) }
+        if take_message(mut st.inbox, bytes, mut at)? is .Some(msg) {
+            if st.phase is .ClientHello { on_client_hello(mut st, msg)? } else { on_client_finished(mut st, msg)? }
+        }
+    }
+}
+
+/// Answers a ClientHello with everything up to our Finished, or with a HelloRetryRequest if it has
+/// no share we can use.
+priv fn on_client_hello(mut st: ServerState, msg: [u8]) fails { HandshakeError } {
+    let retried = st.retry is .Some(_)
+    let hello = read_client_hello(msg, retried)?
+    if st.retry is .Some(retry) {
+        if !std.bytes.eq(hello_fingerprint(msg, hello)?, retry.fingerprint) { fail broken(.IllegalParameter) }
+    }
+    let suite = choose_suite(msg, hello.suites)?
+    let asked: Option<tls.Group> = if st.retry is .Some(retry) { .Some(retry.group) } else { .None }
+    let key_share = choose_group(msg, hello, asked)?
+    let server_name: Option<str> = if hello.server_name is .Some(body) { read_server_name(msg, body)? } else { .None }
+    let transport_parameters = try {
+        TransportParameters.decode(msg[hello.transport_parameters.at..hello.transport_parameters.end], .Client)?
+    } catch {
+        fault => fail .TransportParameters(fault)
+    }
+    let choice = {
+        let .Some(config) = st.config else { fail broken(.InternalError) }
+        choose(config, msg, hello, server_name)?
+    }
+    let .Some(share) = key_share.share else { return send_retry_request(mut st, msg, hello, suite, key_share.group)? }
+    send_flight(mut st, msg, suite, key_share.group, msg[share.at..share.end], choice)?
+    st.client = .Some(ClientInfo {
+        suite,
+        group: key_share.group,
+        scheme: choice.scheme,
+        server_name,
+        alpn: choice.alpn.clone(),
+        transport_parameters,
+    })
+    st.phase = .Finished
+}
+
+/// Our favourite among the suites the client offers.
+priv fn choose_suite(msg: [u8], offered: Reader) -> tls.CipherSuite fails { HandshakeError } {
+    for suite in tls.SUITES {
+        if has_code(msg, offered, suite.code()) { return suite }
+    }
+    fail broken(.NoCommonSuite)
+}
+
+/// Asks for a ClientHello with a share for `group` (RFC 8446 section 4.1.4).
+priv fn send_retry_request(mut st: ServerState, msg: [u8], hello: ClientHello, suite: tls.CipherSuite, group: tls.Group) fails { HandshakeError } {
+    let messages = std.bytes.Bytes.new()
+    push_message_hash(suite.hash(), msg, mut messages)
+    let start = messages.len()
+    push_server_hello(suite, RETRY_RANDOM, group, b"", mut messages)
+    st.initial_output.push_bytes(messages.view_of()[start..])
+    st.retry = .Some(Retry { group, fingerprint: hello_fingerprint(msg, hello)?, messages })
+}
+
+/// Queues ServerHello to Finished and derives every secret there will be.
+priv fn send_flight(mut st: ServerState, msg: [u8], suite: tls.CipherSuite, group: tls.Group, share: [u8], choice: Choice) fails { HandshakeError } {
+    let len = suite.hash().len()
+    let schedule = tls.KeySchedule.early(suite.hash())
+    defer schedule.wipe()
+    // Runs first: `wipe` takes the schedule by value, which can leave a copy of what it held.
+    defer schedule.zeroize()
+    enter_handshake(mut schedule, st.seed, group, share)?
+    let transcript = tls.Sha2.new(suite.hash())
+    defer transcript.wipe()
+    if st.retry is .Some(retry) { transcript.update(retry.messages) }
+    transcript.update(msg)
+
+    let random: [u8; 32] = [0; 32]
+    expand_seed(st.seed, "server random", mut random)
+    let public = std.bytes.Bytes.with_capacity(65)
+    push_public_key(st.seed, group, mut public)
+    // Our HelloRetryRequest may still be waiting to be taken.
+    let hello_at = st.initial_output.len()
+    push_server_hello(suite, random, group, public, mut st.initial_output)
+    transcript.update(st.initial_output.view_of()[hello_at..])
+
+    let client: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut client)
+    let server: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut server)
+    derive_pair(schedule, transcript, "c hs traffic", "s hs traffic", mut client, mut server)
+    let pair = level_secrets(suite, client, server)?
+    set_secrets(mut st.handshake_secrets, .Some(move pair))
+
+    push_encrypted_extensions(choice.by_name, choice.alpn, st.transport_parameters, mut st.handshake_output)
+    transcript.update(st.handshake_output)
+    let salt: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut salt)
+    expand_seed(st.seed, "signature", mut salt)
+    // The seed's last use.
+    std.mem.volatile_zero(mut st.seed)
+    {
+        let .Some(config) = st.config else { fail broken(.InternalError) }
+        push_proof(config, choice, salt, mut transcript, mut st.handshake_output)?
+    }
+    end_config(std.mem.replace(mut st.config, .None))
+    let finished_at = st.handshake_output.len()
+    push_finished(transcript, server[..len], mut st.handshake_output)
+    transcript.update(st.handshake_output.view_of()[finished_at..])
+    // All it covers is settled now, so work it out while the secret is at hand.
+    push_finished(transcript, client[..len], mut st.finished)
+
+    schedule.enter_master()
+    derive_pair(schedule, transcript, "c ap traffic", "s ap traffic", mut client, mut server)
+    let LevelSecrets { client: receive, server: send } = level_secrets(suite, client, server)?
+    end_secret(std.mem.replace(mut st.receive_secret, .Some(move receive)))
+    end_secret(std.mem.replace(mut st.send_secret, .Some(move send)))
+}
+
+/// Checks the client's Finished (RFC 8446 section 4.4.4).
+priv fn on_client_finished(mut st: ServerState, msg: [u8]) fails { HandshakeError } {
+    if msg.len() != st.finished.len() { fail broken(.Decode) }
+    if !std.crypto.ct_eq(st.finished, msg) { fail broken(.BadFinished) }
+    st.finished.zeroize()
+    st.phase = .Complete
+}
