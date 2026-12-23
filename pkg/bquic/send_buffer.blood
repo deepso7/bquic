@@ -1,0 +1,67 @@
+/// Stream data on its way out, kept until it is acknowledged (RFC 9000 section 13.3).
+///
+/// To fill a packet, take a range with `take_to_send`, pass its two `ring_run`s to `seal_packet`,
+/// and record the range as a `SentFrame`. That comes back in `Recovery.acked` or `Recovery.resend`:
+/// pass it to `data_acked` or `send_again`.
+namespace bquic
+
+/// Data being sent.
+priv struct SendBuffer {
+    /// Starts at the first byte not acknowledged.
+    pub ring: ByteRing = ByteRing {}
+    /// Everything from here on has never been sent.
+    priv next: u64 = 0
+    /// What to send again.
+    priv again: Vec<ByteRange> = []
+    /// What was acknowledged after `ring.start`.
+    priv acked: Vec<ByteRange> = []
+}
+
+/// Adds data to the end.
+priv fn queue_data(mut b: SendBuffer, data: [u8]) {
+    let at = b.ring.end
+    extend_ring(mut b.ring, at + data.len())
+    write_ring(mut b.ring, at, data)
+}
+
+/// Whether there is anything to send.
+priv fn has_data_to_send(b: SendBuffer) -> bool { !b.again.is_empty() || b.next < b.ring.end }
+
+/// Takes the next range to send, up to `max` bytes: first what must be sent again, then new data.
+/// `.None` if there is nothing to send or `max` is 0.
+priv fn take_to_send(mut b: SendBuffer, max: u64) -> Option<ByteRange> {
+    if max == 0 || !has_data_to_send(b) { return .None }
+    if b.again.is_empty() {
+        let start = b.next
+        b.next += std.num.min<u64>(max, b.ring.end - start)
+        return .Some(ByteRange { start, end: b.next })
+    }
+    let r = b.again[0]
+    if r.end - r.start > max { r.end = r.start + max }
+    remove_range(mut b.again, r)
+    .Some(r)
+}
+
+/// The peer has `r`, which was sent.
+priv fn data_acked(mut b: SendBuffer, r: ByteRange) {
+    remove_range(mut b.again, r)
+    if r.end <= b.ring.start { return }
+    add_range(mut b.acked, r)
+    if b.acked[0].start <= b.ring.start {
+        b.ring.start = b.acked[0].end
+        let _ = b.acked.try_remove(0)
+    }
+}
+
+/// Queues whatever of `r` isn't acknowledged. `r` was sent, and is lost or goes into a probe.
+priv fn send_again(mut b: SendBuffer, r: ByteRange) {
+    add_range(mut b.again, r)
+    remove_range(mut b.again, ByteRange { start: 0, end: b.ring.start })
+    for a in b.acked {
+        if a.start < r.end && a.end > r.start { remove_range(mut b.again, a) }
+    }
+}
+
+/// Queues everything that was sent and isn't acknowledged, as a client must after a Retry (RFC 9000
+/// section 17.2.5.3).
+priv fn send_all_again(mut b: SendBuffer) { send_again(mut b, ByteRange { start: b.ring.start, end: b.next }) }
