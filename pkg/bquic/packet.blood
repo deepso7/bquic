@@ -1,0 +1,304 @@
+/// Packet headers (RFC 9000 section 17) and coalesced packets (RFC 9000 section 12.2).
+///
+/// Receiving takes these steps, because header protection hides part of the header:
+///
+/// 1. `next_packet` finds each packet in a datagram, from the parts that are never protected.
+/// 2. Header protection is removed from the bytes between `start` and `end`.
+/// 3. `read_header` reads what that uncovered, and `PacketKey.open` checks the packet.
+/// 4. `check_reserved_bits` comes last: judging those bits before the packet is known to be
+///    authentic would leak information (RFC 9000 section 17.2).
+namespace bquic
+
+/// QUIC version 1 (RFC 9000 section 15).
+priv const VERSION_1: u32 = 1
+
+/// The bit that is 1 in every version 1 packet except Version Negotiation (RFC 9000 section 17.2).
+priv const FIXED_BIT: u8 = 0x40
+
+/// The length of the tag that ends a Retry packet (RFC 9000 section 17.2.5).
+priv const RETRY_TAG_LEN: u64 = 16
+
+/// The packets that carry frames.
+@derive(Copy, Eq, Show)
+priv enum PacketKind {
+    Initial
+    ZeroRtt
+    Handshake
+    /// The only kind with a short header.
+    OneRtt
+}
+
+/// A packet that carries frames, as far as it can be read under header protection. Positions count
+/// from the start of the datagram.
+@derive(Eq, Show)
+priv struct ProtectedPacket {
+    pub kind: PacketKind
+    pub start: u64
+    pub dcid: ConnectionId
+    /// Empty for `OneRtt`, which doesn't carry one.
+    pub scid: ConnectionId
+    /// Empty except for `Initial`. Only a client may send one: a client that receives one must drop
+    /// the packet or close with `ProtocolViolation` (RFC 9000 section 17.2.2).
+    pub token: Chunk
+    /// The first byte of the packet number.
+    pub number_at: u64
+    /// Just past the packet. It may still be too short to unprotect (RFC 9001 section 5.4.2).
+    pub end: u64
+}
+
+/// What `next_packet` finds.
+@derive(Eq, Show)
+priv enum Packet {
+    Protected(ProtectedPacket)
+    /// A Retry with a non-empty token. Its tag is the last 16 bytes of the datagram and is not
+    /// checked here (RFC 9000 section 17.2.5).
+    Retry { dcid: ConnectionId, scid: ConnectionId, token: Chunk }
+    /// The IDs can be up to 255 bytes. `versions` holds at least one, 4 bytes each: see
+    /// `offers_version` (RFC 9000 section 17.2.1).
+    VersionNegotiation { dcid: Chunk, scid: Chunk, versions: Chunk }
+    /// A long header of a version we don't speak, read by the rules all versions share (RFC 8999
+    /// section 5.1). The IDs can be up to 255 bytes.
+    UnknownVersion { version: u32, dcid: Chunk, scid: Chunk }
+}
+
+/// A position in a datagram that may hold several packets.
+@derive(Copy, Eq, Show)
+priv struct PacketWalk {
+    /// The length of the connection IDs we issue, since a short header doesn't say.
+    pub short_id_len: u64
+    pub at: u64 = 0
+    pub first_dcid: Option<ConnectionId> = .None
+}
+
+/// The next packet in `datagram`, or `.None` when there are no more (RFC 9000 section 12.2).
+///
+/// - A packet that can't be parsed ends the walk, since nothing says where it stops. The rest of
+///   the datagram is ignored.
+/// - A packet whose destination differs from the first one's is skipped.
+/// - Only the first packet can be a Retry, a Version Negotiation or an unknown version, as those
+///   are never coalesced.
+///
+/// A Stateless Reset looks like a short header, or like nothing at all when we issue long IDs. So
+/// look for one in the datagram's last 16 bytes even if this finds nothing (RFC 9000 section 10.3).
+priv fn next_packet(datagram: [u8], mut walk: PacketWalk) -> Option<Packet> {
+    while walk.at < datagram.len() {
+        let start = walk.at
+        walk.at = datagram.len()
+        let packet = parse_packet(datagram, start, walk.short_id_len)?
+        let .Protected(p) = packet else { return if start == 0 { .Some(packet) } else { .None } }
+        walk.at = p.end
+        if walk.first_dcid is .Some(first) && first != p.dcid { continue }
+        walk.first_dcid = .Some(p.dcid)
+        return .Some(packet)
+    }
+    .None
+}
+
+/// Parses the packet at `start`, which is inside `d`.
+priv fn parse_packet(d: [u8], start: u64, short_id_len: u64) -> Option<Packet> {
+    let first = d[start]
+    if first & 0x80 != 0 { return parse_long_packet(d, start) }
+    if first & FIXED_BIT == 0 { return .None }
+    let at = start + 1
+    let dcid = connection_id_in(d, take_chunk(d, mut at, short_id_len)?)?
+    let scid = connection_id_in(d, Chunk {})?
+    .Some(.Protected(ProtectedPacket {
+        kind: .OneRtt, start, dcid, scid, token: Chunk {}, number_at: at, end: d.len(),
+    }))
+}
+
+/// Parses the long header at `start` (RFC 9000 section 17.2).
+priv fn parse_long_packet(d: [u8], start: u64) -> Option<Packet> {
+    let first = d[start]
+    let at = start + 1
+    let version = std.bytes.load_u32_be(d, take_chunk(d, mut at, 4)?.at)
+    let dcid = take_long_id(d, mut at)?
+    let scid = take_long_id(d, mut at)?
+    if version == 0 {
+        let versions = Chunk { at, len: d.len() - at }
+        if versions.len == 0 || versions.len % 4 != 0 { return .None }
+        return .Some(.VersionNegotiation { dcid, scid, versions })
+    }
+    if version != VERSION_1 { return .Some(.UnknownVersion { version, dcid, scid }) }
+
+    // Only from here on do version 1's own rules apply.
+    if first & FIXED_BIT == 0 { return .None }
+    let dcid = connection_id_in(d, dcid)?
+    let scid = connection_id_in(d, scid)?
+    let kind: PacketKind = match (first >> 4) & 3 {
+        0 => .Initial
+        1 => .ZeroRtt
+        2 => .Handshake
+        _ => {
+            // A client must discard a Retry with an empty token (RFC 9000 section 17.2.5.2).
+            if d.len() - at <= RETRY_TAG_LEN { return .None }
+            let token = Chunk { at, len: d.len() - at - RETRY_TAG_LEN }
+            return .Some(.Retry { dcid, scid, token })
+        }
+    }
+    let token = Chunk {}
+    if kind is .Initial {
+        let len = take_varint(d, mut at)?
+        token = take_chunk(d, mut at, len)?
+    }
+    let len = take_varint(d, mut at)?
+    let body = take_chunk(d, mut at, len)?
+    .Some(.Protected(ProtectedPacket { kind, start, dcid, scid, token, number_at: body.at, end: at }))
+}
+
+/// Takes a connection ID and the byte before it that holds its length (RFC 8999 section 5.1).
+priv fn take_long_id(d: [u8], mut at: u64) -> Option<Chunk> {
+    let len = d[take_chunk(d, mut at, 1)?.at].to_u64()
+    take_chunk(d, mut at, len)
+}
+
+/// `.None` if it's over 20 bytes.
+priv fn connection_id_in(d: [u8], c: Chunk) -> Option<ConnectionId> {
+    (try ConnectionId.from_bytes(chunk_bytes(d, c))).ok()
+}
+
+/// Whether a Version Negotiation packet lists `version`. A client must ignore the packet if it
+/// lists the version the client chose (RFC 9000 section 6.2).
+priv fn offers_version(datagram: [u8], versions: Chunk, version: u32) -> bool {
+    let list = chunk_bytes(datagram, versions)
+    for i in 0..list.len() / 4 {
+        if std.bytes.load_u32_be(list, 4 * i) == version { return true }
+    }
+    false
+}
+
+/// What removing header protection uncovers, apart from the reserved bits.
+@derive(Copy, Eq, Show)
+priv struct UncoveredHeader {
+    /// The full packet number.
+    pub number: u64
+    /// The first byte of the sealed payload. The header ends here.
+    pub payload_at: u64
+    /// False except in a `OneRtt` packet (RFC 9000 section 17.4).
+    pub spin: bool
+    /// False except in a `OneRtt` packet (RFC 9001 section 6).
+    pub key_phase: bool
+}
+
+/// Reads the packet number and flags of `p` once `datagram` has had header protection removed
+/// (RFC 9000 sections 17.1 and 17.3.1). `largest` is the largest authentic packet number so far in
+/// this packet number space.
+///
+/// `.None` means drop the packet: it's too short, or no valid packet number matches.
+priv fn read_header(datagram: [u8], p: ProtectedPacket, largest: Option<u64>) -> Option<UncoveredHeader> {
+    if p.end > datagram.len() || p.start >= p.end { return .None }
+    let first = datagram[p.start]
+    let at = p.number_at
+    let field = take_chunk(datagram[..p.end], mut at, (first & 3).to_u64() + 1)?
+    let truncated: u64 = 0
+    for b in chunk_bytes(datagram, field) { truncated = (truncated << 8) | b.to_u64() }
+    let number = decode_packet_number(truncated, field.len, largest)?
+    let short = p.kind is .OneRtt
+    .Some(UncoveredHeader {
+        number,
+        payload_at: at,
+        spin: short && first & 0x20 != 0,
+        key_phase: short && first & 0x04 != 0,
+    })
+}
+
+/// Refuses reserved bits that aren't 0 (RFC 9000 sections 17.2 and 17.3.1). `first` is the packet's
+/// first byte without header protection. Call this only after the packet has been opened.
+priv fn check_reserved_bits(first: u8) fails { TransportError } {
+    let reserved: u8 = if first & 0x80 != 0 { 0x0c } else { 0x18 }
+    if first & reserved != 0 { fail .ProtocolViolation }
+}
+
+/// The size of the header `write_long_header` writes, packet number included.
+priv fn long_header_len(kind: PacketKind, dcid: ConnectionId, scid: ConnectionId, token_len: u64, number_len: u64) -> u64 fails { Unencodable } {
+    // First byte, version, two ID lengths, and the 2-byte Length.
+    let len = 9 + dcid.len() + scid.len() + number_len
+    if !(kind is .Initial) { return len }
+    let token_size = varint_len(token_len) catch { VarintTooLarge { .. } => fail Unencodable {} }
+    len + token_size + token_len
+}
+
+/// Appends an unprotected Initial, 0-RTT or Handshake header, packet number included (RFC 9000
+/// section 17.2).
+///
+/// `number_len` comes from `packet_number_len`. `sealed_len` is the size of the payload with its
+/// tag. The Length field always takes 2 bytes, so the header's size doesn't depend on the payload,
+/// and `number_len + sealed_len` can be at most 16383. Only an Initial can have a token.
+priv fn write_long_header(
+    mut out: std.bytes.Bytes,
+    kind: PacketKind,
+    dcid: ConnectionId,
+    scid: ConnectionId,
+    token: [u8],
+    number: u64,
+    number_len: u64,
+    sealed_len: u64,
+) fails { Unencodable } {
+    let type_bits: u8 = match kind {
+        .Initial => 0x00
+        .ZeroRtt => 0x10
+        .Handshake => 0x20
+        .OneRtt => fail Unencodable {}
+    }
+    if number_len < 1 || number_len > 4 || number > MAX_VARINT { fail Unencodable {} }
+    if sealed_len > 0x3fff - number_len { fail Unencodable {} }
+    if !(kind is .Initial) && !token.is_empty() { fail Unencodable {} }
+    write_long_start(mut out, 0x80 | FIXED_BIT | type_bits | (number_len - 1).to_u8(), VERSION_1, dcid.view_of(), scid.view_of())?
+    if kind is .Initial {
+        put_varint(mut out, token.len())?
+        out.push_bytes(token)
+    }
+    out.push_u16_be(0x4000 | (number_len + sealed_len).to_u16())
+    push_packet_number(mut out, number, number_len)
+}
+
+/// Appends an unprotected 1-RTT header, packet number included (RFC 9000 section 17.3.1).
+/// `number_len` comes from `packet_number_len`.
+priv fn write_short_header(
+    mut out: std.bytes.Bytes,
+    dcid: ConnectionId,
+    spin: bool,
+    key_phase: bool,
+    number: u64,
+    number_len: u64,
+) fails { Unencodable } {
+    if number_len < 1 || number_len > 4 || number > MAX_VARINT { fail Unencodable {} }
+    let first = FIXED_BIT | (number_len - 1).to_u8()
+    if spin { first |= 0x20 }
+    if key_phase { first |= 0x04 }
+    out.push_byte(first)
+    out.push_bytes(dcid.view_of())
+    push_packet_number(mut out, number, number_len)
+}
+
+/// Appends a Retry packet without the integrity tag that must follow it (RFC 9000 section 17.2.5).
+priv fn write_retry(mut out: std.bytes.Bytes, dcid: ConnectionId, scid: ConnectionId, token: [u8]) fails { Unencodable } {
+    if token.is_empty() { fail Unencodable {} }
+    write_long_start(mut out, 0xf0, VERSION_1, dcid.view_of(), scid.view_of())?
+    out.push_bytes(token)
+}
+
+/// Appends a Version Negotiation packet (RFC 9000 section 17.2.1). `dcid` and `scid` are the source
+/// and destination of the packet it answers, in that order, and can be up to 255 bytes. `unused`
+/// should be random: its low 6 bits fill bits the receiver ignores.
+priv fn write_version_negotiation(mut out: std.bytes.Bytes, unused: u8, dcid: [u8], scid: [u8], versions: [u32]) fails { Unencodable } {
+    if versions.is_empty() { fail Unencodable {} }
+    write_long_start(mut out, 0x80 | FIXED_BIT | (unused & 0x3f), 0, dcid, scid)?
+    for v in versions { out.push_u32_be(v) }
+}
+
+/// Appends the fields every version's long header starts with (RFC 8999 section 5.1).
+priv fn write_long_start(mut out: std.bytes.Bytes, first: u8, version: u32, dcid: [u8], scid: [u8]) fails { Unencodable } {
+    if dcid.len() > 255 || scid.len() > 255 { fail Unencodable {} }
+    out.push_byte(first)
+    out.push_u32_be(version)
+    out.push_byte(dcid.len().to_u8())
+    out.push_bytes(dcid)
+    out.push_byte(scid.len().to_u8())
+    out.push_bytes(scid)
+}
+
+/// Appends the low `len` bytes of `number`, 1 to 4 (RFC 9000 section 17.1).
+priv fn push_packet_number(mut out: std.bytes.Bytes, number: u64, len: u64) {
+    for i in 0..len { out.push_byte((number >> (8 * (len - 1 - i))).to_u8()) }
+}

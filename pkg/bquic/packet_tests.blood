@@ -1,0 +1,310 @@
+namespace bquic
+
+/// The unprotected client Initial header of RFC 9001 appendix A.2. Its packet is 1200 bytes long.
+priv const CLIENT_INITIAL: [u8; 22] = b"\xc3\x00\x00\x00\x01\x08\x83\x94\xc8\xf0\x3e\x51\x57\x08\x00\x00\x44\x9e\x00\x00\x00\x02"
+
+/// The Retry packet of RFC 9001 appendix A.4.
+priv const RETRY: [u8; 36] = b"\xff\x00\x00\x00\x01\x00\x08\xf0\x67\xa5\x50\x2a\x42\x62\xb5token\x04\xa2\x65\xba\x2e\xff\x4d\x82\x90\x58\xfb\x3f\x0f\x24\x96\xba"
+
+priv fn id_of(bytes: [u8]) -> ConnectionId {
+    ConnectionId.from_bytes(bytes) catch { ConnectionIdTooLong { .. } => ConnectionId { bytes: [0; 20], len: 0 } }
+}
+
+/// The only packet in `datagram`, if it's a protected one.
+priv fn only_packet(datagram: [u8], short_id_len: u64) -> Option<ProtectedPacket> {
+    let walk = PacketWalk { short_id_len }
+    let first = next_packet(datagram, mut walk)
+    if next_packet(datagram, mut walk) is .Some(_) { return .None }
+    match move first {
+        .Some(.Protected(p)) => .Some(p)
+        _ => .None
+    }
+}
+
+/// Appends a packet with an empty source ID and a 20-byte sealed payload of `fill`.
+priv fn push_packet(mut out: std.bytes.Bytes, kind: PacketKind, dcid: [u8], fill: u8) fails { Unencodable } {
+    if kind is .OneRtt {
+        write_short_header(mut out, id_of(dcid), false, false, 0, 1)?
+    } else {
+        write_long_header(mut out, kind, id_of(dcid), id_of(b""), b"", 0, 1, 20)?
+    }
+    out.resize(out.len() + 20, fill)
+}
+
+test "RFC 9001 appendix A.2 client Initial header" {
+    let dcid = id_of(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    let d = std.bytes.Bytes.new()
+    write_long_header(mut d, .Initial, dcid, id_of(b""), b"", 2, 4, 1178)?
+    assert d.view_of().eq(CLIENT_INITIAL)
+    assert long_header_len(.Initial, dcid, id_of(b""), 0, 4)? == 22
+    d.resize(1200, 0xaa)
+    let .Some(p) = only_packet(d, 8) else { fail NotFound {} }
+    assert p == ProtectedPacket {
+        kind: .Initial, start: 0, dcid, scid: id_of(b""), token: Chunk { at: 16, len: 0 }, number_at: 18, end: 1200,
+    }
+    assert read_header(d, p, .None) == .Some(UncoveredHeader { number: 2, payload_at: 22, spin: false, key_phase: false })
+}
+
+test "RFC 9001 appendix A.3 server Initial header" {
+    let d = std.bytes.Bytes.new()
+    write_long_header(mut d, .Initial, id_of(b""), id_of(b"\xf0\x67\xa5\x50\x2a\x42\x62\xb5"), b"", 1, 2, 115)?
+    assert d.view_of().eq(b"\xc1\x00\x00\x00\x01\x00\x08\xf0\x67\xa5\x50\x2a\x42\x62\xb5\x00\x40\x75\x00\x01")
+}
+
+test "the Retry in RFC 9001 appendix A.4 parses" {
+    let walk = PacketWalk { short_id_len: 0 }
+    let scid = id_of(b"\xf0\x67\xa5\x50\x2a\x42\x62\xb5")
+    assert next_packet(RETRY, mut walk) == .Some(.Retry { dcid: id_of(b""), scid, token: Chunk { at: 15, len: 5 } })
+    assert next_packet(RETRY, mut walk) is .None
+    let d = std.bytes.Bytes.new()
+    write_retry(mut d, id_of(b""), scid, b"token")?
+    assert d.view_of()[1..].eq(RETRY[1..20])
+    // Only the four unused bits may differ.
+    assert d.view_of()[0] & 0xf0 == 0xf0
+}
+
+test "RFC 9001 appendix A.5 short header" {
+    let d = std.bytes.Bytes.new()
+    write_short_header(mut d, id_of(b""), false, false, 654_360_564, 3)?
+    assert d.view_of().eq(b"\x42\x00\xbf\xf4")
+    let .Some(p) = only_packet(d, 0) else { fail NotFound {} }
+    assert read_header(d, p, .Some(654_360_563)) == .Some(UncoveredHeader { number: 654_360_564, payload_at: 4, spin: false, key_phase: false })
+}
+
+test "0-RTT and Handshake headers have their own type bits and no token" {
+    let d = std.bytes.Bytes.new()
+    write_long_header(mut d, .ZeroRtt, id_of(b"\x01"), id_of(b"\x02"), b"", 3, 1, 20)?
+    assert d.view_of().eq(b"\xd0\x00\x00\x00\x01\x01\x01\x01\x02\x40\x15\x03")
+    d.clear()
+    write_long_header(mut d, .Handshake, id_of(b"\x01"), id_of(b"\x02"), b"", 3, 1, 20)?
+    assert d.view_of().eq(b"\xe0\x00\x00\x00\x01\x01\x01\x01\x02\x40\x15\x03")
+}
+
+test "spin and key phase are separate bits, and long headers have neither" {
+    for (spin, key_phase, first) in [(true, false, 0x60u8), (false, true, 0x44u8)] {
+        let d = std.bytes.Bytes.new()
+        write_short_header(mut d, id_of(b"\x09"), spin, key_phase, 7, 1)?
+        assert d.byte(0) == first
+        let .Some(p) = only_packet(d, 1) else { fail NotFound {} }
+        assert read_header(d, p, .None) == .Some(UncoveredHeader { number: 7, payload_at: 3, spin, key_phase })
+    }
+    let d = std.bytes.Bytes.new()
+    push_packet(mut d, .ZeroRtt, b"", 0)?
+    let .Some(p) = only_packet(d, 0) else { fail NotFound {} }
+    // Set the bits a short header would use for them. In a long header they mean something else.
+    d.set(0, d.byte(0) | 0x24)
+    let .Some(h) = read_header(d, p, .None) else { fail NotFound {} }
+    assert !h.spin && !h.key_phase
+}
+
+test "reserved bits are checked on their own, after the header is read" {
+    for first in [0xc0u8, 0xf3, 0x40, 0x67] { assert (try check_reserved_bits(first)).is_ok() }
+    for first in [0xc4u8, 0xc8, 0x48, 0x50] { assert (try check_reserved_bits(first)).err() == .Some(.ProtocolViolation) }
+    // A packet with them set must still get as far as decryption.
+    let d = b"\x58\x05\x00\x00"
+    let .Some(p) = only_packet(d, 0) else { fail NotFound {} }
+    assert read_header(d, p, .None) is .Some(UncoveredHeader { number: 5, .. })
+}
+
+test "version 1 packets without the fixed bit are dropped" {
+    for kind in [PacketKind.Initial, PacketKind.Handshake, PacketKind.OneRtt] {
+        let d = std.bytes.Bytes.new()
+        push_packet(mut d, kind, b"\x01", 0)?
+        assert only_packet(d, 1) is .Some(_)
+        d.set(0, d.byte(0) & 0xbf)
+        assert only_packet(d, 1) is .None
+    }
+}
+
+test "version 1 refuses IDs over 20 bytes and other versions don't" {
+    for (len, version, known) in [(20u64, 1u32, true), (21u64, 1u32, false), (21u64, 0x6b33_43cfu32, true), (255u64, 0x6b33_43cfu32, true)] {
+        let id = std.bytes.Bytes.zeroed(len)
+        for as_source in [false, true] {
+            let d = std.bytes.Bytes.new()
+            if as_source {
+                write_long_start(mut d, 0xe0, version, b"", id)?
+            } else {
+                write_long_start(mut d, 0xe0, version, id, b"")?
+            }
+            d.push_byte(20)
+            d.resize(d.len() + 20, 0)
+            let walk = PacketWalk { short_id_len: 0 }
+            assert next_packet(d, mut walk).is_some() == known
+        }
+    }
+}
+
+test "an unknown version is read without version 1's rules" {
+    // No fixed bit, and a rest that version 1 couldn't parse.
+    let d = b"\x80\xfa\xce\xb0\x0c\x02\x0a\x0b\x01\x0c\xff\xff"
+    let walk = PacketWalk { short_id_len: 8 }
+    let want = Packet.UnknownVersion { version: 0xface_b00c, dcid: Chunk { at: 6, len: 2 }, scid: Chunk { at: 9, len: 1 } }
+    assert next_packet(d, mut walk) == .Some(want)
+    assert next_packet(d, mut walk) is .None
+    for n in 0..10 {
+        let cut = PacketWalk { short_id_len: 8 }
+        assert next_packet(d[..n], mut cut) is .None
+    }
+}
+
+test "Version Negotiation needs at least one whole version" {
+    let d = std.bytes.Bytes.new()
+    let long = std.bytes.Bytes.zeroed(255)
+    write_version_negotiation(mut d, 0xff, b"\x01\x02", long, [VERSION_1, 0x6b33_43cf])?
+    assert d.view_of()[..8].eq(b"\xff\x00\x00\x00\x00\x02\x01\x02")
+    let walk = PacketWalk { short_id_len: 0 }
+    let versions = Chunk { at: 264, len: 8 }
+    assert next_packet(d, mut walk) == .Some(.VersionNegotiation { dcid: Chunk { at: 6, len: 2 }, scid: Chunk { at: 9, len: 255 }, versions })
+    assert offers_version(d, versions, VERSION_1)
+    assert offers_version(d, versions, 0x6b33_43cf)
+    assert !offers_version(d, versions, 0x0000_016b)
+    for n in 0..d.len() {
+        let cut = PacketWalk { short_id_len: 0 }
+        assert next_packet(d.view_of()[..n], mut cut).is_some() == (n == 268)
+    }
+}
+
+test "a Retry needs a token" {
+    let walk = PacketWalk { short_id_len: 0 }
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(RETRY[..15])
+    d.push_bytes(RETRY[20..])
+    assert next_packet(d, mut walk) is .None
+}
+
+test "coalesced packets come out in order, each with its own bounds" {
+    let d = std.bytes.Bytes.new()
+    push_packet(mut d, .Initial, b"\x01\x02", 0xff)?
+    let second = d.len()
+    push_packet(mut d, .Handshake, b"\x01\x02", 0xff)?
+    let third = d.len()
+    push_packet(mut d, .OneRtt, b"\x01\x02", 0xff)?
+    let walk = PacketWalk { short_id_len: 2 }
+    assert next_packet(d, mut walk) is .Some(.Protected(ProtectedPacket { kind: .Initial, start: 0, .. }))
+    assert walk.at == second
+    let .Some(.Protected(p)) = next_packet(d, mut walk) else { fail NotFound {} }
+    assert p.kind is .Handshake
+    assert p.start == second && p.end == third
+    let .Some(.Protected(p)) = next_packet(d, mut walk) else { fail NotFound {} }
+    assert p.kind is .OneRtt
+    assert p.start == third && p.number_at == third + 3 && p.end == d.len()
+    assert next_packet(d, mut walk) is .None
+}
+
+test "a remainder that can't be parsed is dropped and keeps what came before" {
+    // Zero padding, a cut-off packet, a Length past the end, and packets that never follow others.
+    let zeros = b"\x00\x00\x00\x00"
+    let cut = b"\xe0\x00\x00\x00\x01\x00"
+    let long = b"\xe0\x00\x00\x00\x01\x00\x00\x02\x00"
+    let unknown = b"\xc0\xfa\xce\xb0\x0c\x00\x00\x00"
+    let negotiation = b"\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+    let rests: [[u8]; 6] = [zeros[..], cut[..], long[..], unknown[..], negotiation[..], RETRY[..]]
+    for rest in rests {
+        let d = std.bytes.Bytes.new()
+        push_packet(mut d, .Initial, b"", 0xff)?
+        d.push_bytes(rest)
+        assert only_packet(d, 0) is .Some(ProtectedPacket { kind: .Initial, .. })
+    }
+}
+
+test "a coalesced packet for another connection is skipped, not the end" {
+    let d = std.bytes.Bytes.new()
+    push_packet(mut d, .Initial, b"\x01", 0)?
+    push_packet(mut d, .Handshake, b"\x02", 0)?
+    push_packet(mut d, .OneRtt, b"\x01", 0)?
+    let walk = PacketWalk { short_id_len: 1 }
+    assert next_packet(d, mut walk) is .Some(.Protected(ProtectedPacket { kind: .Initial, .. }))
+    assert next_packet(d, mut walk) is .Some(.Protected(ProtectedPacket { kind: .OneRtt, .. }))
+}
+
+test "headers that can't be written leave nothing behind" {
+    let none = id_of(b"")
+    let out = std.bytes.Bytes.new()
+    assert (try write_long_header(mut out, .OneRtt, none, none, b"", 0, 1, 20)).is_err()
+    assert (try write_long_header(mut out, .Handshake, none, none, b"t", 0, 1, 20)).is_err()
+    assert (try write_long_header(mut out, .Initial, none, none, b"", 0, 0, 20)).is_err()
+    assert (try write_long_header(mut out, .Initial, none, none, b"", 0, 5, 20)).is_err()
+    assert (try write_long_header(mut out, .Initial, none, none, b"", MAX_VARINT + 1, 4, 20)).is_err()
+    assert (try write_long_header(mut out, .Initial, none, none, b"", 0, 4, 16_380)).is_err()
+    assert (try write_long_header(mut out, .Initial, none, none, b"", 0, 4, std.u64.MAX)).is_err()
+    assert (try write_short_header(mut out, none, false, false, 0, 5)).is_err()
+    assert (try write_retry(mut out, none, none, b"")).is_err()
+    assert (try write_version_negotiation(mut out, 0, b"", b"", [])).is_err()
+    assert (try write_version_negotiation(mut out, 0, std.bytes.Bytes.zeroed(256), b"", [1])).is_err()
+    assert out.is_empty()
+    write_long_header(mut out, .Initial, none, none, b"", 0, 4, 16_379)?
+    assert out.view_of()[8..10].eq(b"\x7f\xff")
+}
+
+test "every header round-trips, and no truncation of it parses" {
+    verify.property(seed: 172, trials: 400) { mut t =>
+        let kinds: [PacketKind; 4] = [.Initial, .ZeroRtt, .Handshake, .OneRtt]
+        let kind = kinds[t.pick(4)]
+        let dcid = id_of(t.bytes(20))
+        let scid = if kind is .OneRtt { id_of(b"") } else { id_of(t.bytes(20)) }
+        // Over 63 bytes the token's length takes two.
+        let token: Vec<u8> = if kind is .Initial { t.bytes(100) } else { [] }
+        let number_len = t.uint_span(1, 4)
+        let number = t.draw<u64>() & ((1 << (8 * number_len)) - 1)
+        let sealed_len = t.uint_span(0, 80)
+        let d = std.bytes.Bytes.new()
+        if kind is .OneRtt {
+            (try write_short_header(mut d, dcid, false, false, number, number_len)).ok() ?? return false
+        } else {
+            (try write_long_header(mut d, kind, dcid, scid, token, number, number_len, sealed_len)).ok() ?? return false
+            let size = long_header_len(kind, dcid, scid, token.len(), number_len) ?? 0
+            if size != d.len() { return false }
+        }
+        let header_len = d.len()
+        d.resize(header_len + sealed_len, 0xaa)
+        let .Some(p) = only_packet(d, dcid.len()) else { return false }
+        if p.kind != kind || p.dcid != dcid || p.scid != scid || p.end != d.len() { return false }
+        if !chunk_bytes(d, p.token).eq(token) { return false }
+        let half: u64 = 1 << (8 * number_len - 1)
+        let largest: Option<u64> = if number > half { .Some(number - 1) } else { .None }
+        let .Some(h) = read_header(d, p, largest) else { return false }
+        if h.number != number || h.payload_at != header_len { return false }
+        // A short header has no length, so only a cut inside its ID can be noticed here.
+        let needed = if kind is .OneRtt { 1 + dcid.len() } else { d.len() }
+        for n in 0..needed {
+            if only_packet(d.view_of()[..n], dcid.len()) is .Some(_) { return false }
+        }
+        true
+    }
+}
+
+test "a packet cut inside its packet number has no header" {
+    let d = b"\x43\x01\x02\x03\x04"
+    for n in 1..6 {
+        let .Some(p) = only_packet(d[..n], 0) else { fail NotFound {} }
+        assert read_header(d[..n], p, .None).is_some() == (n == 5)
+    }
+}
+
+test "random datagrams never trap and always end" {
+    verify.property(seed: 173, trials: 4000) { mut t =>
+        let d = std.bytes.Bytes.new()
+        for _ in 0..t.pick(3) {
+            // Most random bytes aren't version 1, so start some packets with a plausible header.
+            d.push_byte(t.draw<u8>() | 0xc0)
+            d.push_u32_be(t.pick(4).to_u32() & 1)
+            d.push_byte(t.pick(22).to_u8())
+            d.push_bytes(t.bytes(60))
+        }
+        d.push_bytes(t.bytes(40))
+        let walk = PacketWalk { short_id_len: t.pick(24) }
+        let end: u64 = 0
+        while next_packet(d, mut walk) is .Some(packet) {
+            if walk.at <= end || walk.at > d.len() { return false }
+            end = walk.at
+            if packet is .Protected(p) {
+                if p.start >= p.number_at || p.number_at > p.end || p.end > d.len() { return false }
+                let largest = t.draw<u64>() >> t.pick(64)
+                if read_header(d, p, .Some(largest)) is .Some(h) {
+                    if h.payload_at > p.end || h.number > MAX_VARINT { return false }
+                }
+            }
+        }
+        walk.at == d.len()
+    }
+}

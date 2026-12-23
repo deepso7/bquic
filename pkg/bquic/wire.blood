@@ -1,0 +1,38 @@
+/// Small pieces shared by the packet and frame codecs.
+namespace bquic
+
+/// Where some bytes lie in the buffer being parsed. The codecs return these instead of views, so
+/// a caller can change its own state while it holds one.
+@derive(Copy, Eq, Show)
+priv struct Chunk {
+    pub at: u64 = 0
+    pub len: u64 = 0
+}
+
+/// The bytes `c` stands for. `buffer` must be the one that was parsed: another can trap.
+priv fn chunk_bytes(buffer: [u8], c: Chunk) -> [u8] { buffer[c.at..c.at + c.len] }
+
+/// Something the wire format can't express, which means a bug in the caller. Nothing was written.
+@derive(Copy, Eq, Show)
+priv struct Unencodable {}
+
+/// Reads a varint and moves `at` past it. `.None` means `src` ends too soon.
+priv fn take_varint(src: [u8], mut at: u64) -> Option<u64> {
+    if at > src.len() { return .None }
+    let v = decode_varint(src[at..])?
+    at += v.len
+    .Some(v.value)
+}
+
+/// Takes the next `len` bytes and moves `at` past them. `.None` means `src` ends too soon.
+priv fn take_chunk(src: [u8], mut at: u64, len: u64) -> Option<Chunk> {
+    if at > src.len() || len > src.len() - at { return .None }
+    let c = Chunk { at, len }
+    at += len
+    .Some(c)
+}
+
+/// Appends a varint.
+priv fn put_varint(mut out: std.bytes.Bytes, value: u64) fails { Unencodable } {
+    encode_varint(value, mut out) catch { VarintTooLarge { .. } => fail Unencodable {} }
+}
