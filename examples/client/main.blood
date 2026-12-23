@@ -1,0 +1,39 @@
+/// Sends a line to a server that speaks "echo", and prints the reply:
+///
+/// ```sh
+/// blood run bquic_example_client.main -- localhost:4433 "hello" root.pem
+/// ```
+///
+/// The last argument is the root certificate to trust. Without it, those of the system are.
+namespace bquic_example_client
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 && args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: client HOST:PORT TEXT [ROOT.PEM]")
+        return 2
+    }
+    try {
+        let config: bquic.io.Config = .{ alpn: ["echo"] }
+        if args.len() == 3 {
+            let pem = std.sys.Fs.read(args[2])?
+            config.roots = .Some(tls.TrustStore.from_pem(pem) catch { e => return complain("${args[2]}: $e") })
+        }
+
+        let c = bquic.io.connect(args[0], config)?
+        defer c.close()
+        let reply = c.request(args[1], 65_536)?
+
+        std.sys.Stdio.write_out(reply)?
+        std.sys.Stdio.write_out("\n")?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        e => complain("$e")
+    }
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}

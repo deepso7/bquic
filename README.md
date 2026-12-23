@@ -2,14 +2,42 @@
 
 QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/blood): a sans-I/O engine and a small UDP driver.
 
-**Experimental, unaudited and not ready for use.** A client can exchange data with real servers over streams, but there is no UDP driver yet, so you would have to write the loop around it yourself. Blood is pre-alpha and its own cryptography is unaudited too.
+**Experimental, unaudited and not ready for use.** The client works against real servers. There is no server yet. Blood is pre-alpha and its own cryptography is unaudited too.
 
 | Package | Folder | What it is |
 |---|---|---|
 | `bquic` | `pkg/bquic` | The engine. No sockets, clock or randomness |
-| `bquic.io` | `pkg/bquic/io` | The UDP driver. Empty for now |
+| `bquic.io` | `pkg/bquic/io` | The client, over UDP |
 
-[interop/](interop/README.md) tries the client against ngtcp2 and aioquic.
+[interop/](interop/README.md) tries the client against quinn, ngtcp2 and aioquic.
+
+## Using it
+
+```blood
+let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
+defer c.close()
+let reply = c.request("hello", 65536)?
+```
+
+This opens a connection, checks the server's certificate against the system's roots, sends `hello` on a new stream and reads the reply, up to 64 KiB. [examples/client](examples/client/main.blood) is a whole program. The top of [client.blood](pkg/bquic/io/client.blood) shows how to use streams and events.
+
+`bquic` isn't released, so depend on a commit. In your `package.blood`:
+
+```blood
+deps: [
+    Dep {
+        name: "bquic.io"
+        source: .Git { url: "https://github.com/deepso7/bquic", rev: "<commit>", path: "pkg/bquic/io" }
+        caps: [.Clock, .Fs, .Net, .Random]
+    }
+]
+grants: [
+    Grant { via: ["bquic.io", "bquic"], caps: [.Fs] }
+    Grant { via: ["bquic.io", "tls"], caps: [.Fs] }
+]
+```
+
+Then run `blood pkg lock`. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. To name `tls.TrustStore`, for `Config.roots`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`. Workspaces keep `grants` in `workspace.blood`.
 
 ## Status
 
@@ -20,7 +48,7 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 | 1 | Packet and frame codecs, Initial keys, packet protection | Done |
 | 2 | Client handshake | Done |
 | 3 | Streams, flow control, loss recovery, congestion control, key updates, close | Done |
-| 4 | `bquic.io` client | Not started |
+| 4 | `bquic.io` client | Done |
 | 5 | Server | Not started |
 | 6 | Speed | Not started |
 
