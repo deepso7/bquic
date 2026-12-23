@@ -83,3 +83,7 @@ blood lint pkg
 blood test            # debug
 blood test --release
 ```
+
+## License
+
+[MIT](LICENSE). Some files are adapted from Blood, also under MIT: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
