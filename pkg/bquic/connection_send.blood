@@ -218,6 +218,8 @@ priv fn can_seal(c: Connection, s: u64, spare: u64) -> bool {
 priv fn next_header(c: Connection, space: Space) -> PacketHeader fails { Unencodable } {
     let number = next_number(c.recovery, space) ?? fail Unencodable {}
     let number_len = packet_number_len(number, c.recovery.spaces[space_index(space)].largest_acked) ?? fail Unencodable {}
+    // One byte is misread as soon as 128 later packets arrive first.
+    if space is .Application { number_len = std.num.max<u64>(number_len, 2) }
     let key_phase = space is .Application && sealing_phase(c.updates)
     PacketHeader { kind: sending_kind(space), dcid: current_id(c.peer_ids), scid: c.local_id, number, number_len, key_phase }
 }
