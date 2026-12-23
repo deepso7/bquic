@@ -27,13 +27,13 @@ test "time threshold and PTO follow RFC 9002 section 6" {
     add_rtt_sample(mut r, std.time.millis(80), std.time.nanos(0))
     // 80 + 4 * 40.
     assert base_pto(r) == std.time.millis(240)
-    assert loss_delay(r) == std.time.millis(90)
+    assert loss_delay(r, 1) == std.time.millis(90)
     // The latest sample counts when it's above the smoothed 90.
     add_rtt_sample(mut r, std.time.millis(160), std.time.nanos(0))
-    assert loss_delay(r) == std.time.millis(180)
+    assert loss_delay(r, 1) == std.time.millis(180)
     // Neither goes below the timer granularity.
     let fast = RttEstimator {}
     add_rtt_sample(mut fast, micros(100), std.time.nanos(0))
-    assert loss_delay(fast) == std.time.millis(1)
+    assert loss_delay(fast, 1) == std.time.millis(1)
     assert base_pto(fast) == micros(1100)
 }

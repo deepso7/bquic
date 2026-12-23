@@ -39,10 +39,10 @@ priv fn add_rtt_sample(mut r: RttEstimator, latest: std.time.Duration, ack_delay
 }
 
 /// How long after sending a packet it is lost, if a later one was acknowledged (RFC 9002 section
-/// 6.1.2).
-priv fn loss_delay(r: RttEstimator) -> std.time.Duration {
+/// 6.1.2). That is an RTT and so many eighths of one.
+priv fn loss_delay(r: RttEstimator, eighths: u64) -> std.time.Duration {
     let rtt = std.num.max<i64>(r.smoothed.ns, r.latest.ns)
-    std.time.Duration { ns: std.num.max<i64>(rtt + rtt / 8, GRANULARITY_NS) }
+    std.time.Duration { ns: std.num.max<i64>(rtt + rtt / 8 * eighths.to_i64(), GRANULARITY_NS) }
 }
 
 /// The probe timeout, without max_ack_delay or backoff (RFC 9002 section 6.2.1).
