@@ -1,0 +1,35 @@
+# bquic
+
+QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/blood): a sans-I/O engine and a small UDP driver.
+
+**Experimental, unaudited and not usable yet.** It can't open a connection, and the only code so far is the varint codec. Blood is pre-alpha and its own cryptography is unaudited too.
+
+| Package | Folder | What it is |
+|---|---|---|
+| `bquic` | `pkg/bquic` | The engine. No sockets, clock or randomness |
+| `bquic.io` | `pkg/bquic/io` | The UDP driver. Empty for now |
+
+## Status
+
+[PLAN.md](PLAN.md) has the design and what "done" means for each milestone.
+
+| # | Milestone | Status |
+|---|---|---|
+| 1 | Packet and frame codecs, Initial keys, packet protection | Started: varints |
+| 2 | Client handshake | Not started |
+| 3 | Streams, flow control, loss recovery, close | Not started |
+| 4 | `bquic.io` client | Not started |
+| 5 | Server | Not started |
+| 6 | Speed | Not started |
+
+## Running the checks
+
+You need Blood and Clang 16 or later, on macOS 15+ (Apple Silicon) or Linux. On Linux also install LLD: with GNU ld, Blood 0.0.19 fails to link some debug tests. `workspace.blood` pins the Blood version, and `blood` downloads it if you have another one.
+
+```sh
+blood pkg fetch       # once, to download dependencies
+blood check
+blood lint pkg
+blood test            # debug
+blood test --release
+```
