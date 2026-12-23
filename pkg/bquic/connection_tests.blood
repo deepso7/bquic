@@ -167,8 +167,8 @@ test "a server with the wrong name, protocol or parameters is refused, and told 
     let wrong_protocol = usual_server()
     wrong_protocol.plan.alpn = "h3"
     let (cause, seen) = refusal(wrong_protocol)?
-    assert cause is .Tls(.Protocol(_))
-    assert same_closes(seen, handshake_close(.Crypto { alert: 47 }))
+    assert cause == .Tls(.Protocol(.NoApplicationProtocol))
+    assert same_closes(seen, handshake_close(.Crypto { alert: 120 }))
 
     // max_udp_payload_size 1199.
     let wrong_parameter = usual_server()
