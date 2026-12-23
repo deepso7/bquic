@@ -177,21 +177,38 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 
 ## Performance
 
-Measured on this M2 Pro with `blood bench`, for a 1200-byte payload:
+`blood bench` measures all of this in memory. On an M2 Pro, with AES-128-GCM and 1200-byte datagrams:
 
-| Operation | Median |
+| What | Time |
 |---|---|
-| AES-128-GCM seal, one slice / three slices | 237 / 251 ns |
-| AES-128-GCM open | 280 ns |
-| ChaCha20-Poly1305 seal | 830 ns |
-| ChaCha20 block (header protection) | 142 ns |
-| Software AES, 1 to 16 blocks per call | 368 ns |
+| Send / receive a full datagram, 16 at a time | 490 / 650 ns |
+| of which AES-GCM, and header protection | 240 to 270, 30 ns |
+| The same with ChaCha20: build a packet | 1025 ns |
+| 1 MB from one engine to another, both ends | 0.89 ms |
+| A handshake, both ends | 276 us |
+| A request of 100 bytes and its answer, both ends: alone / each of 100 at once | 4.3 / 1.0 us |
+| A PING and its ACK, with 1 or 10,000 streams that wait to send | 3.3 us |
 
-- **Batch header protection per key.** Blood's hardware AES block isn't public, so we vendor its software AES, which does 16 blocks under one key. Receiving, we group samples by connection and key, unmask each group, then process packets in order. We never wait to fill a group.
-- **It only helps busy connections.** Send crypto is about 274 ns a packet with 16 in a group (35 Gbit/s on one core) and 619 ns alone (15.5 Gbit/s). Many quiet connections get the second number. Both are crypto ceilings, not throughput predictions.
-- **Encrypt from the stream buffer.** `seal_spans` takes three slices: frame headers and a wrapped ring's two halves. Packets with several stream frames are gathered into a scratch buffer first.
-- **No per-packet heap allocation**, checked with `std.perf.heap_allocs()` after warm-up, from milestone 3 on.
-- **Syscalls will probably be the real limit.** `std` moves one datagram per call. `pkg/quic` batches both ways in C, so expect it to win over real UDP until blood#1132 lands.
+An idle server connection takes 13 KB. Nothing is allocated for a packet once a connection is warm.
+
+**Against `pkg/quic`** (ngtcp2 and OpenSSL), both in one Linux container on that machine, with 1200-byte datagrams and NewReno:
+
+| | bquic | `pkg/quic` |
+|---|---|---|
+| Engine: 1 MB, both ends | 0.93 ms | 0.96 ms |
+| Engine: one request / 100 at once | 4.7 / 91 us | 5.5 / 80 us |
+| Engine: handshake | 0.28 ms | 0.59 ms, with a post-quantum key exchange |
+| UDP loopback: download / upload | 240 / 190 MB/s | 370 / 210 MB/s |
+| The same with 4 MB socket buffers for both | 340 / 240 MB/s | 400 / 210 MB/s |
+
+- **We lose downloads over UDP,** and many small requests at once by a little. `std` can't enlarge a socket's buffers, and Linux gives them room for about 100 datagrams, so the window never grows past that and the two sides wait for each other. A server on Linux should have `net.core.rmem_default` raised. The rest is that `std` moves one datagram per system call, until blood#1132 lands.
+- **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 125 MB/s down and 170 up. On Linux they take 0.4, 0.5 and 0.2 us.
+- **Larger datagrams** would help both: over macOS loopback 1452 bytes gain 20%, and 8192 make downloads 4 times as fast. That needs path MTU probing.
+- **Header protection** goes through a software AES that does 16 blocks at once, because Blood's hardware block isn't public. So 16 packets cost what one does. We never wait to fill a group.
+- **Loss.** With random loss we send as fast as NewReno's window allows, sqrt(1.5 / loss) datagrams per RTT, at every RTT and loss tried. With 1% lost, that is 12 datagrams. CUBIC would be no faster above 0.01% loss or below 40 ms, and at 100 ms 1.5 times as fast with 0.01% lost and 2.7 times with 0.001%. So it stays out of v1.
+- **Reordering.** Packets that turn out to be late rather than lost raise the thresholds for loss, up to 1000 packets and two RTTs, and undo the cut of the window (RFC 9002 section 6.1).
+
+What didn't help: reading 16 or 32 datagrams per turn instead of 64, sending ACKs before the application has its turn, and building batches of 16 or 64.
 
 ## Protocol rules that are easy to miss
 

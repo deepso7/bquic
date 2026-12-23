@@ -2,7 +2,7 @@
 
 QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/blood): a sans-I/O engine and a small UDP driver.
 
-**Experimental, unaudited and not ready for use.** The client and the server work against other implementations, but nobody has tuned or attacked them yet. Blood is pre-alpha and its own cryptography is unaudited too.
+**Experimental, unaudited and not ready for use.** The client and the server work against other implementations and have been tuned, but nobody outside this project has reviewed or attacked them yet. Blood is pre-alpha and its own cryptography is unaudited too.
 
 | Package | Folder | What it is |
 |---|---|---|
@@ -70,7 +70,7 @@ Then run `blood pkg lock`. `.Net` is for sockets and DNS, `.Clock` for timers an
 | 3 | Streams, flow control, loss recovery, congestion control, key updates, close | Done |
 | 4 | `bquic.io` client | Done |
 | 5 | Server | Done |
-| 6 | Speed | Not started |
+| 6 | Speed | Done |
 
 ## Running the checks
 
