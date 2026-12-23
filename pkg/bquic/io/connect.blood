@@ -1,0 +1,172 @@
+/// Connecting to a server.
+namespace bquic.io
+
+/// How to connect.
+pub struct Config {
+    /// Application protocols, most preferred first. There must be at least one.
+    pub alpn: Vec<str>
+    /// The certificates that the server's must lead to. `.None` takes the system's.
+    pub roots: Option<tls.TrustStore> = .None
+    /// How long `connect` and each `request` may take.
+    pub timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// How long nothing may arrive before the connection ends. The server can shorten it.
+    pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// What the server may send and open.
+    pub limits: bquic.Limits = bquic.Limits {}
+}
+
+/// How long the first address gets before the next is tried, if there are several.
+priv const HEAD_START_NS: u64 = 1_000_000_000
+
+/// Connects to `address`, such as `example.com:443`, `192.0.2.1:443` or `[2001:db8::1]:443`. It returns
+/// once the server has proved that it has a certificate for that name or IP address, from an issuer that
+/// `Config.roots` trusts.
+///
+/// If the name has several addresses, they are tried in turn, taking IPv6 and IPv4 alternately. One that
+/// refuses is dropped at once. One that doesn't answer gets a second, and once all had a turn, two, and
+/// so on until `Config.timeout`. The first server to answer decides: if its certificate is wrong, no
+/// other is asked.
+///
+/// The system's resolver can't be interrupted, so a slow one can make this take longer than it should.
+/// `connect_addr` does without it.
+pub fn connect(address: str, move config: Config) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let until = time_limit(config.timeout)
+    let (host, port) = split_address(address) ?? fail .BadAddress(address.clone())
+    let name = tls.ServerName.parse(host) ?? fail .BadAddress(address.clone())
+    let addresses: Vec<std.sys.SocketAddr> = []
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    if literal is .Some(ip) {
+        addresses.push(std.sys.SocketAddr.from_ip(ip, port))
+    } else {
+        let found = std.sys.Dns.resolve(host) catch { error => fail .Dns(error) }
+        addresses = alternate_families(std.sys.SocketAddr.from_dns(found, port) ?? fail .Dns(.NotFound(host.clone())))
+        if addresses.is_empty() { fail .Dns(.NotFound(host)) }
+    }
+    connect_any(move addresses, new_plan(name, move config)?, until)?
+}
+
+/// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
+/// address.
+pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: Config) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let until = time_limit(config.timeout)
+    let server_name = tls.ServerName.parse(name) ?? fail .BadAddress(name.clone())
+    connect_any([address], new_plan(server_name, move config)?, until)?
+}
+
+/// Splits `host:port`, and takes the brackets off an IPv6 address.
+priv fn split_address(address: str) -> Option<(str, u16)> {
+    let colon = address.len()
+    for i in 0..address.len() { if address.byte(i) == ':' { colon = i } }
+    if colon == address.len() { return .None }
+    let port_text: view str = address[colon + 1..]
+    let host: view str = address[..colon]
+    let port: Option<u64> = try std.num.parse_u64(port_text)
+    let port = port?
+    if port == 0 || port > 65_535 { return .None }
+    if host.starts_with("[") && host.ends_with("]") {
+        let inside: view str = host[1..host.len() - 1]
+        return if inside.contains(":") { .Some((inside.to_owned(), port.to_u16())) } else { .None }
+    }
+    // Without brackets there's no telling where an IPv6 address ends.
+    if host.is_empty() || host.contains(":") || host.contains("[") || host.contains("]") { return .None }
+    .Some((host.to_owned(), port.to_u16()))
+}
+
+/// The resolver's order, but taking the two families in turn, so that a network on which one of them
+/// doesn't work costs one attempt (RFC 8305 section 4).
+priv fn alternate_families(addresses: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    if addresses.is_empty() { return out }
+    let first = addresses.filter { a => a.is_v4() == addresses[0].is_v4() }
+    let second = addresses.filter { a => a.is_v4() != addresses[0].is_v4() }
+    for i in 0..addresses.len() {
+        if i < first.len() { out.push(first[i]) }
+        if i < second.len() { out.push(second[i]) }
+    }
+    out
+}
+
+/// What every attempt needs.
+priv struct Plan {
+    priv name: tls.ServerName
+    priv roots: tls.TrustStore
+    priv alpn: Vec<str>
+    priv timeout: std.time.Duration
+    priv idle_timeout: std.time.Duration
+    priv limits: bquic.Limits
+}
+
+priv fn new_plan(name: tls.ServerName, move config: Config) -> Plan needs { std.sys.TlsRoots } fails { Error } {
+    let Config { alpn, roots, timeout, idle_timeout, limits } = config
+    let roots = match move roots {
+        .Some(roots) => roots
+        .None => tls.TrustStore.system() catch { error => fail .Roots(error) }
+    }
+    Plan { name: name.clone(), roots, alpn, timeout, idle_timeout, limits }
+}
+
+/// Tries the addresses in turn.
+priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: std.time.Instant) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let head_start = HEAD_START_NS
+    let i: u64 = 0
+    loop {
+        // The last one left gets all the time there is.
+        let limit = until
+        if addresses.len() > 1 { limit = std.num.min<std.time.Instant>(until, time_limit(std.time.nanos(head_start))) }
+        try { return connect_one(addresses[i], plan, limit)? } catch {
+            Error.Io(error) => {
+                let _ = addresses.try_remove(i)
+                if addresses.is_empty() { fail .Io(error.clone()) }
+            }
+            Error.Timeout => {
+                if instant() >= until { fail .Timeout }
+                i += 1
+            }
+            _ => ?
+        }
+        if i >= addresses.len() {
+            i = 0
+            head_start = head_start.saturating_mul(2)
+        }
+    }
+}
+
+priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, until: std.time.Instant) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let socket = open_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
+    let connection = new_connection(address, plan) catch { error => {
+        close_socket(move socket)
+        fail error
+    } }
+    let c = Client { socket, connection, timeout: plan.timeout }
+    errdefer c.close()
+    while c.connection.peer() is .None {
+        check_open(c)?
+        if c.socket.unreachable is .Some(kind) { fail .Io(std.sys.IoError { kind, path: address.text() }) }
+        wait_until(mut c, until)?
+    }
+    c
+}
+
+priv fn new_connection(address: std.sys.SocketAddr, plan: Plan) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    for i in 0..32 { seed[i] = random[i] }
+    std.mem.volatile_zero(mut random)
+    let config = bquic.ClientConfig {
+        server_name: plan.name.clone(),
+        roots: plan.roots.clone(),
+        alpn: plan.alpn.clone(),
+        idle_timeout: plan.idle_timeout,
+        limits: plan.limits,
+    }
+    bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadConfig(error) }
+}

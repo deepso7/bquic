@@ -1,0 +1,59 @@
+/// What can go wrong.
+namespace bquic.io
+
+/// Why a call failed. `StreamReset`, `StreamStopped`, `StreamLimit` and `TooLarge` are about a stream,
+/// and the connection goes on.
+@derive(Eq)
+pub enum Error {
+    /// The peer reset the stream, with its application's code. What wasn't read is gone.
+    StreamReset { code: u64 }
+    /// The peer asked us to stop sending on the stream, with its application's code.
+    StreamStopped { code: u64 }
+    /// The peer allows no more streams for now. `StreamsAvailable` says when it does.
+    StreamLimit
+    /// The reply to `request` is longer than the limit it was given.
+    TooLarge
+    /// Time ran out.
+    Timeout
+    /// The task scope that this ran in was cancelled.
+    Cancelled
+    /// The connection has ended.
+    Closed { cause: bquic.CloseCause }
+    /// The server's side of the TLS handshake was refused, such as its certificate.
+    Tls { error: bquic.tls.HandshakeError }
+    /// `connect` wants `host:port`, and brackets around an IPv6 address. `connect_addr` wants a name or
+    /// an IP address.
+    BadAddress { address: str }
+    /// No connection can be made with this `Config`.
+    BadConfig { error: bquic.tls.BadConfig }
+    /// The host's name wasn't resolved.
+    Dns { error: std.sys.DnsError }
+    /// The system's root certificates can't be used.
+    Roots { error: tls.Error }
+    /// The system refused something, or the server can't be reached. `path` says what it was about.
+    Io { error: std.sys.IoError }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .StreamReset(code) => s.push("the peer reset the stream with code $code")
+            .StreamStopped(code) => s.push("the peer stopped reading the stream with code $code")
+            .StreamLimit => s.push("the peer allows no more streams for now")
+            .TooLarge => s.push("the reply is too large")
+            .Timeout => s.push("timed out")
+            .Cancelled => s.push("cancelled")
+            .Closed(cause) => s.push("the connection ended: $cause")
+            .Tls(error) => s.push("the TLS handshake failed: $error")
+            .BadAddress(address) => s.push("not a usable address: $address")
+            .BadConfig(error) => s.push("the configuration can't be used: $error")
+            .Dns(error) => s.push("the name wasn't resolved: $error")
+            .Roots(error) => s.push("the system's root certificates can't be used: $error")
+            .Io(error) => s.push("$error")
+        }
+    }
+}
+
+priv fn cause_error(cause: bquic.CloseCause) -> Error {
+    if cause is .Tls(error) { .Tls(error) } else { .Closed(cause.clone()) }
+}

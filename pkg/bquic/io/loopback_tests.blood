@@ -1,0 +1,240 @@
+/// The client against the scripted server over real UDP on this machine, with real time and tasks.
+namespace bquic.io
+
+/// The system's clock, but for the date, which must suit the test's certificates.
+priv layer CertificateClock: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { bquic.tls.wall_time() }
+    ..
+}
+
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks }
+
+/// Serves one client until it closes, or for ten seconds. Returns what the client did wrong.
+priv fn serve_one(socket: std.os.Fd, plan: bquic.RemotePlan) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let server = bquic.RemoteServer.new(plan)
+    defer server.wipe()
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Net.set_nonblocking(socket, true)?
+    std.sys.Poll.register_fd(mut poller, socket.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let client: Option<std.sys.SocketAddr> = .None
+    let give_up = std.sys.Clock.now() + 10_000_000_000
+    while server.closes().is_empty() && std.sys.Clock.now() < give_up {
+        let next = give_up
+        if server.deadline() is .Some(at) { next = std.num.min<u64>(next, at.ns) }
+        std.sys.Poll.wait(mut poller, mut ready, .Some(next.saturating_sub(std.sys.Clock.now())))?
+        let bytes = std.bytes.Bytes.new()
+        while (try std.sys.Net.recv_from(socket, mut bytes, 65_535)) is .Ok(info) {
+            client = .Some(info.addr)
+            server.receive(bytes, instant())
+            bytes.clear()
+        }
+        let out = server.transmit(instant())
+        if client is .Some(to) { for d in out { std.sys.Net.send_to(socket, to, d) ?? 0 } }
+    }
+    server.faults()
+}
+
+priv fn connect_to(socket: std.os.Fd, address: std.sys.SocketAddr) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
+    connect_addr(address.with_port(std.sys.Net.local_port(socket)?), "example.test", usual_config()?)?
+}
+
+/// A socket for a server, of this family.
+priv fn server_socket(address: std.sys.SocketAddr) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } { std.sys.bind_udp(address.with_port(0))? }
+
+priv fn v4() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
+
+priv fn echo_once(socket: std.os.Fd, address: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
+    let c = connect_to(socket, address)?
+    defer c.close()
+    let data = bquic.remote_bytes(0, 0, 200_000)
+    c.request(data, 200_000)?.view_of().eq(data)
+}
+
+test "a request over real UDP, with IPv4 and IPv6" {
+    provide { Real } { provide { CertificateClock } {
+        for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            let socket = server_socket(address)?
+            defer std.sys.Net.close_quiet(move socket)
+            scope {
+                let server = fork { serve_one(socket, bquic.RemotePlan {})? }
+                assert (echo_once(socket, address) ?? false)
+                let faults: Option<Vec<str>> = server.join().ok()
+                assert faults == .Some([])
+            }
+        }
+    } }
+}
+
+/// What connecting to this port fails with. The client must not get through.
+priv fn refusal(port: u16) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bquic.tls.PlanFailed } {
+    let c: Result<Client, Error> = try connect_addr(std.sys.SocketAddr.localhost(port), "example.test", usual_config()?)
+    match move c {
+        .Ok(c) => {
+            c.close()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = server_socket(v4())?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket)?
+}
+
+test "a port where nobody listens is refused at once" {
+    provide { Real } { provide { CertificateClock } {
+        let port = free_port()?
+        let start = now_ms()
+        assert refusal(port)? == .Some(.Io(std.sys.io_of(std.os.ECONNREFUSED, "127.0.0.1:$port")))
+        assert now_ms() < start + 900
+    } }
+}
+
+priv fn cancel_soon(token: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(50))
+    token.cancel()
+}
+
+/// Makes one of the calls that wait, in a scope that is cancelled meanwhile.
+priv fn cancelled_call(mut c: Client, call: u64) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let out: Option<Error> = .None
+    scope {
+        let token = std.tasks.scope_token()
+        let canceller = fork { cancel_soon(token) }
+        out = match call {
+            0 => failure(try c.next())
+            1 => failure(try c.next_within(std.time.seconds(5)))
+            2 => failure(try c.request(bquic.remote_bytes(0, 0, 100), 100))
+            _ => failure(try c.shutdown(std.time.seconds(5)))
+        }
+        canceller.join_ok()
+    }
+    out
+}
+
+/// Makes all of them, and returns what they failed with and how long each took.
+priv fn cancelled_calls(socket: std.os.Fd) -> Vec<(Option<Error>, u64)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
+    let c = connect_to(socket, v4())?
+    defer c.close()
+    let s = c.open(.Uni)?
+    c.write(s, bquic.remote_bytes(2, 0, 100))?
+    let out: Vec<(Option<Error>, u64)> = []
+    for call in 0..4 {
+        let start = now_ms()
+        let failed = cancelled_call(mut c, call)
+        out.push((failed, now_ms() - start))
+    }
+    out
+}
+
+test "cancelling a task ends whatever it waits for" {
+    provide { Real } { provide { CertificateClock } {
+        let socket = server_socket(v4())?
+        defer std.sys.Net.close_quiet(move socket)
+        let results: Vec<(Option<Error>, u64)> = []
+        scope {
+            // Nothing is ever finished with this server.
+            let server = fork { serve_one(socket, bquic.RemotePlan { stream_window: 10, reads: false })? }
+            results = cancelled_calls(socket) ?? []
+            server.cancel()
+        }
+        assert results.len() == 4
+        for (failed, ms) in results { assert failed == .Some(.Cancelled) && ms < 1000 }
+
+        // Nobody reads this socket now, so there's no answer.
+        let port = std.sys.Net.local_port(socket)?
+        let start = now_ms()
+        let failed: Option<Error> = .None
+        scope {
+            let token = std.tasks.scope_token()
+            let canceller = fork { cancel_soon(token) }
+            failed = refusal(port) ?? .None
+            canceller.join_ok()
+        }
+        assert failed == .Some(.Cancelled) && now_ms() < start + 1000
+    } }
+}
+
+/// Waits for work from another task, as PLAN.md does it.
+priv fn await_work(socket: std.os.Fd) -> (Option<Event>, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
+    let c = connect_to(socket, v4())?
+    defer c.close()
+    let work: std.sync.Channel<u64> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move work)
+    let waker = c.waker()?
+    defer waker.release()
+    let found: u64 = 0
+    let event: Option<Event> = .None
+    scope {
+        let worker = fork {
+            defer waker.wake()
+            std.sys.Clock.sleep(std.time.millis(50))
+            let _ = work.try_send(7)
+        }
+        event = c.next_within(std.time.seconds(5)) ?? .None
+        if work.try_recv() is .Ok(n) { found = n }
+        worker.join_ok()
+    }
+    (event, found)
+}
+
+test "another task hands over work with a waker" {
+    provide { Real } { provide { CertificateClock } {
+        let socket = server_socket(v4())?
+        defer std.sys.Net.close_quiet(move socket)
+        scope {
+            let server = fork { serve_one(socket, bquic.RemotePlan {})? }
+            assert (await_work(socket) ?? (.None, 0)) == (.Some(.Wake), 7)
+            server.cancel()
+        }
+    } }
+}
+
+/// How many heap allocations it takes to exchange 2 MB, after as much to warm up.
+priv fn warm_allocations(socket: std.os.Fd) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
+    let c = connect_to(socket, v4())?
+    defer c.close()
+    let s = c.open(.Bidi)?
+    let buf = std.bytes.Bytes.new()
+    let data = bquic.remote_bytes(0, 0, 4_000_000)
+    let before: u64 = 0
+    for round in 0..200 {
+        if round == 100 { before = std.perf.heap_allocs() }
+        c.write(s, data.view_of()[round * 20_000..(round + 1) * 20_000])?
+        let got: u64 = 0
+        while got < 20_000 {
+            if c.next()? is .Some(.Readable(_)) {
+                buf.clear()
+                got += c.read(s, mut buf, 65_536)?.len
+            }
+        }
+    }
+    std.perf.heap_allocs() - before
+}
+
+test "a steady exchange allocates nothing once warm" {
+    provide { Real } { provide { CertificateClock } {
+        let socket = server_socket(v4())?
+        defer std.sys.Net.close_quiet(move socket)
+        scope {
+            let server = fork { serve_one(socket, bquic.RemotePlan {})? }
+            assert (warm_allocations(socket) ?? std.u64.MAX) == 0
+            server.cancel()
+        }
+    } }
+}

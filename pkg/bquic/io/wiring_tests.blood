@@ -1,6 +1,0 @@
-/// `bquic.io` has no API yet. This only checks that the package can reach the engine.
-namespace bquic.io
-
-test "the driver package reaches the engine" {
-    assert bquic.decode_varint(b"\x25") == .Some(bquic.Varint { value: 37, len: 1 })
-}

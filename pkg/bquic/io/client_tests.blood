@@ -1,0 +1,397 @@
+/// The client against the scripted server across a simulated network, where every datagram takes 20 ms.
+namespace bquic.io
+
+priv fn usual_config() -> Config fails { bquic.tls.PlanFailed } {
+    Config { alpn: ["echo"], roots: .Some(bquic.tls.trusted_roots()?), timeout: std.time.seconds(5) }
+}
+
+/// A client of a server that does this.
+priv fn connected(plan: bquic.RemotePlan) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.DnsTable, std.sim.ClockCtrl, std.sim.NetCtrl, Peer }
+    fails { Error, bquic.tls.PlanFailed } {
+    begin_simulation()
+    Peer.serve(plan)
+    connect("example.test:4433", usual_config()?)?
+}
+
+/// Lets time pass for the server alone.
+priv fn let_pass(ms: u64) needs { std.sim.ClockCtrl, Peer } {
+    for _ in 0..ms {
+        std.sim.ClockCtrl.advance(1_000_000)
+        Peer.act()
+    }
+}
+
+/// Closes the client, and checks that nothing is left of it, that the server has no complaints, and which
+/// codes and reasons the server was told.
+priv fn check_end(move c: Client, closes: Vec<(u64, str)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, Peer, std.test.Asserts } {
+    c.close()
+    assert std.sim.NetCtrl.open_socket_count() == 1 && std.sim.NetCtrl.live_pollers() == []
+    let_pass(30)
+    assert Peer.seen().faults == [] && Peer.seen().closes == closes
+}
+
+priv fn theirs(id: u64) -> Stream { on_client(bquic.remote_stream(id)) }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// What a call failed with.
+priv fn failure<T>(move r: Result<T, Error>) -> Option<Error> { match move r { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+test "a request gets its reply, and closing says goodbye" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(0, "")])
+        let hello = bquic.remote_bytes(0, 0, 5)
+        assert c.request(hello, 65_536)?.view_of().eq(hello) && c.request(b"", 0)?.is_empty()
+        assert c.alpn() == "echo" && c.peer_address() == std.sys.SocketAddr.localhost(4433)
+        // Nothing about the requests is left for the application.
+        assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
+        let stats = c.stats()
+        assert stats.confirmed && stats.in_flight == 0 && stats.sent == Peer.seen().arrived
+    } }
+}
+
+test "a large request reads while it writes" {
+    provide { Simulation } { provide { ClientSide } {
+        // The server stops reading once it can't send, and the client doesn't let it send much.
+        begin_simulation()
+        Peer.serve(bquic.RemotePlan { stream_window: 20_000, backlog: 5000 })
+        let config = usual_config()?
+        config.limits = bquic.Limits { stream_window: 10_000, connection_window: 10_000, send_buffer: 8000 }
+        config.timeout = std.time.seconds(60)
+        let c = connect("example.test:4433", move config)?
+        defer check_end(move c, [(0, "")])
+        let data = bquic.remote_bytes(0, 0, 200_000)
+        assert c.request(data, 200_000)?.view_of().eq(data)
+    } }
+}
+
+test "a reply up to the limit is returned, and a longer one refused" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { echoes: false, download: 5000 })?
+        defer check_end(move c, [(0, "")])
+        assert c.request(b"", 5000)?.len() == 5000
+        assert failure(try c.request(b"", 4999)) == .Some(.TooLarge)
+        assert failure(try c.request(b"", 0)) == .Some(.TooLarge)
+        assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
+        assert c.connection.is_all_delivered()
+    } }
+}
+
+test "a reply that ends early is returned, and the rest not sent" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { stream_window: 3000 })?
+        defer check_end(move c, [(0, "")])
+        Peer.after(1, .Server(.StopsReading))
+        Peer.after(100, .Server(.Answers { index: 0, len: 7 }))
+        assert c.request(bquic.remote_bytes(0, 0, 50_000), 100)?.view_of().eq(bquic.remote_bytes(0, 0, 7))
+        assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
+        assert Peer.stream(0) == .Some((0, false, .Some(0)))
+    } }
+}
+
+test "a server that stops reading can still reply" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { stream_window: 3000 })?
+        defer check_end(move c, [(0, "")])
+        Peer.after(1, .Server(.StopsReading))
+        Peer.after(100, .Server(.Stops(0)))
+        Peer.after(110, .Server(.Answers { index: 0, len: 7 }))
+        assert c.request(bquic.remote_bytes(0, 0, 50_000), 100)?.len() == 7
+        assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
+    } }
+}
+
+test "a request that fails abandons its stream, and only that" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { stream_window: 3000 })?
+        defer check_end(move c, [(0, "")])
+        Peer.after(1, .Server(.StopsReading))
+        Peer.after(100, .Server(.Resets(0)))
+        assert failure(try c.request(bquic.remote_bytes(0, 0, 50_000), 100)) == .Some(.StreamReset(78))
+
+        let start = now_ms()
+        let waits = Peer.seen().waits
+        assert failure(try c.request(bquic.remote_bytes(4, 0, 50_000), 100)) == .Some(.Timeout)
+        assert now_ms() == start + 5000 && Peer.seen().waits < waits + 50
+        assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
+        assert Peer.stream(1) == .Some((0, false, .Some(0))) && c.connection.is_all_delivered()
+    } }
+}
+
+test "a request waits for a stream, and leaves other events in order" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { streams: 1 })?
+        defer check_end(move c, [(0, "")])
+        c.open(.Bidi)?
+        for (ms, index) in [(10u64, 0u64), (200, 1), (400, 2)] { Peer.after(ms, .Server(.Opens { dir: .Uni, index, len: 5 })) }
+        Peer.after(300, .Server(.Allows(2)))
+        let waker = c.waker()?
+        defer waker.release()
+        waker.wake()
+        assert c.request(bquic.remote_bytes(4, 0, 9), 9)?.len() == 9
+        let events: Vec<Event> = []
+        while (try c.next_within(std.time.millis(300))) is .Ok(.Some(e)) { events.push(e) }
+        // Nobody but `request` asked for a stream, so its coming isn't news.
+        assert events == [.Wake, .Opened(theirs(3)), .Readable(theirs(3)), .Opened(theirs(7)), .Readable(theirs(7)), .Opened(theirs(11)), .Readable(theirs(11))]
+
+        // The server allows another for the one that is done.
+        assert c.open(.Bidi)?.id() == 8 && failure(try c.open(.Bidi)) == .Some(.StreamLimit)
+        Peer.after(10, .Server(.Allows(4)))
+        assert c.next()? == .Some(.StreamsAvailable(.Bidi)) && c.open(.Bidi)?.id() == 12
+        assert failure(try c.request(b"x", 9)) == .Some(.Timeout)
+    } }
+}
+
+test "the loop in the docs sends and receives everything" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        Peer.serve(bquic.RemotePlan { stream_window: 20_000, backlog: 5000 })
+        let config = usual_config()?
+        config.limits = bquic.Limits { send_buffer: 8000 }
+        let c = connect("example.test:4433", move config)?
+        defer check_end(move c, [(0, "")])
+        let data = bquic.remote_bytes(0, 0, 100_000)
+        let reply = std.bytes.Bytes.new()
+        let buf = std.bytes.Bytes.new()
+
+        let s = c.open(.Bidi)?
+        let sent = c.write(s, data)?
+        if sent == data.len() { c.finish(s) }
+        while c.next()? is .Some(e) {
+            match e {
+                .Writable(_) => {
+                    sent += c.write(s, data.view_of()[sent..])?
+                    if sent == data.len() { c.finish(s) }
+                }
+                .Readable(_) => {
+                    buf.clear()
+                    let r = c.read(s, mut buf, 65_536)?
+                    reply.push_bytes(buf)
+                    if r.fin { break }
+                }
+                _ => {}
+            }
+        }
+        assert reply.view_of().eq(data)
+    } }
+}
+
+test "next_within keeps to its time, and to what is there without any" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(0, "")])
+        assert failure(try c.next_within(std.time.seconds(1))) == .Some(.Timeout)
+        let start = now_ms()
+        assert failure(try c.next_within(std.time.millis(50))) == .Some(.Timeout)
+        assert now_ms() == start + 50
+        let s = c.open(.Bidi)?
+        c.write(s, bquic.remote_bytes(0, 0, 3))?
+        assert failure(try c.next_within(std.time.millis(0))) == .Some(.Timeout) && now_ms() == start + 50
+        // The answer comes while the client is busy.
+        let_pass(45)
+        assert c.next_within(std.time.millis(-1))? == .Some(.Readable(s))
+    } }
+}
+
+test "the peer is answered in time however many events there are" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(0, "")])
+        for index in 0..60 { Peer.after(1, .Server(.Opens { dir: .Uni, index, len: 1 })) }
+        assert c.next()? == .Some(.Opened(theirs(3)))
+        let before = Peer.seen().arrived
+        // The application takes 10 ms for each, and there is something in line all the time.
+        for _ in 0..30 {
+            let_pass(10)
+            assert c.next_within(std.time.millis(0))? is .Some(_)
+        }
+        assert Peer.seen().arrived > before
+    } }
+}
+
+test "a waker interrupts next, once for any number of calls" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(0, "")])
+        let waker = c.waker()?
+        defer waker.release()
+        waker.wake()
+        waker.wake()
+        assert c.next()? == .Some(.Wake) && failure(try c.next_within(std.time.millis(100))) == .Some(.Timeout)
+    } }
+}
+
+test "shutdown waits until everything has arrived" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { stream_window: 20_000 })?
+        defer check_end(move c, [(0, "")])
+        let s = c.open(.Uni)?
+        assert c.write(s, bquic.remote_bytes(2, 0, 100_000))? == 100_000
+        c.finish(s)
+        c.shutdown(std.time.seconds(5))?
+        assert c.next()? == .Some(.Closed(.Local)) && c.next()? is .None
+        assert Peer.stream(0) == .Some((100_000, true, .None))
+    } }
+}
+
+test "shutdown gives up in time, and closes anyway" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { stream_window: 20_000 })?
+        defer check_end(move c, [(0, "")])
+        Peer.after(1, .Server(.StopsReading))
+        let s = c.open(.Uni)?
+        c.write(s, bquic.remote_bytes(2, 0, 100_000))?
+        let start = now_ms()
+        assert failure(try c.shutdown(std.time.seconds(2))) == .Some(.Timeout) && now_ms() == start + 2000
+        assert failure(try c.write(s, b"x")) == .Some(.Closed(.Local))
+    } }
+}
+
+test "once the server closes, every call says so and what came can be read" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { streams: 1 })?
+        // It isn't told what it said itself.
+        defer check_end(move c, [])
+        let cause: bquic.CloseCause = .Application { code: 9, reason: "" }
+        let closed: Option<Error> = .Some(.Closed(cause.clone()))
+        let s = c.open(.Bidi)?
+        Peer.after(10, .Server(.Opens { dir: .Uni, index: 0, len: 5 }))
+        Peer.after(100, .Server(.Closes(9)))
+        assert failure(try c.request(b"", 10)) == closed
+        assert failure(try c.request(b"", 10)) == closed && failure(try c.open(.Bidi)) == closed
+        assert failure(try c.write(s, b"x")) == closed && failure(try c.writable(s)) == closed
+        assert failure(try c.shutdown(std.time.seconds(1))) is .None
+        let buf = std.bytes.Bytes.new()
+        assert failure(try c.read(s, mut buf, 10)) == closed
+        assert c.next()? == .Some(.Opened(theirs(3))) && c.next()? == .Some(.Readable(theirs(3)))
+        assert c.read(theirs(3), mut buf, 10)? == bquic.Read { len: 5, fin: true }
+        assert c.next()? == .Some(.Closed(cause.clone())) && c.next()? is .None && c.next()? is .None
+    } }
+}
+
+test "disconnect sends the application's code and reason" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(77, "enough")])
+        c.disconnect(77, "enough")
+        assert c.next()? == .Some(.Closed(.Local)) && c.next()? is .None
+    } }
+}
+
+test "a server that is gone ends the connection after the idle timeout" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer c.close()
+        assert failure(try c.next_within(std.time.seconds(1))) == .Some(.Timeout)
+        std.sim.NetCtrl.partition_both(std.sim.Endpoint.loopback(PEER_PORT), std.sim.Endpoint.any())
+        let waits = Peer.seen().waits
+        assert c.next()? == .Some(.Closed(.IdleTimeout))
+        let end = now_ms()
+        assert end > 25_000 && end < 32_000 && Peer.seen().waits < waits + 20
+    } }
+}
+
+test "a blocked socket is waited for, and nothing is lost" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [])
+        let data = bquic.remote_bytes(0, 0, 100_000)
+        Peer.after(30, .Block(700))
+        let waits = Peer.seen().waits
+        let start = now_ms()
+        assert c.request(data, 100_000)?.view_of().eq(data)
+        assert now_ms() >= start + 730 && Peer.seen().waits < waits + 300
+
+        // Blocked before anything is in flight, so that nothing else ends the wait.
+        assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
+        Peer.after(0, .Block(100))
+        Peer.act()
+        let start = now_ms()
+        assert c.request(b"", 9)?.is_empty() && now_ms() >= start + 140 && now_ms() < start + 200
+
+        // Blocked again, but the server ends it.
+        Peer.after(0, .Block(60_000))
+        Peer.act()
+        let s = c.open(.Bidi)?
+        c.write(s, b"x")?
+        Peer.after(100, .Server(.Closes(9)))
+        let waits = Peer.seen().waits
+        assert c.next()? == .Some(.Closed(.Application { code: 9, reason: "" })) && Peer.seen().waits < waits + 20
+    } }
+}
+
+test "closing never waits for a blocked socket" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        Peer.after(0, .Block(60_000))
+        Peer.act()
+        let start = now_ms()
+        c.disconnect(1, "")
+        c.close()
+        assert now_ms() == start && std.sim.NetCtrl.open_socket_count() == 1
+    } }
+}
+
+test "closing tries again to say goodbye" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(1, "late")])
+        Peer.after(0, .Block(10))
+        Peer.act()
+        c.disconnect(1, "late")
+        let_pass(20)
+    } }
+}
+
+test "what is lost is sent again in time" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(0, "")])
+        assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
+        for _ in 0..2 {
+            Peer.after(0, .FailSend { code: std.os.ENOBUFS, times: 1 })
+            Peer.act()
+            let start = now_ms()
+            assert c.request(b"", 9)?.is_empty()
+            // A probe timeout and a round trip.
+            assert now_ms() > start + 40 && now_ms() < start + 400
+        }
+    } }
+}
+
+test "errors that may pass don't end the connection, and those of our own socket do" {
+    for code in [std.os.ENOBUFS, std.os.EHOSTUNREACH, std.os.ENETUNREACH, std.os.ECONNREFUSED, std.os.EMSGSIZE, std.os.EPERM] {
+        provide { Simulation } { provide { ClientSide } {
+            let c = connected(bquic.RemotePlan {})?
+            defer check_end(move c, [(0, "")])
+            let data = bquic.remote_bytes(0, 0, 30_000)
+            Peer.after(5, .FailSend { code, times: 4 })
+            Peer.after(100, .FailReceive { code, times: 2 })
+            assert c.request(data, 30_000)?.view_of().eq(data)
+        } }
+    }
+    for order in [Order.FailSend { code: std.os.EBADF, times: 1 }, .FailReceive { code: std.os.EBADF, times: 1 }] {
+        provide { Simulation } { provide { ClientSide } {
+            let c = connected(bquic.RemotePlan {})?
+            defer check_end(move c, [(0, "")])
+            Peer.after(1, order)
+            assert failure(try c.request(bquic.remote_bytes(0, 0, 30_000), 30_000)) is .Some(.Io(e)) && e.kind == std.sys.io_of(std.os.EBADF, "").kind
+        } }
+    }
+}
+
+test "a turn of a cancelled task fails at once, even with events in line" {
+    provide { Simulation, std.tasks.PoolTasks } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(0, "")])
+        Peer.after(1, .Server(.Opens { dir: .Uni, index: 0, len: 1 }))
+        assert c.next()? is .Some(.Opened(_))
+        scope {
+            std.tasks.scope_token().cancel()
+            assert failure(try c.next()) == .Some(.Cancelled)
+        }
+        assert c.next()? is .Some(.Readable(_))
+    } }
+}

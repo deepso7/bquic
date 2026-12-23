@@ -1,0 +1,140 @@
+/// Finding a server, and what can go wrong before there is a connection.
+namespace bquic.io
+
+test "addresses are split into host and port" {
+    assert split_address("example.com:443") == .Some(("example.com", 443)) && split_address("192.0.2.1:65535") == .Some(("192.0.2.1", 65_535))
+    assert split_address("[2001:db8::1]:443") == .Some(("2001:db8::1", 443))
+    for bad in ["", ":", "example.com", "example.com:", "example.com:0", "example.com:65536", "example.com:x", "example.com:-1", "2001:db8::1:443", "[::1]", "[::1", "[example.com]:443", "[]:443", "[:443", "é"] {
+        assert split_address(bad) is .None
+    }
+}
+
+test "the families take turns, in the resolver's order" {
+    let v4 = [std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(2), std.sys.SocketAddr.localhost(3)]
+    let v6 = [std.sys.SocketAddr.localhost_v6(1), std.sys.SocketAddr.localhost_v6(2)]
+    assert alternate_families([v6[0], v6[1], v4[0], v4[1], v4[2]]) == [v6[0], v4[0], v6[1], v4[1], v4[2]]
+    assert alternate_families([v4[0], v4[1]]) == [v4[0], v4[1]] && alternate_families([]) == []
+}
+
+/// Tries to connect, checks that a failure leaves nothing behind, and returns it.
+priv fn connect_failure(address: str, move config: Config) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sim.NetCtrl, std.test.Asserts } {
+    let made: Result<Client, Error> = try connect(address, move config)
+    match move made {
+        .Ok(c) => {
+            c.close()
+            .None
+        }
+        .Err(e) => {
+            assert std.sim.NetCtrl.open_socket_count() == 1 && std.sim.NetCtrl.live_pollers() == []
+            .Some(e)
+        }
+    }
+}
+
+test "connect says what failed" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        for address in ["example.test", "exa mple.test:443", ":443"] {
+            assert connect_failure(address, usual_config()?) == .Some(.BadAddress(address.clone()))
+        }
+        assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.NotFound("other.test")))
+        std.sys.DnsTable.set_error("other.test", .TemporaryFailure("other.test"))
+        assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.TemporaryFailure("other.test")))
+        assert connect_failure("example.test:4433", Config { alpn: [], ..usual_config()? }) == .Some(.BadConfig(.NoAlpn))
+
+        // The system has no roots here, and nothing is trusted without them.
+        let start = now_ms()
+        assert connect_failure("example.test:4433", Config { alpn: ["echo"] }) is .Some(.Roots(_) | .Tls(_))
+
+        // It is itself, but not who we asked for.
+        assert connect_failure("127.0.0.1:4433", usual_config()?) is .Some(.Tls(.Certificate { .. }))
+        Peer.serve(bquic.RemotePlan { host: "other.test" })
+        assert connect_failure("example.test:4433", usual_config()?) is .Some(.Tls(.Certificate { .. }))
+        Peer.serve(bquic.RemotePlan { alpn: "other" })
+        assert connect_failure("example.test:4433", usual_config()?) is .Some(.Tls(_))
+        assert now_ms() < start + 500
+        // Nobody is there.
+        let start = now_ms()
+        assert connect_failure("example.test:4434", usual_config()?) == .Some(.Timeout) && now_ms() == start + 5000
+    } }
+}
+
+test "a refusal fails at once, but not once the server has answered" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        let start = now_ms()
+        Peer.after(0, .FailSend { code: std.os.ECONNREFUSED, times: 1 })
+        Peer.act()
+        let refused = std.sys.io_of(std.os.ECONNREFUSED, "127.0.0.1:4433")
+        assert connect_failure("example.test:4433", usual_config()?) == .Some(.Io(refused)) && now_ms() == start
+        // The server's first flight comes after 40 ms.
+        Peer.after(41, .FailSend { code: std.os.ECONNREFUSED, times: 1 })
+        connect_addr(std.sys.SocketAddr.localhost(4433), "example.test", usual_config()?)?.close()
+    } }
+}
+
+test "other addresses are tried when the first doesn't answer or refuses" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        std.sys.DnsTable.set("example.test", ["192.0.2.1", "192.0.2.2", "127.0.0.1"])
+        let start = now_ms()
+        let c = connect("example.test:4433", usual_config()?)?
+        assert c.peer_address() == std.sys.SocketAddr.localhost(4433)
+        assert now_ms() >= start + 2000 && now_ms() < start + 2200
+        c.close()
+
+        // IPv6 leads nowhere here, but costs only one attempt.
+        std.sys.DnsTable.set("example.test", ["2001:db8::1", "2001:db8::2", "127.0.0.1"])
+        let start = now_ms()
+        connect("example.test:4433", usual_config()?)?.close()
+        assert now_ms() < start + 1200
+        std.sys.DnsTable.set("example.test", ["192.0.2.1", "192.0.2.2", "127.0.0.1"])
+
+        let start = now_ms()
+        Peer.after(0, .FailSend { code: std.os.ENETUNREACH, times: 4 })
+        Peer.act()
+        // Each address takes a packet, and one to say goodbye.
+        connect("example.test:4433", usual_config()?)?.close()
+        assert now_ms() < start + 200
+
+        std.sys.DnsTable.set("example.test", ["192.0.2.1", "192.0.2.2"])
+        let start = now_ms()
+        assert connect_failure("example.test:4433", usual_config()?) == .Some(.Timeout) && now_ms() == start + 5000
+        Peer.after(0, .FailSend { code: std.os.ENETUNREACH, times: 4 })
+        Peer.act()
+        assert connect_failure("example.test:4433", usual_config()?) is .Some(.Io(_))
+    } }
+}
+
+test "a slow server is given longer in the next round" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        // One round trip takes longer than the head start.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 600_000_000 })
+        std.sys.DnsTable.set("example.test", ["127.0.0.1", "192.0.2.1"])
+        let config = usual_config()?
+        config.timeout = std.time.seconds(10)
+        let c = connect("example.test:4433", move config)?
+        c.close()
+    } }
+}
+
+test "the first server to answer decides" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        std.sys.DnsTable.set("example.test", ["127.0.0.1", "192.0.2.1"])
+        Peer.serve(bquic.RemotePlan { host: "other.test" })
+        assert connect_failure("example.test:4433", usual_config()?) is .Some(.Tls(_))
+    } }
+}
+
+test "a cancelled task doesn't connect, and leaves nothing behind" {
+    provide { Simulation, std.tasks.PoolTasks } { provide { ClientSide } {
+        begin_simulation()
+        scope {
+            std.tasks.scope_token().cancel()
+            assert connect_failure("example.test:4433", usual_config()?) == .Some(.Cancelled)
+        }
+    } }
+}

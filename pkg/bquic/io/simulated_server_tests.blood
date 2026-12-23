@@ -1,0 +1,224 @@
+/// A server across a simulated network, which acts whenever the client waits.
+namespace bquic.io
+
+/// What a test does to the client or has the server do.
+@derive(Copy)
+priv enum Order {
+    Server { deed: bquic.Deed }
+    /// The client's socket takes nothing for so long.
+    Block { ms: u64 }
+    /// Sending fails this often with an error, or receiving does.
+    FailSend { code: i32, times: u64 }
+    FailReceive { code: i32, times: u64 }
+}
+
+/// What a test can find out.
+priv struct Seen {
+    pub faults: Vec<str> = []
+    pub closes: Vec<(u64, str)> = []
+    /// How often the client waited.
+    pub waits: u64 = 0
+    /// How many datagrams reached the server.
+    pub arrived: u64 = 0
+}
+
+/// An error that comes a number of times.
+@derive(Copy)
+priv struct Repeated {
+    code: i32 = 0
+    times: u64 = 0
+}
+
+priv linear struct World {
+    server: bquic.RemoteServer
+    client: Option<std.sys.SocketAddr> = .None
+    orders: Vec<(u64, Order)> = []
+    blocked_until: u64 = 0
+    /// Whether the client asked to hear when it can send.
+    asks_for_room: bool = false
+    send_error: Repeated = Repeated {}
+    receive_error: Repeated = Repeated {}
+    waits: u64 = 0
+    arrived: u64 = 0
+}
+
+priv shareable service Peer {
+    /// Starts anew as a server that does this, on a network where all works.
+    fn serve(plan: bquic.RemotePlan)
+    /// Does it so many milliseconds from now.
+    fn after(ms: u64, order: Order)
+    fn seen() -> Seen from {}
+    fn stream(index: u64) -> Option<(u64, bool, Option<u64>)>
+    /// Lets the server act.
+    fn act()
+    /// When something happens by itself.
+    fn next_ns() -> Option<u64>
+    fn take_error(sending: bool) -> Option<i32>
+    /// Whether the client can send, if it asked.
+    fn has_room() -> bool
+    fn ask_for_room(on: bool)
+    fn count_wait()
+}
+
+priv fn release_world(move w: std.sync.Shared<std.sync.Mutex<World>>) {
+    std.sync.Shared.release_mutex_with(move w) { move w =>
+        let World { server, .. } = w
+        server.wipe()
+    }
+}
+
+priv const PEER_PORT: u16 = 4433
+
+/// Runs the server at 127.0.0.1:4433.
+priv layer Peer.Simulated(): Peer needs { std.sys.Net, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let socket: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(PEER_PORT))?
+    defer std.sys.Net.close_quiet(move socket)
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World { server: bquic.RemoteServer.new(bquic.RemotePlan {}) })
+    defer release_world(move world)
+
+    fn serve(plan: bquic.RemotePlan) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            std.mem.replace(mut w.server, bquic.RemoteServer.new(plan)).wipe()
+            w.orders = []
+            w.blocked_until = 0
+        })
+    }
+    fn after(ms: u64, order: Order) {
+        let at = std.sim.ClockCtrl.peek_ns() + ms * 1_000_000
+        std.sync.Shared.with_mutex(world, { mut w => w.orders.push((at, order)) })
+    }
+    fn seen() -> Seen {
+        let seen = Seen {}
+        std.sync.Shared.with_mutex(world, { mut w => seen = Seen { faults: w.server.faults(), closes: w.server.closes(), waits: w.waits, arrived: w.arrived } })
+        seen
+    }
+    fn stream(index: u64) -> Option<(u64, bool, Option<u64>)> { std.sync.Shared.with_mutex(world, { mut w => w.server.stream(index) }) }
+    fn act() {
+        let now = std.sim.ClockCtrl.peek_ns()
+        let client: Option<std.sys.SocketAddr> = .None
+        let datagrams: Vec<std.bytes.Bytes> = []
+        loop {
+            let bytes = std.bytes.Bytes.new()
+            let info: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(socket, mut bytes, 65_535)
+            let .Some(info) = info else { break }
+            client = .Some(info.addr)
+            datagrams.push(bytes)
+        }
+        let out = std.sync.Shared.with_mutex(world, { mut w => run_world(mut w, datagrams, now) })
+        if client is .Some(a) { std.sync.Shared.with_mutex(world, { mut w => w.client = .Some(a) }) }
+        let to = std.sync.Shared.with_mutex(world, { mut w => w.client })
+        if to is .Some(to) { for d in out { std.sys.Net.send_to(socket, to, d) ?? 0 } }
+    }
+    fn next_ns() -> Option<u64> { std.sync.Shared.with_mutex(world, { mut w => next_in_world(w) }) }
+    fn take_error(sending: bool) -> Option<i32> {
+        let now = std.sim.ClockCtrl.peek_ns()
+        std.sync.Shared.with_mutex(world, { mut w => next_error(mut w, sending, now) })
+    }
+    fn has_room() -> bool {
+        let now = std.sim.ClockCtrl.peek_ns()
+        std.sync.Shared.with_mutex(world, { mut w => w.asks_for_room && w.blocked_until <= now })
+    }
+    fn ask_for_room(on: bool) { std.sync.Shared.with_mutex(world, { mut w => w.asks_for_room = on }) }
+    fn count_wait() { std.sync.Shared.with_mutex(world, { mut w => w.waits += 1 }) }
+}
+
+priv fn run_world(mut w: World, datagrams: Vec<std.bytes.Bytes>, now: u64) -> Vec<Vec<u8>> {
+    let at = std.time.Instant { ns: now }
+    for d in datagrams { w.server.receive(d, at) }
+    w.arrived += datagrams.len()
+    let i: u64 = 0
+    while i < w.orders.len() {
+        if w.orders[i].0 > now {
+            i += 1
+            continue
+        }
+        let order = w.orders[i].1
+        let _ = w.orders.try_remove(i)
+        match order {
+            .Server(deed) => w.server.does(deed)
+            .Block(ms) => w.blocked_until = now + ms * 1_000_000
+            .FailSend { code, times } => w.send_error = Repeated { code, times }
+            .FailReceive { code, times } => w.receive_error = Repeated { code, times }
+        }
+    }
+    w.server.transmit(at)
+}
+
+priv fn next_in_world(w: World) -> Option<u64> {
+    let next = std.u64.MAX
+    for (at, _) in w.orders { next = std.num.min<u64>(next, at) }
+    if w.asks_for_room { next = std.num.min<u64>(next, w.blocked_until) }
+    if w.server.deadline() is .Some(at) { next = std.num.min<u64>(next, at.ns) }
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+priv fn next_error(mut w: World, sending: bool, now: u64) -> Option<i32> {
+    if sending {
+        if w.blocked_until > now { return .Some(std.os.EAGAIN) }
+        if w.send_error.times == 0 { return .None }
+        w.send_error.times -= 1
+        .Some(w.send_error.code)
+    } else {
+        if w.receive_error.times == 0 { return .None }
+        w.receive_error.times -= 1
+        .Some(w.receive_error.code)
+    }
+}
+
+/// The client's network, on which a test can make calls fail.
+priv layer FaultyNet: std.sys.Net needs { std.sys.Net, Peer } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if Peer.take_error(true) is .Some(code) { fail std.sys.io_of(code, "") }
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if Peer.take_error(false) is .Some(code) { fail std.sys.io_of(code, "") }
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    ..
+}
+
+/// Waiting, during which the server acts and time goes from one thing that happens to the next.
+priv layer SharedPoll: std.sys.Poll needs { std.sys.Poll, std.sim.NetCtrl, std.sim.ClockCtrl, Peer } {
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        Peer.ask_for_room(interest.contains(.Writable))
+        std.sys.Poll.modify(mut p, fd, token, std.sys.Interest.of(.Readable))?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        Peer.count_wait()
+        let start = std.sim.ClockCtrl.peek_ns()
+        let end = start.saturating_add(timeout_ns ?? std.u64.MAX)
+        for _ in 0..100_000 {
+            Peer.act()
+            let now = std.sim.ClockCtrl.peek_ns()
+            let next = end
+            if Peer.next_ns() is .Some(at) { next = std.num.min<u64>(next, at) }
+            if std.sim.NetCtrl.next_delivery_ns() is .Some(at) { next = std.num.min<u64>(next, at) }
+            // Nothing would ever end this.
+            assert next < std.u64.MAX
+            std.sys.Poll.wait(mut p, mut out, .Some(next.saturating_sub(now)))?
+            if Peer.has_room() { out.push(std.sys.PollEvent { token: SOCKET_TOKEN, readable: false, writable: true, hangup: false, error: false }) }
+            if !out.is_empty() || std.sim.ClockCtrl.peek_ns() >= end { return out.len() }
+        }
+        assert false
+        0
+    }
+    ..
+}
+
+/// All of it. Call `begin_simulation` first.
+priv bundle Simulation = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv,
+    std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Peer.Simulated,
+}
+
+/// What the client uses of it, to be provided inside.
+priv bundle ClientSide = { FaultyNet, SharedPoll }
+
+/// Lets the certificates be valid, and gives every datagram 20 ms to arrive.
+priv fn begin_simulation() needs { std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.DnsTable } {
+    std.sim.ClockCtrl.set_mono(1_000_000_000)
+    std.sim.ClockCtrl.set_wall_base(bquic.tls.wall_time().ns)
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+    std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+}

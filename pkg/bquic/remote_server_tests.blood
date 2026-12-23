@@ -1,0 +1,141 @@
+/// The scripted server, for the tests of `bquic.io`, which only see what is public.
+namespace bquic
+
+/// What the server allows and presents.
+pub struct RemotePlan {
+    pub host: str = "example.test"
+    pub alpn: str = "echo"
+    pub stream_window: u64 = 1_000_000
+    pub connection_window: u64 = 1_000_000
+    pub streams: u64 = 100
+    /// Whether it sends back what it gets. Otherwise it answers the end of a stream with `download` bytes.
+    pub echoes: bool = true
+    pub download: u64 = 0
+    /// Whether it reads streams, and so gives credit.
+    pub reads: bool = true
+    /// How much it holds that it couldn't send yet. With more it stops reading, as an echo server does
+    /// that waits for each write.
+    pub backlog: u64 = std.u64.MAX
+}
+
+/// Something the server does by itself.
+@derive(Copy)
+pub enum Deed {
+    /// It opens its stream number `index` and sends that much on it.
+    Opens { dir: Dir, index: u64, len: u64 }
+    /// It asks for no more of client stream `index`, or gives up sending on it.
+    Stops { index: u64 }
+    Resets { index: u64 }
+    /// It ends its half of client stream `index` after `len` bytes, whatever it gets.
+    Answers { index: u64, len: u64 }
+    /// It allows this many bidirectional streams in all.
+    Allows { streams: u64 }
+    /// It no longer reads.
+    StopsReading
+    Closes { code: u64 }
+}
+
+pub linear struct RemoteServer {
+    priv plan: RemotePlan
+    priv server: TestServer
+}
+
+pub fn RemoteServer.new(plan: RemotePlan) -> RemoteServer { RemoteServer { plan: plan.clone(), server: planned_server(plan) } }
+
+priv fn planned_server(plan: RemotePlan) -> TestServer {
+    let script = stream_server(plan.stream_window, plan.connection_window, plan.streams)
+    script.plan.host = plan.host.clone()
+    script.plan.alpn = plan.alpn.clone()
+    let server = new_server(script)
+    server.streams.echoes = plan.echoes
+    server.streams.download = plan.download
+    server.streams.is_slow = !plan.reads
+    server
+}
+
+pub fn RemoteServer.wipe(move r: RemoteServer) {
+    let RemoteServer { server, .. } = r
+    wipe_server(move server)
+}
+
+pub fn RemoteServer.receive(mut r: RemoteServer, datagram: [u8], now: std.time.Instant) {
+    // A client that starts again is a new one, for which only the newest counts.
+    if is_first_initial(r.server, datagram) { wipe_server(std.mem.replace(mut r.server, planned_server(r.plan))) }
+    let ok: Option<()> = try server_receive(mut r.server, datagram, now)
+    if ok is .None { r.server.faults.push("something unreadable") }
+    heed_backlog(mut r)
+}
+
+/// Whether a datagram starts a connection when there was one before.
+priv fn is_first_initial(s: TestServer, datagram: [u8]) -> bool {
+    let .Some(original) = s.original else { return false }
+    if datagram.len() < 1200 || datagram[0] & 0xf0 != 0xc0 { return false }
+    let id = id_of(datagram[6..6 + std.num.min<u64>(datagram[5].to_u64(), 20)])
+    id != original && id != s.script.id
+}
+
+/// Reads on or stops reading, by how much waits to be sent.
+priv fn heed_backlog(mut r: RemoteServer) {
+    if r.plan.backlog == std.u64.MAX { return }
+    let waiting: u64 = 0
+    for one in r.server.streams.all { waiting += one.to_send + one.output.ring.end - one.output.next }
+    r.server.streams.is_slow = waiting > r.plan.backlog
+    if r.server.streams.is_slow { return }
+    for n in 0..r.server.streams.all.len() { server_reads(mut r.server, n) }
+}
+
+pub fn RemoteServer.transmit(mut r: RemoteServer, now: std.time.Instant) -> Vec<Vec<u8>> {
+    let out: Option<Vec<Vec<u8>>> = try server_transmit(mut r.server, now)
+    heed_backlog(mut r)
+    out ?? []
+}
+
+pub fn RemoteServer.deadline(r: RemoteServer) -> Option<std.time.Instant> { server_deadline(r.server) }
+
+pub fn RemoteServer.does(mut r: RemoteServer, deed: Deed) {
+    match deed {
+        .Opens { dir, index, len } => server_opens(mut r.server, dir, index, len)
+        .Stops(index) => server_cuts(mut r.server, index, true)
+        .Resets(index) => server_cuts(mut r.server, index, false)
+        .Answers { index, len } => {
+            r.server.streams.all[index].to_send = len
+            r.server.streams.all[index].ends = true
+            r.server.streams.all[index].fin_due = true
+        }
+        .Allows(streams) => {
+            r.server.streams.allowed_streams[0] = streams
+            server_says(mut r.server, .MaxStreams { dir: .Bidi, max: streams })
+        }
+        .StopsReading => r.server.streams.is_slow = true
+        .Closes(code) => {
+            let out = std.bytes.Bytes.new()
+            write_frame(mut out, .ApplicationClose { code, reason: Chunk {} }, b"") ?? ()
+            let datagram: Option<Vec<u8>> = try forge_packet(mut r.server, .Application, out)
+            r.server.loose.push(datagram ?? [])
+        }
+    }
+}
+
+/// What the client did wrong.
+pub fn RemoteServer.faults(r: RemoteServer) -> Vec<str> { r.server.faults.clone() }
+
+/// The codes and reasons the client closed with.
+pub fn RemoteServer.closes(r: RemoteServer) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for f in r.server.frames { if f.frame is .ApplicationClose { code, .. } { out.push((code, f.reason.clone())) } }
+    out
+}
+
+/// How many bytes came on client stream `index`, and whether the client then finished it, or reset it with
+/// a code. `.None` if there's no such stream.
+pub fn RemoteServer.stream(r: RemoteServer, index: u64) -> Option<(u64, bool, Option<u64>)> {
+    if index >= r.server.streams.all.len() { return .None }
+    let one = r.server.streams.all[index]
+    .Some((one.got, one.reset is .None && one.final_size == .Some(one.got), one.reset))
+}
+
+/// What the server expects on a stream, and sends: the bytes from `offset` on.
+pub fn remote_bytes(id: u64, offset: u64, len: u64) -> std.bytes.Bytes { flow_bytes(Stream { id }, offset, len) }
+
+/// The stream with this ID.
+pub fn remote_stream(id: u64) -> Stream { Stream { id } }

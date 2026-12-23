@@ -1,0 +1,60 @@
+/// A request and its reply on a stream of their own.
+namespace bquic.io
+
+/// Opens a stream, sends `data` and finishes, and returns the whole reply, up to `limit` bytes.
+///
+/// It reads while it writes, so a server that answers before it has read everything can't get stuck. If
+/// the reply ends first, the rest of `data` isn't sent. `Config.timeout` covers all of it, including
+/// the wait until the server allows another stream.
+///
+/// Events about other streams stay in line for `next`. If it fails, both directions are abandoned with
+/// code 0.
+pub fn Client.request(mut c: Client, data: [u8], limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let until = time_limit(c.timeout)
+    let s = open_by(mut c, until)?
+    errdefer c.connection.abandon(s, 0)
+    let reply = std.bytes.Bytes.new()
+    let written: u64 = 0
+    let is_writing = true
+    loop {
+        if is_writing {
+            written += c.connection.write(s, data[written..]) catch { bquic.StreamStopped { .. } => {
+                // The reply may still come.
+                is_writing = false
+                0
+            } }
+            if is_writing && written == data.len() {
+                c.connection.finish(s)
+                is_writing = false
+            }
+        }
+        if read_reply(mut c, s, mut reply, limit)? {
+            if is_writing || c.connection.has_unsent(s) { c.connection.reset(s, 0) }
+            return reply
+        }
+        check_open(c)?
+        wait_until(mut c, until)?
+    }
+}
+
+/// Opens a stream as soon as the server allows it.
+priv fn open_by(mut c: Client, until: std.time.Instant) -> bquic.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        check_open(c)?
+        let s: Option<bquic.Stream> = try c.connection.open(.Bidi)
+        if s is .Some(s) { return s }
+        wait_until(mut c, until)?
+    }
+}
+
+/// Reads what there is. Returns whether that was all.
+priv fn read_reply(mut c: Client, s: bquic.Stream, mut reply: std.bytes.Bytes, limit: u64) -> bool fails { Error } {
+    loop {
+        // One more than is allowed, to see whether there is more.
+        let max = (limit - reply.len()).saturating_add(1)
+        let r = c.connection.read(s, mut reply, max) catch { bquic.StreamReset { code } => fail .StreamReset(code) }
+        if reply.len() > limit { fail .TooLarge }
+        if r.fin { return true }
+        if r.len == 0 { return false }
+    }
+}

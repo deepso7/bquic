@@ -28,16 +28,18 @@ Status: plan only. Blood 0.0.19, pre-alpha. Blood's crypto is unaudited, so bqui
 ### Client
 
 ```blood
-let c = bquic.io.connect("example.com:443", Config { alpn: ["echo"] })?
+let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
 defer c.close()
 let reply = c.request("hello", 65536)?
 ```
 
-`connect` resolves the host and checks the certificate against the same name. `request` opens a stream, sends everything, finishes, and reads the reply up to a limit. It reads while it writes: sending it all first can deadlock against a peer that is waiting for us to read. The rules:
+`connect` resolves the host, checks the certificate against the same name, and returns once the handshake is complete. If the name has several addresses, it tries them in turn, taking IPv6 and IPv4 alternately. One that refuses is dropped at once. One that doesn't answer gets a second, then two in the next round, and so on. Racing them would save that second, but takes several connections at once. The first server to answer decides, even if its certificate is wrong.
+
+`request` opens a stream, sends everything, finishes, and reads the reply up to a limit. It reads while it writes: sending it all first can deadlock against a peer that is waiting for us to read. The rules:
 
 - One deadline, `Config.timeout`, covers everything, including waiting for the peer to allow another stream.
 - It never takes events out of the queue, so other streams' events keep their place whether it succeeds or fails. Its own stream's events are removed.
-- If the reply ends before we've sent everything, it returns the reply and resets our half.
+- If the reply ends before everything has gone out, it returns the reply and resets our half.
 - If the peer asks us to stop sending, it stops and keeps reading, since a full reply may still be coming.
 - A reply over the limit fails with `TooLarge`. On any failure both halves are abandoned.
 
@@ -63,7 +65,7 @@ fn echo(mut server: Server, s: Stream, mut buf: Bytes) fails { Error } {
         let room = server.writable(s)?
         let r = server.read(s, mut buf, room)?   // take only what we can send
         server.write(s, buf)?
-        if r.fin { server.finish(s)?; return }
+        if r.fin { server.finish(s); return }
         if r.len == 0 { return }                 // an event will bring us back
     }
 }
@@ -81,20 +83,24 @@ With one identity, the server uses it whatever name the client asks for. With se
 | `write(s, data) -> u64` | Bytes accepted. Less than asked, including 0, means it's full |
 | `writable(s) -> u64` | How much `write` accepts now. 0 after `finish` |
 | `read(s, mut out, max) -> Read` | Appends up to `max` bytes. `Read { len, fin }`. With `max` 0 it still reports `fin`, and keeps reporting it |
-| `finish(s)` | No more data from us. Calling it again does nothing |
+| `finish(s)` | No more data from us. Never fails, and calling it again does nothing |
 | `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone |
 | `abandon(s, code)` | Both of those |
 
-A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`. A stream error never means the connection failed.
+A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, and for `connect` also `BadAddress`, `BadConfig`, `Dns` and `Roots`. A stream error never means the connection failed.
 
-**Events.** `Connected`, `Opened`, `StreamsAvailable`, `Wake` and `Closed` each report something that happened. Two are about readiness, and fire once per change:
+Once the connection has ended, `open`, `write` and `writable` fail with `Closed`, so that a loop that ignores events ends too. So does `read`, once what had arrived is read.
+
+Nothing moves between calls: only `next`, `next_within`, `request` and `shutdown` send and receive.
+
+**Events.** `Connected` (only on a server, since `connect` waits for it), `Opened`, `StreamsAvailable`, `Wake` and `Closed` each report something that happened. Two are about readiness, and fire once per change:
 
 - `Readable(s)`: new in-order data or the end of the stream arrived, or the peer reset it. After a reset, `read` fails with `StreamReset`.
 - `Writable(s)`: there's room again, sent only if `write` came up short or `writable` returned 0 since the last one. It also fires if the peer asks us to stop, and then `write` and `writable` fail with `StreamStopped`.
 
 There are no separate reset or stop events, so a handler that only knows how to read and write still finds out and cleans up. Queued readiness is dropped once it's stale: `Writable` on `finish` or `reset`, `Readable` once everything is read. Handling an event for a finished stream does nothing.
 
-`StreamsAvailable(dir)` fires only after `open` failed with `StreamLimit`. On a server, it, `Connected` and `Closed` carry a `ConnId`.
+`StreamsAvailable(dir)` fires only after `open` failed with `StreamLimit`, not when `request` was the one waiting. On a server, it, `Connected` and `Closed` carry a `ConnId`.
 
 So handlers loop until they make no progress, as `echo` does. Nothing fires repeatedly while nothing changes, and idle streams aren't woken. At most one of each is queued per stream, so the queue is bounded.
 
@@ -118,6 +124,7 @@ scope {
 }
 ```
 
+- `wake()` doesn't interrupt `request` or `shutdown`: the event comes after them.
 - If the task's scope is cancelled, waits fail with `Cancelled`. `Poll.wait` returns silently in that case, so the driver checks.
 - `disconnect(code, reason)` closes with an application error. On a server it takes a `ConnId`.
 - `shutdown(std.time.seconds(5))` stops accepting, waits for sent data to be acknowledged, then closes. It fails with `Timeout` if time runs out first, having closed anyway. Either way `close()` is still what frees it, so a deferred `close()` is always right.
@@ -147,7 +154,8 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 - **Packets count as sent when they are.** `transmit` uses up packet numbers and reserves congestion and amplification budget. `sent` starts their recovery clocks and removes them from the batch. A packet number is never reused.
 - **Stale packets.** `sent` also drops anything no longer allowed out: packets whose keys are gone, everything if draining, and everything but the close packet if closing. Their data is requeued without counting as loss.
 - **A blocked socket.** The driver keeps the rest of the batch, polls for writability, and doesn't call `transmit` again until the batch is empty. Before each retry it calls `sent` with 0, so a peer's close is respected.
-- **A send that fails for one peer,** such as an unreachable host, counts as sent and is treated as lost in the network. The usual timers then back off, instead of retrying in a loop, and other peers carry on. Errors in our own socket are different: they fail the client or server. An oversized incoming datagram is dropped.
+- **A send that fails for one peer,** such as an unreachable host, counts as sent and is treated as lost in the network. The usual timers then back off, instead of retrying in a loop, and other peers carry on. Errors in our own socket are different: they fail the client or server. While a client has never had an answer, "refused" and "unreachable" fail the attempt to connect, as they would with TCP. An oversized incoming datagram is dropped.
+- **What the driver can see** without taking events: `close_cause`, and `has_unsent` and `is_all_delivered` for `request` and `shutdown`.
 - **Fairness.** The driver reads until the socket is empty or it hits a per-turn limit, then sends.
 - `Connection` is `linear`, because the TLS key types in `pkg/tls` are. Hash keys come from the seed through `SecureMap.with_key`.
 
@@ -158,7 +166,7 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 - `sent`: 200 random blocked-socket runs keep order, stay within the window and record true send times; 500 runs with failing sends reuse no number and lose no data; an unreachable peer is retried by timer. A peer close while blocked sends nothing more.
 - Linear connections in a `Vec` found through `SecureMap`, and `pkg/tls` key functions called from an outside package.
 
-Not tested: cancellation, DNS, waiting for stream credit, an early reply, TLS setup, and `Endpoint` with many connections.
+Not tested: `Endpoint` with many connections.
 
 ## Performance
 

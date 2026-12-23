@@ -1,9 +1,14 @@
 /// EXPERIMENTAL and UNAUDITED. Do not use in production.
 ///
-/// `bquic.io`: the UDP driver for `bquic`. It has no API yet, so it allows only the `.Fs` that
-/// `bquic` declares; network, clock and randomness access arrive with the code that uses them.
+/// `bquic.io`: QUIC over real UDP, driving `bquic`. `.Net` is for sockets, polling and DNS, `.Clock`
+/// for timers and to judge certificates by, `.Random` for keys, and `.Fs` for the system's root
+/// certificates.
 Package {
     name: "bquic.io"
-    caps: [.Fs]
-    deps: [Dep { name: "bquic", caps: [.Fs] }]
+    caps: [.Fs, .Net, .Clock, .Random]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bquic", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }
