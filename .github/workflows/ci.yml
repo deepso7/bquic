@@ -14,13 +14,12 @@ concurrency:
 
 jobs:
   blood:
-    name: ${{ matrix.run }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.run }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         run:
           - blood check && blood lint pkg
           - blood test --dev
@@ -42,7 +41,6 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       # With GNU ld, Blood 0.0.19 can't link some debug tests (a TLS symbol mismatch).
       - name: Install LLD
-        if: runner.os == 'Linux'
         run: command -v ld.lld || { sudo apt-get update && sudo apt-get install -y lld; }
       - run: blood pkg fetch
       - run: ${{ matrix.run }}

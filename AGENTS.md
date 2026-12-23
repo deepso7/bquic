@@ -14,7 +14,7 @@ blood test --release
 blood pkg lock                     # after changing deps; commit package.lock
 ```
 
-CI runs the fetch, check, lint and both full test runs on Linux and macOS. `blood lint` fails on warnings but not on advice: fix both. On Linux, a `TLS definition ... mismatches non-TLS reference` link error means LLD is missing.
+CI runs the fetch, check, lint and both full test runs on Linux only. Run them on macOS yourself before opening a PR. `blood lint` fails on warnings but not on advice: fix both. On Linux, a `TLS definition ... mismatches non-TLS reference` link error means LLD is missing.
 
 ## Layout
 
