@@ -1,0 +1,215 @@
+/// What a server presents to every client: its certificates, their keys and its protocols.
+///
+/// Adapted from `pkg/tls/handshake/server.blood` and `pkg/tls/handshake/server_wire.blood` in Blood.
+/// See THIRD-PARTY-NOTICES.md.
+namespace bquic.tls
+
+/// What a server needs before it can answer anyone. `share` turns it into what handshakes use.
+pub struct ServerConfig {
+    /// Certificates and keys, from `tls.ServerIdentity.from_pem`. One alone is used whatever name a
+    /// client asks for. Of several, each needs the `names` it serves, exact or `*.`, and a client
+    /// that asks for another name or for none is refused. Identities may share a name, to offer a
+    /// second kind of key.
+    pub identities: Vec<tls.ServerIdentity>
+    /// Application protocols, most preferred first. QUIC needs at least one (RFC 9001 section 8.1).
+    pub alpn: Vec<str>
+}
+
+/// A `ServerConfig` no handshake could use.
+@derive(Copy, Eq, Show)
+pub enum BadServerConfig {
+    NoIdentity
+    /// The identity at `index` has a bad chain, a key that isn't its certificate's, or a name that
+    /// can't be one. `BadName` also means it has no names among several identities.
+    BadIdentity { index: u64, fault: tls.ServerConfigError }
+    /// `alpn` is empty.
+    NoAlpn
+    /// A protocol name isn't 1 to 255 bytes, or the list takes over 4096.
+    BadAlpn
+}
+
+/// One identity, ready to send.
+priv struct Identity {
+    priv key: tls.ServerKey
+    priv names: Vec<str>
+    /// The whole Certificate message, the same for every client.
+    priv certificate: std.bytes.Bytes
+}
+
+priv struct ServerSettings {
+    priv identities: Vec<Identity>
+    priv alpn: Vec<str>
+}
+
+/// A checked `ServerConfig`, held once however many handshakes use it. This is a counted handle:
+/// `release` every one, and the last to go zeroes the private keys.
+pub linear struct SharedServerConfig {
+    /// A `tls.ServerKey` can only cross threads behind a lock. It's held to choose an identity and
+    /// to sign, and nothing waits for it unless handshakes run on several threads.
+    priv settings: std.sync.Shared<std.sync.Mutex<ServerSettings>>
+}
+
+/// Checks `config` and gets it ready for `ServerHandshake.new`. On failure its keys are zeroed.
+pub fn ServerConfig.share(move config: ServerConfig) -> SharedServerConfig fails { BadServerConfig } {
+    let ServerConfig { identities, alpn } = config
+    let ready: Vec<Identity> = Vec.new_linear()
+    let fault = try {
+        check_identities(identities)?
+        check_server_alpn(alpn)?
+        Option<BadServerConfig>.None
+    } catch {
+        fault => .Some(fault)
+    }
+    for identity in move identities {
+        let tls.ServerIdentity { chain, key, names } = identity
+        let certificate = std.bytes.Bytes.new()
+        if fault is .None { push_certificate(chain, mut certificate) }
+        ready.push_linear(Identity { key, names, certificate })
+    }
+    let settings = ServerSettings { identities: ready, alpn }
+    if fault is .Some(f) {
+        wipe_settings(move settings)
+        fail f
+    }
+    SharedServerConfig { settings: std.sync.Shared.new_mutex(move settings) }
+}
+
+/// Another handle on the same configuration.
+pub fn SharedServerConfig.share(c: SharedServerConfig) -> SharedServerConfig {
+    SharedServerConfig { settings: c.settings.share() }
+}
+
+/// Gives up this handle. Handshakes under way keep their own.
+pub fn SharedServerConfig.release(move c: SharedServerConfig) {
+    let SharedServerConfig { settings } = c
+    std.sync.Shared.release_mutex_with(move settings) { move s => wipe_settings(move s) }
+}
+
+priv fn wipe_settings(move s: ServerSettings) {
+    let ServerSettings { identities, .. } = s
+    for identity in move identities {
+        let Identity { key, .. } = identity
+        key.wipe()
+    }
+}
+
+priv fn check_identities(identities: Vec<tls.ServerIdentity>) fails { BadServerConfig } {
+    if identities.is_empty() { fail .NoIdentity }
+    for index in 0..identities.len() {
+        try {
+            check_identity(identities[index], identities.len() == 1)?
+        } catch {
+            fault => fail .BadIdentity { index, fault }
+        }
+    }
+}
+
+priv fn check_identity(identity: tls.ServerIdentity, alone: bool) fails { tls.ServerConfigError } {
+    tls.cfg_validate_chain(identity.chain)?
+    let leaf = try { tls.Cert.parse(identity.chain[0])? } catch { tls.CertRejected { fault, depth } => fail .BadChain { fault, depth } }
+    if !identity.key.matches(leaf.key, identity.chain[0]) { fail .KeyMismatch }
+    if identity.names.is_empty() && !alone { fail .BadName }
+    for name in identity.names {
+        // What a wildcard covers is a name with any one label in its place.
+        let host = if name.starts_with("*.") { "a${name[1..]}" } else { name.clone() }
+        if !tls.dns_name_matches(name, host) { fail .BadName }
+    }
+}
+
+priv fn check_server_alpn(alpn: Vec<str>) fails { BadServerConfig } {
+    if alpn.is_empty() { fail .NoAlpn }
+    if !alpn_fits(alpn) { fail .BadAlpn }
+}
+
+/// What the server answers a ClientHello with.
+priv struct Choice {
+    priv identity: u64
+    /// Whether the client's name decided the identity.
+    priv by_name: bool
+    priv scheme: tls.SigScheme
+    priv alpn: str
+}
+
+/// Chooses an identity, a signature scheme and a protocol for a client.
+priv fn choose(c: SharedServerConfig, msg: [u8], hello: ClientHello, name: Option<str>) -> Choice fails { HandshakeError } {
+    std.sync.Shared.with_mutex(c.settings) { mut s =>
+        let by_name = s.identities.len() > 1
+        let (identity, scheme): (u64, tls.SigScheme) = if by_name {
+            choose_by_name(s.identities, name, msg, hello.signatures)?
+        } else {
+            (0, scheme_for(s.identities[0].key.kind(), msg, hello.signatures) ?? fail broken(.NoCommonSignature))
+        }
+        Choice { identity, by_name, scheme, alpn: choose_alpn(s.alpn, msg, hello.alpn)? }
+    }
+}
+
+/// Looks for the name itself before any wildcard, and among identities with the name for one whose
+/// key the client can check.
+priv fn choose_by_name(identities: Vec<Identity>, name: Option<str>, msg: [u8], signatures: Reader) -> (u64, tls.SigScheme) fails { HandshakeError } {
+    // RFC 8446 section 9.2 has this alert for a client that must name its server.
+    let .Some(host) = name else { fail broken(.MissingExtension) }
+    let known = false
+    for wildcard in [false, true] {
+        for i in 0..identities.len() {
+            for pattern in identities[i].names {
+                if pattern.starts_with("*.") != wildcard || !tls.dns_name_matches(pattern, host) { continue }
+                known = true
+                if scheme_for(identities[i].key.kind(), msg, signatures) is .Some(scheme) { return (i, scheme) }
+            }
+        }
+    }
+    fail broken(if known { .NoCommonSignature } else { .UnrecognizedName })
+}
+
+/// The client's favourite among the schemes a key of this kind signs with (RFC 8446 section 4.2.3).
+priv fn scheme_for(kind: tls.ServerKeyKind, msg: [u8], signatures: Reader) -> Option<tls.SigScheme> {
+    for i in 0..left(signatures) / 2 {
+        let .Some(scheme) = tls.SigScheme.from_code(std.bytes.load_u16_be(msg, signatures.at + 2 * i)) else { continue }
+        let fits = match scheme {
+            .Ed25519 => kind is .Ed25519
+            .EcdsaP256Sha256 => kind is .P256
+            .EcdsaP384Sha384 => kind is .P384
+            .RsaPssRsaeSha256 | .RsaPssRsaeSha384 | .RsaPssRsaeSha512 => kind is .Rsa
+            // `tls` has no keys for id-RSASSA-PSS certificates.
+            .RsaPssPssSha256 | .RsaPssPssSha384 | .RsaPssPssSha512 => false
+        }
+        if fits { return .Some(scheme) }
+    }
+    .None
+}
+
+/// Our favourite among the protocols the client offers (RFC 7301 section 3.2).
+priv fn choose_alpn(ours: Vec<str>, msg: [u8], offered: Reader) -> str fails { HandshakeError } {
+    for name in ours {
+        let list = offered
+        while left(list) > 0 {
+            let theirs = take_vec(mut list, msg, 1)?
+            if std.bytes.eq(name, msg[theirs.at..theirs.end]) { return name.clone() }
+        }
+    }
+    fail broken(.NoApplicationProtocol)
+}
+
+/// Appends the Certificate and CertificateVerify messages of the chosen identity, adding both to
+/// `transcript` (RFC 8446 sections 4.4.2 and 4.4.3). `seed` salts an RSA signature.
+priv fn push_proof(c: SharedServerConfig, choice: Choice, seed: [u8; 32], mut transcript: tls.Sha2, mut out: std.bytes.Bytes) fails { HandshakeError } {
+    std.sync.Shared.with_mutex(c.settings) { mut s =>
+        push_identity(s.identities[choice.identity], choice.scheme, seed, mut transcript, mut out)?
+    }
+}
+
+priv fn push_identity(identity: Identity, scheme: tls.SigScheme, seed: [u8; 32], mut transcript: tls.Sha2, mut out: std.bytes.Bytes) fails { HandshakeError } {
+    transcript.update(identity.certificate)
+    out.push_bytes(identity.certificate)
+    let digest: [u8; 64] = [0; 64]
+    let digest_len = transcript.alg().len()
+    transcript.finish_into(mut digest[..digest_len])
+    let signature = try {
+        identity.key.sign_scheme(scheme, certificate_verify_input(digest[..digest_len]), seed)?
+    } catch {
+        tls.BadSignature { .. } => fail broken(.InternalError)
+    }
+    let start = out.len()
+    push_certificate_verify(scheme, signature, mut out)
+    transcript.update(out.view_of()[start..])
+}
