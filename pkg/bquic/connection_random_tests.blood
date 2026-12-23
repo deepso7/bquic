@@ -24,6 +24,8 @@ priv struct Told {
     priv at: u64
     priv ended: bool
     priv cut: bool
+    /// How large the buffer was, since a larger one has room too.
+    priv size: u64 = 0
 }
 
 priv fn blame(mut w: Watch, what: str) { if !w.faults.contains(what) { w.faults.push(what.clone()) } }
@@ -137,7 +139,7 @@ priv fn what_is_told(mut w: Watch, c: Connection, e: Event) -> Option<Told> {
             }
             let p = c.streams.slots[i].send
             if p.stopped is .None && (!is_writing(p) || send_room(p) == 0) { blame(mut w, "no room to write") }
-            .Some(Told { event_is_readable: false, stream: s, at: p.data.ring.start, ended: false, cut: p.stopped is .Some(_) })
+            .Some(Told { event_is_readable: false, stream: s, at: p.data.ring.start, size: p.size, ended: false, cut: p.stopped is .Some(_) })
         }
         _ => .None
     }
