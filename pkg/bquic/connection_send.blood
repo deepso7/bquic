@@ -4,8 +4,9 @@
 /// space, in the order of `SPACES`, and each packet everything its space has to say.
 namespace bquic
 
-/// The size of the datagrams we send. Every path must be able to carry it (RFC 9000 section 14), so it is
-/// also BASE_PLPMTU (RFC 8899 section 5.1.2).
+/// The size of the datagrams we send until a probe has shown that larger ones get through: see
+/// `datagram_size`. Every path must be able to carry it (RFC 9000 section 14), which makes it
+/// BASE_PLPMTU (RFC 8899 section 5.1.2).
 priv const BASE_DATAGRAM: u64 = 1200
 
 /// The least room worth starting another packet in: its header and tag, and a frame of any kind.
@@ -93,6 +94,7 @@ priv fn build_batch(mut c: Connection, mut batch: Batch, most: u64) -> bool fail
     let before = batch.items.len()
     begin_sending(mut c.recovery, c.clock)
     if c.phase is .Open { start_update(mut c) }
+    if c.phase is .Open && most > 0 { try_larger(mut c, mut batch)? }
     while c.phase is .Open && batch.items.len() - before < most && build_datagram(mut c, mut batch)? {}
     let is_cut = c.phase is .Open && batch.items.len() - before == most
     if !is_cut {
@@ -154,12 +156,15 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
         let more = (s < 1 && wanted[1]) || (s < 2 && wanted[2])
         let last = !more || room - c.work.frames.len() < MIN_PACKET_ROOM
         seal_frames(mut c, mut batch, h, room, limit, eliciting, last)?
-        if last { return true }
+        if last {
+            c.sizes.is_busy = s == 2 && batch.items[batch.items.len() - 1].len == limit
+            return true
+        }
     }
     false
 }
 
-/// Whether the amplification limit leaves less than a full datagram (RFC 9000 section 8.1).
+/// Whether the amplification limit leaves less than `BASE_DATAGRAM` (RFC 9000 section 8.1).
 priv fn is_short(c: Connection) -> bool { path_room(c.path) < BASE_DATAGRAM }
 
 /// How large the next datagram may be: 0 if the amplification limit lets nothing out.
@@ -169,7 +174,7 @@ priv fn is_short(c: Connection) -> bool { path_room(c.path) < BASE_DATAGRAM }
 /// PATH_CHALLENGE and PATH_RESPONSE frames alone: if one is lost, there has to be something left for the
 /// next, or a client that only listens is lost too.
 priv fn datagram_limit(c: Connection) -> u64 {
-    if !is_short(c) { return BASE_DATAGRAM }
+    if !is_short(c) { return full_size(c) }
     let left = path_room(c.path)
     // The first byte, a packet number, a tag, and a CONNECTION_CLOSE without its reason. A PATH_CHALLENGE
     // takes one byte less.
@@ -246,10 +251,10 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool, l
         if write_received_ack(mut c.seen[s], mut c.work.frames, c.clock, ack_room)? is .Some(largest) { c.work.sent_frames.push(.Ack(largest)) }
     }
     let quiet = c.work.frames.len()
-    if !allowed && limit == BASE_DATAGRAM { return false }
+    if !allowed && limit >= BASE_DATAGRAM { return false }
     if space is .Application { fill_control_frames(mut c, room, limit)? }
     // A CRYPTO frame takes up to 11 bytes besides its data.
-    while limit == BASE_DATAGRAM && c.work.frames.len() + 11 < room {
+    while limit >= BASE_DATAGRAM && c.work.frames.len() + 11 < room {
         let range = take_to_send(mut c.output[s], room - c.work.frames.len() - 11) ?? break
         write_crypto_header(mut c.work.frames, range.start, range.end - range.start)?
         let run = ring_run(c.output[s].ring, range)
@@ -258,7 +263,7 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool, l
         c.work.frames.push_bytes(ring_run(c.output[s].ring, ByteRange { start, end: range.end }))
         c.work.sent_frames.push(.Crypto(range))
     }
-    if space is .Application && limit == BASE_DATAGRAM { fill_stream_frames(mut c, room)? }
+    if space is .Application && limit >= BASE_DATAGRAM { fill_stream_frames(mut c, room)? }
     if c.probe[s] && c.work.frames.len() == quiet && quiet < room { c.work.frames.push_byte(0x01) }
     c.probe[s] = false
     c.work.frames.len() > quiet
@@ -268,7 +273,7 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool, l
 priv fn fill_control_frames(mut c: Connection, room: u64, limit: u64) fails { Unencodable } {
     // These two show that the path carries full-sized datagrams, if the amplification limit allows one
     // (RFC 9000 sections 8.2.1 and 8.2.2).
-    let is_full = limit == BASE_DATAGRAM
+    let is_full = limit >= BASE_DATAGRAM
     let asks = is_challenge_due(c) && c.work.frames.len() + 9 <= room
     if asks { write_challenge(mut c, is_full)? }
     if !is_full { return answer_challenges(mut c, room)? }

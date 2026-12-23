@@ -14,7 +14,7 @@
 /// It is over when `deadline` returns `.None`.
 ///
 /// The work is split up by file: `connection_receive`, `connection_handshake`, `connection_path`,
-/// `connection_streams`, `connection_send` and `connection_close`.
+/// `connection_streams`, `connection_send`, `datagram_size` and `connection_close`.
 namespace bquic
 
 /// The length of the connection IDs we issue. A short header doesn't say, so it is always the same.
@@ -37,6 +37,11 @@ pub struct ClientConfig {
     pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
     /// What the server may send and open.
     pub limits: Limits = Limits {}
+    /// The largest datagram to send, once a probe has shown that the path carries it and if the server takes
+    /// it (RFC 9000 section 14). This is what fits in 1500 bytes. Allow more only where every network on the
+    /// way carries more, such as 8952 for jumbo frames: `std` can't forbid IP to split datagrams, so a probe
+    /// that is too large may arrive in pieces. 1200 or less means never to try.
+    pub max_datagram: u64 = 1452
 }
 
 /// Why a connection ended.
@@ -173,6 +178,7 @@ pub linear struct Connection {
     /// The numbers of the packets with answers that the peer may not have.
     priv answers: Vec<u64> = []
     priv ping: bool = false
+    priv sizes: SizeSearch
 
     priv idle_timeout: std.time.Duration
     /// When the idle timer was last restarted.
@@ -198,7 +204,7 @@ pub fn Connection.client(
     now: std.time.Instant,
     wall: std.time.Timestamp,
 ) -> Connection fails { bquic.tls.BadConfig } {
-    let ClientConfig { server_name, roots, alpn, idle_timeout, limits } = config
+    let ClientConfig { server_name, roots, alpn, idle_timeout, limits, max_datagram } = config
     let parameters = own_parameters(limits, idle_timeout) catch { fault => fail .BadTransportParameters(fault) }
     let local_id = made_up_id(seed, "local connection id", LOCAL_ID_LEN)
     let original_id = made_up_id(seed, "first destination id", FIRST_ID_LEN)
@@ -211,7 +217,7 @@ pub fn Connection.client(
         alpn,
         transport_parameters: bquic.tls.TransportParameters { initial_source_connection_id: local_id, ..parameters },
     }, tls_seed, wall)?
-    let c = new_connection(.Client, Path { address, validated: true }, client_handshake(move handshake), local_id, original_id, limits, idle_timeout, now)
+    let c = new_connection(.Client, Path { address, validated: true }, client_handshake(move handshake), local_id, original_id, limits, idle_timeout, max_datagram, now)
     queue_crypto(mut c, .Initial)
     c
 }
@@ -247,6 +253,7 @@ priv fn new_connection(
     original_id: ConnectionId,
     limits: Limits,
     idle_timeout: std.time.Duration,
+    max_datagram: u64,
     now: std.time.Instant,
 ) -> Connection {
     let keys: Vec<Option<SpaceKeys>> = Vec.with_capacity(3)
@@ -278,6 +285,7 @@ priv fn new_connection(
         ],
         recovery: Recovery { role },
         streams: new_streams(role, limits),
+        sizes: new_search(max_datagram),
         // As the peer hears of it.
         idle_timeout: std.time.Duration { ns: idle_timeout.ns / 1_000_000 * 1_000_000 },
         active_at: now,
@@ -328,6 +336,9 @@ pub fn Connection.in_flight(c: Connection) -> u64 { bytes_in_flight(c.recovery) 
 
 /// How many datagrams were sent, and how many came in, readable or not.
 pub fn Connection.datagrams(c: Connection) -> (u64, u64) { (c.datagrams_sent, c.datagrams_received) }
+
+/// The size of a full datagram, which grows once a probe has shown that the path carries more.
+pub fn Connection.datagram_size(c: Connection) -> u64 { c.recovery.window.datagram }
 
 /// Sends a PING once the handshake is complete, which the peer must acknowledge. It puts off the
 /// idle timeout on both sides (RFC 9000 section 10.1.2).
@@ -417,6 +428,7 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
             .Ack(largest) => forget_received(mut c.seen[s], largest)
             .Crypto(range) => data_acked(mut c.output[s], range)
             .RetireConnectionId(sequence) => id_retired(mut c.peer_ids, sequence)
+            .SizeProbe(size) => take_size(mut c, size)
             _ => stream_frame_acked(mut c.streams, mut c.events, f)
         }
     }
@@ -426,9 +438,11 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
             .Crypto(range) => send_again(mut c.output[s], range)
             .RetireConnectionId(sequence) => retire_again(mut c.peer_ids, sequence)
             .HandshakeDone => c.done_due = true
+            .SizeProbe(size) => { let _ = probe_answered(mut c.sizes, size, c.recovery.window.datagram, c.clock) }
             _ => stream_frame_lost(mut c.streams, f)
         }
     }
+    check_black_hole(mut c)
 }
 
 /// Zeroes every key and secret, and frees the connection. Nothing is sent: `close` it first and

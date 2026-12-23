@@ -9,6 +9,8 @@ priv struct Watch {
     /// The last packet number in each space.
     priv last: [Option<u64>; 3] = [.None, .None, .None]
     pub app: App = App {}
+    /// The largest datagram that the path to the server carries.
+    pub carries: u64 = std.u64.MAX
     /// Events about streams that the application hasn't handled.
     priv waiting: Vec<Event> = []
     /// What was true of each stream at its last event.
@@ -37,7 +39,9 @@ priv fn inspect_batch(mut w: Watch, c: Connection, batch: Batch) {
     for d in 0..batch.items.len() {
         let copy = one_datagram(datagram_bytes(batch, d))
         let size = copy.bytes.len()
-        if size > 1200 { blame(mut w, "a datagram over 1200 bytes") }
+        if peer_parameters(c) is .Some(p) && size > p.max_udp_payload_size { blame(mut w, "more than the peer takes") }
+        // One of them may be a size probe.
+        if size > std.num.max<u64>(c.sizes.asked ?? 0, c.recovery.window.datagram) { blame(mut w, "too large a datagram") }
         let reader = PacketReader {}
         find_packets(mut reader, copy, 0, current_id(c.peer_ids).len())
         let read_to: u64 = 0
@@ -233,15 +237,18 @@ priv fn client_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air:
     let was_empty = unsent.items.is_empty()
     let before = c.in_flight()
     let any = c.transmit(mut unsent, now)
-    // A probe in each space may go beyond both limits.
+    // A probe in each space may go beyond both limits, and a size probe beyond the pacer's.
     let added = c.in_flight() - std.num.min<u64>(before, c.in_flight())
-    if added > c.recovery.window.size.saturating_sub(before) + 3 * BASE_DATAGRAM { blame(mut w, "more than the window allows") }
-    if added > most_paced(c.recovery.window.size, c.recovery.rtt.smoothed) + 3 * BASE_DATAGRAM { blame(mut w, "too long a burst") }
+    let extra = 3 * c.recovery.window.datagram
+    if added > c.recovery.window.size.saturating_sub(before) + extra { blame(mut w, "more than the window allows") }
+    if added > most_paced(c.recovery.window, c.recovery.rtt.smoothed) + extra + (c.sizes.asked ?? 0) { blame(mut w, "too long a burst") }
     if any == unsent.items.is_empty() { blame(mut w, "transmit said the wrong thing") }
     if was_empty && any { inspect_batch(mut w, c, unsent) }
     check_sizes(mut w, c)
     let count = std.num.min<u64>(room, unsent.items.len())
-    for d in 0..count { air.push(Travelling { at: ms + 20, to_server: true, bytes: datagram_bytes(unsent, d).to_vec() }) }
+    for d in 0..count {
+        if unsent.items[d].len <= w.carries { air.push(Travelling { at: ms + 20, to_server: true, bytes: datagram_bytes(unsent, d).to_vec() }) }
+    }
     c.sent(mut unsent, count, now)
     take_events(mut w, mut c)
 }
@@ -288,6 +295,7 @@ priv fn draw_script(mut t: std.Tape, hostile: bool) -> ServerScript {
     script.id = [id_of(b"server-1"), id_of(b""), id_of(b"a server ID 20 long!")][t.pick(3)]
     script.plan.parameters.max_ack_delay_ms = [25u64, 0, 16383][t.pick(3)]
     script.plan.parameters.max_idle_timeout_ms = [0u64, 0, 0, 0, MAX_VARINT][t.pick(5)]
+    script.plan.parameters.max_udp_payload_size = [65_527u64, 1200, 1300, MAX_VARINT][t.pick(4)]
     script.plan.parameters.ack_delay_exponent = [3u64, 0, 20][t.pick(3)]
     let limits = draw_limits(mut t)
     script.plan.parameters.initial_max_data = limits.connection_window
@@ -298,6 +306,9 @@ priv fn draw_script(mut t: std.Tape, hostile: bool) -> ServerScript {
     script.plan.parameters.initial_max_streams_uni = limits.uni_streams
     script
 }
+
+/// What a path carries, or a little more than anyone sends.
+priv fn draw_path(mut t: std.Tape) -> u64 { [1500u64, 1200, 1280, 1400, 1452][t.pick(5)] }
 
 /// Limits from tight to ample.
 priv fn draw_limits(mut t: std.Tape) -> Limits {
@@ -393,7 +404,7 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
     let s = new_server(draw_script(mut t, hostile))
     defer wipe_server(move s)
     let served: [u64; 2] = [0, 0]
-    let w = Watch {}
+    let w = Watch { carries: draw_path(mut t) }
     let air: Vec<Travelling> = []
     let unsent = Batch.new()
     let ms: u64 = 0
@@ -453,7 +464,8 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                 if is_late(c, at_ms(ms)) { blame(mut w, "a deadline in the past after expire") }
             }
             9 => client_turn(mut w, mut c, mut unsent, mut air, ms, t.pick(3))
-            10 => match t.pick(4) {
+            10 => match t.pick(5) {
+                4 => w.carries = draw_path(mut t)
                 0 => c.expire(at_ms(ms))
                 1 => c.sent(mut unsent, 0, at_ms(ms))
                 2 => c.expire(at_ms(ms / 2))

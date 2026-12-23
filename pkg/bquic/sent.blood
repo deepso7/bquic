@@ -49,6 +49,8 @@ priv enum SentFrame {
     DataBlocked { limit: u64 }
     StreamDataBlocked { stream: Stream, limit: u64 }
     StreamsBlocked { kind: u64, limit: u64 }
+    /// A size probe, and nothing else. `size` is that of its datagram. Never sent again.
+    SizeProbe { size: u64 }
 }
 
 /// How a packet counts (RFC 9002 section 2).
@@ -56,6 +58,9 @@ priv enum SentFrame {
 priv enum SentKind {
     /// Ack-eliciting, and so in flight.
     Eliciting
+    /// The same, but larger than the path may carry. Its loss is no sign of congestion (RFC 9000 section
+    /// 14.4).
+    SizeProbe
     /// In flight only because it has PADDING, including any that `seal_packet` added.
     Padded
     /// Nothing but ACK and CONNECTION_CLOSE frames, or one that `is_spare`. Not in flight.
@@ -63,6 +68,8 @@ priv enum SentKind {
     /// One for another address than the path's. It isn't remembered, so it says nothing about the path.
     Elsewhere
 }
+
+priv fn is_eliciting(kind: SentKind) -> bool { kind is .Eliciting | .SizeProbe }
 
 /// A packet that is neither acknowledged nor lost.
 @derive(Copy)
@@ -137,6 +144,7 @@ priv struct SentPackets {
     priv frames_gone: u64 = 0
     /// The last packets that were lost, in order of number.
     priv lost: Vec<LostPacket> = []
+    pub large: LargeLosses = LargeLosses {}
 }
 
 /// Records packet `next_number`, now sealed. `bytes` is its size on the wire.
@@ -150,7 +158,7 @@ priv fn add_built(mut s: SentPackets, kind: SentKind, bytes: u64, frames: [SentF
         s.elsewhere.push(number)
         return
     }
-    if !(kind is .Eliciting) {
+    if !is_eliciting(kind) {
         if s.passive == MAX_PASSIVE_PACKETS { return }
         s.passive += 1
     }
@@ -168,7 +176,7 @@ priv fn mark_sent(mut s: SentPackets, number: u64, now: std.time.Instant) {
         if s.packets.items[i].number > number { return }
         s.packets.items[i].sent_at = now
         s.sent += 1
-        if s.packets.items[i].kind is .Eliciting {
+        if is_eliciting(s.packets.items[i].kind) {
             s.eliciting += 1
             s.last_eliciting_at = now
         }
@@ -218,7 +226,9 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
         leave_flight(mut s, p)
         copy_frames(s, p, mut acked)
         result.any = true
-        if p.kind is .Eliciting { eliciting = true }
+        if is_eliciting(p.kind) { eliciting = true }
+        large_acked(mut s.large, p.number, p.bytes.to_u64())
+        if p.kind is .Eliciting && p.bytes.to_u64() > BASE_DATAGRAM { s.large.was_carried = true }
         if !(p.kind is .Passive) && !(since is .Some(from) && p.sent_at <= from) { result.bytes += p.bytes.to_u64() }
         if p.number == largest { largest_at = .Some(p.sent_at) }
     }
@@ -255,6 +265,8 @@ priv fn take_late(mut s: SentPackets, payload: [u8], ranges: AckRanges, mut late
     // Lowest last, as they are met here.
     let next = late.len()
     if next == before { return }
+    // Large packets that were late, for all we know.
+    s.large.count = 0
     s.lost.retain { p =>
         let is_late = next > before && late[next - 1].number == p.number
         if is_late { next -= 1 }
@@ -311,6 +323,10 @@ priv fn detect_lost(mut s: SentPackets, threshold: u64, delay: std.time.Duration
             // A missing number may have been acknowledged before.
             if run_from != .Some(p.number + 1) { run_end = .None }
             run_from = .Some(p.number)
+            if p.kind is .SizeProbe {
+                copy_frames(s, p, mut lost)
+                continue
+            }
             if p.kind is .Eliciting && sampled_at is .Some(from) && p.sent_at > from {
                 if run_end is .None { run_end = .Some(p.sent_at) }
                 if run_end is .Some(end) { result.span = std.num.max<std.time.Duration>(result.span, std.time.since(p.sent_at, end)) }
@@ -318,6 +334,7 @@ priv fn detect_lost(mut s: SentPackets, threshold: u64, delay: std.time.Duration
             // Only packets in flight can be lost. The others are just forgotten.
             if p.kind is .Passive { continue }
             copy_frames(s, p, mut lost)
+            large_lost(mut s.large, p.number, p.bytes.to_u64())
             result.count += 1
             s.lost.push(LostPacket { number: p.number, sent_at: p.sent_at, lost_at: now })
             if result.latest is .None { result.latest = .Some(p.sent_at) }
@@ -354,7 +371,7 @@ priv fn has_eliciting(s: SentPackets) -> bool { queue_len(s.packets) > s.passive
 
 /// Stops counting a packet that was sent.
 priv fn leave_flight(mut s: SentPackets, p: SentPacket) {
-    if p.kind is .Eliciting { s.eliciting -= 1 } else { s.passive -= 1 }
+    if is_eliciting(p.kind) { s.eliciting -= 1 } else { s.passive -= 1 }
     if p.kind is .Passive { return }
     s.bytes_in_flight -= p.bytes.to_u64()
 }
@@ -364,7 +381,7 @@ priv fn copy_frames(s: SentPackets, p: SentPacket, mut out: Vec<SentFrame>) {
     for i in at..at + p.frame_count.to_u64() { out.push(s.frames.items[i]) }
 }
 
-/// Adds the frames of the `count` oldest ack-eliciting packets in flight to `out`.
+/// Adds the frames of the `count` oldest ack-eliciting packets in flight to `out`, but for size probes.
 priv fn copy_oldest(s: SentPackets, count: u64, mut out: Vec<SentFrame>) {
     let left = count
     for i in 0..s.sent {
@@ -384,13 +401,14 @@ priv fn forget_before(mut s: SentPackets, first: u64, mut lost: Vec<SentFrame>) 
         let p = s.packets.items[s.packets.head + count]
         if p.number >= first { break }
         // `eliciting` doesn't count those that weren't sent.
-        if count >= s.sent && p.kind is .Eliciting { s.eliciting += 1 }
+        if count >= s.sent && is_eliciting(p.kind) { s.eliciting += 1 }
         leave_flight(mut s, p)
         copy_frames(s, p, mut lost)
         count += 1
     }
     drop_packets(mut s, count)
     s.lost = []
+    s.large = LargeLosses {}
 }
 
 /// Forgets every packet, sent or not, and frees the room they took. Numbers are still never used twice.

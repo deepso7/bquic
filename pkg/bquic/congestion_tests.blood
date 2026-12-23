@@ -173,7 +173,7 @@ test "no window, RTT or time makes the sums trap" {
             grow_window(mut w, bytes, d, at_ms(0))
             shrink_window(mut w, at, at)
             for _ in 0..3 { grow_window(mut w, bytes, d, at) }
-            assert w.size >= MIN_WINDOW
+            assert w.size >= min_window(BASE_DATAGRAM)
             collapse_window(mut w)
             grow_window(mut w, bytes, d, at)
         }
@@ -312,7 +312,7 @@ priv fn window_after(times: [u64], more: [AckRange]) -> u64 fails { Unencodable,
 test "persistent congestion follows RFC 9002 section 7.6" {
     // After the last ACK the RTT is 80 ms and varies by 30, so three of 80 + 120 + 25 ms count.
     assert window_after([100, 300, 100 + 675, 2000], [])? == 70_000
-    assert window_after([100, 300, 100 + 676, 2000], [])? == MIN_WINDOW
+    assert window_after([100, 300, 100 + 676, 2000], [])? == min_window(BASE_DATAGRAM)
     // The first was sent as the RTT was first measured, not after.
     assert window_after([80, 300, 80 + 676, 2000], [])? == 70_000
     // One in between was acknowledged.
@@ -336,7 +336,7 @@ test "after persistent congestion the window is in slow start again" {
     ack_at(mut r, .Application, only(3), 0, 2080)?
     assert fill_window(mut r, 2100) == 2
     ack_at(mut r, .Application, range(4, 5), 0, 2180)?
-    assert r.window.size == 2 * MIN_WINDOW
+    assert r.window.size == 2 * min_window(BASE_DATAGRAM)
     // It ends at 0.7 of what the window was, and the old peak is forgotten (RFC 9438 section 4.8).
     r.window.size = 70_000
     grow_window(mut r.window, 1200, std.time.millis(80), at_ms(2300))
@@ -429,12 +429,12 @@ test "over an RTT the pacer lets out 5/4 of the window" {
         let now = at_ms(0)
         let sent: u64 = 0
         while now < at_ms(10 * rtt) {
-            let next = pause_end(r.pacer, r.window.size, r.rtt.smoothed)
+            let next = pause_end(r.pacer, r.window, r.rtt.smoothed)
             assert next.ns - now.ns >= std.num.min<u64>(1_000_000, rtt * 1_000_000 / 8)
             now = next
             begin_sending(mut r, now)
             while !r.pacer.paused {
-                spend_paced(mut r.pacer, 1200)
+                spend_paced(mut r.pacer, 1200, 1200)
                 sent += 1
             }
         }

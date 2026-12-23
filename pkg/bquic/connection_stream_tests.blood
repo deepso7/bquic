@@ -670,6 +670,7 @@ test "a probe carries data even if as much as allowed is in flight" {
 test "frames share a packet without overfilling it, whatever is left of it" {
     let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
     defer wipe_pair(move p)
+    p.client.sizes = new_search(BASE_DATAGRAM)
     let a = p.client.open(.Uni)?
     let b = p.client.open(.Bidi)?
     let shared: u64 = 0
