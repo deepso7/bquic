@@ -4,8 +4,14 @@
 /// blood run bquic_example_server.main -- 127.0.0.1:4433 cert.pem key.pem
 /// ```
 ///
-/// The files hold a certificate, with those that lead to its root, and its key. Try it with
-/// `examples/client`.
+/// The files hold a certificate, with those that lead to its root, and its key. To try it with
+/// `examples/client`, make a pair for `localhost`, and give the client `cert.pem` as its root:
+///
+/// ```sh
+/// openssl req -x509 -sha256 -nodes -days 30 -keyout key.pem -out cert.pem \
+///     -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve \
+///     -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE
+/// ```
 namespace bquic_example_server
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
@@ -36,6 +42,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         std.sys.IoError { path, kind } => complain("$path: $kind")
         bquic.io.Error.Io(e) => complain("${e.path}: ${e.kind}")
         tls.ServerConfigError.KeyMismatch => complain("the key isn't the certificate's")
+        // Such as a signature with SHA-1, which `openssl` on macOS makes unless told `-sha256`.
+        tls.ServerConfigError.BadChain { fault, .. } => complain("the certificate can't be used: $fault")
         _ => complain("the certificate or its key can't be used")
     }
 }
