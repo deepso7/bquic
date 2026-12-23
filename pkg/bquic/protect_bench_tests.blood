@@ -1,0 +1,74 @@
+/// Benchmarks: run `blood bench pkg/bquic`. Each header protection result covers the whole batch.
+namespace bquic.bench
+
+/// Bytes of payload per packet.
+priv const PAYLOAD: u64 = 1200
+
+priv fn bench_secret(suite: tls.CipherSuite) -> bquic.TrafficSecret fails { bquic.BadSecretLength } {
+    let raw: [u8; 48] = [7; 48]
+    bquic.TrafficSecret.new(suite, raw[..suite.hash().len()])?
+}
+
+priv fn seal_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite) -> u64 fails { bquic.BadSecretLength } {
+    let s = bench_secret(suite)?
+    let key = s.packet_key()
+    s.wipe()
+    defer key.wipe()
+    let data: [u8; 1200] = [3; 1200]
+    let out = std.bytes.Bytes.with_capacity(PAYLOAD + bquic.TAG_LEN)
+    let number: u64 = 0
+    while b.step() {
+        out.clear()
+        let sealed = try key.seal(number, b"\x40\x01\x02\x03\x04", data[..20], data[20..700], data[700..], mut out)
+        if sealed.is_err() { return 0 }
+        number += 1
+    }
+    out.len()
+}
+
+priv fn open_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite) -> u64 fails { bquic.BadSecretLength } {
+    let s = bench_secret(suite)?
+    let key = s.packet_key()
+    s.wipe()
+    defer key.wipe()
+    let data: [u8; 1200] = [3; 1200]
+    let sealed = std.bytes.Bytes.new()
+    let made = try key.seal(1, b"\x40\x01\x02\x03\x04", data, b"", b"", mut sealed)
+    if made.is_err() { return 0 }
+    let out = std.bytes.Bytes.with_capacity(PAYLOAD)
+    while b.step() {
+        out.clear()
+        let opened = try key.open(1, b"\x40\x01\x02\x03\x04", sealed, mut out)
+        if opened.is_err() { return 0 }
+    }
+    out.len()
+}
+
+/// Removes header protection from `count` packets. Adding it costs the same.
+priv fn header_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite, count: u64) -> u64 fails { bquic.BadSecretLength } {
+    let s = bench_secret(suite)?
+    let key = s.header_key()
+    s.wipe()
+    defer key.wipe()
+    let buffer = std.bytes.Bytes.zeroed(count * PAYLOAD)
+    let spans: Vec<bquic.PacketSpan> = []
+    for i in 0..count {
+        spans.push(bquic.PacketSpan { start: i * PAYLOAD, number_at: i * PAYLOAD + 9, end: (i + 1) * PAYLOAD })
+    }
+    while b.step() { key.unprotect(mut buffer.slice_mut(0, count * PAYLOAD), mut spans.view_of_mut()) }
+    buffer.view_of()[0].to_u64()
+}
+
+pub fn bench_seal_1200_aes128(mut b: std.perf.Bencher) -> u64 { seal_bench(mut b, .Aes128GcmSha256) ?? 0 }
+pub fn bench_seal_1200_aes256(mut b: std.perf.Bencher) -> u64 { seal_bench(mut b, .Aes256GcmSha384) ?? 0 }
+pub fn bench_seal_1200_chacha20(mut b: std.perf.Bencher) -> u64 { seal_bench(mut b, .ChaCha20Poly1305Sha256) ?? 0 }
+pub fn bench_open_1200_aes128(mut b: std.perf.Bencher) -> u64 { open_bench(mut b, .Aes128GcmSha256) ?? 0 }
+pub fn bench_open_1200_aes256(mut b: std.perf.Bencher) -> u64 { open_bench(mut b, .Aes256GcmSha384) ?? 0 }
+pub fn bench_open_1200_chacha20(mut b: std.perf.Bencher) -> u64 { open_bench(mut b, .ChaCha20Poly1305Sha256) ?? 0 }
+pub fn bench_header_aes128_x1(mut b: std.perf.Bencher) -> u64 { header_bench(mut b, .Aes128GcmSha256, 1) ?? 0 }
+pub fn bench_header_aes128_x4(mut b: std.perf.Bencher) -> u64 { header_bench(mut b, .Aes128GcmSha256, 4) ?? 0 }
+pub fn bench_header_aes128_x16(mut b: std.perf.Bencher) -> u64 { header_bench(mut b, .Aes128GcmSha256, 16) ?? 0 }
+pub fn bench_header_aes256_x16(mut b: std.perf.Bencher) -> u64 { header_bench(mut b, .Aes256GcmSha384, 16) ?? 0 }
+pub fn bench_header_chacha20_x1(mut b: std.perf.Bencher) -> u64 { header_bench(mut b, .ChaCha20Poly1305Sha256, 1) ?? 0 }
+pub fn bench_header_chacha20_x4(mut b: std.perf.Bencher) -> u64 { header_bench(mut b, .ChaCha20Poly1305Sha256, 4) ?? 0 }
+pub fn bench_header_chacha20_x16(mut b: std.perf.Bencher) -> u64 { header_bench(mut b, .ChaCha20Poly1305Sha256, 16) ?? 0 }
