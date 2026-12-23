@@ -114,7 +114,7 @@ priv fn run_senders(link: Bottleneck, starts: [u64], with_reno: bool, from_ms: u
                 air.push(OnLink { at: later(busy_until, travel), flow, number: .Some(number), ack: std.bytes.Bytes.new() })
             }
             datagrams_sent(mut senders[flow].recovery, count, now)
-            end_sending(mut senders[flow].recovery, true)
+            end_sending(mut senders[flow].recovery, true, now)
             if count > 0 && now >= at_ms(from_ms) {
                 senders[flow].bursts += 1
                 senders[flow].sent += count

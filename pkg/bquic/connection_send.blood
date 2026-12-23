@@ -98,7 +98,7 @@ priv fn build_batch(mut c: Connection, mut batch: Batch, most: u64) -> bool fail
         if c.phase is .Open { ask_before(mut c, mut batch)? }
         let is_waiting = has_eliciting_to_send(c, 0) || has_eliciting_to_send(c, 1) || has_eliciting_to_send(c, 2)
         // The amplification limit isn't the pacer's to wait for.
-        end_sending(mut c.recovery, is_waiting && !is_short(c))
+        end_sending(mut c.recovery, is_waiting && !is_short(c), c.clock)
     }
     if c.phase is .Closing(_) && c.closing.due { build_close(mut c, mut batch)? }
     heed_limit(mut c)

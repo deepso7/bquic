@@ -198,7 +198,7 @@ priv fn build_datagrams(mut p: Peer, now: std.time.Instant) fails { Unencodable 
                 d.packets.push(packet.clone())
             }
         }
-        if d.packets.is_empty() { return end_sending(mut p.recovery, data_waits(p, 0) || data_waits(p, 1) || data_waits(p, 2)) }
+        if d.packets.is_empty() { return end_sending(mut p.recovery, data_waits(p, 0) || data_waits(p, 1) || data_waits(p, 2), now) }
         let handshake = false
         for k in 0..d.packets.len() {
             if d.packets[k].space is .Handshake { handshake = true }
