@@ -92,6 +92,8 @@ priv linear struct TestNet {
     pub sent: u64 = 0
     priv blocked_until: u64 = 0
     pub faults: Vec<str> = []
+    /// The server's `ServerConfig.max_growth`.
+    pub max_growth: u64
     /// Whether the server has `long_identity`.
     pub has_long_chain: bool = false
 }
@@ -111,7 +113,8 @@ priv fn long_server_config() -> ServerConfig fails { bquic.tls.PlanFailed } {
 }
 
 priv fn new_net(move config: ServerConfig) -> TestNet fails { BadServerConfig } {
-    TestNet { server: Endpoint.new(move config, [5; 32])?, guests: Vec.new_linear(), unsent: Batch.new() }
+    let max_growth = config.max_growth
+    TestNet { server: Endpoint.new(move config, [5; 32])?, guests: Vec.new_linear(), unsent: Batch.new(), max_growth }
 }
 
 priv fn wipe_net(move n: TestNet) {

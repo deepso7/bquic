@@ -5,6 +5,7 @@ namespace bquic
 priv struct ReceivePart {
     /// What the application hasn't read. Empty for good once the stream is reset or stopped.
     pub data: Reassembly
+    pub pace: WindowPace = WindowPace {}
     /// The MAX_STREAM_DATA the peer has from us.
     pub limit: u64
     /// Whether the frame that said so was lost.

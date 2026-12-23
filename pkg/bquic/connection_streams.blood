@@ -74,13 +74,14 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
     let .Some(i) = find_slot(c.streams, s) else { return 0 }
     check_stopped(mut c, i)?
     if !(c.phase is .Open) || !is_writing(c.streams.slots[i].send) { return 0 }
-    let len = std.num.min<u64>(data.len(), send_room(c.streams.slots[i].send, c.streams.limits.send_buffer))
+    make_room(mut c, i)
+    let len = std.num.min<u64>(data.len(), send_room(c.streams.slots[i].send))
     if len > 0 {
         queue_data(mut c.streams.slots[i].send.data, data[..len])
         settle_line(mut c.streams, i)
     }
     // A `Writable` that is still queued isn't true of a full buffer, but stays owed.
-    let is_stale = c.streams.slots[i].writable_at is .Some(_) && send_room(c.streams.slots[i].send, c.streams.limits.send_buffer) == 0
+    let is_stale = c.streams.slots[i].writable_at is .Some(_) && send_room(c.streams.slots[i].send) == 0
     if len < data.len() || is_stale { await_room(mut c, i) }
     len
 }
@@ -91,9 +92,16 @@ pub fn Connection.writable(mut c: Connection, s: Stream) -> u64 fails { StreamSt
     let .Some(i) = find_slot(c.streams, s) else { return 0 }
     check_stopped(mut c, i)?
     if !(c.phase is .Open) || !is_writing(c.streams.slots[i].send) { return 0 }
-    let room = send_room(c.streams.slots[i].send, c.streams.limits.send_buffer)
+    make_room(mut c, i)
+    let room = send_room(c.streams.slots[i].send)
     if room == 0 { await_room(mut c, i) }
     room
+}
+
+/// Lets the send buffer grow if there is a reason to. A `Writable` that is owed is then due.
+priv fn make_room(mut c: Connection, i: u64) {
+    review_send_buffer(mut c.streams, i, c.recovery.window.size)
+    if c.streams.slots[i].send.wants_room && send_room(c.streams.slots[i].send) > 0 { queue_writable(mut c.streams.slots[i], mut c.events) }
 }
 
 /// Fails if the peer asked us to stop, and notes that the application knows.
@@ -185,7 +193,7 @@ pub fn Connection.reset(mut c: Connection, s: Stream, code: u64) requires code <
     let .Some(i) = find_slot(c.streams, s) else { return }
     if c.streams.slots[i].send.over { return }
     if c.streams.slots[i].send.reset is .None {
-        reset_sending(mut c.streams.slots[i].send, code)
+        reset_sending(mut c.streams, i, code)
     }
     accept_stop(mut c, i)
 }
@@ -226,6 +234,7 @@ priv fn fill_stream_frames(mut c: Connection, room: u64) fails { Unencodable } {
 /// Adds the frames about all streams, or all of a kind. None takes more than 9 bytes.
 priv fn fill_limits(mut c: Connection, room: u64) fails { Unencodable } {
     if is_data_limit_due(c.streams) && c.work.frames.len() + 9 <= room {
+        review_connection_window(mut c.streams, shortest_rtt(c.recovery.rtt), c.clock)
         let max = wanted_data_limit(c.streams)
         c.streams.limit = max
         c.streams.limit_lost = false
@@ -271,6 +280,7 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
         c.work.sent_frames.push(.StopSending { stream })
     }
     if is_limit_due(c.streams.slots[i].receive) && c.work.frames.len() + STREAM_FRAME_ROOM <= room {
+        review_stream_window(mut c.streams, i, shortest_rtt(c.recovery.rtt), c.clock)
         let max = wanted_limit(c.streams.slots[i].receive)
         c.streams.slots[i].receive.limit = max
         c.streams.slots[i].receive.limit_lost = false

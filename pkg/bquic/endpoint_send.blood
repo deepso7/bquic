@@ -29,6 +29,7 @@ pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instan
         if e.slots[i].connection.is_empty() { continue }
         let before = batch.items.len()
         std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
+        e.slots[i].connection[0].streams.allowance = e.growth_left
         if add_datagrams(mut e.slots[i].connection[0], mut batch, DATAGRAMS_PER_TURN, now) { again.push(i) }
         std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
         let count = batch.items.len() - before

@@ -1,0 +1,89 @@
+namespace bquic
+
+/// Reads half of `window` in `ms` milliseconds with a round trip of `rtt_ms`, and judges it.
+priv fn judge(window: u64, ms: u64, rtt_ms: i64) -> bool {
+    let p = WindowPace { from: 1000, since: at_ms(0) }
+    is_too_small(mut p, window, 1000 + window / 2, .Some(std.time.millis(rtt_ms)), at_ms(ms))
+}
+
+test "a window is too small if it is read in less than two round trips" {
+    // Half of it, so that takes half the time.
+    assert judge(100_000, 39, 40) && !judge(100_000, 40, 40) && !judge(100_000, 4000, 40)
+    let p = WindowPace {}
+    let rtt: Option<std.time.Duration> = .Some(std.time.millis(40))
+    // Nobody knows when the first half began.
+    assert !is_too_small(mut p, 1000, 500, rtt, at_ms(5))
+    // Less than half says nothing yet, and what follows counts from the same point.
+    assert !is_too_small(mut p, 1000, 999, rtt, at_ms(6)) && is_too_small(mut p, 1000, 1000, rtt, at_ms(7))
+    assert !is_too_small(mut p, 1000, 1500, .None, at_ms(8))
+    // Numbers too large to multiply.
+    assert !is_too_small(mut p, 1 << 60, 1 << 61, rtt, at_ms(9)) || p.from == 1 << 61
+}
+
+/// Limits that are tight for a round trip of 40 ms, and may grow up to `max`.
+priv fn tight_limits(max: u64) -> Limits { Limits { stream_window: 30_000, connection_window: 40_000, send_buffer: 20_000, max_window: max } }
+
+priv fn no_clients(max: u64, max_growth: u64) -> TestNet fails { bquic.tls.PlanFailed, BadServerConfig } {
+    let config = test_server_config()?
+    config.limits = tight_limits(max)
+    config.max_growth = max_growth
+    new_net(move config)?
+}
+
+/// How long it takes a server to echo 1 MB, and how large the windows became: the largest of a stream, and
+/// that of the connection.
+priv fn echo_ms(max: u64, max_growth: u64) -> (u64, u64, u64)
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = no_clients(max, max_growth)?
+    defer wipe_net(move n)
+    join(mut n, App { count: 1, up: 1_000_000, down: 1_000_000 }, Limits { max_window: 4_000_000 }, 0)?
+    let stream: u64 = 0
+    for _ in 0..20_000 {
+        if !step(mut no_chance(), mut n) || is_settled(n) { break }
+        check_endpoint(mut n)
+        if n.host.connected.is_empty() || n.server.connection(n.host.connected[0]) is .None { continue }
+        for s in n.server.slots[0].connection[0].streams.slots { stream = std.num.max<u64>(stream, s.receive.data.limit) }
+    }
+    assert is_settled(n) && n.faults == [] && n.guests[0].app.faults == []
+    let window = n.server.slots[0].connection[0].streams.window
+    // The send buffer is empty, so all that is left is the window.
+    assert growth(n.server.slots[0].connection[0].streams) == window - 40_000
+    (n.ms, stream, window)
+}
+
+test "windows and send buffers grow on a long path, as far as they may" {
+    let (slow, stream, window) = echo_ms(0, 1 << 40)?
+    // 20 kB there and back at a time.
+    assert slow > 1500 && stream == 30_000 && window == 40_000
+    let (fast, stream, window) = echo_ms(2_000_000, 1 << 40)?
+    assert fast < 800 && stream > 100_000 && stream <= 2_000_000 && window >= stream && window <= 3_000_000
+    let (_, stream, window) = echo_ms(50_000, 1 << 40)?
+    assert stream == 50_000 && window == 75_000
+    // Without anything to share out, nothing grows.
+    let (ms, stream, window) = echo_ms(2_000_000, 0)?
+    assert ms == slow && stream == 30_000 && window == 40_000
+}
+
+test "connections share what they may grow, and give it back" {
+    let n = no_clients(2_000_000, 150_000)?
+    defer wipe_net(move n)
+    for _ in 0..3 { join(mut n, App { count: 2, up: 300_000, down: 300_000 }, Limits {}, 0)? }
+    let least: u64 = 150_000
+    for _ in 0..20_000 {
+        if !step(mut no_chance(), mut n) || is_settled(n) { break }
+        check_endpoint(mut n)
+        least = std.num.min<u64>(least, n.server.growth_left)
+    }
+    assert is_settled(n) && n.faults == [] && least == 0
+    for k in 0..3 { n.guests[k].c.close(0, "", at_ms(n.ms)) }
+    while n.server.connection_count() > 0 && step(mut no_chance(), mut n) { while n.server.event() is .Some(_) {} }
+    assert n.server.connection_count() == 0 && n.server.growth_left == 150_000
+}
+
+test "a queue of our own making doesn't make a window grow" {
+    let r = RttEstimator {}
+    assert shortest_rtt(r) is .None
+    add_rtt_sample(mut r, std.time.millis(1), std.time.millis(0))
+    for _ in 0..50 { add_rtt_sample(mut r, std.time.millis(100), std.time.millis(0)) }
+    assert shortest_rtt(r) == .Some(std.time.millis(1))
+}

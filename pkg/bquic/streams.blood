@@ -10,21 +10,26 @@ namespace bquic
 
 /// How much a connection takes in at once, and holds.
 ///
-/// Whatever the peer does, what comes in takes at most about twice `connection_window`, and 128 KiB for
-/// each open stream. What goes out takes up to twice `send_buffer` for each stream written to.
+/// Whatever the peer does, what comes in takes at most about twice `connection_window`, or three times
+/// `max_window` if that is more, and 128 KiB for each open stream. What goes out takes up to twice
+/// `send_buffer`, or 128 KiB, for each stream written to, and twice `max_window` for all of them.
 @derive(Copy, Eq, Show)
 pub struct Limits {
     /// How many bytes the peer may send on a stream before the application has read them. At most
-    /// this much arrives per round trip.
+    /// this much arrives per round trip, so it grows if that is what limits a transfer.
     pub stream_window: u64 = 1_048_576
-    /// The same for all streams together.
+    /// The same for all streams together. It grows too.
     pub connection_window: u64 = 4_194_304
     /// How many bidirectional streams of the peer's may be open at once, up to 65,536.
     pub bidi_streams: u64 = 100
     /// How many unidirectional ones, up to 65,536.
     pub uni_streams: u64 = 100
-    /// How many bytes a stream holds that were written and the peer hasn't acknowledged, at least 1.
+    /// How many bytes a stream holds that were written and the peer hasn't acknowledged, at least 1. This
+    /// grows with what the path can carry.
     pub send_buffer: u64 = 1_048_576
+    /// How large `stream_window` and `send_buffer` may grow, and `connection_window` half as large again. At
+    /// 8 MiB and a round trip of 100 ms, a stream carries 80 MB/s. With 0 none of them grows.
+    pub max_window: u64 = 8_388_608
 }
 
 /// The most streams of a kind that `Limits` may allow. A single frame can open them all.
@@ -105,6 +110,13 @@ priv struct Streams {
     /// The limit named in the last DATA_BLOCKED.
     pub blocked_at: Option<u64> = .None
 
+    /// How much more the windows and send buffers may grow, and how much the send buffers have.
+    pub allowance: u64 = std.u64.MAX
+    pub send_growth: u64 = 0
+
+    /// How much the peer may send before the application has read it, now.
+    pub window: u64
+    pub pace: WindowPace = WindowPace {}
     /// Our MAX_DATA, and how much of it the peer has used.
     pub limit: u64
     pub received: u64 = 0
@@ -118,7 +130,7 @@ priv fn new_streams(role: Role, limits: Limits) -> Streams {
     let kinds = [StreamKind {}, StreamKind {}, StreamKind {}, StreamKind {}]
     kinds[kind_of(other_role(role), .Bidi)].limit = limits.bidi_streams
     kinds[kind_of(other_role(role), .Uni)].limit = limits.uni_streams
-    Streams { role, limits, kinds, limit: limits.connection_window }
+    Streams { role, limits, kinds, window: limits.connection_window, limit: limits.connection_window }
 }
 
 priv fn kind_index(stream: Stream) -> u64 { stream.id & 3 }
@@ -173,7 +185,7 @@ priv fn open_next(mut st: Streams, kind: u64) -> Stream {
     let window = st.limits.stream_window
     let state = StreamState {
         stream,
-        send: SendPart { data: SendBuffer { limit: st.first_limits[kind] }, over: one_way && !ours },
+        send: SendPart { data: SendBuffer { limit: st.first_limits[kind] }, size: st.limits.send_buffer, over: one_way && !ours },
         receive: ReceivePart { data: Reassembly { limit: window }, limit: window, over: one_way && ours },
     }
     let slot = st.slots.len()
@@ -314,13 +326,13 @@ priv fn take_ready_stream(mut st: Streams) -> Option<u64> {
 }
 
 /// What our MAX_DATA should be.
-priv fn wanted_data_limit(st: Streams) -> u64 { std.num.min<u64>(st.consumed + st.limits.connection_window, MAX_VARINT) }
+priv fn wanted_data_limit(st: Streams) -> u64 { std.num.min<u64>(st.consumed + st.window, MAX_VARINT) }
 
 /// Whether to send MAX_DATA (RFC 9000 section 4.2). Unread streams can take up most of the window. So
 /// when the peer is about to run out, it gets even the little that others have freed.
 priv fn is_data_limit_due(st: Streams) -> bool {
     let wanted = wanted_data_limit(st)
-    st.limit_lost || is_worth_raising(st.limit, wanted, st.limits.connection_window)
+    st.limit_lost || is_worth_raising(st.limit, wanted, st.window)
         || (wanted > st.limit && st.limit - st.received < MAX_DATAGRAM)
 }
 
@@ -433,7 +445,7 @@ priv fn take_stream_reset(mut st: Streams, mut events: EventQueue, stream: Strea
 priv fn take_stop(mut st: Streams, mut events: EventQueue, stream: Stream, code: u64) fails { TransportError } {
     let .Some(i) = stream_for_frame(mut st, mut events, stream, true)? else { return }
     if st.slots[i].send.over || st.slots[i].send.reset is .Some(_) { return }
-    reset_sending(mut st.slots[i].send, code)
+    reset_sending(mut st, i, code)
     settle_line(mut st, i)
     if st.slots[i].send.finished {
         // The application is done with it, and needn't hear.
@@ -468,6 +480,7 @@ priv fn stream_frame_acked(mut st: Streams, mut events: EventQueue, f: SentFrame
                 trim_ring(mut st.slots[i].send.data.ring, KEPT_RING)
                 if st.slots[i].send.wants_room { queue_writable(mut st.slots[i], mut events) }
             }
+            if st.slots[i].send.data.ring.start == st.slots[i].send.data.ring.end { shrink_send_buffer(mut st, i) }
             check_sending_over(mut st.slots[i].send)
             settle_stream(mut st, mut events, i)
         }

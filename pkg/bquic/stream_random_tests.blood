@@ -354,7 +354,7 @@ priv fn odd_event(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connectio
                 return .Some(e)
             }
             let send = c.streams.slots[i].send
-            if send.stopped is .None && (!a.streams[n].wants || send_room(send, c.streams.limits.send_buffer) == 0) { blame(mut w, "Writable for nothing") }
+            if send.stopped is .None && (!a.streams[n].wants || send_room(send) == 0) { blame(mut w, "Writable for nothing") }
             a.streams[n].wants = false
         }
         .StreamsAvailable(dir) => {
@@ -454,7 +454,7 @@ priv fn check_events(mut w: Watch, a: OddApp, c: Connection) {
         let .Some(i) = find_slot(c.streams, one.id) else { continue }
         let state = c.streams.slots[i]
         if seen_now(c, one.id) is .Some(now) && now != one.seen && state.readable_at is .None { blame(mut w, "no Readable for a change") }
-        let has_room = is_writing(state.send) && send_room(state.send, c.streams.limits.send_buffer) > 0
+        let has_room = is_writing(state.send) && send_room(state.send) > 0
         let is_stopped = state.send.stopped is .Some(_) && !state.send.told
         if one.wants && (has_room || is_stopped) && state.writable_at is .None { blame(mut w, "no Writable for a change") }
     }

@@ -43,6 +43,8 @@ priv linear struct Slot {
     /// One or none. That is what lets it be changed in place.
     priv connection: Vec<Connection>
     priv serial: u64 = 0
+    /// What it has of `Endpoint.growth_left`.
+    priv growth: u64 = 0
     /// Its handshake isn't complete, so it counts towards `max_handshakes` and isn't spoken of.
     priv is_new: bool = false
     /// Whether the slot is in these lines, which may outlast the connection.
@@ -78,6 +80,8 @@ pub linear struct Endpoint {
     priv handshake_timeout: std.time.Duration
     priv max_connections: u64
     priv max_handshakes: u64
+    /// How much the windows and send buffers of all connections may still grow.
+    priv growth_left: u64
     priv keys: EndpointKeys
     /// How many things were made with `EndpointKeys.making`.
     priv made: u64 = 0
@@ -111,7 +115,7 @@ pub linear struct Endpoint {
 ///
 /// `seed` must be 32 bytes from a cryptographic random source, never used again.
 pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } {
-    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_connections, max_handshakes } = config
+    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_connections, max_handshakes, max_growth } = config
     let checked: Result<bquic.tls.TransportParameters, bquic.tls.ParameterError> = try own_parameters(limits, idle_timeout)
     // This also wipes the private keys if it fails.
     let shared = bquic.tls.ServerConfig { identities, alpn }.share() catch { fault => fail .Tls(fault) }
@@ -134,6 +138,7 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
         handshake_timeout,
         max_connections,
         max_handshakes,
+        growth_left: max_growth,
         keys,
         slots: Vec.new_linear(),
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(route_key)),
@@ -172,6 +177,7 @@ pub fn Endpoint.event(mut e: Endpoint) -> Option<(ConnId, Event)> {
 pub fn Endpoint.with<R>(mut e: Endpoint, id: ConnId, f: (mut Connection) -> R fails E) -> Option<R> fails E {
     let i = find_connection(e, id)?
     defer note_touch(mut e, i)
+    e.slots[i].connection[0].streams.allowance = e.growth_left
     .Some(f(mut e.slots[i].connection[0])?)
 }
 
@@ -279,6 +285,9 @@ priv fn heed(mut e: Endpoint, i: u64) {
 
 /// `heed`, for what can't have changed its deadline.
 priv fn note_events(mut e: Endpoint, i: u64) {
+    let taken = growth(e.slots[i].connection[0].streams)
+    e.growth_left = e.growth_left + e.slots[i].growth - taken
+    e.slots[i].growth = taken
     if e.slots[i].is_new && e.slots[i].connection[0].connected {
         e.slots[i].is_new = false
         e.handshakes -= 1
@@ -327,6 +336,8 @@ priv fn remove_connection(mut e: Endpoint, i: u64) {
     }
     if e.slots[i].is_new { e.handshakes -= 1 }
     e.slots[i].is_new = false
+    e.growth_left += e.slots[i].growth
+    e.slots[i].growth = 0
     set_timer(mut e.timers, i, .None)
     e.free.push(i)
 }
