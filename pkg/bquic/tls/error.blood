@@ -4,17 +4,19 @@ namespace bquic.tls
 /// Why a handshake failed. `transport_error` is what goes in the CONNECTION_CLOSE frame.
 @derive(Copy, Eq, Show)
 pub enum HandshakeError {
-    /// The server broke a TLS rule.
+    /// The peer broke a TLS rule, or shares no suite, group, signature scheme or protocol with us.
     Protocol { rule: tls.Rule }
     /// The server's certificate was refused, `depth` certificates above its own.
     Certificate { fault: tls.CertError, depth: u8 }
-    /// The server's transport parameters were refused.
+    /// The peer's transport parameters were refused.
     TransportParameters { fault: ParameterError }
     /// CRYPTO bytes at a level the handshake isn't reading, or left over when a level ended
     /// (RFC 9001 section 4.1.3).
     WrongLevel
     /// A session ticket with a max_early_data_size QUIC forbids (RFC 9001 section 4.6.1).
     BadTicket
+    /// A ClientHello with a session ID, which asks for a mode QUIC forbids (RFC 9001 section 8.4).
+    CompatibilityMode
 }
 
 /// The TLS alert, for a failure that is TLS's own.
@@ -22,7 +24,7 @@ pub fn HandshakeError.alert(e: HandshakeError) -> Option<tls.Alert> {
     match e {
         .Protocol(rule) => .Some(rule.alert())
         .Certificate { fault, .. } => .Some(fault.alert())
-        .TransportParameters(_) | .WrongLevel | .BadTicket => .None
+        .TransportParameters(_) | .WrongLevel | .BadTicket | .CompatibilityMode => .None
     }
 }
 
