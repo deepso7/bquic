@@ -1,0 +1,151 @@
+/// Senders with endless data that share a bottleneck: a link of fixed speed, behind a queue that drops
+/// what doesn't fit. They use `Recovery` as a connection would.
+namespace bquic
+
+@derive(Copy)
+priv struct Bottleneck {
+    /// Bytes per millisecond.
+    pub speed: u64
+    /// How long a datagram travels after the queue, and an ACK on its way back.
+    pub delay_ms: u64
+    /// How many bytes may wait.
+    pub queue: u64
+    /// How many of a million datagrams are lost for no reason.
+    pub loss: u64 = 0
+}
+
+/// A sender and its receiver.
+priv struct Sender {
+    pub recovery: Recovery
+    pub seen: ReceivedNumbers
+    pub starts_at: std.time.Instant
+    /// What was received since the measurement began.
+    pub received: u64 = 0
+    /// The largest and the summed window since then, sampled at each ACK.
+    pub largest: u64 = 0
+    pub total: u64 = 0
+    pub samples: u64 = 0
+    /// How many times it sent, and how many datagrams.
+    pub bursts: u64 = 0
+    pub sent: u64 = 0
+}
+
+priv struct OnLink {
+    pub at: std.time.Instant
+    pub flow: u64
+    /// `.None` is an ACK, whose frame is `ack`.
+    pub number: Option<u64>
+    pub ack: std.bytes.Bytes
+}
+
+/// Runs one sender for each start time, in ms, until `end_ms`, and measures from `from_ms` on.
+priv fn run_bottleneck(link: Bottleneck, starts: [u64], from_ms: u64, end_ms: u64) -> Vec<Sender>
+    fails { Unencodable, FrameError, TransportError } {
+    let senders: Vec<Sender> = []
+    for ms in starts {
+        let r = Recovery { role: .Client }
+        confirm_handshake(mut r, at_ms(0))
+        senders.push(Sender { recovery: r, seen: received(25), starts_at: at_ms(ms) })
+    }
+    let air: Vec<OnLink> = []
+    let travel = std.time.millis(link.delay_ms.to_i64())
+    // When the link has sent all that waits.
+    let busy_until = at_ms(0)
+    let dice: u64 = 1
+    let now = at_ms(0)
+    while now < at_ms(end_ms) {
+        for flow in 0..senders.len() {
+            if now < senders[flow].starts_at { continue }
+            let is_probe = timer_fired(mut senders[flow].recovery, now) is .Some(.Probe { .. })
+            begin_sending(mut senders[flow].recovery, now)
+            let count: u64 = 0
+            while send_allowance(senders[flow].recovery, .Application) > 0 || (is_probe && count == 0) {
+                let number = senders[flow].recovery.spaces[2].next_number
+                packet_built(mut senders[flow].recovery, .Application, .Eliciting, 1200, [], true)
+                count += 1
+                let start = std.num.max<std.time.Instant>(busy_until, now)
+                let waiting = (start.ns - now.ns) * link.speed / 1_000_000
+                dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                if waiting + 1200 > link.queue || (dice >> 33) % 1_000_000 < link.loss { continue }
+                busy_until = later(start, std.time.nanos(1200 * 1_000_000 / link.speed))
+                air.push(OnLink { at: later(busy_until, travel), flow, number: .Some(number), ack: std.bytes.Bytes.new() })
+            }
+            datagrams_sent(mut senders[flow].recovery, count, now)
+            end_sending(mut senders[flow].recovery, true)
+            if count > 0 && now >= at_ms(from_ms) {
+                senders[flow].bursts += 1
+                senders[flow].sent += count
+            }
+            if senders[flow].seen.ack_at is .Some(due) && due <= now {
+                let ack = std.bytes.Bytes.new()
+                write_received_ack(mut senders[flow].seen, mut ack, now, 1200)?
+                air.push(OnLink { at: later(now, travel), flow, number: .None, ack })
+            }
+        }
+
+        let next = at_ms(end_ms)
+        for a in air { next = std.num.min<std.time.Instant>(next, a.at) }
+        for s in senders {
+            if now < s.starts_at {
+                next = std.num.min<std.time.Instant>(next, s.starts_at)
+                continue
+            }
+            next = earliest(s.recovery.timer, next)
+            next = earliest(s.seen.ack_at, next)
+            next = earliest(pacer_opens(s.recovery, .Application), next)
+        }
+        now = std.num.max<std.time.Instant>(now, next)
+
+        let k: u64 = 0
+        while k < air.len() {
+            if air[k].at > now {
+                k += 1
+                continue
+            }
+            let a = air.try_remove(k) ?? break
+            if a.number is .Some(number) {
+                if now >= at_ms(from_ms) { senders[a.flow].received += 1200 }
+                record_received(mut senders[a.flow].seen, number, true, now)
+                continue
+            }
+            let at: u64 = 0
+            let .Some(.Ack { largest, delay, ranges, .. }) = next_frame(a.ack, mut at, .OneRtt)? else { continue }
+            ack_received(mut senders[a.flow].recovery, .Application, a.ack, largest, delay, ranges, now)?
+            if now >= at_ms(from_ms) {
+                let size = senders[a.flow].recovery.window.size
+                senders[a.flow].largest = std.num.max<u64>(senders[a.flow].largest, size)
+                senders[a.flow].total += size
+                senders[a.flow].samples += 1
+            }
+        }
+    }
+    senders
+}
+
+test "one sender fills a bottleneck, and its window stays near what fits" {
+    // 10 Mbit/s and 40 ms, and 100 Mbit/s and 20 ms.
+    for (speed, delay_ms) in [(1250u64, 20u64), (12_500, 10)] {
+        let fits = speed * 2 * delay_ms
+        // Half as much again may wait, so the window goes from 3/4 to 3/2 of what fits.
+        let s = run_bottleneck(Bottleneck { speed, delay_ms, queue: fits / 2 }, [0], 3000, 13_000)?
+        assert s[0].received > speed * 10_000 * 90 / 100
+        assert s[0].largest < fits * 16 / 10
+        let mean = s[0].total / s[0].samples
+        assert mean > fits && mean < fits * 13 / 10
+        // At the higher speed that is about once per ms.
+        if speed == 12_500 { assert s[0].sent / s[0].bursts >= 10 }
+    }
+}
+
+test "two senders share a bottleneck about equally, though one came first" {
+    let s = run_bottleneck(Bottleneck { speed: 1250, delay_ms: 20, queue: 50_000 }, [0, 2000], 10_000, 40_000)?
+    assert s[0].received + s[1].received > 1250 * 30_000 * 95 / 100
+    assert s[0].received < s[1].received * 13 / 10 && s[1].received < s[0].received * 13 / 10
+}
+
+test "random loss slows a sender down as far as it must, and no further" {
+    // With one in 1000 lost the window is about sqrt(3 / 2 * 1000) datagrams, of the
+    // 417 that fit. That is 34.8 MB in 30 s.
+    let s = run_bottleneck(Bottleneck { speed: 12_500, delay_ms: 20, queue: 500_000, loss: 1000 }, [0], 3000, 33_000)?
+    assert s[0].received > 28_000_000 && s[0].received < 44_000_000
+}
