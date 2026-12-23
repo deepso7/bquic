@@ -33,7 +33,7 @@ priv fn close_for(mut c: Connection, error: TransportError, frame_type: u64) {
     start_closing(mut c, CloseMessage { error, frame_type }, .Transport { error, reason: "", by_peer: false })
 }
 
-/// Closes because TLS refused what the server said (RFC 9001 section 4.8).
+/// Closes because TLS refused what the peer said (RFC 9001 section 4.8).
 priv fn refuse_handshake(mut c: Connection, error: bquic.tls.HandshakeError) {
     // The frame at fault was CRYPTO.
     start_closing(mut c, CloseMessage { error: error.transport_error(), frame_type: 0x06 }, .Tls(error))
@@ -48,8 +48,8 @@ priv fn announce_end(mut c: Connection, move cause: CloseCause) {
 /// Enters the closing state (RFC 9000 section 10.2.1).
 priv fn start_closing(mut c: Connection, move message: CloseMessage, move cause: CloseCause) {
     if !(c.phase is .Open) { return }
-    // If nothing has gone out, there is nobody to tell.
-    if c.recovery.spaces[0].largest_sent is .None { return end_silently(mut c, move cause) }
+    // If a client has sent nothing, there is nobody to tell.
+    if !is_server(c) && c.recovery.spaces[0].largest_sent is .None { return end_silently(mut c, move cause) }
     announce_end(mut c, move cause)
     c.closing = message
     c.closing.due = true
@@ -89,25 +89,31 @@ priv fn answer_while_closing(mut c: Connection, kind: PacketKind) {
     if c.closing.answered & (c.closing.answered - 1) == 0 { c.closing.due = true }
 }
 
-/// Builds a datagram with our CONNECTION_CLOSE at every level the server might need it at (RFC 9000
+/// Builds a datagram with our CONNECTION_CLOSE at every level the peer might need it at (RFC 9000
 /// section 10.2.3).
 ///
 /// That is the highest one. A server that hasn't seen our Finished can't read 1-RTT packets, so until
 /// the handshake is confirmed a Handshake packet says it too. An Initial never needs to join them: we
-/// have Handshake keys only once the server does.
+/// have Handshake keys only once the server does. But a server can't tell which keys its client has, and
+/// uses all of its own.
+///
+/// It waits while the amplification limit lets nothing out.
 priv fn build_close(mut c: Connection, mut batch: Batch) fails { Unencodable } {
+    let limit = datagram_limit(c)
+    if limit == 0 { return }
     c.closing.due = false
     let top: u64 = if c.keys[2] is .Some(_) { 2 } else if c.keys[1] is .Some(_) { 1 } else { 0 }
-    let first: u64 = if top == 2 && c.keys[1] is .Some(_) { 1 } else { top }
+    let first: u64 = if c.keys[1] is .None { top } else if is_server(c) && c.keys[0] is .Some(_) { 0 } else { 1 }
     for s in first..=top {
         if !can_seal(c, s, 1) { return }
     }
     for s in first..=top {
         let h = next_header(c, SPACES[s])?
-        let room = packet_room(c.writer, batch, h, initial_token(c.token, s).len(), MAX_DATAGRAM)?
+        let room = packet_room(c.writer, batch, h, initial_token(c.token, s).len(), limit)?
         c.frames.clear()
         c.sent_frames.clear()
-        let reason = Chunk { at: 0, len: c.closing.reason.len() }
+        // Besides the reason it can take 11 bytes.
+        let reason = Chunk { at: 0, len: if c.closing.reason.len() + 11 <= room { c.closing.reason.len() } else { 0 } }
         let source = std.bytes.of_str(c.closing.reason)
         let frame: Frame = if c.closing.application is .Some(code) {
             // Others could read an application's code in a lower level (RFC 9000 section 10.2.3).
@@ -116,6 +122,6 @@ priv fn build_close(mut c: Connection, mut batch: Batch) fails { Unencodable } {
             .Close { error: c.closing.error, frame_type: c.closing.frame_type, reason: Chunk {} }
         }
         write_frame(mut c.frames, frame, source)?
-        seal_frames(mut c, mut batch, h, room, false, s == top)?
+        seal_frames(mut c, mut batch, h, room, limit, false, s == top)?
     }
 }

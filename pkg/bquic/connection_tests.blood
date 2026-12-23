@@ -265,7 +265,7 @@ test "a long ACK beside a long Retry token leaves room for the ClientHello" {
     c.receive(mut retry_for(c, id, Vec.filled(MAX_TOKEN_LEN, 1u8), 0)?, at_ms(10))
     let s = new_server(usual_server())
     defer wipe_server(move s)
-    set_server_keys(mut s, 0, .Some(server_initial_keys(id)))
+    set_server_keys(mut s, 0, .Some(initial_keys(.Server, id)))
     s.client_id = c.local_id
     // Packet numbers so far apart that an ACK of them all would fill a packet.
     for _ in 0..40 {

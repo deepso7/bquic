@@ -152,7 +152,7 @@ priv fn handle_events(mut w: Watch, mut c: Connection) {
 /// Checks everything a peer could make grow, and what must hold between the streams' numbers.
 priv fn check_streams(mut w: Watch, c: Connection) {
     let st = c.streams
-    let ours = st.kinds[0].opened + st.kinds[2].opened
+    let ours = st.kinds[kind_of(st.role, .Bidi)].opened + st.kinds[kind_of(st.role, .Uni)].opened
     if st.slots.len() > ours + st.limits.bidi_streams + st.limits.uni_streams { blame(mut w, "too many streams") }
     if event_count(c.events) > 3 * st.slots.len() + 4 || st.ready.len() > st.slots.len() { blame(mut w, "too many events or streams in line") }
     if st.received - st.consumed > st.limits.connection_window || st.received > st.limit { blame(mut w, "too much received") }
@@ -436,7 +436,7 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
             11 => c.ping()
             12 => {
                 // What anyone on the path can forge, once it must be ignored.
-                if c.server_id is .Some(_) {
+                if c.peer_id is .Some(_) {
                     match t.pick(3) {
                         0 => c.receive(mut retry_for(c, id_of(b"imposter"), b"token", 0)?, at_ms(ms))
                         1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))

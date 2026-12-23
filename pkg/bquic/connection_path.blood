@@ -1,0 +1,181 @@
+/// A server's client that turns up at another address (RFC 9000 section 9), most likely because a NAT
+/// forgot about it.
+///
+/// We send there from the first packet on, but no more than the amplification limit allows until the
+/// client has answered a PATH_CHALLENGE. If it doesn't, we go back to the last address that was
+/// validated. A copy that someone else forwarded faster than the original can't take the connection away
+/// either: the address before is asked too, and the next packet from there takes us back.
+///
+/// We tell clients not to move on purpose, so one that only probes another path gets no answer there.
+namespace bquic
+
+/// The most PATH_CHALLENGE frames sent to an address. By then the wait has doubled as often.
+priv const MAX_ASKED: u64 = 8
+
+/// Finding out whether the client is where its packets now come from (RFC 9000 section 8.2).
+priv struct Validation {
+    /// The last address that was validated.
+    priv before: std.sys.SocketAddr
+    /// Whether that has to be asked, which it is once (RFC 9000 section 9.3.3).
+    priv before_due: bool = true
+    /// When to give up.
+    priv until: std.time.Instant
+    /// When to ask again, and how long after that.
+    priv again_at: std.time.Instant
+    priv wait: std.time.Duration
+    priv due: bool = true
+    /// The number of the first PATH_CHALLENGE, how many there were, and one bit for each that went in a
+    /// full-sized datagram.
+    priv first: u64
+    priv asked: u64 = 0
+    priv full: u64 = 0
+}
+
+priv fn begin_validation(c: Connection, before: std.sys.SocketAddr) -> Validation {
+    let wait = pto_interval(c.recovery, .Application)
+    // The new path may be slower, so it gets as much as one of which nothing is known (RFC 9000 section
+    // 8.2.4).
+    let longest = std.num.max<i64>(wait.ns, base_pto(RttEstimator {}).ns)
+    Validation {
+        before,
+        until: later(c.clock, std.time.nanos(longest.to_u64().saturating_mul(3))),
+        again_at: later(c.clock, wait),
+        wait,
+        first: c.challenge_count,
+    }
+}
+
+/// Deals with an authentic, new 1-RTT packet that came from somewhere else. Its frames are in
+/// `c.payload`. Returns whether to go on with it.
+priv fn heed_stray(mut c: Connection, number: u64, from: Datagram) -> bool {
+    let probes = is_probing(c.payload)
+    let is_newest = !(c.seen[2].largest is .Some(top) && number < top)
+    // Only the newest packet says where the client is (RFC 9000 section 9.3).
+    if !probes && is_newest {
+        move_to(mut c, from.peer, from.len)
+        return true
+    }
+    // A late packet from before a move, or the answer of the address before. Anything else that probes
+    // comes from a client that ignores disable_active_migration, and is dropped (RFC 9000 section 9).
+    !probes || (c.validation is .Some(v) && v.before == from.peer)
+}
+
+/// Whether a packet has only frames that say nothing about where the client is (RFC 9000 section 9.1).
+priv fn is_probing(payload: [u8]) -> bool {
+    let at: u64 = 0
+    loop {
+        match (try next_frame(payload, mut at, .OneRtt)) {
+            .Ok(.Some(frame)) => if !(frame is .Padding(_) | .PathChallenge(_) | .PathResponse(_) | .NewConnectionId { .. }) { return false }
+            .Ok(.None) => return true
+            // It will close the connection.
+            .Err(_) => return false
+        }
+    }
+}
+
+/// Sends to `address` from now on, from which `received` bytes have come.
+priv fn move_to(mut c: Connection, address: std.sys.SocketAddr, received: u64) {
+    let before = if c.validation is .Some(v) { v.before } else { c.path.address }
+    if address == before {
+        // It never left, or came back.
+        settle_at(mut c, before)
+    } else {
+        c.path = Path { address, received }
+        c.validation = .Some(begin_validation(c, before))
+        c.probe[2] = true
+    }
+    c.is_stray = false
+    heed_limit(mut c)
+}
+
+/// Stays at an address that was validated before.
+priv fn settle_at(mut c: Connection, address: std.sys.SocketAddr) {
+    c.path = Path { address, validated: true }
+    c.validation = .None
+    c.probe[2] = true
+}
+
+/// Asks again, or gives up, if it is time.
+priv fn check_validation(mut c: Connection) {
+    let .Some(v) = c.validation.clone() else { return }
+    if v.until <= c.clock {
+        settle_at(mut c, v.before)
+        return heed_limit(mut c)
+    }
+    if v.again_at > c.clock { return }
+    while v.again_at <= c.clock {
+        v.wait = std.time.nanos(v.wait.ns.to_u64().saturating_mul(2))
+        v.again_at = later(v.again_at, v.wait)
+    }
+    if v.asked < MAX_ASKED {
+        v.due = true
+        c.probe[2] = true
+    }
+    c.validation = .Some(v)
+}
+
+priv fn is_challenge_due(c: Connection) -> bool { c.validation is .Some(v) && v.due }
+
+/// Adds the next PATH_CHALLENGE to `c.frames`.
+priv fn write_challenge(mut c: Connection, is_full: bool) fails { Unencodable } {
+    let .Some(v) = c.validation.clone() else { return }
+    write_frame(mut c.frames, .PathChallenge { data: challenge_data(c, v.first + v.asked) }, b"")?
+    if is_full { v.full = v.full | (1 << v.asked) }
+    v.asked += 1
+    v.due = false
+    c.challenge_count += 1
+    c.validation = .Some(v)
+}
+
+/// What nobody can guess who hasn't received it (RFC 9000 section 8.2.1).
+priv fn challenge_data(c: Connection, number: u64) -> [u8; 8] {
+    let data: [u8; 8] = [0; 8]
+    tls.hkdf_expand(.Sha256, c.challenge_secret, "path $number", mut data)
+    data
+}
+
+/// A PATH_RESPONSE, wherever it came from (RFC 9000 section 8.2.3).
+priv fn take_path_response(mut c: Connection, data: [u8; 8]) {
+    let .Some(v) = c.validation.clone() else { return }
+    for i in 0..v.asked {
+        if !std.crypto.ct_eq_fixed(challenge_data(c, v.first + i), data) { continue }
+        if !c.path.validated {
+            c.path.validated = true
+            // Another port is the same path (RFC 9000 section 9.4).
+            if c.path.address.ip() != v.before.ip() { change_path(mut c.recovery, c.clock) }
+            heed_limit(mut c)
+        }
+        // The client is there, but it is yet to be seen whether a full-sized datagram gets through.
+        if (v.full >> i) & 1 == 1 {
+            c.validation = .None
+        } else {
+            c.validation = .Some(Validation { before_due: v.before_due, ..begin_validation(c, v.before) })
+            c.probe[2] = true
+        }
+        return
+    }
+}
+
+/// Builds a datagram with a PATH_CHALLENGE for the address before the last move, if that is owed one. It
+/// isn't in flight: if nobody is there any more, that says nothing about the new path.
+priv fn ask_before(mut c: Connection, mut batch: Batch) fails { Unencodable } {
+    let .Some(v) = c.validation.clone() else { return }
+    if !v.before_due || !can_seal(c, 2, SEALS_KEPT_BACK) { return }
+    v.before_due = false
+    let before = v.before
+    c.validation = .Some(v)
+    let h = next_header(c, .Application)?
+    let room = packet_room(c.writer, batch, h, 0, MAX_DATAGRAM)?
+    c.frames.clear()
+    // The answer changes nothing by itself. A number of its own keeps it from passing for one from the new
+    // address.
+    write_frame(mut c.frames, .PathChallenge { data: challenge_data(c, std.u64.MAX - c.challenge_count) }, b"")?
+    c.frames.resize(room, 0)
+    let start = batch.bytes.len()
+    {
+        let .Some(keys) = c.keys[2] else { return }
+        seal_packet(mut c.writer, mut batch, h, b"", keys.seal, c.frames, b"", b"", .Some(before))?
+    }
+    c.sealed[2] += 1
+    packet_built(mut c.recovery, .Application, .Passive, batch.bytes.len() - start, [], true)
+}

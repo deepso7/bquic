@@ -1,14 +1,42 @@
 /// The handshake of a `Connection`: TLS, keys, Retry and Version Negotiation.
+///
+/// Both sides pass CRYPTO data to TLS in the same way. `continue_as_client` and `continue_as_server` do
+/// what follows from it.
 namespace bquic
 
 /// The longest Retry token accepted. Every Initial carries it, and needs room for more in its 1200
 /// bytes.
 priv const MAX_TOKEN_LEN: u64 = 1000
 
+/// The TLS handshake of either side. One of them has an item and the other none: a `Vec` is what lets a
+/// linear value be changed in place.
+priv linear struct Handshake {
+    priv client: Vec<bquic.tls.ClientHandshake>
+    priv server: Vec<bquic.tls.ServerHandshake>
+}
+
+priv fn client_handshake(move h: bquic.tls.ClientHandshake) -> Handshake {
+    let client: Vec<bquic.tls.ClientHandshake> = Vec.new_linear()
+    client.push_linear(move h)
+    Handshake { client, server: Vec.new_linear() }
+}
+
+priv fn server_handshake(move h: bquic.tls.ServerHandshake) -> Handshake {
+    let server: Vec<bquic.tls.ServerHandshake> = Vec.new_linear()
+    server.push_linear(move h)
+    Handshake { client: Vec.new_linear(), server }
+}
+
+priv fn wipe_handshake(move h: Handshake) {
+    let Handshake { client, server } = h
+    client.drain_with { move h => h.wipe() }
+    server.drain_with { move h => h.wipe() }
+}
+
 /// Queues what TLS wants to send in `space`.
 priv fn queue_crypto(mut c: Connection, space: Space) {
     let out = std.bytes.Bytes.new()
-    c.handshake.take_output(crypto_level(space), mut out)
+    if is_server(c) { c.handshake.server[0].take_output(crypto_level(space), mut out) } else { c.handshake.client[0].take_output(crypto_level(space), mut out) }
     queue_data(mut c.output[space_index(space)], out)
 }
 
@@ -20,8 +48,16 @@ priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fa
     }
     let ready = std.bytes.Bytes.new()
     if read_in_order(mut c.input[s], mut ready, std.u64.MAX) == 0 { return }
-    c.handshake.receive(crypto_level(space), ready)?
-    match move c.handshake.take_secrets(.Handshake) {
+    if is_server(c) {
+        c.handshake.server[0].receive(crypto_level(space), ready)?
+        return continue_as_server(mut c)?
+    }
+    c.handshake.client[0].receive(crypto_level(space), ready)?
+    continue_as_client(mut c)?
+}
+
+priv fn continue_as_client(mut c: Connection) fails { FrameError } {
+    match move c.handshake.client[0].take_secrets(.Handshake) {
         .Some(secrets) => {
             install_keys(mut c, .Handshake, move secrets)
             c.recovery.has_handshake_keys = true
@@ -30,11 +66,11 @@ priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fa
     }
     // A HelloRetryRequest asks for a second ClientHello.
     queue_crypto(mut c, .Initial)
-    if !c.handshake.is_complete() || c.connected { return }
+    if !c.handshake.client[0].is_complete() || c.connected { return }
 
     // Before our Finished goes out, which would tell the server that all is well.
     accept_parameters(mut c) catch { error => fail FrameError { error, frame_type: 0x06 } }
-    match move c.handshake.take_secrets(.OneRtt) {
+    match move c.handshake.client[0].take_secrets(.OneRtt) {
         .Some(secrets) => install_keys(mut c, .Application, move secrets)
         .None => {}
     }
@@ -44,9 +80,57 @@ priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fa
     announce_streams(mut c.streams, mut c.events)
 }
 
+priv fn continue_as_server(mut c: Connection) fails { FrameError } {
+    // A ServerHello, or a HelloRetryRequest.
+    queue_crypto(mut c, .Initial)
+    match move c.handshake.server[0].take_handshake_secrets() {
+        .Some(secrets) => {
+            install_keys(mut c, .Handshake, move secrets)
+            c.recovery.has_handshake_keys = true
+            // Nothing vouches for them until the handshake is complete, but they say how much may be sent
+            // before that (RFC 9001 section 8.2).
+            accept_parameters(mut c) catch { error => fail FrameError { error, frame_type: 0x06 } }
+            queue_crypto(mut c, .Handshake)
+        }
+        .None => {}
+    }
+    match move c.handshake.server[0].take_send_secret() {
+        .Some(secret) => {
+            wipe_keys(std.mem.replace(mut c.keys[2], .Some(sealing_keys(secret))))
+            begin_updates(mut c.updates, move secret)
+        }
+        .None => {}
+    }
+    match move c.handshake.server[0].take_receive_secret() {
+        .Some(secret) => complete_as_server(mut c, move secret)
+        .None => {}
+    }
+}
+
+/// The client's Finished came, so the handshake is complete, and for a server that is confirmed too (RFC
+/// 9001 section 4.1.2).
+priv fn complete_as_server(mut c: Connection, move secret: TrafficSecret) {
+    match move std.mem.replace(mut c.keys[2], .None) {
+        .Some(keys) => {
+            wipe_key(std.mem.replace(mut keys.open, .Some(secret.packet_key())))
+            wipe_header_key(std.mem.replace(mut keys.open_header, .Some(secret.header_key())))
+            wipe_keys(std.mem.replace(mut c.keys[2], .Some(move keys)))
+        }
+        .None => {}
+    }
+    complete_updates(mut c.updates, move secret)
+    c.keys_came = true
+    c.connected = true
+    c.connect_by = .None
+    c.done_due = true
+    let _ = push_event(mut c.events, .Connected)
+    announce_streams(mut c.streams, mut c.events)
+    confirm(mut c, c.clock)
+}
+
 priv fn install_keys(mut c: Connection, space: Space, move secrets: bquic.tls.LevelSecrets) {
     let (client, server) = secrets.into_parts()
-    let keys = client_keys(client, server)
+    let keys = if is_server(c) { space_keys(server, client) } else { space_keys(client, server) }
     if space is .Application { start_updates(mut c.updates, client, server) }
     client.wipe()
     server.wipe()
@@ -54,36 +138,48 @@ priv fn install_keys(mut c: Connection, space: Space, move secrets: bquic.tls.Le
     c.keys_came = true
 }
 
-/// Compares the connection IDs in the server's transport parameters with those on the wire (RFC 9000
+/// Compares the connection IDs in the peer's transport parameters with those on the wire (RFC 9000
 /// section 7.3), and takes over the rest.
 priv fn accept_parameters(mut c: Connection) fails { TransportError } {
-    let .Some(peer) = c.handshake.peer() else { fail .InternalError }
-    let p = peer.transport_parameters
-    if p.original_destination_connection_id != .Some(c.original_id) { fail .TransportParameterError }
-    if c.server_id != .Some(p.initial_source_connection_id) { fail .TransportParameterError }
-    if p.retry_source_connection_id != c.retry_id { fail .TransportParameterError }
+    let p = peer_parameters(c) ?? fail .InternalError
+    if c.peer_id != .Some(p.initial_source_connection_id) { fail .TransportParameterError }
+    if !is_server(c) {
+        if p.original_destination_connection_id != .Some(c.original_id) { fail .TransportParameterError }
+        if p.retry_source_connection_id != c.retry_id { fail .TransportParameterError }
+    }
 
-    // The shorter of the two timeouts. Zero means the server has none.
+    // The shorter of the two timeouts. Zero means the peer has none.
     let ours = c.idle_timeout.ns.to_u64() / 1_000_000
     if p.max_idle_timeout_ms != 0 && p.max_idle_timeout_ms < ours {
         c.idle_timeout = std.time.Duration { ns: p.max_idle_timeout_ms.to_i64() * 1_000_000 }
     }
     set_peer_ack_delay(mut c.recovery, p.ack_delay_exponent, std.time.Duration { ns: p.max_ack_delay_ms.to_i64() * 1_000_000 })
+    // Only a server has a token or a preferred address.
     c.peer_ids.active[0].reset_token = p.stateless_reset_token
     // We don't move there, but its connection ID is issued like any other (RFC 9000 section 5.1.1).
     if p.preferred_address is .Some(a) {
         add_peer_id(mut c.peer_ids, PeerId { sequence: 1, id: a.connection_id, reset_token: .Some(a.stateless_reset_token) }, 0)?
     }
-    // Local and remote are as the server sees it (RFC 9000 section 18.2).
-    c.streams.first_limits = [
-        p.initial_max_stream_data_bidi_remote, p.initial_max_stream_data_bidi_local, p.initial_max_stream_data_uni, 0,
-    ]
+    // Local and remote are as the peer sees it (RFC 9000 section 18.2).
+    let ours = c.recovery.role
+    c.streams.first_limits[kind_of(ours, .Bidi)] = p.initial_max_stream_data_bidi_remote
+    c.streams.first_limits[kind_of(other_role(ours), .Bidi)] = p.initial_max_stream_data_bidi_local
+    c.streams.first_limits[kind_of(ours, .Uni)] = p.initial_max_stream_data_uni
     c.streams.send_limit = p.initial_max_data
-    c.streams.kinds[0].limit = p.initial_max_streams_bidi
-    c.streams.kinds[2].limit = p.initial_max_streams_uni
+    c.streams.kinds[kind_of(ours, .Bidi)].limit = p.initial_max_streams_bidi
+    c.streams.kinds[kind_of(ours, .Uni)].limit = p.initial_max_streams_uni
 }
 
-/// The server has confirmed the handshake (RFC 9001 sections 4.1.2 and 4.9.2).
+priv fn peer_parameters(c: Connection) -> Option<bquic.tls.TransportParameters> {
+    if is_server(c) {
+        let .Some(client) = c.handshake.server[0].client() else { return .None }
+        return .Some(client.transport_parameters.clone())
+    }
+    let .Some(server) = c.handshake.client[0].peer() else { return .None }
+    .Some(server.transport_parameters.clone())
+}
+
+/// The handshake is confirmed (RFC 9001 sections 4.1.2 and 4.9.2).
 priv fn confirm(mut c: Connection, now: std.time.Instant) {
     if c.confirmed { return }
     c.confirmed = true
@@ -113,13 +209,13 @@ priv fn forget_probes(mut c: Connection, space: Space, now: std.time.Instant) {
 /// Starts again with the token and connection ID of a Retry packet, if it is the first, comes before
 /// anything else, and has the right tag (RFC 9000 section 17.2.5). `datagram` is the whole packet.
 priv fn take_retry(mut c: Connection, datagram: [u8], dcid: ConnectionId, scid: ConnectionId, token: Chunk) -> bool {
-    if !(c.phase is .Open) || c.server_id is .Some(_) || c.retry_id is .Some(_) { return false }
+    if is_server(c) || !(c.phase is .Open) || c.peer_id is .Some(_) || c.retry_id is .Some(_) { return false }
     if dcid != c.local_id || scid == c.original_id || token.len > MAX_TOKEN_LEN { return false }
     if !verify_retry(c.original_id.view_of(), datagram) { return false }
     c.retry_id = .Some(scid)
     c.token.push_bytes(chunk_bytes(datagram, token))
     c.peer_ids.active[0].id = scid
-    wipe_keys(std.mem.replace(mut c.keys[0], .Some(client_initial_keys(scid))))
+    wipe_keys(std.mem.replace(mut c.keys[0], .Some(initial_keys(.Client, scid))))
     c.sealed[0] = 0
     c.active_at = c.clock
     c.asked = false
@@ -132,7 +228,7 @@ priv fn take_retry(mut c: Connection, datagram: [u8], dcid: ConnectionId, scid: 
 /// Gives up if the server speaks other versions but not ours (RFC 9000 section 6.2). Nobody vouches
 /// for this packet, so it only counts before any other, and must repeat both our connection IDs.
 priv fn take_version_negotiation(mut c: Connection, datagram: [u8], dcid: Chunk, scid: Chunk, versions: Chunk) -> bool {
-    if !(c.phase is .Open) || c.server_id is .Some(_) || c.retry_id is .Some(_) { return false }
+    if is_server(c) || !(c.phase is .Open) || c.peer_id is .Some(_) || c.retry_id is .Some(_) { return false }
     if !chunk_bytes(datagram, dcid).eq(c.local_id.view_of()) { return false }
     if !chunk_bytes(datagram, scid).eq(c.original_id.view_of()) { return false }
     if offers_version(datagram, versions, VERSION_1) { return false }

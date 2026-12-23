@@ -193,19 +193,11 @@ priv fn server_keys(client: [u8], server: [u8]) -> SpaceKeys fails { ServerBroke
     defer ours.wipe()
     let theirs = TrafficSecret.new(.Aes128GcmSha256, client) ?? fail ServerBroken {}
     defer theirs.wipe()
-    client_keys(ours, theirs)
+    space_keys(ours, theirs)
 }
 
 priv fn set_server_keys(mut s: TestServer, i: u64, move keys: Option<SpaceKeys>) {
     wipe_keys(std.mem.replace(mut s.keys[i], move keys))
-}
-
-priv fn server_initial_keys(dcid: ConnectionId) -> SpaceKeys {
-    let (client, server) = InitialSecrets.new(dcid.view_of()).into_parts()
-    let keys = client_keys(server, client)
-    client.wipe()
-    server.wipe()
-    keys
 }
 
 /// Derives 1-RTT keys up to `generation` (RFC 9001 section 6.1).
@@ -283,7 +275,7 @@ priv fn server_receive(mut s: TestServer, datagram: [u8], now: std.time.Instant)
         let n = space_index(space)
         // A new client's keys follow from where it sends.
         let is_new = space is .Initial && s.keys[0] is .None && s.reply.is_empty()
-        if is_new { set_server_keys(mut s, 0, .Some(server_initial_keys(p.dcid))) }
+        if is_new { set_server_keys(mut s, 0, .Some(initial_keys(.Server, p.dcid))) }
         let payload = std.bytes.Bytes.new()
         let .Some(number) = server_open(mut s, mut reader, mut batch, i, mut payload)? else {
             if is_new { set_server_keys(mut s, 0, .None) }
@@ -317,9 +309,11 @@ priv fn server_open(mut s: TestServer, mut reader: PacketReader, mut batch: Batc
     let .Some(space) = received_space(p.kind) else { return .None }
     let n = space_index(space)
     let .Some(keys) = s.keys[n] else { return .None }
-    let .Some(h) = uncover_packet(mut reader, mut batch, i, keys.open_header, s.seen[n].largest) else { return .None }
+    let .Some(open) = keys.open else { return .None }
+    let .Some(open_header) = keys.open_header else { return .None }
+    let .Some(h) = uncover_packet(mut reader, mut batch, i, open_header, s.seen[n].largest) else { return .None }
     if n < 2 {
-        let opened: Option<()> = try open_packet(reader, batch, i, h, keys.open, mut payload)
+        let opened: Option<()> = try open_packet(reader, batch, i, h, open, mut payload)
         return if opened is .Some(_) { .Some(h.number) } else { .None }
     }
     // Every generation it can be.
@@ -327,7 +321,8 @@ priv fn server_open(mut s: TestServer, mut reader: PacketReader, mut batch: Batc
     for generation in from..=s.opening + 1 {
         if h.key_phase != (generation & 1 == 1) { continue }
         make_generation(mut s, generation)?
-        let opened: Option<()> = try open_packet(reader, batch, i, h, s.generations[generation].open, mut payload)
+        let .Some(open) = s.generations[generation].open else { return .None }
+        let opened: Option<()> = try open_packet(reader, batch, i, h, open, mut payload)
         if opened is .None { continue }
         note_generation(mut s, generation, h.number)?
         return .Some(h.number)

@@ -1,0 +1,23 @@
+/// Where the peer is, and how much may be sent there (RFC 9000 section 8).
+namespace bquic
+
+/// How many times what it received a server may send to an address before it is validated (RFC 9000
+/// section 8).
+priv const AMPLIFICATION: u64 = 3
+
+/// The peer's address.
+@derive(Copy)
+priv struct Path {
+    pub address: std.sys.SocketAddr
+    /// Whether the peer was seen to receive there. A client takes this for granted.
+    pub validated: bool = false
+    /// The size of the datagrams from and to it, which only counts until it is validated.
+    pub received: u64 = 0
+    pub sent: u64 = 0
+}
+
+/// How many bytes may be sent there.
+priv fn path_room(p: Path) -> u64 {
+    if p.validated { return std.u64.MAX }
+    p.received.saturating_mul(AMPLIFICATION).saturating_sub(p.sent)
+}

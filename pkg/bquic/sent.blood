@@ -18,6 +18,7 @@ priv enum SentFrame {
     Crypto { range: ByteRange }
     /// A RETIRE_CONNECTION_ID frame.
     RetireConnectionId { sequence: u64 }
+    HandshakeDone
     /// A STREAM frame, and whether it ended the stream.
     Stream { stream: Stream, range: ByteRange, fin: bool }
     ResetStream { stream: Stream }
@@ -38,7 +39,8 @@ priv enum SentKind {
     Eliciting
     /// In flight only because it has PADDING, including any that `seal_packet` added.
     Padded
-    /// Nothing but ACK and CONNECTION_CLOSE frames. Not in flight.
+    /// Nothing but ACK and CONNECTION_CLOSE frames, or sent to an address no longer in use. Not in
+    /// flight.
     Passive
 }
 

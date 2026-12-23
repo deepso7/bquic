@@ -1,0 +1,77 @@
+/// What a server is made from, and how one of its connections starts.
+namespace bquic
+
+/// What a server needs to know to answer clients.
+pub struct ServerConfig {
+    /// Certificates and their keys, from `tls.ServerIdentity.from_pem`. One alone is used whatever name a
+    /// client asks for. Of several, each needs the `names` it is for, and a client that asks for another
+    /// name or for none is refused.
+    pub identities: Vec<tls.ServerIdentity>
+    /// Application protocols, most preferred first. There must be at least one.
+    pub alpn: Vec<str>
+    /// How long nothing may arrive before a connection ends, at least 1 ms. The client can shorten it, and
+    /// it is never less than three probe timeouts (RFC 9000 section 10.1).
+    pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// How long a client has to complete the handshake.
+    pub handshake_timeout: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+    /// What each client may send and open.
+    pub limits: Limits = Limits {}
+    /// The most connections at once, counting those that have ended until late packets are dealt with.
+    /// More clients are refused.
+    pub max_connections: u64 = 10_000
+    /// The most of them that may still be in the handshake. While there are as many, first packets of new
+    /// clients are ignored, and they try again.
+    pub max_handshakes: u64 = 1000
+}
+
+/// The first Initial of a client, as far as it can be read by anyone.
+@derive(Copy)
+priv struct FirstPacket {
+    pub address: std.sys.SocketAddr
+    /// The ID that the client made up for us.
+    pub dcid: ConnectionId
+}
+
+/// The parts of a connection that its server makes up.
+priv struct ServerSecrets {
+    pub id: ConnectionId
+    pub reset_token: [u8; 16]
+    pub seed: [u8; 32]
+}
+
+/// A connection for a client that is yet to be heard. Hand it the datagram that `first` is from: if there
+/// was a good Initial in it, `is_begun`.
+///
+/// `parameters` are from `own_parameters`.
+priv fn server_connection(
+    config: bquic.tls.SharedServerConfig,
+    parameters: bquic.tls.TransportParameters,
+    limits: Limits,
+    connect_by: std.time.Instant,
+    first: FirstPacket,
+    secrets: ServerSecrets,
+    now: std.time.Instant,
+) -> Connection fails { bquic.tls.ParameterError } {
+    let own = bquic.tls.TransportParameters {
+        original_destination_connection_id: .Some(first.dcid),
+        stateless_reset_token: .Some(secrets.reset_token),
+        // One connection ID is all a client gets, and it must not use that on two paths (RFC 9000 section
+        // 9.5).
+        disable_active_migration: true,
+        initial_source_connection_id: secrets.id,
+        ..parameters
+    }
+    let tls_seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut tls_seed)
+    tls.hkdf_expand(.Sha256, secrets.seed, "tls", mut tls_seed)
+    let handshake = bquic.tls.ServerHandshake.new(config, own, tls_seed)?
+    let idle_timeout = std.time.millis(parameters.max_idle_timeout_ms.to_i64())
+    let c = new_connection(.Server, Path { address: first.address }, server_handshake(move handshake), secrets.id, first.dcid, limits, idle_timeout, now)
+    c.connect_by = .Some(connect_by)
+    tls.hkdf_expand(.Sha256, secrets.seed, "path", mut c.challenge_secret)
+    heed_limit(mut c)
+    c
+}
+
+/// Whether an authentic Initial has come.
+priv fn is_begun(c: Connection) -> bool { c.peer_id is .Some(_) }
