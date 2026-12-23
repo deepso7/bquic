@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Blood refuses to compile a package's C code against headers that are links to somewhere else.
 RUN find /usr/include -type l | while read -r link; do target=$(readlink -f "$link"); \
     case "$target" in /usr/include/*) ;; *) rm "$link"; cp -rL "$target" "$link" ;; esac; done
-ARG BLOOD=0.0.19
+ARG BLOOD=0.0.20
 RUN set -e; case "$(uname -m)" in x86_64) host=linux-x86_64 ;; *) host=linux-arm64 ;; esac; \
     base=https://github.com/anomalyco/blood/releases/download/v$BLOOD; file=blood-$BLOOD-$host.tar.gz; \
     cd /tmp; curl -fsSLO "$base/$file"; curl -fsSLO "$base/SHA256SUMS.txt"; \

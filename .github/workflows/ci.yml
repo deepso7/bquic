@@ -31,8 +31,8 @@ jobs:
       - name: Install Blood
         shell: bash
         env:
-          # The commit that anomalyco/blood v0.0.19 was released from.
-          INSTALLER_COMMIT: 2d107f137191b2c89b36998034017627a48fbf34
+          # The commit that anomalyco/blood v0.0.20 was released from.
+          INSTALLER_COMMIT: aca318dd3399d2e5fd63f1c4ac201eb34419c615
         run: |
           version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
