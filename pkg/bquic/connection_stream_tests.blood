@@ -1,0 +1,831 @@
+/// Streams of a `Connection` against the scripted server.
+namespace bquic
+
+/// Runs an application to its end on a fresh connection.
+priv fn check_app(mut t: std.Tape, script: ServerScript, limits: Limits, mut app: App, weather: Weather, rounds: u64) -> Outcome
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let c = limited_client(600_000, limits)?
+    defer c.wipe()
+    let s = new_server(script)
+    defer wipe_server(move s)
+    s.streams.echoes = app.up == app.down
+    s.streams.download = app.down
+    for n in 0..app.served { server_opens(mut s, if n % 2 == 0 { .Bidi } else { .Uni }, n / 2, app.served_len) }
+    let done = run_with_app(mut t, mut c, mut s, mut app, weather, 0, rounds)
+    assert s.faults == [] && app.faults == []
+    let .Some(done) = done else { fail NotFound {} }
+    assert done.events == [.Connected] && app_is_done(app)
+    // Nothing is left of any stream, and all credit was given back.
+    for kind in c.streams.kinds { assert kind.open.len() == 0 }
+    assert c.streams.received == c.streams.consumed && c.streams.ready.len() == 0
+    app.slots = c.streams.slots.len()
+    done
+}
+
+priv const TINY: Limits = Limits { stream_window: 700, connection_window: 1000, bidi_streams: 2, uni_streams: 2, send_buffer: 900 }
+
+/// A client and a server that allows it as much as this, with the handshake confirmed.
+priv fn stream_pair(limits: Limits, stream_window: u64, connection_window: u64, streams: u64) -> Pair
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let client = limited_client(1_000_000, limits)?
+    errdefer client.wipe()
+    let server = new_server(stream_server(stream_window, connection_window, streams))
+    errdefer wipe_server(move server)
+    let .Some(done) = run_network(mut no_chance(), mut client, mut server, Weather {}, 0) else { fail NotFound {} }
+    assert done.confirmed && done.ms < 1000 && done.events == [.Connected]
+    Pair { client, server }
+}
+
+/// Gives the client one packet with these frames, whose data comes from `flow_bytes`.
+priv fn tell_frames(mut p: Pair, frames: Vec<Frame>) fails { ServerBroken, Unencodable, Unsampleable } {
+    let out = std.bytes.Bytes.new()
+    for f in frames {
+        if f is .Stream { stream, offset, data, fin } {
+            write_stream_header(mut out, stream, offset, data.len, fin, false)?
+            out.push_bytes(flow_bytes(stream, offset, data.len))
+        } else {
+            write_frame(mut out, f, b"")?
+        }
+    }
+    tell(mut p, 1000, out)?
+}
+
+/// A STREAM frame.
+priv fn data_frame(stream: Stream, offset: u64, len: u64, fin: bool) -> Frame { .Stream { stream, offset, data: Chunk { at: 0, len }, fin } }
+
+priv fn all_events(mut c: Connection) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while c.event() is .Some(e) { out.push(e) }
+    out
+}
+
+/// The frames that the client sends now, but for STREAM, ACK and PADDING.
+priv fn control_frames(mut p: Pair) -> Vec<Frame> fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed } {
+    p.server.frames.clear()
+    pass_on(mut p.client, mut p.server, 1000)?
+    [f.frame for f in p.server.frames]
+}
+
+/// The server has everything that was sent.
+priv fn acknowledge_all(mut p: Pair) fails { NotFound, ServerBroken, Unencodable, Unsampleable } {
+    let top = p.client.recovery.spaces[2].largest_sent ?? fail NotFound {}
+    let ack = std.bytes.Bytes.new()
+    write_ack(mut ack, [AckRange { smallest: 0, largest: top }], 0, .None)?
+    tell(mut p, 1000, ack)?
+}
+
+/// Everything in flight is lost.
+priv fn lose_all(mut c: Connection) {
+    c.recovery.resend.clear()
+    for i in 0..queue_len(c.recovery.spaces[2].packets) { copy_frames(c.recovery.spaces[2], c.recovery.spaces[2].packets.items[c.recovery.spaces[2].packets.head + i], mut c.recovery.resend) }
+    forget_sent(mut c.recovery.spaces[2])
+    c.recovery.acked.clear()
+    apply_recovery(mut c, .Application)
+}
+
+/// Whether `open` fails because the server allows no more.
+priv fn is_refused(mut c: Connection, dir: Dir) -> bool {
+    try {
+        c.open(dir)?
+        false
+    } catch {
+        StreamLimit {} => true
+        Closed {} => false
+    }
+}
+
+/// The server's first streams.
+priv const THEIRS: Stream = Stream { id: 1 }
+priv const THEIR_UNI: Stream = Stream { id: 3 }
+
+test "streams echo and finish whatever the windows" {
+    for (window, limits, len) in [(1_000_000u64, Limits {}, 5000u64), (500, TINY, 5000), (1, TINY, 50), (1000, TINY, 0)] {
+        let app = App { count: 5, up: len, down: len, served: 4, served_len: len }
+        check_app(mut no_chance(), stream_server(window, window, 2), limits, mut app, Weather {}, 20_000)?
+        assert app.closed == 5 && app.echoed == 4
+        // Two of the client's at once, and the server's.
+        assert app.slots <= 6
+    }
+}
+
+test "thousands of short streams take no more room than those open at once" {
+    let app = App { count: 2000, dir: .Uni, up: 30, served: 400, served_len: 30 }
+    let limits = Limits { bidi_streams: 200, uni_streams: 200 }
+    let done = check_app(mut no_chance(), stream_server(1000, 100_000, 50), limits, mut app, Weather {}, 20_000)?
+    assert app.closed == 2000 && app.slots <= 450
+    // Many of them share a packet.
+    assert done.sent < 800
+}
+
+test "a steady download isn't held up by the window, nor chatty" {
+    // 40 ms there and back, and at most 64 KiB in flight: the 1 MB takes 16 round trips.
+    let app = App { count: 1, up: 1, down: 1_000_000 }
+    let c = limited_client(600_000, Limits { stream_window: 131_072, connection_window: 131_072 })?
+    defer c.wipe()
+    let s = new_server(stream_server(100, 100, 1))
+    defer wipe_server(move s)
+    s.streams.echoes = false
+    s.streams.download = 1_000_000
+    let done = run_with_app(mut no_chance(), mut c, mut s, mut app, Weather {}, 0, 20_000) ?? fail NotFound {}
+    assert app_is_done(app) && app.faults == [] && s.faults == []
+    assert done.ms < 900
+    let updates: u64 = 0
+    for f in s.frames { if f.frame is .MaxData(_) | .MaxStreamData { .. } { updates += 1 } }
+    assert updates <= 40
+}
+
+test "a finish needs no credit, and data waits for it" {
+    let p = stream_pair(Limits {}, 0, 0, 3)?
+    defer wipe_pair(move p)
+    let empty = p.client.open(.Bidi)?
+    p.client.finish(empty)
+    let full = p.client.open(.Uni)?
+    assert p.client.write(full, flow_bytes(full, 0, 10))? == 10
+    p.client.finish(full)
+    assert control_frames(mut p)? == [Frame.StreamDataBlocked { stream: full, limit: 0 }]
+    assert p.server.streams.all[0].final_size == .Some(0) && p.server.streams.all.len() == 1
+    // Neither limit is enough alone, and each is complained about once.
+    tell_frames(mut p, [.MaxStreamData { stream: full, max: 10 }])?
+    assert control_frames(mut p)? == [Frame.DataBlocked { limit: 0 }] && control_frames(mut p)? == []
+    p.server.streams.allowed = 9
+    tell_frames(mut p, [.MaxData { max: 9 }])?
+    add_server_stream(mut p.server.streams, full)
+    p.server.streams.all[1].allowed = 10
+    assert control_frames(mut p)? == [Frame.DataBlocked { limit: 9 }]
+    assert p.server.streams.all[1].got == 9 && p.server.streams.all[1].final_size is .None
+    p.server.streams.allowed = 10
+    tell_frames(mut p, [.MaxData { max: 10 }, .MaxData { max: 3 }, .MaxStreamData { stream: full, max: 2 }])?
+    control_frames(mut p)?
+    assert p.server.streams.all[1].final_size == .Some(10) && p.server.streams.all[1].got == 10 && p.server.faults == []
+}
+
+test "a lost frame is replaced if it still matters, with what is true now" {
+    let p = stream_pair(Limits { stream_window: 100, connection_window: 100, uni_streams: 1 }, 10, 1000, 1)?
+    defer wipe_pair(move p)
+    let ours = p.client.open(.Bidi)?
+    assert is_refused(mut p.client, .Bidi)
+    p.client.write(ours, flow_bytes(ours, 0, 20))?
+    // The server's streams: one that ends, and one that stays.
+    server_opens(mut p.server, .Bidi, 0, 0)
+    tell_frames(mut p, [data_frame(THEIR_UNI, 0, 40, true), data_frame(THEIRS, 0, 50, false)])?
+    let buf = std.bytes.Bytes.new()
+    assert p.client.read(THEIR_UNI, mut buf, 100)? == Read { len: 40, fin: true }
+    assert p.client.read(THEIRS, mut buf, 30)? == Read { len: 30, fin: false }
+    let first = control_frames(mut p)?
+    assert first == [
+        .MaxData { max: 170 }, .StreamsBlocked { dir: .Bidi, limit: 1 }, .MaxStreams { dir: .Uni, max: 2 },
+        .MaxStreamData { stream: THEIRS, max: 130 }, .StreamDataBlocked { stream: ours, limit: 10 },
+    ]
+    assert control_frames(mut p)? == []
+    // Some of it has changed when the loss is noticed.
+    p.client.read(THEIRS, mut buf, 5)?
+    tell_frames(mut p, [.MaxStreams { dir: .Bidi, max: 2 }, .MaxStreamData { stream: ours, max: 15 }])?
+    lose_all(mut p.client)
+    p.server.streams.all[1].allowed = 15
+    assert control_frames(mut p)? == [
+        .MaxData { max: 175 }, .MaxStreams { dir: .Uni, max: 2 }, .MaxStreamData { stream: THEIRS, max: 135 }, .StreamDataBlocked { stream: ours, limit: 15 },
+    ]
+    assert p.server.streams.all[1].got == 15 && p.server.faults == []
+    // Once the size is known, more credit is pointless.
+    tell_frames(mut p, [data_frame(THEIRS, 50, 10, true)])?
+    lose_all(mut p.client)
+    assert control_frames(mut p)? == [Frame.MaxData { max: 175 }, .MaxStreams { dir: .Uni, max: 2 }, .StreamDataBlocked { stream: ours, limit: 15 }]
+}
+
+test "readiness is told once for each change, and never when it is stale" {
+    let p = stream_pair(Limits { send_buffer: 10 }, 1000, 1000, 5)?
+    defer wipe_pair(move p)
+    let buf = std.bytes.Bytes.new()
+    // A gap isn't readable, and what fills it is, once.
+    tell_frames(mut p, [data_frame(THEIRS, 5, 5, false)])?
+    assert all_events(mut p.client) == [.Opened(THEIRS)]
+    tell_frames(mut p, [data_frame(THEIRS, 0, 5, false), data_frame(THEIRS, 10, 5, false)])?
+    assert all_events(mut p.client) == [.Readable(THEIRS)]
+    tell_frames(mut p, [data_frame(THEIRS, 0, 15, false)])?
+    assert all_events(mut p.client) == []
+    // Reading some leaves an event that is still true, and reading all takes it back.
+    tell_frames(mut p, [data_frame(THEIRS, 15, 5, false)])?
+    p.client.read(THEIRS, mut buf, 19)?
+    assert p.client.events == [.Readable(THEIRS)]
+    assert p.client.read(THEIRS, mut buf, 100)? == Read { len: 1, fin: false } && all_events(mut p.client) == []
+    // The end alone is news too, but only the first time.
+    tell_frames(mut p, [data_frame(THEIRS, 20, 0, true)])?
+    assert all_events(mut p.client) == [.Readable(THEIRS)]
+    tell_frames(mut p, [data_frame(THEIRS, 20, 0, true)])?
+    assert all_events(mut p.client) == []
+    for _ in 0..2 { assert p.client.read(THEIRS, mut buf, 0)? == Read { len: 0, fin: true } }
+
+    // Room is only told of to those that ran out of it.
+    let s = p.client.open(.Uni)?
+    assert p.client.writable(s)? == 10 && p.client.write(s, flow_bytes(s, 0, 10))? == 10
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert all_events(mut p.client) == []
+    assert p.client.write(s, flow_bytes(s, 10, 11))? == 10
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert p.client.events == [.Writable(s)]
+    // It is no longer true once the stream is full again, but then it is owed again.
+    p.client.write(s, flow_bytes(s, 20, 10))?
+    assert p.client.writable(s)? == 0 && all_events(mut p.client) == []
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert p.client.events == [.Writable(s)]
+    p.client.finish(s)
+    assert all_events(mut p.client) == [] && p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert all_events(mut p.client) == [] && p.client.streams.kinds[2].open.is_empty()
+    assert p.server.faults == []
+}
+
+test "streams that run out are announced once there are more" {
+    let p = stream_pair(Limits {}, 100, 100, 1)?
+    defer wipe_pair(move p)
+    // Nobody asked for this one.
+    tell_frames(mut p, [.MaxStreams { dir: .Uni, max: 2 }])?
+    p.client.open(.Bidi)?
+    assert is_refused(mut p.client, .Bidi)
+    // Lower or equal limits, and those of the other kind.
+    tell_frames(mut p, [.MaxStreams { dir: .Bidi, max: 1 }, .MaxStreams { dir: .Bidi, max: 0 }, .MaxStreams { dir: .Uni, max: 9 }])?
+    assert all_events(mut p.client) == []
+    tell_frames(mut p, [.MaxStreams { dir: .Bidi, max: 2 }, .MaxStreams { dir: .Bidi, max: 3 }])?
+    assert all_events(mut p.client) == [.StreamsAvailable(.Bidi)]
+    assert p.client.open(.Bidi)?.id() == 4
+
+    // Before the handshake there are none.
+    let c = test_client(30_000)?
+    defer c.wipe()
+    assert is_refused(mut c, .Uni)
+    let s = new_server(stream_server(1, 1, 1))
+    defer wipe_server(move s)
+    for d in first_flight(mut c, mut s)? { c.receive(mut one_datagram(d), at_ms(40)) }
+    assert all_events(mut c) == [.Connected, .StreamsAvailable(.Uni)] && c.open(.Uni)?.id() == 2
+}
+
+/// How a stream of the server's stands before the application gives it up.
+@derive(Copy, Eq, Show)
+priv enum Stage { New, Unread, HasGap, SizeKnown, Whole, ReadAll, ResetUnread, ResetRead }
+
+test "stop at every stage of receiving" {
+    // With what the client then says, and whether the stream is forgotten at once.
+    let table: [(Stage, bool, bool); 8] = [
+        (.New, true, false), (.Unread, true, false), (.HasGap, true, false), (.SizeKnown, true, false),
+        (.Whole, false, true), (.ReadAll, false, true), (.ResetUnread, false, true), (.ResetRead, false, true),
+    ]
+    for (stage, asks, gone) in table {
+        let p = stream_pair(Limits { stream_window: 100, connection_window: 120 }, 100, 100, 1)?
+        defer wipe_pair(move p)
+        let frames: Vec<Frame> = match stage {
+            .New => [.StreamDataBlocked { stream: THEIR_UNI, limit: 0 }]
+            .Unread => [data_frame(THEIR_UNI, 0, 40, false)]
+            .HasGap => [data_frame(THEIR_UNI, 30, 10, false)]
+            .SizeKnown => [data_frame(THEIR_UNI, 30, 10, true)]
+            .Whole | .ReadAll => [data_frame(THEIR_UNI, 0, 40, true)]
+            .ResetUnread | .ResetRead => [data_frame(THEIR_UNI, 0, 5, false), .ResetStream { stream: THEIR_UNI, code: 7, final_size: 40 }]
+        }
+        tell_frames(mut p, frames)?
+        let buf = std.bytes.Bytes.new()
+        if stage is .ReadAll { p.client.read(THEIR_UNI, mut buf, 100)? }
+        if stage is .ResetRead { assert (try p.client.read(THEIR_UNI, mut buf, 100)) == .Err(StreamReset { code: 7 }) }
+        p.client.stop(THEIR_UNI, 9)
+        p.client.stop(THEIR_UNI, 10)
+        assert !all_events(mut p.client).contains(.Readable(THEIR_UNI))
+        assert p.client.read(THEIR_UNI, mut buf, 100)? == Read { len: 0, fin: true }
+        assert p.client.streams.kinds[3].open.is_empty() == gone
+        let ask: Frame = .StopSending { stream: THEIR_UNI, code: 9 }
+        assert control_frames(mut p)?.contains(ask) == asks
+        // Whatever it threw away can be used by other streams.
+        assert p.client.streams.received == p.client.streams.consumed
+        if !asks { continue }
+        lose_all(mut p.client)
+        assert control_frames(mut p)?.contains(ask)
+        acknowledge_all(mut p)?
+        // The size has to be known before the stream can be forgotten.
+        assert p.client.streams.kinds[3].open.is_empty() == (stage is .SizeKnown)
+        if stage is .SizeKnown { continue }
+        tell_frames(mut p, [data_frame(THEIR_UNI, 40, 10, false)])?
+        assert p.client.streams.received == 50 && p.client.streams.consumed == 50
+        tell_frames(mut p, [if stage is .New { data_frame(THEIR_UNI, 50, 10, true) } else { .ResetStream { stream: THEIR_UNI, code: 1, final_size: 60 } }])?
+        assert p.client.streams.consumed == 60 && p.client.streams.kinds[3].open.is_empty()
+        assert all_events(mut p.client) == []
+    }
+}
+
+/// How a stream of ours stands before either side gives it up.
+@derive(Copy, Eq, Show)
+priv enum SendStage { Empty, Written, PartSent, Full, Finished, AllSent, AllAcked }
+
+/// Opens a stream and brings it there. The server lets out 10 bytes, except for `AllSent` and
+/// `AllAcked`, and 20 are written.
+priv fn bring_to(mut p: Pair, stage: SendStage) -> Stream fails { NotFound, ServerBroken, Unencodable, Unsampleable, FrameError, TransportError, bquic.tls.PlanFailed, StreamLimit, Closed, StreamStopped } {
+    let s = p.client.open(.Uni)?
+    if stage is .Empty { return s }
+    p.client.write(s, flow_bytes(s, 0, 20))?
+    if stage is .Written { return s }
+    if stage is .Full { p.client.writable(s)? }
+    if stage is .Finished | .AllSent | .AllAcked { p.client.finish(s) }
+    if stage is .AllSent | .AllAcked {
+        tell_frames(mut p, [.MaxStreamData { stream: s, max: 20 }])?
+        let n = add_server_stream(mut p.server.streams, s)
+        p.server.streams.all[n].allowed = 20
+    }
+    pass_on(mut p.client, mut p.server, 1000)?
+    if stage is .AllAcked { acknowledge_all(mut p)? }
+    s
+}
+
+priv const SEND_STAGES: [SendStage; 7] = [.Empty, .Written, .PartSent, .Full, .Finished, .AllSent, .AllAcked]
+
+/// How much was sent by then.
+priv fn sent_by(stage: SendStage) -> u64 {
+    match stage {
+        .Empty | .Written => 0
+        .PartSent | .Full | .Finished => 10
+        .AllSent | .AllAcked => 20
+    }
+}
+
+test "reset at every stage of sending" {
+    for stage in SEND_STAGES {
+        let p = stream_pair(Limits { send_buffer: 20 }, 10, 100, 1)?
+        defer wipe_pair(move p)
+        let s = bring_to(mut p, stage)?
+        p.client.reset(s, 5)
+        // The first code stays (RFC 9000 section 13.3).
+        p.client.reset(s, 6)
+        assert p.client.write(s, b"more")? == 0 && p.client.writable(s)? == 0
+        p.client.finish(s)
+        let want: Vec<Frame> = if stage is .AllAcked { [] } else { [.ResetStream { stream: s, code: 5, final_size: sent_by(stage) }] }
+        assert control_frames(mut p)? == want
+        lose_all(mut p.client)
+        assert control_frames(mut p)? == want
+        assert p.client.streams.kinds[2].open.is_empty() == (stage is .AllAcked)
+        acknowledge_all(mut p)?
+        assert p.client.streams.kinds[2].open.is_empty() && all_events(mut p.client) == [] && p.server.faults == []
+        // The credit it didn't use is still there.
+        assert p.client.streams.sent == sent_by(stage)
+    }
+}
+
+test "the server stops a stream at every stage of sending" {
+    for stage in SEND_STAGES {
+        let p = stream_pair(Limits { send_buffer: 20 }, 10, 100, 1)?
+        defer wipe_pair(move p)
+        let s = bring_to(mut p, stage)?
+        for code in [8u64, 9] { tell_frames(mut p, [.StopSending { stream: s, code }])? }
+        let finished = stage is .Finished | .AllSent | .AllAcked
+        // An application that has finished needn't know.
+        let events: Vec<Event> = if finished { [] } else { [.Writable(s)] }
+        assert all_events(mut p.client) == events
+        let want: Vec<Frame> = if stage is .AllAcked { [] } else { [.ResetStream { stream: s, code: 8, final_size: sent_by(stage) }] }
+        assert control_frames(mut p)? == want
+        acknowledge_all(mut p)?
+        // Otherwise it stays until the application has heard.
+        assert p.client.streams.kinds[2].open.is_empty() == finished
+        if finished { continue }
+        assert (try p.client.writable(s)) == .Err(StreamStopped { code: 8 })
+        assert p.client.streams.kinds[2].open.is_empty() && p.client.write(s, b"more")? == 0
+        assert all_events(mut p.client) == [] && p.server.faults == []
+    }
+}
+
+test "the application hears of a stop however it finds out" {
+    for how in 0..4 {
+        let p = stream_pair(Limits {}, 10, 100, 1)?
+        defer wipe_pair(move p)
+        let s = p.client.open(.Uni)?
+        tell_frames(mut p, [.StopSending { stream: s, code: 8 }])?
+        match how {
+            0 => assert (try p.client.write(s, b"data")) == .Err(StreamStopped { code: 8 })
+            1 => p.client.finish(s)
+            2 => p.client.reset(s, 1)
+            _ => p.client.abandon(s, 1)
+        }
+        // The event has nothing to add.
+        assert all_events(mut p.client) == []
+        assert control_frames(mut p)? == [Frame.ResetStream { stream: s, code: 8, final_size: 0 }]
+        acknowledge_all(mut p)?
+        assert p.client.streams.kinds[2].open.is_empty()
+    }
+}
+
+test "a reset from the server interrupts reading, unless everything came" {
+    // What came before it, and whether it matters.
+    for (before, matters) in [
+        (data_frame(THEIR_UNI, 0, 40, false), true), (data_frame(THEIR_UNI, 10, 30, true), true), (data_frame(THEIR_UNI, 0, 40, true), false),
+    ] {
+        let p = stream_pair(Limits { stream_window: 100, connection_window: 100 }, 100, 100, 1)?
+        defer wipe_pair(move p)
+        tell_frames(mut p, [before])?
+        all_events(mut p.client)
+        for _ in 0..2 { tell_frames(mut p, [.ResetStream { stream: THEIR_UNI, code: 7, final_size: 40 }, data_frame(THEIR_UNI, 5, 5, false)])? }
+        let events: Vec<Event> = if matters { [.Readable(THEIR_UNI)] } else { [] }
+        assert all_events(mut p.client) == events
+        let buf = std.bytes.Bytes.new()
+        let r = try p.client.read(THEIR_UNI, mut buf, 100)
+        if matters { assert r == .Err(StreamReset { code: 7 }) } else { assert r == .Ok(Read { len: 40, fin: true }) }
+        assert p.client.streams.kinds[3].open.is_empty() && p.client.streams.consumed == 40
+    }
+}
+
+/// The error that these frames close the connection with. The client allows 100 bytes on a stream,
+/// 150 on the connection, and two streams of each kind. It has opened one of each itself.
+priv fn stream_error(packets: Vec<Vec<Frame>>) -> Option<TransportError>
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, StreamLimit, Closed } {
+    let p = stream_pair(Limits { stream_window: 100, connection_window: 150, bidi_streams: 2, uni_streams: 2 }, 100, 100, 5)?
+    defer wipe_pair(move p)
+    p.client.open(.Bidi)?
+    p.client.open(.Uni)?
+    for frames in packets {
+        assert !(p.client.phase is .Closing(_))
+        tell_frames(mut p, frames)?
+    }
+    for e in all_events(mut p.client) { if e is .Closed(.Transport { error, by_peer: false, .. }) { return .Some(error) } }
+    .None
+}
+
+priv fn reset_frame(stream: Stream, final_size: u64) -> Frame { .ResetStream { stream, code: 0, final_size } }
+
+test "limits hold to the byte and to the stream, and final sizes don't change" {
+    let ours = Stream { id: 0 }
+    let our_uni = Stream { id: 2 }
+    let fine: Vec<Vec<Vec<Frame>>> = [
+        // Up to each limit, and the same bytes again don't count twice.
+        [[data_frame(THEIRS, 99, 1, false), data_frame(ours, 0, 50, false)], [data_frame(THEIRS, 0, 100, false)]],
+        [[data_frame(Stream { id: 5 }, 0, 1, false)], [data_frame(Stream { id: 7 }, 0, 1, false)]],
+        // The final size, said again in every way.
+        [[data_frame(THEIRS, 0, 10, true)], [data_frame(THEIRS, 0, 10, true), data_frame(THEIRS, 10, 0, true), data_frame(THEIRS, 3, 7, false), reset_frame(THEIRS, 10)]],
+        [[reset_frame(THEIRS, 100)], [reset_frame(THEIRS, 100), data_frame(THEIRS, 0, 100, true)]],
+        // What only the receiver of a stream says can open one.
+        [[.MaxStreamData { stream: THEIRS, max: 5 }], [.StopSending { stream: Stream { id: 5 }, code: 0 }]],
+        [[.StreamDataBlocked { stream: ours, limit: 0 }, .StreamDataBlocked { stream: THEIR_UNI, limit: 0 }]],
+    ]
+    for packets in fine { assert stream_error(packets)? is .None }
+
+    let refused: [(Vec<Vec<Frame>>, TransportError); 22] = [
+        ([[data_frame(THEIRS, 100, 1, false)]], .FlowControlError),
+        ([[data_frame(THEIRS, 0, 101, false)]], .FlowControlError),
+        ([[reset_frame(THEIRS, 101)]], .FlowControlError),
+        ([[data_frame(THEIRS, 101, 0, true)]], .FlowControlError),
+        ([[data_frame(THEIRS, 0, 100, false)], [data_frame(ours, 50, 1, false)]], .FlowControlError),
+        ([[data_frame(THEIRS, 99, 1, false)], [reset_frame(THEIR_UNI, 51)]], .FlowControlError),
+        ([[data_frame(Stream { id: 9 }, 0, 1, false)]], .StreamLimitError),
+        ([[data_frame(Stream { id: 11 }, 0, 1, false)]], .StreamLimitError),
+        ([[reset_frame(Stream { id: 9 }, 0)]], .StreamLimitError),
+        ([[.StreamDataBlocked { stream: Stream { id: 11 }, limit: 0 }]], .StreamLimitError),
+        ([[.StopSending { stream: Stream { id: 9 }, code: 0 }]], .StreamLimitError),
+        ([[data_frame(THEIRS, 0, 10, true)], [data_frame(THEIRS, 10, 1, false)]], .FinalSizeError),
+        ([[data_frame(THEIRS, 0, 10, true)], [data_frame(THEIRS, 0, 9, true)]], .FinalSizeError),
+        ([[data_frame(THEIRS, 0, 10, true)], [reset_frame(THEIRS, 11)]], .FinalSizeError),
+        ([[data_frame(THEIRS, 5, 5, false)], [data_frame(THEIRS, 0, 9, true)]], .FinalSizeError),
+        ([[data_frame(THEIRS, 5, 5, false)], [reset_frame(THEIRS, 9)]], .FinalSizeError),
+        // Streams of ours that aren't open, and those that go the other way.
+        ([[data_frame(Stream { id: 4 }, 0, 1, false)]], .StreamStateError),
+        ([[.MaxStreamData { stream: Stream { id: 6 }, max: 1 }]], .StreamStateError),
+        ([[data_frame(our_uni, 0, 1, false)]], .StreamStateError),
+        ([[reset_frame(our_uni, 0)]], .StreamStateError),
+        ([[.StopSending { stream: THEIR_UNI, code: 0 }]], .StreamStateError),
+        ([[.MaxStreamData { stream: THEIR_UNI, max: 1 }]], .StreamStateError),
+    ]
+    for (packets, want) in refused { assert stream_error(packets)? == .Some(want) }
+}
+
+test "a higher stream opens the lower ones, in order" {
+    let p = stream_pair(Limits {}, 100, 100, 1)?
+    defer wipe_pair(move p)
+    tell_frames(mut p, [data_frame(Stream { id: 9 }, 0, 1, false)])?
+    tell_frames(mut p, [data_frame(Stream { id: 5 }, 0, 1, false)])?
+    assert all_events(mut p.client) == [
+        .Opened(THEIRS), .Opened(Stream { id: 5 }), .Opened(Stream { id: 9 }), .Readable(Stream { id: 9 }), .Readable(Stream { id: 5 }),
+    ]
+}
+
+test "late frames for forgotten streams change nothing" {
+    let p = stream_pair(Limits { bidi_streams: 1, uni_streams: 1 }, 100, 100, 1)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Bidi)?
+    p.client.write(s, flow_bytes(s, 0, 5))?
+    p.client.finish(s)
+    tell_frames(mut p, [data_frame(s, 0, 5, true), data_frame(THEIR_UNI, 0, 5, true)])?
+    let buf = std.bytes.Bytes.new()
+    for id in [s, THEIR_UNI] { p.client.read(id, mut buf, 100)? }
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    all_events(mut p.client)
+    assert p.client.streams.free.len() == 2
+    let received = p.client.streams.received
+    tell_frames(mut p, [
+        data_frame(s, 0, 5, true), reset_frame(s, 5), data_frame(THEIR_UNI, 2, 50, false), reset_frame(THEIR_UNI, 5),
+        .StopSending { stream: s, code: 1 }, .MaxStreamData { stream: s, max: 999 }, .StreamDataBlocked { stream: s, limit: 1 },
+    ])?
+    assert all_events(mut p.client) == [] && p.client.streams.received == received && p.client.streams.free.len() == 2
+    // Nor do calls. An event that is handled late reads as the end.
+    p.client.abandon(s, 1)
+    p.client.finish(s)
+    assert p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0
+    assert echo(mut p.client, s, mut buf)?
+    // The next stream uses the same slot, and isn't mistaken for the old one.
+    let next = Stream { id: 7 }
+    tell_frames(mut p, [data_frame(next, 0, 1, false)])?
+    assert all_events(mut p.client) == [.Opened(next), .Readable(next)]
+    // Probes repeat frames, whose packets can be lost long after the first copy arrived.
+    let sent: [SentFrame; 4] = [
+        .Stream { stream: THEIR_UNI, range: ByteRange { start: 0, end: 5 }, fin: true }, .ResetStream { stream: THEIR_UNI },
+        .StopSending { stream: THEIR_UNI }, .MaxStreamData { stream: THEIR_UNI, max: 1_048_576 },
+    ]
+    for f in sent {
+        stream_frame_lost(mut p.client.streams, f)
+        stream_frame_acked(mut p.client.streams, mut p.client.events, f)
+    }
+    assert control_frames(mut p)? == [] && all_events(mut p.client) == [] && p.server.faults == []
+}
+
+test "a server that opens, resets and blocks streams for ever takes no more memory" {
+    let limits = Limits { stream_window: 1000, connection_window: 5000, bidi_streams: 8, uni_streams: 8 }
+    let p = stream_pair(limits, 100, 100, 1)?
+    defer wipe_pair(move p)
+    let buf = std.bytes.Bytes.new()
+    for n in 0..2000 {
+        // Two rounds of eight before anything is read, and nothing is ever acknowledged.
+        let id = Stream { id: 4 * n + 3 }
+        if n < p.client.streams.kinds[3].limit {
+            tell_frames(mut p, [.StreamDataBlocked { stream: id, limit: 1 }, data_frame(id, 1, 200, false), reset_frame(id, 201)])?
+        }
+        if n % 8 == 7 {
+            while p.client.event() is .Some(e) { if e is .Readable(s) { assert (try p.client.read(s, mut buf, 100)).is_err() } }
+            pass_on(mut p.client, mut p.server, 1000)?
+        }
+    }
+    assert !(p.client.phase is .Closing(_)) && p.client.streams.kinds[3].opened > 500
+    assert p.client.streams.slots.len() <= 8 && p.client.events.len() == 0 && p.client.streams.ready.len() == 0
+    // As much as may be in flight.
+    assert p.client.in_flight() <= p.client.recovery.window.size && queue_len(p.client.recovery.spaces[2].packets) < 2000
+}
+
+test "limits are raised in steps, but at once for a server that has run out" {
+    let limits = Limits { stream_window: 10_000, connection_window: 10_000, uni_streams: 40 }
+    let buf = std.bytes.Bytes.new()
+    for has_run_out in [false, true] {
+        let p = stream_pair(limits, 100, 100, 1)?
+        defer wipe_pair(move p)
+        // Most of it goes to a stream that nobody reads.
+        tell_frames(mut p, [data_frame(THEIRS, 1, if has_run_out { 8999 } else { 6999 }, false)])?
+        tell_frames(mut p, [data_frame(THEIR_UNI, 0, 1000, true), data_frame(Stream { id: if has_run_out { 159 } else { 155 } }, 0, 0, false)])?
+        assert p.client.read(THEIR_UNI, mut buf, 2000)? == Read { len: 1000, fin: true }
+        let want: Vec<Frame> = if has_run_out { [.MaxData { max: 11_000 }, .MaxStreams { dir: .Uni, max: 41 }] } else { [] }
+        assert control_frames(mut p)? == want
+    }
+}
+
+test "streams take turns, also with the credit of the connection" {
+    let p = stream_pair(Limits {}, 1_000_000, 0, 10)?
+    defer wipe_pair(move p)
+    let ids: Vec<Stream> = []
+    for _ in 0..4 {
+        let s = p.client.open(.Bidi)?
+        p.client.write(s, flow_bytes(s, 0, 100_000))?
+        ids.push(s)
+    }
+    p.server.streams.is_slow = true
+    let given: u64 = 0
+    for round in 0..40 {
+        // Never enough for more than one.
+        given += 1000
+        p.server.streams.allowed = given
+        tell_frames(mut p, [.MaxData { max: given }])?
+        pass_on(mut p.client, mut p.server, 1000 + round * 100)?
+        acknowledge_all(mut p)?
+        if round % 4 == 3 { for one in p.server.streams.all { assert one.highest == given / 4 } }
+    }
+    // And a short one isn't kept waiting by long ones.
+    p.server.streams.allowed = 1_000_000
+    tell_frames(mut p, [.MaxData { max: 1_000_000 }])?
+    let short = p.client.open(.Bidi)?
+    p.client.write(short, flow_bytes(short, 0, 10))?
+    let before = p.client.streams.sent
+    pass_on(mut p.client, mut p.server, 6000)?
+    let .Some(n) = p.server.streams.all.find_index({ one => one.id == short }) else { fail NotFound {} }
+    assert p.server.streams.all[n].highest == 10 && p.client.streams.sent - before > 5000 && p.server.faults == []
+}
+
+test "a probe carries data even if as much as allowed is in flight" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 1)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, flow_bytes(s, 0, 100_000))?
+    let batch = Batch.new()
+    // All of it is lost.
+    p.client.transmit(mut batch, at_ms(1000))
+    p.client.sent(mut batch, batch.items.len(), at_ms(1000))
+    assert p.client.in_flight() > p.client.recovery.window.size - MAX_DATAGRAM && !p.client.transmit(mut batch, at_ms(1001))
+    p.client.expire(p.client.deadline() ?? fail NotFound {})
+    pass_on(mut p.client, mut p.server, 2000)?
+    assert p.server.streams.all.len() == 1 && p.server.streams.all[0].got > 1000
+}
+
+test "frames share a packet without overfilling it, whatever is left of it" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
+    defer wipe_pair(move p)
+    let a = p.client.open(.Uni)?
+    let b = p.client.open(.Bidi)?
+    let shared: u64 = 0
+    let written: u64 = 0
+    for len in 1100..1190 {
+        p.client.write(a, flow_bytes(a, written, len))?
+        written += len
+        p.client.write(b, flow_bytes(b, (len - 1100) * 30, 30))?
+        // Late enough for the pacer.
+        let sizes = pass_on(mut p.client, mut p.server, len * 100)?
+        assert sizes[0] <= MAX_DATAGRAM && sizes.len() <= 2
+        if sizes.len() == 1 { shared += 1 }
+        acknowledge_all(mut p)?
+    }
+    // Both fit whenever they can.
+    assert shared > 20 && shared < 60 && p.server.faults == []
+    for one in p.server.streams.all { assert one.got == (if one.id == a { written } else { 2700 }) }
+}
+
+test "each kind of stream starts with its own limit" {
+    let script = stream_server(0, 1000, 1)
+    script.plan.parameters.initial_max_stream_data_bidi_local = 1
+    script.plan.parameters.initial_max_stream_data_bidi_remote = 2
+    script.plan.parameters.initial_max_stream_data_uni = 3
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(script)
+    defer wipe_server(move s)
+    assert run_network(mut no_chance(), mut c, mut s, Weather {}, 0) is .Some(_)
+    add_server_stream(mut s.streams, THEIRS)
+    c.receive(mut one_datagram(forge_packet(mut s, .Application, b"\x15\x01\x00")?), at_ms(1000))
+    let ids = [THEIRS, c.open(.Bidi)?, c.open(.Uni)?]
+    for id in ids { c.write(id, flow_bytes(id, 0, 10))? }
+    pass_on(mut c, mut s, 1000)?
+    assert [one.highest for one in s.streams.all] == [1, 2, 3] && s.faults == []
+}
+
+test "the end of a stream can be acknowledged before its data" {
+    let p = stream_pair(Limits {}, 100, 100, 1)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, flow_bytes(s, 0, 50))?
+    pass_on(mut p.client, mut p.server, 1000)?
+    p.client.finish(s)
+    pass_on(mut p.client, mut p.server, 1000)?
+    let top = p.client.recovery.spaces[2].largest_sent ?? fail NotFound {}
+    let ack = std.bytes.Bytes.new()
+    write_ack(mut ack, [AckRange { smallest: top, largest: top }], 0, .None)?
+    tell(mut p, 1000, ack)?
+    assert !p.client.streams.kinds[2].open.is_empty()
+    acknowledge_all(mut p)?
+    assert p.client.streams.kinds[2].open.is_empty()
+}
+
+test "a lost end is sent again, alone or with its data, until it is acknowledged" {
+    for alone in [false, true] {
+        let p = stream_pair(Limits {}, 100, 100, 1)?
+        defer wipe_pair(move p)
+        let s = p.client.open(.Uni)?
+        p.client.write(s, flow_bytes(s, 0, 50))?
+        if alone {
+            pass_on(mut p.client, mut p.server, 1000)?
+            acknowledge_all(mut p)?
+        }
+        p.client.finish(s)
+        // Nobody gets this one.
+        let batch = Batch.new()
+        assert p.client.transmit(mut batch, at_ms(1000))
+        p.client.sent(mut batch, batch.items.len(), at_ms(1000))
+        lose_all(mut p.client)
+        pass_on(mut p.client, mut p.server, 1000)?
+        assert p.server.streams.all[0].final_size == .Some(50) && p.server.streams.all[0].got == 50
+        acknowledge_all(mut p)?
+        assert p.client.streams.kinds[2].open.is_empty() && !has_stream_frames(p.client.streams)
+    }
+}
+
+test "a stream whose data was read doesn't keep a large buffer" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 1)?
+    defer wipe_pair(move p)
+    for n in 0..200 { tell_frames(mut p, [data_frame(THEIRS, n * 1000, 1000, false)])? }
+    let buf = std.bytes.Bytes.new()
+    assert p.client.read(THEIRS, mut buf, 199_999)?.len == 199_999
+    let size = p.client.streams.slots[0].receive.data.ring.bytes.len()
+    assert size > KEPT_RING && p.client.read(THEIRS, mut buf, 1)?.len == 1
+    assert p.client.streams.slots[0].receive.data.ring.bytes.len() == 0
+    // It works as before.
+    tell_frames(mut p, [data_frame(THEIRS, 200_000, 1000, true)])?
+    assert p.client.read(THEIRS, mut buf, 5000)? == Read { len: 1000, fin: true }
+    assert buf.view_of().eq(flow_bytes(THEIRS, 0, 201_000))
+}
+
+test "a stream forgotten while in line to send leaves the line" {
+    let p = stream_pair(Limits {}, 100, 100, 1)?
+    defer wipe_pair(move p)
+    tell_frames(mut p, [data_frame(THEIR_UNI, 0, 5, false)])?
+    p.client.stop(THEIR_UNI, 1)
+    tell_frames(mut p, [data_frame(THEIR_UNI, 5, 0, true)])?
+    assert p.client.streams.free.len() == 1 && p.client.streams.ready.is_empty() && control_frames(mut p)? == []
+}
+
+test "a busy sender still answers path challenges" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 1)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    // More packets than challenges may await acknowledgment.
+    for n in 0..MAX_UNACKED_FOR_CHALLENGES + 10 {
+        p.client.write(s, flow_bytes(s, n * 10, 10))?
+        pass_on(mut p.client, mut p.server, 1000)?
+    }
+    tell(mut p, 1000, b"\x1a12345678")?
+    assert control_frames(mut p)? == [Frame.PathResponse { data: b"12345678" }]
+}
+
+test "until the handshake is confirmed, stream data leaves room for Handshake data" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let s = new_server(stream_server(1_000_000, 1_000_000, 1))
+    defer wipe_server(move s)
+    for d in first_flight(mut c, mut s)? { c.receive(mut one_datagram(d), at_ms(40)) }
+    let id = c.open(.Uni)?
+    c.write(id, flow_bytes(id, 0, 100_000))?
+    let batch = Batch.new()
+    assert c.transmit(mut batch, at_ms(40))
+    c.sent(mut batch, batch.items.len(), at_ms(40))
+    assert !c.is_confirmed() && c.streams.sent > 5000 && c.in_flight() + 2 * MAX_DATAGRAM <= 10 * MAX_DATAGRAM
+}
+
+test "a steady transfer allocates nothing once warm, and copies no data into packets" {
+    let limits = Limits { stream_window: 65_536, connection_window: 65_536, send_buffer: 65_536 }
+    let p = stream_pair(limits, 1 << 40, 1 << 40, 1)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Bidi)?
+    let batch = Batch.new()
+    let buf = std.bytes.Bytes.new()
+    let data = flow_bytes(s, 0, 4000)
+    let spent: u64 = 0
+    for n in 0..300 {
+        let now = at_ms(1000 + n)
+        let packet = std.bytes.Bytes.new()
+        let top = p.client.recovery.spaces[2].largest_sent ?? fail NotFound {}
+        write_ack(mut packet, [AckRange { smallest: 0, largest: top }], 0, .None)?
+        write_frame(mut packet, data_frame(s, n * 1000, 1000, false), data)?
+        let incoming = one_datagram(forge_packet(mut p.server, .Application, packet)?)
+        let before = std.perf.heap_allocs()
+        p.client.receive(mut incoming, now)
+        while p.client.event() is .Some(_) {}
+        buf.clear()
+        let r = p.client.read(s, mut buf, 65_536)?
+        let took = p.client.write(s, data)?
+        p.client.transmit(mut batch, now)
+        p.client.sent(mut batch, batch.items.len(), now)
+        if n >= 100 { spent += std.perf.heap_allocs() - before }
+        assert r.len == 1000 && took == 4000
+        // Only what goes around the data was copied: it is sealed from the stream's buffer.
+        assert p.client.frames.len() < 50
+    }
+    assert spent == 0
+}
+
+test "a client may not allow more streams than one frame may open" {
+    for limits in [Limits { bidi_streams: 65_537 }, Limits { uni_streams: 65_537 }, Limits { stream_window: MAX_VARINT + 1 }] {
+        let c: Option<Connection> = try limited_client(1000, limits)
+        assert c is .None
+        match move c {
+            .Some(c) => c.wipe()
+            .None => {}
+        }
+    }
+}
+
+test "what came before the connection ended can still be read" {
+    let p = stream_pair(Limits {}, 100, 100, 1)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    p.client.writable(s)?
+    tell_frames(mut p, [data_frame(THEIRS, 0, 5, true), .ApplicationClose { code: 0, reason: Chunk {} }])?
+    assert all_events(mut p.client) == [.Opened(THEIRS), .Readable(THEIRS), .Closed(.Application { code: 0, reason: "" })]
+    let buf = std.bytes.Bytes.new()
+    assert p.client.read(THEIRS, mut buf, 100)? == Read { len: 5, fin: true }
+    assert p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0 && !is_refused(mut p.client, .Uni)
+    p.client.abandon(s, 1)
+    assert p.client.event() is .None && !p.client.transmit(mut Batch.new(), at_ms(1000))
+}
+
+/// How much crosses each way. The milestone asks for 10 MB, which takes six seconds in release: set
+/// that after changing recovery or streams.
+priv const TRANSFER: u64 = 500_000
+
+test "a transfer over a bad network arrives whole, and replays from its seed" {
+    let outcomes: Vec<Outcome> = []
+    for seed in [1u64, 1, 2] {
+        for (up, down) in [(10u64, TRANSFER), (TRANSFER, 10)] {
+            let app = App { count: 1, up, down }
+            let weather = Weather { drop: 5, duplicate: 5, jitter_ms: 30 }
+            let done = check_app(mut std.tape.fresh(seed), stream_server(1_000_000, 1_000_000, 1), Limits {}, mut app, weather, 1_000_000)?
+            outcomes.push(done)
+        }
+    }
+    assert outcomes[0] == outcomes[2] && outcomes[1] == outcomes[3]
+    assert outcomes[0] != outcomes[4] && outcomes[1] != outcomes[5]
+}
