@@ -1,7 +1,7 @@
-/// A QUIC server built on ngtcp2, to test `bquic` against.
+/// A QUIC server and a client built on ngtcp2, to test `bquic` against.
 Package {
     name: "ngtcp2_server"
-    entry: "main"
-    caps: [.Fs, .Net, .Clock, .Stdio]
+    entry: "server.main"
+    caps: [.Fs, .Net, .Clock, .Env, .Stdio]
     deps: [Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Net, .Clock] }]
 }
