@@ -172,7 +172,7 @@ async def check_example(name, example, root, port):
 async def check_own_server(name, client, folder, port, server, mode=(), updates=False, both="echo"):
     """Runs a client against the interop server, or the example client against the example server."""
     with open(folder / f"server-{port}.log", "w+") as log:
-        command = [server, f"127.0.0.1:{port}", folder / "cert.pem", folder / "key.pem", *(["update"] if updates else [])]
+        command = [*server, f"127.0.0.1:{port}", folder / "cert.pem", folder / "key.pem", *(["update"] if updates else [])]
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         said = lambda: pathlib.Path(log.name).read_text()
         try:
@@ -296,15 +296,18 @@ async def main():
     parser.add_argument("--example", help="the built example client; without it, it isn't checked")
     parser.add_argument("--server", help="the built interop server; without it, only our client is checked")
     parser.add_argument("--example-server", help="the built example server; without it, it isn't checked")
+    parser.add_argument("--tuned", action="store_true", help="have our client and server call `bquic.io.tune`")
     args = parser.parse_args()
+    tuned = ["tuned"] if args.tuned else []
+    own = [args.client, *tuned]
     ports = itertools.count(args.port)
     container = None
     with tempfile.TemporaryDirectory(prefix="bquic-interop-") as name:
         folder = pathlib.Path(name).resolve()
         write_certificates(folder)
-        aioquic_with = lambda **options: lambda port: check_aioquic([args.client], folder, port, **options)
-        ngtcp2_with = lambda **options: lambda port: check_ngtcp2([args.client], folder, port, args.image, **options)
-        quinn_with = lambda **options: lambda port: check_quinn([args.client], folder, port, args.quinn / "quinn-server", **options)
+        aioquic_with = lambda **options: lambda port: check_aioquic(own, folder, port, **options)
+        ngtcp2_with = lambda **options: lambda port: check_ngtcp2(own, folder, port, args.image, **options)
+        quinn_with = lambda **options: lambda port: check_quinn(own, folder, port, args.quinn / "quinn-server", **options)
         checks = {
             "aioquic": aioquic_with(),
             "aioquic-retry": aioquic_with(retry=True),
@@ -329,8 +332,8 @@ async def main():
             if args.quinn:
                 checks["quinn-example"] = quinn_with(example=args.example)
         if args.server:
-            own_with = lambda name, client, **options: lambda port: check_own_server(name, client, folder, port, args.server, **options)
-            clients = {"bquic": ("our client", [args.client], "request")}
+            own_with = lambda name, client, **options: lambda port: check_own_server(name, client, folder, port, [args.server, *tuned], **options)
+            clients = {"bquic": ("our client", own, "request")}
             clients["aioquic"] = (f"aioquic {aioquic.__version__}", [sys.executable, pathlib.Path(__file__).parent / "aioquic_client.py"], "echo")
             if args.quinn:
                 clients["quinn"] = (f"quinn {QUINN_VERSION}", [args.quinn / "quinn-client"], "echo")
@@ -346,7 +349,7 @@ async def main():
                     f"to-us-{key}-transfer": own_with(name, client, mode=["transfer"], both=both),
                 }
             if args.example and args.example_server:
-                example = lambda port: check_own_server("the example client", [args.example], folder, port, args.example_server, mode=["example"])
+                example = lambda port: check_own_server("the example client", [args.example], folder, port, [args.example_server], mode=["example"])
                 checks["to-us-example"] = example
         # Not in parallel: they would share this process's time.
         try:

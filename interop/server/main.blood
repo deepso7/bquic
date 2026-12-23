@@ -1,7 +1,7 @@
-/// Usage: `server ADDRESS CERT.PEM KEY.PEM [update]`, such as `server 127.0.0.1:4433 cert.pem key.pem`.
+/// Usage: `server [tuned] ADDRESS CERT.PEM KEY.PEM [update]`, such as `server 127.0.0.1:4433 cert.pem key.pem`.
 ///
 /// Serves the tasks of `interop/client` on the streams of each connection, and says how connections end.
-/// With `update` it changes to new keys as soon as a client is connected.
+/// With `update` it changes to new keys as soon as a client is connected, and with `tuned` it calls `bquic.io.tune`.
 namespace bquic_interop_server
 
 /// What is left to do on a stream.
@@ -23,12 +23,14 @@ priv struct Job {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
+    let is_tuned = args.len() > 0 && args[0] == "tuned"
+    if is_tuned { let _ = args.try_remove(0) }
     if args.len() < 3 || args.len() > 4 || (args.len() == 4 && args[3] != "update") {
-        std.sys.Stdio.eprintln("usage: server ADDRESS CERT.PEM KEY.PEM [update]")
+        std.sys.Stdio.eprintln("usage: server [tuned] ADDRESS CERT.PEM KEY.PEM [update]")
         return 2
     }
     try {
-        serve(args[0], args[1], args[2], args.len() == 4)?
+        provide { std.os.Libc } { serve(args[0], args[1], args[2], args.len() == 4, is_tuned)? }
         0
     } catch {
         bquic.io.Error.Io(e) => complain("${e.path}: ${e.kind}")
@@ -43,13 +45,14 @@ priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn serve(address: str, chain: str, key: str, updates: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn serve(address: str, chain: str, key: str, updates: bool, is_tuned: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
     let at = std.sys.SocketAddr.parse(address)?
     let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
     let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["echo"] })?
     defer server.close()
+    if is_tuned { std.sys.Stdio.write_out("${bquic.io.tune.server(mut server)}\n")? }
     std.sys.Stdio.write_out("listening\n")?
     let jobs: Map<bquic.io.Stream, Job> = Map.new()
     while server.next()? is .Some(e) {

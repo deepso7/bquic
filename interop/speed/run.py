@@ -55,6 +55,11 @@ def quietly(command, **options):
     return done.stdout.strip()
 
 
+def has_tune(source):
+    """Older commits of bquic don't have `bquic.io.tune`."""
+    return (source / "pkg/bquic/io/tune").exists()
+
+
 def copy_source(revision, to):
     """bquic as it is in a commit or, for `.`, in this checkout, with the program from here."""
     to.mkdir(parents=True, exist_ok=True)
@@ -68,6 +73,10 @@ def copy_source(revision, to):
         archive = subprocess.run(["git", "-C", ROOT, "archive", revision, "pkg", "workspace.blood", "package.lock"], check=True, capture_output=True)
         subprocess.run(["tar", "-x", "-C", to], input=archive.stdout, check=True)
     shutil.copytree(HERE / "bquic", to / "speed")
+    if not has_tune(to):
+        for name, pattern in (("main", r"\n *if is_tuned \{.*\btune\..*"), ("package", r"\n.*bquic\.io\.tune\".*")):
+            program = to / f"speed/{name}.blood"
+            program.write_text(re.sub(pattern, "", program.read_text()))
     workspace = to / "workspace.blood"
     workspace.write_text(re.sub(r"members: \[.*?\]", 'members: ["pkg/**", "speed"]', workspace.read_text(), flags=re.DOTALL))
 
@@ -81,6 +90,8 @@ def build(args, folder, inside):
         copy_source(revision, source)
         quietly([*inside, "sh", "-c", 'cd "$0" && blood pkg fetch && blood build bquic_speed.main -o speed-bquic', source])
         programs[name] = [str(source / "speed-bquic")]
+        if args.tuned and has_tune(source):
+            programs[f"{name} tuned"] = [str(source / "speed-bquic"), "tuned"]
     programs |= {name: OTHERS[name] for name in args.libraries if name != "bquic"}
     if not args.linux:
         quietly(["go", "build", "-o", folder / "speed-go", "."], cwd=HERE / "go")
@@ -253,6 +264,7 @@ def main():
     parser.add_argument("--linux", action="store_true", help="run in a container, which also has ngtcp2")
     parser.add_argument("--libraries", type=lambda text: text.split(","), help=f"such as bquic,quinn; all are bquic,{','.join(OTHERS)}")
     parser.add_argument("--bquic", action="append", help="a commit or branch to build bquic from, or . for this checkout, which is the default; can be repeated")
+    parser.add_argument("--tuned", action="store_true", help="also run bquic with `bquic.io.tune`")
     parser.add_argument("--rounds", type=positive, default=5, help="how many runs count of each, with other seeds")
     parser.add_argument("--parallel", type=positive, default=6, help="how many runs through the relay go side by side")
     parser.add_argument("--patience", type=float, default=60, help="how many seconds to spend on waiting for a quiet machine and on rounds that others disturbed")
