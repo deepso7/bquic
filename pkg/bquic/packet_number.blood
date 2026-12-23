@@ -1,0 +1,54 @@
+/// Truncated packet numbers (RFC 9000 section 17.1).
+namespace bquic
+
+/// How many bytes, 1 to 4, to send `number` in so that the peer can recover it (RFC 9000 section
+/// 17.1 and appendix A.2). `largest_acked` is the largest packet number the peer has acknowledged
+/// in this packet number space.
+///
+/// `.None` if no size is enough, because 2^31 or more packets are unacknowledged, or if `number`
+/// isn't a new packet number: over 2^62 - 1, or not above `largest_acked`.
+priv fn packet_number_len(number: u64, largest_acked: Option<u64>) -> Option<u64> {
+    if number > MAX_VARINT { return .None }
+    let unacked = match largest_acked {
+        .Some(acked) => {
+            if acked >= number { return .None }
+            number - acked
+        }
+        .None => number + 1
+    }
+    // The encoding must cover more than twice this many packet numbers.
+    if unacked < 1 << 7 { return .Some(1) }
+    if unacked < 1 << 15 { return .Some(2) }
+    if unacked < 1 << 23 { return .Some(3) }
+    if unacked < 1 << 31 { return .Some(4) }
+    .None
+}
+
+/// Recovers a full packet number from its low `len` bytes, 1 to 4 (RFC 9000 section 17.1 and
+/// appendix A.3). `largest` is the largest packet number that arrived and was authentic in this
+/// packet number space, or `.None` before the first.
+///
+/// `.None` if the closest match is over 2^62 - 1, which no packet can have, or an argument is out
+/// of range.
+priv fn decode_packet_number(truncated: u64, len: u64, largest: Option<u64>) -> Option<u64> {
+    if len < 1 || len > 4 { return .None }
+    let expected: u64 = 0
+    if largest is .Some(n) {
+        if n > MAX_VARINT { return .None }
+        expected = n + 1
+    }
+    let window: u64 = 1 << (8 * len)
+    if truncated >= window { return .None }
+    let half = window / 2
+    let near = (expected & ~(window - 1)) | truncated
+    // The RFC's comparisons, rearranged so that nothing goes below zero.
+    let number = if near + half <= expected && near + window <= MAX_VARINT {
+        near + window
+    } else if near > expected + half && near >= window {
+        near - window
+    } else {
+        near
+    }
+    if number > MAX_VARINT { return .None }
+    .Some(number)
+}
