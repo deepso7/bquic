@@ -8,6 +8,8 @@ priv struct Watch {
     pub events: Vec<Event> = []
     /// The last packet number in each space.
     priv last: [Option<u64>; 3] = [.None, .None, .None]
+    /// How much 1-RTT data the client was given to send.
+    priv queued: u64 = 0
 }
 
 priv fn blame(mut w: Watch, what: str) { if !w.faults.contains(what) { w.faults.push(what.clone()) } }
@@ -44,6 +46,7 @@ priv fn inspect_batch(mut w: Watch, c: Connection, batch: Batch) {
             }
             if w.last[s] is .Some(before) && h.number <= before { blame(mut w, "a packet number used twice") }
             w.last[s] = .Some(h.number)
+            if s == 2 && h.key_phase != sealing_phase(c.updates) { blame(mut w, "the wrong Key Phase") }
             read_to = p.end
             let at: u64 = 0
             let ended = false
@@ -87,7 +90,7 @@ priv fn check_sizes(mut w: Watch, c: Connection) {
     for s in 0..3 {
         if c.seen[s].ranges.len() > MAX_RECEIVED_RANGES { blame(mut w, "too many ranges to acknowledge") }
         if c.input[s].ring.bytes.len() > MAX_CRYPTO_BUFFER || c.input[s].have.len() > 128 { blame(mut w, "too much CRYPTO data") }
-        if c.output[s].ring.bytes.len() > 16384 || c.output[s].again.len() + c.output[s].acked.len() > 200 { blame(mut w, "too much to send") }
+        if c.output[s].ring.bytes.len() > (if s == 2 { 65536 } else { 16384 }) || c.output[s].again.len() + c.output[s].acked.len() > 200 { blame(mut w, "too much to send") }
         let sent = c.recovery.spaces[s]
         if queue_len(sent.packets) > 200 || sent.frames.items.len() > 1000 || sent.packets.items.len() > 500 { blame(mut w, "too many packets remembered") }
     }
@@ -104,7 +107,12 @@ priv fn client_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air:
     c.sent(mut unsent, 0, now)
     if c.phase is .Draining(_) | .Over && !unsent.items.is_empty() { blame(mut w, "kept something to send after the end") }
     let was_empty = unsent.items.is_empty()
+    let before = c.in_flight()
     let any = c.transmit(mut unsent, now)
+    // A probe in each space may go beyond both limits.
+    let added = c.in_flight() - std.num.min<u64>(before, c.in_flight())
+    if added > c.recovery.window.size.saturating_sub(before) + 3 * MAX_DATAGRAM { blame(mut w, "more than the window allows") }
+    if added > most_paced(c.recovery.window.size, c.recovery.rtt.smoothed) + 3 * MAX_DATAGRAM { blame(mut w, "too long a burst") }
     if any == unsent.items.is_empty() { blame(mut w, "transmit said the wrong thing") }
     if was_empty && any { inspect_batch(mut w, c, unsent) }
     check_sizes(mut w, c)
@@ -122,6 +130,8 @@ priv fn full_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air: V
         if air.len() > before { continue }
         if is_late(c, at_ms(ms)) { blame(mut w, "a deadline in the past after a full turn") }
         if c.phase is .Open && c.probing { blame(mut w, "a probe that never goes out") }
+        let is_stuck = c.confirmed && has_eliciting_to_send(c, 2) && c.in_flight() == 0 && pacing_deadline(c) is .None
+        if c.phase is .Open && is_stuck { blame(mut w, "something to send, but nothing to wait for") }
         return
     }
     blame(mut w, "never stops sending")
@@ -199,8 +209,8 @@ priv fn draw_hostile_frame(mut t: std.Tape, c: Connection, space: Space, mut out
 }
 
 /// How many actions there are. Only a hostile run has those that may end the connection.
-priv const HONEST_ACTIONS: u64 = 14
-priv const ALL_ACTIONS: u64 = 24
+priv const HONEST_ACTIONS: u64 = 17
+priv const ALL_ACTIONS: u64 = 28
 
 /// Runs a random sequence. Returns what went wrong.
 priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
@@ -301,14 +311,25 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                 }
                 c.receive(mut together, at_ms(ms))
             }
-            16 => ms += t.pick(100_000)
-            17 => {
+            14 => c.update_keys()
+            15 => if s.confirmed && (hostile || server_may_update(s)) {
+                server_update(mut s)?
+                s.extras.push(b"\x01")
+                s.due.push(true)
+            }
+            16 => if c.connected && c.output[2].ring.start == w.queued {
+                let more = 1 + t.pick(40_000)
+                queue_data(mut c.output[2], stream_bytes(w.queued, more))
+                w.queued += more
+            }
+            19 => ms += t.pick(100_000)
+            20 => {
                 // The peer closes, often while something waits for the socket.
                 if t.bool() { client_turn(mut w, mut c, mut unsent, mut air, ms, 0) }
                 let space = SPACES[t.pick(3)]
                 if s.keys[space_index(space)] is .Some(_) { c.receive(mut one_datagram(forge_packet(mut s, space, b"\x1c\x02\x00\x00")?), at_ms(ms)) }
             }
-            18 => {
+            21 => {
                 // The same few frames again and again.
                 let space = SPACES[t.pick(3)]
                 let i = space_index(space)
@@ -327,12 +348,20 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                     if air.len() > 20 { air.clear() }
                 }
             }
-            14 => c.close(t.pick(100), "going away", at_ms(ms))
-            15 => match t.pick(4) {
+            17 => c.close(t.pick(100), "going away", at_ms(ms))
+            18 => match t.pick(4) {
                 0 => c.receive(mut retry_for(c, id_of(b"imposter"), Vec.filled(1 + t.pick(1000), 3u8), 0)?, at_ms(ms))
                 1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))
                 2 => c.receive(mut stateless_reset(RESET_TOKEN, 21 + t.pick(60)), at_ms(ms))
                 _ => server_turn(mut w, mut s, mut air, ms)
+            }
+            22 => if s.keys[2] is .Some(_) {
+                // Any keys, with any number near the last.
+                let generation = std.num.max<u64>(s.opening + t.pick(4), 1) - 1
+                let number = std.num.max<u64>(s.recovery.spaces[2].next_number + t.pick(12), 6) - 6
+                let payload = std.bytes.Bytes.new()
+                draw_hostile_frame(mut t, c, .Application, mut payload)
+                if payload.len() > 0 { c.receive(mut one_datagram(forge_one_rtt(mut s, generation, number, payload)?), at_ms(ms)) }
             }
             _ => {
                 let space = SPACES[t.pick(3)]
@@ -370,6 +399,7 @@ priv fn settle(mut w: Watch, mut c: Connection, mut s: TestServer, mut unsent: B
         let done = run_network(mut no_chance(), mut c, mut s, Weather {}, from_ms)
         let .Some(done) = done else { return blame(mut w, "an honest handshake that never ends") }
         for e in done.events { w.events.push(e.clone()) }
+        if !s.got[2].view_of().eq(stream_bytes(0, w.queued)) { blame(mut w, "data lost or garbled") }
         if w.events != [.Connected] || !done.confirmed || !s.confirmed { blame(mut w, "an honest handshake that failed") }
         for f in s.faults { blame(mut w, f) }
         return

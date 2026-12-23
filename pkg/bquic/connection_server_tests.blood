@@ -632,7 +632,8 @@ priv fn run_network(mut t: std.Tape, mut c: Connection, mut s: TestServer, weath
 
         done.confirmed = c.is_confirmed()
         if c.deadline() is .None { return .Some(done) }
-        if air.is_empty() && done.confirmed && s.confirmed && c.in_flight() == 0 && bytes_in_flight(s.recovery) == 0 { return .Some(done) }
+        let is_quiet = air.is_empty() && done.confirmed && s.confirmed && c.in_flight() == 0 && !has_eliciting_to_send(c, 2)
+        if is_quiet && bytes_in_flight(s.recovery) == 0 { return .Some(done) }
 
         let next = std.u64.MAX
         for a in air { next = std.num.min<u64>(next, a.at) }
