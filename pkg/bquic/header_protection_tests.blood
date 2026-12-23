@@ -1,0 +1,98 @@
+namespace bquic
+
+/// Bytes per packet in `fake_packets`.
+priv const FAKE_LEN: u64 = 40
+
+/// `count` packets of made-up bytes: long and short headers, every packet number length, and
+/// packet numbers at different offsets.
+priv fn fake_packets(count: u64, mut spans: Vec<PacketSpan>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..count {
+        let start = i * FAKE_LEN
+        for j in 0..FAKE_LEN { out.push_byte(((i * 31 + j * 17) & 0xff).to_u8()) }
+        spans.push(PacketSpan { start, number_at: start + 1 + i % 19, end: start + FAKE_LEN })
+    }
+    out
+}
+
+test "a batch of 0 to 33 packets matches one at a time, and comes back" {
+    for suite in tls.SUITES {
+        let s = sample_secret(suite)?
+        defer s.wipe()
+        let key = s.header_key()
+        defer key.wipe()
+        for count in 0..34 {
+            let spans: Vec<PacketSpan> = []
+            let plain = fake_packets(count, mut spans)
+            let len = plain.len()
+            let batched = plain.clone()
+            key.protect(mut batched.slice_mut(0, len), spans)?
+            let single = plain.clone()
+            for i in 0..count { key.protect(mut single.slice_mut(0, len), [spans[i]])? }
+            assert batched.view_of().eq(single)
+            assert count == 0 || !batched.view_of().eq(plain)
+
+            key.unprotect(mut batched.slice_mut(0, len), mut spans.view_of_mut())
+            assert batched.view_of().eq(plain)
+            for i in 0..count {
+                assert spans[i].number_len == .Some((plain.view_of()[spans[i].start] & 3).to_u64() + 1)
+            }
+        }
+    }
+}
+
+test "a packet too short to sample is skipped and its neighbours still work" {
+    for suite in tls.SUITES {
+        let s = sample_secret(suite)?
+        defer s.wipe()
+        let key = s.header_key()
+        defer key.wipe()
+        let spans: Vec<PacketSpan> = []
+        let plain = fake_packets(33, mut spans)
+        let len = plain.len()
+        let wire = plain.clone()
+        key.protect(mut wire.slice_mut(0, len), spans)?
+        // Packets 0, 7, 15, 16 and 32 lose their last bytes, leaving 19 after the packet number
+        // starts. One more byte is enough, as packet 8 shows.
+        for i in [0u64, 7, 15, 16, 32] { spans[i].end = spans[i].number_at + 19 }
+        spans[8].end = spans[8].number_at + 20
+        let got = wire.clone()
+        key.unprotect(mut got.slice_mut(0, len), mut spans.view_of_mut())
+        for i in 0..33 {
+            let short = i == 0 || i == 7 || i == 15 || i == 16 || i == 32
+            let from = i * FAKE_LEN
+            let want = if short { wire.view_of() } else { plain.view_of() }
+            assert got.view_of()[from..from + FAKE_LEN].eq(want[from..from + FAKE_LEN])
+            assert spans[i].number_len.is_none() == short
+        }
+
+        let before = plain.clone()
+        assert (try key.protect(mut before.slice_mut(0, len), spans)) is .Err(Unsampleable { index: 0 })
+        spans[0].end = FAKE_LEN
+        assert (try key.protect(mut before.slice_mut(0, len), spans)) is .Err(Unsampleable { index: 7 })
+        assert before.view_of().eq(plain)
+    }
+}
+
+test "spans outside the buffer are refused without a trap" {
+    let s = sample_secret(.Aes128GcmSha256)?
+    defer s.wipe()
+    let key = s.header_key()
+    defer key.wipe()
+    let buffer: [u8; 64] = [9; 64]
+    let max = std.u64.MAX
+    let bad = [
+        PacketSpan { start: 0, number_at: 1, end: 65 },
+        PacketSpan { start: 0, number_at: 45, end: 64 },
+        PacketSpan { start: 5, number_at: 5, end: 64 },
+        PacketSpan { start: 6, number_at: 5, end: 64 },
+        PacketSpan { start: 0, number_at: 40, end: 30 },
+        PacketSpan { start: 0, number_at: max - 1, end: max },
+        PacketSpan { start: max, number_at: max, end: max },
+        PacketSpan { start: 0, number_at: 1, end: 0, number_len: .Some(2) },
+    ]
+    for p in bad { assert (try key.protect(mut buffer, [p])) is .Err(Unsampleable { index: 0 }) }
+    key.unprotect(mut buffer, mut bad)
+    for p in bad { assert p.number_len is .None }
+    assert buffer.eq([9u8; 64])
+}
