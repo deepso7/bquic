@@ -145,7 +145,7 @@ priv fn run_until(mut d: Driver, goal: Goal)
         let now = std.sys.Clock.now()
         if now > give_up { fail .TooSlow }
         let wait: u64 = 0
-        if d.connection.deadline() is .Some(at) { wait = at.ns.saturating_sub(now) }
+        if d.connection.deadline() is .Some(at) { wait = std.num.min<u64>(at.ns, give_up + 1).saturating_sub(now) }
         // A blocked socket is simply tried again soon.
         if !d.unsent.items.is_empty() { wait = std.num.min<u64>(wait, 1_000_000) }
         std.sys.Poll.wait(mut d.poller, mut ready, .Some(wait))?
