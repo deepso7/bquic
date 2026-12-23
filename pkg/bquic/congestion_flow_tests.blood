@@ -14,6 +14,19 @@ priv struct Bottleneck {
     pub queue: u64
     /// How many of a million datagrams are lost for no reason.
     pub loss: u64 = 0
+    /// Decides which.
+    pub seed: u64 = 1
+}
+
+/// The window of a sender that is as Reno (RFC 9002 section 7.3).
+@derive(Copy)
+priv struct RenoWindow {
+    pub size: u64 = INITIAL_WINDOW
+    pub in_slow_start: bool = true
+    /// The last `Recovery.period` that it has seen.
+    pub period: u64 = 0
+    /// Until when it doesn't react again.
+    pub cut_until: std.time.Instant = std.time.Instant { ns: 0 }
 }
 
 /// A sender and its receiver.
@@ -21,6 +34,8 @@ priv struct Sender {
     pub recovery: Recovery
     pub seen: ReceivedNumbers
     pub starts_at: std.time.Instant
+    /// Instead of the usual window.
+    pub reno: Option<RenoWindow> = .None
     /// What was received since the measurement began.
     pub received: u64 = 0
     /// The largest and the summed window since then, sampled at each ACK.
@@ -30,6 +45,8 @@ priv struct Sender {
     /// How many times it sent, and how many datagrams.
     pub bursts: u64 = 0
     pub sent: u64 = 0
+    /// How many datagrams the queue had no room for.
+    pub dropped: u64 = 0
 }
 
 priv struct OnLink {
@@ -40,8 +57,27 @@ priv struct OnLink {
     pub ack: std.bytes.Bytes
 }
 
+/// Sets the window as Reno would after an ACK that took `bytes` out of flight.
+priv fn follow_reno(mut r: Recovery, mut reno: RenoWindow, bytes: u64, now: std.time.Instant) {
+    if r.period != reno.period {
+        if now >= reno.cut_until {
+            reno = RenoWindow { size: std.num.max<u64>(reno.size / 2, MIN_WINDOW), in_slow_start: false, cut_until: later(now, r.rtt.smoothed) }
+        }
+        reno.period = r.period
+    } else if now >= reno.cut_until {
+        reno.size += if reno.in_slow_start { bytes } else { MAX_DATAGRAM * bytes / reno.size }
+    }
+    r.window = Window { size: reno.size }
+}
+
 /// Runs one sender for each start time, in ms, until `end_ms`, and measures from `from_ms` on.
 priv fn run_bottleneck(link: Bottleneck, starts: [u64], from_ms: u64, end_ms: u64) -> Vec<Sender>
+    fails { Unencodable, FrameError, TransportError } {
+    run_senders(link, starts, false, from_ms, end_ms)?
+}
+
+/// The same, and the last sender may be as Reno.
+priv fn run_senders(link: Bottleneck, starts: [u64], with_reno: bool, from_ms: u64, end_ms: u64) -> Vec<Sender>
     fails { Unencodable, FrameError, TransportError } {
     let senders: Vec<Sender> = []
     for ms in starts {
@@ -49,11 +85,12 @@ priv fn run_bottleneck(link: Bottleneck, starts: [u64], from_ms: u64, end_ms: u6
         confirm_handshake(mut r, at_ms(0))
         senders.push(Sender { recovery: r, seen: received(25), starts_at: at_ms(ms) })
     }
+    if with_reno { senders[senders.len() - 1].reno = .Some(RenoWindow {}) }
     let air: Vec<OnLink> = []
     let travel = std.time.nanos(link.delay_ms * 1_000_000 + link.delay_us * 1000)
     // When the link has sent all that waits.
     let busy_until = at_ms(0)
-    let dice: u64 = 1
+    let dice: u64 = link.seed
     let now = at_ms(0)
     while now < at_ms(end_ms) {
         for flow in 0..senders.len() {
@@ -68,7 +105,11 @@ priv fn run_bottleneck(link: Bottleneck, starts: [u64], from_ms: u64, end_ms: u6
                 let start = std.num.max<std.time.Instant>(busy_until, now)
                 let waiting = (start.ns - now.ns) * link.speed / 1_000_000
                 dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
-                if waiting + 1200 > link.queue || (dice >> 33) % 1_000_000 < link.loss { continue }
+                if (dice >> 33) % 1_000_000 < link.loss { continue }
+                if waiting + 1200 > link.queue {
+                    senders[flow].dropped += 1
+                    continue
+                }
                 busy_until = later(start, std.time.nanos(1200 * 1_000_000 / link.speed))
                 air.push(OnLink { at: later(busy_until, travel), flow, number: .Some(number), ack: std.bytes.Bytes.new() })
             }
@@ -112,7 +153,13 @@ priv fn run_bottleneck(link: Bottleneck, starts: [u64], from_ms: u64, end_ms: u6
             }
             let at: u64 = 0
             let .Some(.Ack { largest, delay, ranges, .. }) = next_frame(a.ack, mut at, .OneRtt)? else { continue }
+            let before = bytes_in_flight(senders[a.flow].recovery)
             ack_received(mut senders[a.flow].recovery, .Application, a.ack, largest, delay, ranges, now)?
+            if senders[a.flow].reno is .Some(reno) {
+                let bytes = before - bytes_in_flight(senders[a.flow].recovery)
+                follow_reno(mut senders[a.flow].recovery, mut reno, bytes, now)
+                senders[a.flow].reno = .Some(reno)
+            }
             if now >= at_ms(from_ms) {
                 let size = senders[a.flow].recovery.window.size
                 senders[a.flow].largest = std.num.max<u64>(senders[a.flow].largest, size)
@@ -145,11 +192,48 @@ test "two senders share a bottleneck about equally, though one came first" {
     assert s[0].received < s[1].received * 13 / 10 && s[1].received < s[0].received * 13 / 10
 }
 
+test "a sender that is as Reno gets its share" {
+    // Where Reno does well: 10 Mbit/s, with 40 and 10 ms.
+    for (delay_ms, queue) in [(20u64, 50_000u64), (5, 50_000)] { for starts in [[0u64, 500], [500, 0]] {
+        let s = run_senders(Bottleneck { speed: 1250, delay_ms, queue }, starts, true, 5000, 30_000)?
+        assert s[0].received + s[1].received > 1250 * 25_000 * 95 / 100
+        assert s[0].received < 2 * s[1].received && s[1].received < 2 * s[0].received
+    } }
+}
+
+/// How much arrives between those times, on average over eight seeds.
+priv fn mean_received(link: Bottleneck, from_ms: u64, end_ms: u64) -> u64 fails { Unencodable, FrameError, TransportError } {
+    let total: u64 = 0
+    for seed in 1..=8 { total += run_bottleneck(Bottleneck { seed: seed * 1_000_003, ..link }, [0], from_ms, end_ms)?[0].received }
+    total / 8
+}
+
+/// 1 Gbit/s and 40 ms, so that only the loss holds a sender back.
+priv const LOSSY: Bottleneck = Bottleneck { speed: 125_000, delay_ms: 20, queue: 5_000_000 }
+
 test "random loss slows a sender down as far as it must, and no further" {
-    // With one in 1000 lost the window is about sqrt(3 / 2 * 1000) datagrams, of the
-    // 417 that fit. That is 34.8 MB in 30 s.
-    let s = run_bottleneck(Bottleneck { speed: 12_500, delay_ms: 20, queue: 500_000, loss: 1000 }, [0], 3000, 33_000)?
-    assert s[0].received > 28_000_000 && s[0].received < 48_000_000
+    // The window is about sqrt(3 / 2 / loss) datagrams, as Reno's (RFC 9438 section 4.3): 38.7 and 12.2 of
+    // them, which are 11.6 and 3.7 MB in ten seconds.
+    let one_in_1000 = mean_received(Bottleneck { loss: 1000, ..LOSSY }, 10_000, 20_000)?
+    assert one_in_1000 > 10_500_000 && one_in_1000 < 15_000_000
+    let one_in_100 = mean_received(Bottleneck { loss: 10_000, ..LOSSY }, 10_000, 20_000)?
+    assert one_in_100 > 3_300_000 && one_in_100 < 4_200_000
+}
+
+test "the first losses don't undo what slow start gained" {
+    // Halving the window for each would give 6.5 and 1.2 MB.
+    assert mean_received(Bottleneck { loss: 1000, ..LOSSY }, 0, 2000)? > 9_500_000
+    assert mean_received(Bottleneck { loss: 10_000, ..LOSSY }, 0, 2000)? > 1_400_000
+}
+
+test "slow start doesn't flood a deep queue" {
+    // Eight times what fits may wait. Without HyStart++ that would fill up, and thousands be dropped.
+    for delay_ms in [20u64, 50] {
+        let fits = 12_500 * 2 * delay_ms
+        let s = run_bottleneck(Bottleneck { speed: 12_500, delay_ms, queue: 8 * fits }, [0], 0, 1500)?
+        assert s[0].dropped == 0
+        assert s[0].received > 12_500 * 1500 / 2
+    }
 }
 
 test "pauses don't cost speed on a short path" {
