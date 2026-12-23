@@ -16,6 +16,8 @@ priv enum SentFrame {
     Ack { largest: u64 }
     /// CRYPTO data of the same level as the packet.
     Crypto { range: ByteRange }
+    /// A RETIRE_CONNECTION_ID frame.
+    RetireConnectionId { sequence: u64 }
 }
 
 /// How a packet counts (RFC 9002 section 2).
