@@ -1,7 +1,7 @@
 /// Usage: `client ADDRESS ROOT.PEM [update | follow | TASK BYTES]`, such as
 /// `client 127.0.0.1:4433 root.pem echo 1000`.
 ///
-/// Shakes hands with a server for `localhost` that speaks "echo", waits for it to confirm, has a PING
+/// Connects to a server for `localhost` that speaks "echo", waits for it to confirm, has a PING
 /// acknowledged, and closes. With `update` it also changes to new keys before it closes, and with
 /// `follow` it waits for the server to. Then it has another PING acknowledged. It prints what happens and
 /// exits with 0 if all of it did.
@@ -9,79 +9,53 @@
 /// A task opens a stream, whose first byte says which it is:
 ///
 /// - `echo` sends BYTES bytes and expects all of the stream back.
+/// - `request` is an echo too, but made with `Client.request`.
 /// - `download` sends the number as 8 bytes, and expects as many.
 /// - `upload` sends BYTES bytes, and expects the number of those that arrived as they should.
 namespace bquic_interop
 
-/// Why the run failed.
-@derive(Eq, Show)
+/// Why the run failed, apart from what `bquic.io` says.
+@derive(Copy, Eq, Show)
 priv enum Failed {
     Usage
     BadRoot
-    /// The connection ended by itself.
-    Ended { cause: bquic.CloseCause }
     /// A step took over 60 seconds.
     TooSlow
-    /// The stream was reset or stopped.
-    Cut { code: u64 }
-    NoStream
+    /// The connection ended by itself.
+    Ended
     /// This many right bytes came, and no more, or a wrong one.
     WrongReply { after: u64 }
-    Io { kind: std.sys.IoKind }
 }
 
-/// A connection and the socket that carries it.
-priv linear struct Driver {
-    socket: std.os.Fd
-    connection: bquic.Connection
-    poller: std.sys.Poller
-    unsent: bquic.Batch
-    started: u64
-    sent: u64 = 0
-    received: u64 = 0
-    task: Option<Task> = .None
-}
+priv const LIMIT_NS: u64 = 60_000_000_000
 
 /// Work on a stream.
 @derive(Copy)
 priv struct Task {
-    stream: bquic.Stream
     kind: u8
     bytes: u64
-    /// Bytes written and read, with everything around the data.
-    written: u64 = 0
-    read: u64 = 0
-    done: bool = false
 }
 
-/// What `run_until` waits for.
-@derive(Copy, Eq)
-priv enum Goal { Confirmed, Acknowledged, Updated, Done, Over }
-
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let args = std.os.args()
     try {
         if args.len() < 2 || args.len() > 4 { fail Failed.Usage }
         let mode = if args.len() > 2 { args[2] } else { "" }
-        let is_task = mode == "echo" || mode == "download" || mode == "upload"
+        let is_task = mode == "echo" || mode == "request" || mode == "download" || mode == "upload"
         if (mode != "" && mode != "update" && mode != "follow" && !is_task) || is_task != (args.len() == 4) { fail Failed.Usage }
         let bytes = if is_task { std.num.parse_u64(args[3]) ?? fail Failed.Usage } else { 0 }
         run(args[0], args[1], mode, bytes)?
         0
     } catch {
-        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | echo BYTES | download BYTES | upload BYTES]")
-        Failed.Ended(cause) => complain("the connection ended: $cause")
+        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | echo BYTES | request BYTES | download BYTES | upload BYTES]")
         Failed.TooSlow => complain("too slow")
-        Failed.Io(kind) => complain("$kind")
-        std.sys.IoError { kind, .. } => complain("$kind")
-        std.os.Errno { code } => complain("no random bytes: error $code")
-        std.Malformed { .. } => complain("the address isn't one")
-        tls.BadServerName { .. } => complain("the server name isn't one")
+        Failed.Ended => complain("the connection ended")
         Failed.BadRoot => complain("the root certificate can't be used")
-        Failed.Cut(code) => complain("the server gave up the stream with $code")
-        Failed.NoStream => complain("the server allows no stream")
         Failed.WrongReply(after) => complain("a wrong reply after $after bytes")
-        fault => complain("$fault")
+        std.Malformed { .. } => complain("the address isn't one")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        bquic.io.Error.Timeout => complain("too slow")
+        e => complain("$e")
     }
 }
 
@@ -90,92 +64,63 @@ priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
-
-priv fn say(d: Driver, text: str) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let ms = (std.sys.Clock.now() - d.started) / 1_000_000
+priv fn say(started: u64, text: str) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
     std.sys.Stdio.write_out("$ms ms: $text\n")?
 }
 
 priv fn run(address_text: str, root: str, mode: str, bytes: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { Failed, std.sys.IoError, std.os.Errno, std.Malformed, tls.BadServerName, bquic.tls.BadConfig } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    fails { Failed, bquic.io.Error, std.sys.IoError, std.Malformed } {
     let address = std.sys.SocketAddr.parse(address_text)?
     let pem = std.sys.Fs.read(root)?
-    let config = bquic.ClientConfig {
-        server_name: tls.ServerName.parse("localhost")?,
-        roots: tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot,
+    let started = std.sys.Clock.now()
+    let c = bquic.io.connect_addr(address, "localhost", .{
         alpn: ["echo"],
-    }
-    let random = std.sys.Random.bytes(32)?
-    let seed: [u8; 32] = [0; 32]
-    for i in 0..32 { seed[i] = random[i] }
-
-    let poller = std.sys.Poll.open()?
-    let local = if address.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
-    let connection = bquic.Connection.client(config, address, seed, instant(), std.sys.Clock.wall())?
-    let socket = std.sys.bind_udp(local) catch {
-        std.sys.IoError { kind, .. } => {
-            connection.wipe()
-            fail Failed.Io(kind)
-        }
-    }
-    let d = Driver { socket, connection, poller, unsent: bquic.Batch.new(), started: std.sys.Clock.now() }
-    let failed: Option<Failed> = try {
-        steps(mut d, mode, bytes)?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some(.Io(kind))
-        e => .Some(e)
-    }
-    let Driver { socket, connection, poller, .. } = d
-    connection.wipe()
-    std.sys.Net.close_quiet(move socket)
-    std.sys.Poll.close(mut poller) ?? ()
-    if failed is .Some(e) { fail e }
-}
-
-priv fn steps(mut d: Driver, mode: str, bytes: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
-    fails { Failed, std.sys.IoError } {
-    std.sys.Net.set_nonblocking(d.socket, true)?
-    std.sys.Poll.register_fd(mut d.poller, d.socket.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-    run_until(mut d, .Confirmed)?
-    say(d, "confirmed")?
-    d.connection.ping()
-    run_until(mut d, .Acknowledged)?
-    say(d, "PING acknowledged")?
+        roots: .Some(tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot),
+        timeout: std.time.nanos(LIMIT_NS),
+    })?
+    defer c.close()
+    if c.peer() is .Some(p) { say(started, "connected: ${p.suite}, ${p.group}, ${p.alpn}")? }
+    let give_up = std.sys.Clock.now() + LIMIT_NS
+    while !c.stats().confirmed { pause(mut c, give_up)? }
+    say(started, "confirmed")?
+    ping(mut c)?
+    say(started, "PING acknowledged")?
     if mode == "update" || mode == "follow" {
         if mode == "update" {
-            d.connection.update_keys()
-            d.connection.ping()
+            c.update_keys()
+            c.ping()
         }
-        run_until(mut d, .Updated)?
-        d.connection.ping()
-        run_until(mut d, .Acknowledged)?
-        say(d, "keys updated, PING acknowledged")?
+        while c.stats().key_updates == 0 { pause(mut c, give_up)? }
+        ping(mut c)?
+        say(started, "keys updated, PING acknowledged")?
     } else if mode != "" {
         let before = std.sys.Clock.now()
-        let stream = d.connection.open(.Bidi) ?? fail .NoStream
-        d.task = .Some(Task { stream, kind: mode.byte(0), bytes })
-        work(mut d)?
-        run_until(mut d, .Done)?
+        let t = Task { kind: if mode == "request" { 'e' } else { mode.byte(0) }, bytes }
+        if mode == "request" { request(mut c, t)? } else { work(mut c, t)? }
         let us = std.num.max<u64>((std.sys.Clock.now() - before) / 1000, 1)
-        say(d, "$mode of $bytes bytes done in ${us / 1000} ms, ${bytes / us} MB/s")?
+        say(started, "$mode of $bytes bytes done in ${us / 1000} ms, ${bytes / us} MB/s")?
     }
-    d.connection.close(0, "done", instant())
-    run_until(mut d, .Over)?
-    say(d, "closed, ${d.sent} datagrams sent, ${d.received} received")?
+    c.disconnect(0, "done")
+    let stats = c.stats()
+    say(started, "closed, ${stats.sent} datagrams sent, ${stats.received} received")?
 }
 
-priv fn is_reached(c: bquic.Connection, is_done: bool, goal: Goal) -> bool {
-    match goal {
-        .Confirmed => c.is_confirmed()
-        .Acknowledged => c.in_flight() == 0
-        .Updated => c.key_updates() > 0
-        .Done => is_done
-        .Over => c.deadline() is .None
-    }
+/// Lets a little time pass. No event is expected but the end.
+priv fn pause(mut c: bquic.io.Client, give_up: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+    if std.sys.Clock.now() > give_up { fail .TooSlow }
+    let e = c.next_within(std.time.millis(5)) catch { bquic.io.Error.Timeout => return, _ => ? }
+    if e is .None | .Some(.Closed(_)) { fail .Ended }
+}
+
+/// Has a PING acknowledged.
+priv fn ping(mut c: bquic.io.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+    let give_up = std.sys.Clock.now() + LIMIT_NS
+    c.ping()
+    pause(mut c, give_up)?
+    while c.stats().in_flight > 0 { pause(mut c, give_up)? }
 }
 
 /// Byte `i` of everything that is sent, but for what is around it.
@@ -193,108 +138,46 @@ priv fn reply_byte(t: Task, i: u64) -> u8 {
     if t.kind == 'd' { pattern(i) } else { (t.bytes >> (8 * (7 - i))).to_u8() }
 }
 
-/// Writes and reads as much as the stream allows.
-priv fn work(mut d: Driver) fails { Failed } {
-    let .Some(t) = d.task else { return }
+/// An echo in one call.
+priv fn request(mut c: bquic.io.Client, t: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+    let data = std.bytes.Bytes.with_capacity(t.bytes + 1)
+    for i in 0..t.bytes + 1 { data.push_byte(request_byte(t, i)) }
+    let reply = c.request(data, data.len())?
+    if !reply.view_of().eq(data) { fail .WrongReply(0) }
+}
+
+/// Writes and reads on one stream as events allow, until the reply is complete.
+priv fn work(mut c: bquic.io.Client, t: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+    let give_up = std.sys.Clock.now() + LIMIT_NS
     let request = if t.kind == 'd' { 9 } else { t.bytes + 1 }
     let reply = if t.kind == 'e' { t.bytes + 1 } else if t.kind == 'd' { t.bytes } else { 8 }
     let buf = std.bytes.Bytes.new()
-    try {
-        while t.written < request {
+    let s = c.open(.Bidi)?
+    let written: u64 = 0
+    let read: u64 = 0
+    loop {
+        while written < request {
             buf.clear()
-            for i in t.written..std.num.min<u64>(request, t.written + 65_536) { buf.push_byte(request_byte(t, i)) }
-            let took = d.connection.write(t.stream, buf)?
-            t.written += took
+            for i in written..std.num.min<u64>(request, written + 65_536) { buf.push_byte(request_byte(t, i)) }
+            let took = c.write(s, buf)?
+            written += took
             if took < buf.len() { break }
         }
-        if t.written == request { d.connection.finish(t.stream) }
-        while !t.done {
+        if written == request { c.finish(s) }
+        loop {
             buf.clear()
-            let r = d.connection.read(t.stream, mut buf, 65_536)?
+            let r = c.read(s, mut buf, 65_536)?
             for i in 0..r.len {
-                if t.read >= reply || buf.byte(i) != reply_byte(t, t.read) { fail .WrongReply(t.read) }
-                t.read += 1
+                if read >= reply || buf.byte(i) != reply_byte(t, read) { fail .WrongReply(read) }
+                read += 1
             }
-            if r.fin && t.read != reply { fail .WrongReply(t.read) }
-            t.done = r.fin
+            if r.fin {
+                if read != reply { fail .WrongReply(read) }
+                return
+            }
             if r.len == 0 { break }
         }
-    } catch {
-        bquic.StreamReset { code } | bquic.StreamStopped { code } => fail .Cut(code)
-        _ => ?
-    }
-    d.task = .Some(t)
-}
-
-/// Drives the connection. It sends before it looks at the goal, so that a PING is in flight.
-priv fn run_until(mut d: Driver, goal: Goal)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
-    fails { Failed, std.sys.IoError } {
-    let give_up = std.sys.Clock.now() + 60_000_000_000
-    let ready: Vec<std.sys.PollEvent> = []
-    let arrived = bquic.Batch.new()
-    loop {
-        send_all(mut d)?
-        while d.connection.event() is .Some(e) {
-            match e {
-                .Connected => {
-                    if d.connection.peer() is .Some(p) { say(d, "connected: ${p.suite}, ${p.group}, ${p.alpn}")? }
-                }
-                .Closed(cause) => if goal != .Over { fail .Ended(cause) }
-                .Readable(_) | .Writable(_) => work(mut d)?
-                .Opened(_) | .StreamsAvailable(_) => {}
-            }
-        }
-        // Work done above has more to send.
-        send_all(mut d)?
-        if is_reached(d.connection, d.task is .Some(t) && t.done, goal) { return }
         let now = std.sys.Clock.now()
-        if now > give_up { fail .TooSlow }
-        let wait: u64 = 0
-        if d.connection.deadline() is .Some(at) { wait = std.num.min<u64>(at.ns, give_up + 1).saturating_sub(now) }
-        // A blocked socket is simply tried again soon.
-        if !d.unsent.items.is_empty() { wait = std.num.min<u64>(wait, 1_000_000) }
-        std.sys.Poll.wait(mut d.poller, mut ready, .Some(wait))?
-        receive_all(mut d, mut arrived)?
-        d.connection.receive(mut arrived, instant())
-        if d.connection.deadline() is .Some(at) && at <= instant() { d.connection.expire(instant()) }
-    }
-}
-
-priv fn send_all(mut d: Driver) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    d.connection.sent(mut d.unsent, 0, instant())
-    if !d.connection.transmit(mut d.unsent, instant()) { return }
-    let count: u64 = 0
-    for item in d.unsent.items {
-        try {
-            std.sys.Net.send_to(d.socket, item.peer, d.unsent.bytes.view_of()[item.at..item.at + item.len])?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                if kind is std.sys.IoKind.WouldBlock { break }
-                fail std.sys.IoError { kind, path }
-            }
-        }
-        count += 1
-    }
-    d.sent += count
-    d.connection.sent(mut d.unsent, count, instant())
-}
-
-/// Fills `batch` with what has arrived.
-priv fn receive_all(mut d: Driver, mut batch: bquic.Batch) needs { std.sys.Net } fails { std.sys.IoError } {
-    batch.bytes.clear()
-    batch.items.clear()
-    for _ in 0..64 {
-        let at = batch.bytes.len()
-        let info = try {
-            std.sys.Net.recv_from(d.socket, mut batch.bytes, 65_535)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                if kind is std.sys.IoKind.WouldBlock { return }
-                fail std.sys.IoError { kind, path }
-            }
-        }
-        d.received += 1
-        batch.items.push(bquic.Datagram { at, len: info.len, peer: info.addr })
+        let _ = c.next_within(std.time.nanos(give_up.saturating_sub(now)))?
     }
 }
