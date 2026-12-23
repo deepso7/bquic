@@ -53,6 +53,22 @@ priv fn tell_frames(mut p: Pair, frames: Vec<Frame>) fails { ServerBroken, Unenc
 /// A STREAM frame.
 priv fn data_frame(stream: Stream, offset: u64, len: u64, fin: bool) -> Frame { .Stream { stream, offset, data: Chunk { at: 0, len }, fin } }
 
+/// What `event` would return, oldest first. Every link must agree.
+priv fn queued_events(c: Connection) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let q = c.events
+    let before: Option<u64> = .None
+    let next = q.first
+    while next is .Some(place) {
+        assert q.nodes[place].before == before && out.len() < q.nodes.len()
+        if q.nodes[place].event is .Some(e) { out.push(e.clone()) }
+        before = next
+        next = q.nodes[place].after
+    }
+    assert q.last == before && out.len() == event_count(q)
+    out
+}
+
 priv fn all_events(mut c: Connection) -> Vec<Event> {
     let out: Vec<Event> = []
     while c.event() is .Some(e) { out.push(e) }
@@ -206,7 +222,7 @@ test "readiness is told once for each change, and never when it is stale" {
     // Reading some leaves an event that is still true, and reading all takes it back.
     tell_frames(mut p, [data_frame(THEIRS, 15, 5, false)])?
     p.client.read(THEIRS, mut buf, 19)?
-    assert p.client.events == [.Readable(THEIRS)]
+    assert queued_events(p.client) == [.Readable(THEIRS)]
     assert p.client.read(THEIRS, mut buf, 100)? == Read { len: 1, fin: false } && all_events(mut p.client) == []
     // The end alone is news too, but only the first time.
     tell_frames(mut p, [data_frame(THEIRS, 20, 0, true)])?
@@ -224,18 +240,18 @@ test "readiness is told once for each change, and never when it is stale" {
     assert p.client.write(s, flow_bytes(s, 10, 11))? == 10
     pass_on(mut p.client, mut p.server, 1000)?
     acknowledge_all(mut p)?
-    assert p.client.events == [.Writable(s)]
+    assert queued_events(p.client) == [.Writable(s)]
     // It is no longer true once the stream is full again, but then it is owed again.
     p.client.write(s, flow_bytes(s, 20, 10))?
     assert p.client.writable(s)? == 0 && all_events(mut p.client) == []
     pass_on(mut p.client, mut p.server, 1000)?
     acknowledge_all(mut p)?
-    assert p.client.events == [.Writable(s)]
+    assert queued_events(p.client) == [.Writable(s)]
     // The same if a write that isn't short takes the last of the room.
     assert p.client.write(s, flow_bytes(s, 30, 10))? == 10 && all_events(mut p.client) == []
     pass_on(mut p.client, mut p.server, 1000)?
     acknowledge_all(mut p)?
-    assert p.client.events == [.Writable(s)]
+    assert queued_events(p.client) == [.Writable(s)]
     p.client.finish(s)
     assert all_events(mut p.client) == [] && p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0
     pass_on(mut p.client, mut p.server, 1000)?
@@ -569,7 +585,7 @@ test "a server that opens, resets and blocks streams for ever takes no more memo
         }
     }
     assert !(p.client.phase is .Closing(_)) && p.client.streams.kinds[3].opened > 500
-    assert p.client.streams.slots.len() <= 8 && p.client.events.len() == 0 && p.client.streams.ready.len() == 0
+    assert p.client.streams.slots.len() <= 8 && event_count(p.client.events) == 0 && p.client.streams.ready.len() == 0
     // As much as may be in flight.
     assert p.client.in_flight() <= p.client.recovery.window.size && queue_len(p.client.recovery.spaces[2].packets) < 2000
 }

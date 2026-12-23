@@ -40,7 +40,7 @@ priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fa
     }
     queue_crypto(mut c, .Handshake)
     c.connected = true
-    c.events.push(.Connected)
+    push_event(mut c.events, .Connected)
     announce_streams(mut c.streams, mut c.events)
 }
 

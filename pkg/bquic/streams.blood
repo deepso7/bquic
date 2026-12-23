@@ -38,9 +38,9 @@ priv struct StreamState {
     pub receive: ReceivePart
     /// Whether it is in `Streams.ready`.
     priv is_ready: bool = false
-    /// Whether these events are in the queue.
-    pub readable_queued: bool = false
-    pub writable_queued: bool = false
+    /// Where these events are in the queue, if they are.
+    pub readable_at: Option<u64> = .None
+    pub writable_at: Option<u64> = .None
 }
 
 /// Where to find an open stream.
@@ -62,6 +62,8 @@ priv struct StreamKind {
     priv open: Vec<OpenStream> = []
     /// Whether `open` failed, so `StreamsAvailable` is owed.
     pub refused: bool = false
+    /// Whether `StreamsAvailable` is in the queue.
+    pub is_announced: bool = false
     /// The limit named in the last STREAMS_BLOCKED.
     pub blocked_at: Option<u64> = .None
 }
@@ -95,13 +97,17 @@ priv struct Streams {
 
 priv fn new_streams(role: Role, limits: Limits) -> Streams {
     let kinds = [StreamKind {}, StreamKind {}, StreamKind {}, StreamKind {}]
-    let peers: u64 = if role is .Client { 1 } else { 0 }
-    kinds[peers].limit = limits.bidi_streams
-    kinds[peers + 2].limit = limits.uni_streams
+    kinds[kind_of(other_role(role), .Bidi)].limit = limits.bidi_streams
+    kinds[kind_of(other_role(role), .Uni)].limit = limits.uni_streams
     Streams { role, limits, kinds, limit: limits.connection_window }
 }
 
 priv fn kind_index(stream: Stream) -> u64 { stream.id & 3 }
+
+/// The kind of the streams that `opener` opens in this direction.
+priv fn kind_of(opener: Role, dir: Dir) -> u64 { (if opener is .Client { 0 } else { 1 }) + (if dir is .Bidi { 0 } else { 2 }) }
+
+priv fn other_role(role: Role) -> Role { if role is .Client { .Server } else { .Client } }
 
 priv fn is_ours(st: Streams, kind: u64) -> bool { (kind & 1 == 0) == (st.role is .Client) }
 
@@ -162,7 +168,7 @@ priv fn open_next(mut st: Streams, kind: u64) -> Stream {
 /// A frame for a new stream of the peer's opens it, and every lower one (RFC 9000 section 3.2). One
 /// for a stream of ours that doesn't exist, or that can't go that way, is a `StreamStateError` (RFC
 /// 9000 sections 19.4 to 19.13), and one past the limit a `StreamLimitError` (section 4.6).
-priv fn stream_for_frame(mut st: Streams, mut events: Vec<Event>, stream: Stream, to_sender: bool) -> Option<u64> fails { TransportError } {
+priv fn stream_for_frame(mut st: Streams, mut events: EventQueue, stream: Stream, to_sender: bool) -> Option<u64> fails { TransportError } {
     let kind = kind_index(stream)
     let index = stream.id >> 2
     let ours = is_ours(st, kind)
@@ -170,13 +176,13 @@ priv fn stream_for_frame(mut st: Streams, mut events: Vec<Event>, stream: Stream
     if ours && index >= st.kinds[kind].opened { fail .StreamStateError }
     if !ours {
         if index >= st.kinds[kind].limit { fail .StreamLimitError }
-        while st.kinds[kind].opened <= index { events.push(.Opened(open_next(mut st, kind))) }
+        while st.kinds[kind].opened <= index { push_event(mut events, .Opened(open_next(mut st, kind))) }
     }
     find_slot(st, stream)
 }
 
 /// Forgets a stream whose parts are both over.
-priv fn settle_stream(mut st: Streams, mut events: Vec<Event>, i: u64) {
+priv fn settle_stream(mut st: Streams, mut events: EventQueue, i: u64) {
     if !st.slots[i].send.over || !st.slots[i].receive.over { return }
     let stream = st.slots[i].stream
     drop_readable(mut st.slots[i], mut events)
@@ -191,41 +197,34 @@ priv fn settle_stream(mut st: Streams, mut events: Vec<Event>, i: u64) {
 }
 
 /// Queues `Readable`, unless it is queued already.
-priv fn queue_readable(mut s: StreamState, mut events: Vec<Event>) {
-    if s.readable_queued { return }
-    s.readable_queued = true
-    events.push(.Readable(s.stream))
+priv fn queue_readable(mut s: StreamState, mut events: EventQueue) {
+    if s.readable_at is .None { s.readable_at = .Some(push_event(mut events, .Readable(s.stream))) }
 }
 
-priv fn queue_writable(mut s: StreamState, mut events: Vec<Event>) {
+priv fn queue_writable(mut s: StreamState, mut events: EventQueue) {
     s.send.wants_room = false
-    if s.writable_queued { return }
-    s.writable_queued = true
-    events.push(.Writable(s.stream))
+    if s.writable_at is .None { s.writable_at = .Some(push_event(mut events, .Writable(s.stream))) }
 }
 
 /// Takes `Readable` back out of the queue, because it is no longer true.
-priv fn drop_readable(mut s: StreamState, mut events: Vec<Event>) {
-    if !s.readable_queued { return }
-    s.readable_queued = false
-    let stream = s.stream
-    events.retain { e => e != .Readable(stream) }
+priv fn drop_readable(mut s: StreamState, mut events: EventQueue) {
+    if s.readable_at is .Some(place) { let _ = drop_event(mut events, place) }
+    s.readable_at = .None
 }
 
-priv fn drop_writable(mut s: StreamState, mut events: Vec<Event>) {
-    if !s.writable_queued { return }
-    s.writable_queued = false
-    let stream = s.stream
-    events.retain { e => e != .Writable(stream) }
+priv fn drop_writable(mut s: StreamState, mut events: EventQueue) {
+    if s.writable_at is .Some(place) { let _ = drop_event(mut events, place) }
+    s.writable_at = .None
 }
 
 /// Queues `StreamsAvailable` where it is owed, unless it is queued already.
-priv fn announce_streams(mut st: Streams, mut events: Vec<Event>) {
+priv fn announce_streams(mut st: Streams, mut events: EventQueue) {
     for kind in 0..4 {
         if !st.kinds[kind].refused || st.kinds[kind].opened >= st.kinds[kind].limit { continue }
         st.kinds[kind].refused = false
-        let event: Event = .StreamsAvailable(kind_dir(kind))
-        if !events.contains(event) { events.push(event) }
+        if st.kinds[kind].is_announced { continue }
+        st.kinds[kind].is_announced = true
+        push_event(mut events, .StreamsAvailable(kind_dir(kind)))
     }
 }
 
@@ -301,8 +300,7 @@ priv fn is_stream_limit_due(st: Streams, kind: u64) -> bool {
 /// The peer can't open a stream because of this limit. It gets what there is, however few they are. It
 /// may count streams as open that we haven't heard of.
 priv fn offer_streams(mut st: Streams, dir: Dir, limit: u64) {
-    let first: u64 = if dir is .Bidi { 0 } else { 2 }
-    let kind = if st.role is .Client { first + 1 } else { first }
+    let kind = kind_of(other_role(st.role), dir)
     if limit == st.kinds[kind].limit && wanted_stream_limit(st, kind) > limit { st.kinds[kind].limit_lost = true }
 }
 
@@ -352,7 +350,7 @@ priv fn discard_received(mut st: Streams, i: u64) {
 }
 
 /// A STREAM frame. `data` ends by 2^62 - 1, as `next_frame` checks.
-priv fn take_stream_data(mut st: Streams, mut events: Vec<Event>, stream: Stream, offset: u64, data: [u8], fin: bool) fails { TransportError } {
+priv fn take_stream_data(mut st: Streams, mut events: EventQueue, stream: Stream, offset: u64, data: [u8], fin: bool) fails { TransportError } {
     let .Some(i) = stream_for_frame(mut st, mut events, stream, false)? else { return }
     let had_everything = has_everything(st.slots[i].receive)
     count_received(mut st, i, offset + data.len(), fin)?
@@ -369,7 +367,7 @@ priv fn take_stream_data(mut st: Streams, mut events: Vec<Event>, stream: Stream
 }
 
 /// The end of a stream that we don't read came, so there is nothing left to stop.
-priv fn end_stopped(mut st: Streams, mut events: Vec<Event>, i: u64) {
+priv fn end_stopped(mut st: Streams, mut events: EventQueue, i: u64) {
     st.slots[i].receive.stop_due = false
     st.slots[i].receive.over = true
     settle_stream(mut st, mut events, i)
@@ -377,7 +375,7 @@ priv fn end_stopped(mut st: Streams, mut events: Vec<Event>, i: u64) {
 
 /// A RESET_STREAM frame (RFC 9000 section 3.2). It changes nothing if the end and all before it came
 /// already.
-priv fn take_stream_reset(mut st: Streams, mut events: Vec<Event>, stream: Stream, code: u64, final_size: u64) fails { TransportError } {
+priv fn take_stream_reset(mut st: Streams, mut events: EventQueue, stream: Stream, code: u64, final_size: u64) fails { TransportError } {
     let .Some(i) = stream_for_frame(mut st, mut events, stream, false)? else { return }
     let had_everything = has_everything(st.slots[i].receive)
     count_received(mut st, i, final_size, true)?
@@ -389,7 +387,7 @@ priv fn take_stream_reset(mut st: Streams, mut events: Vec<Event>, stream: Strea
 }
 
 /// A STOP_SENDING frame, which a RESET_STREAM with the same code answers (RFC 9000 section 3.5).
-priv fn take_stop(mut st: Streams, mut events: Vec<Event>, stream: Stream, code: u64) fails { TransportError } {
+priv fn take_stop(mut st: Streams, mut events: EventQueue, stream: Stream, code: u64) fails { TransportError } {
     let .Some(i) = stream_for_frame(mut st, mut events, stream, true)? else { return }
     if st.slots[i].send.over || st.slots[i].send.reset is .Some(_) { return }
     reset_sending(mut st.slots[i].send, code)
@@ -404,7 +402,7 @@ priv fn take_stop(mut st: Streams, mut events: Vec<Event>, stream: Stream, code:
 }
 
 /// A MAX_STREAM_DATA frame. A lower limit than before means nothing (RFC 9000 section 4.1).
-priv fn take_stream_limit(mut st: Streams, mut events: Vec<Event>, stream: Stream, max: u64) fails { TransportError } {
+priv fn take_stream_limit(mut st: Streams, mut events: EventQueue, stream: Stream, max: u64) fails { TransportError } {
     let .Some(i) = stream_for_frame(mut st, mut events, stream, true)? else { return }
     if st.slots[i].send.data.limit >= max { return }
     st.slots[i].send.data.limit = max
@@ -412,7 +410,7 @@ priv fn take_stream_limit(mut st: Streams, mut events: Vec<Event>, stream: Strea
 }
 
 /// The peer has a frame about streams. `f` may be of another kind.
-priv fn stream_frame_acked(mut st: Streams, mut events: Vec<Event>, f: SentFrame) {
+priv fn stream_frame_acked(mut st: Streams, mut events: EventQueue, f: SentFrame) {
     match f {
         .Stream { stream, range, fin } => {
             let .Some(i) = find_slot(st, stream) else { return }

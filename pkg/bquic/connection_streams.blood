@@ -80,7 +80,7 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
         mark_ready(mut c.streams, i)
     }
     // A `Writable` that is still queued isn't true of a full buffer, but stays owed.
-    let is_stale = c.streams.slots[i].writable_queued && send_room(c.streams.slots[i].send, c.streams.limits.send_buffer) == 0
+    let is_stale = c.streams.slots[i].writable_at is .Some(_) && send_room(c.streams.slots[i].send, c.streams.limits.send_buffer) == 0
     if len < data.len() || is_stale { await_room(mut c, i) }
     len
 }

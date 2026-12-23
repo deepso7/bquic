@@ -190,7 +190,7 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         // Lower limits than before mean nothing (RFC 9000 sections 4.1 and 4.6).
         .MaxData(max) => c.streams.send_limit = std.num.max<u64>(c.streams.send_limit, max)
         .MaxStreams { dir, max } => {
-            let kind: u64 = if dir is .Bidi { 0 } else { 2 }
+            let kind = kind_of(c.streams.role, dir)
             c.streams.kinds[kind].limit = std.num.max<u64>(c.streams.kinds[kind].limit, max)
             announce_streams(mut c.streams, mut c.events)
         }

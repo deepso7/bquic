@@ -96,7 +96,7 @@ pub linear struct Connection {
     /// When `transmit` or `expire` last looked at what is due. What came due later, while a batch was
     /// being sent, has to show up in `deadline`.
     priv looked_at: std.time.Instant
-    priv events: Vec<Event> = []
+    priv events: EventQueue = EventQueue {}
     /// What the `Closed` event says, kept after it was taken.
     priv cause: Option<CloseCause> = .None
 
@@ -252,9 +252,10 @@ priv fn made_up_id(seed: [u8; 32], label: str, len: u64) -> ConnectionId require
 ///
 /// `Readable` and `Writable` come once for each change, and not at all if they are no longer true.
 pub fn Connection.event(mut c: Connection) -> Option<Event> {
-    let e = c.events.try_remove(0)
-    if e is .Some(.Readable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].readable_queued = false }
-    if e is .Some(.Writable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].writable_queued = false }
+    let e = take_event(mut c.events)
+    if e is .Some(.Readable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].readable_at = .None }
+    if e is .Some(.Writable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].writable_at = .None }
+    if e is .Some(.StreamsAvailable(dir)) { c.streams.kinds[kind_of(c.streams.role, dir)].is_announced = false }
     e
 }
 

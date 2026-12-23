@@ -154,7 +154,7 @@ priv fn check_streams(mut w: Watch, c: Connection) {
     let st = c.streams
     let ours = st.kinds[0].opened + st.kinds[2].opened
     if st.slots.len() > ours + st.limits.bidi_streams + st.limits.uni_streams { blame(mut w, "too many streams") }
-    if c.events.len() > 3 * st.slots.len() + 4 || st.ready.len() > st.slots.len() { blame(mut w, "too many events or streams in line") }
+    if event_count(c.events) > 3 * st.slots.len() + 4 || st.ready.len() > st.slots.len() { blame(mut w, "too many events or streams in line") }
     if st.received - st.consumed > st.limits.connection_window || st.received > st.limit { blame(mut w, "too much received") }
     if st.sent > st.send_limit { blame(mut w, "sent over the limit") }
     let unread: u64 = 0
