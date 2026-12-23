@@ -63,7 +63,7 @@ priv fn collapse_window(mut w: Window) {
 /// one round of header protection.
 priv const PACED_BATCH: u64 = 16 * MAX_DATAGRAM
 
-/// The shortest pause, and how late a driver may wake up without losing any speed.
+/// The shortest pause on all but short paths, and how late a driver may wake up without losing any speed.
 priv const TIMER_SLACK_NS: u64 = 1_000_000
 
 /// A bucket of bytes that may be sent. It fills at 5/4 of a window per RTT (RFC 9002 section 7.7).
@@ -88,13 +88,15 @@ priv fn paced_bytes(window: u64, rtt: std.time.Duration, ns: u64) -> u64 {
 }
 
 /// How long a pause lasts: a sixteenth of an RTT, less if that is worth more than `PACED_BATCH` and
-/// more if it isn't worth a datagram.
+/// more if it isn't worth a datagram, or shorter than `TIMER_SLACK_NS`. But that alone never makes it
+/// longer than an eighth of an RTT: on a path of 200 us, a millisecond would be most of the time.
 priv fn pause_ns(window: u64, rtt: std.time.Duration) -> u64 {
     let batch = std.num.clamp<u64>(window / 64 * 5, MAX_DATAGRAM, PACED_BATCH)
     let rate = window.saturating_mul(5)
     // Rounded up, so that the pause is worth the batch.
     let ns = rtt.ns.to_u64().saturating_mul(4 * batch).saturating_add(rate - 1) / rate
-    std.num.max<u64>(ns, TIMER_SLACK_NS)
+    // Never nothing, or it would have no end to wake up for.
+    std.num.max<u64>(ns, std.num.clamp<u64>(rtt.ns.to_u64() / 8, 1000, TIMER_SLACK_NS))
 }
 
 /// The most the bucket holds, and so the longest burst. That is the initial window, unless a pause

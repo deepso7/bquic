@@ -218,12 +218,14 @@ test "the pacer lets out ten datagrams, then a batch for each pause" {
     assert r.pacer.budget == 600
     assert send_burst(mut r, at_ms(1100)) == 28
 
-    // On a very short path a pause is still 1 ms.
-    r.rtt.smoothed = std.time.Duration { ns: 1000 }
-    assert pacer_opens(r, .Application) == .Some(at_ms(1101))
-    // Nor does an RTT of 0 matter.
-    r.rtt.smoothed = std.time.Duration { ns: 0 }
-    assert pacer_opens(r, .Application) == .Some(at_ms(1101)) && send_full(mut r, at_ms(1101))
+    // On a short path a pause is an eighth of the RTT, and there is always one.
+    r.rtt.smoothed = std.time.Duration { ns: 200_000 }
+    assert pacer_opens(r, .Application) == .Some(after(1100, 25_000))
+    for ns in [1000i64, 0] {
+        r.rtt.smoothed = std.time.Duration { ns }
+        assert pacer_opens(r, .Application) == .Some(after(1100, 1000))
+    }
+    assert send_full(mut r, after(1100, 1000))
 }
 
 test "a long idle time earns no more than the first burst" {
@@ -249,7 +251,7 @@ test "over an RTT the pacer lets out 5/4 of the window" {
         let sent: u64 = 0
         while now < at_ms(10 * rtt) {
             let next = pause_end(r.pacer, r.window.size, r.rtt.smoothed)
-            assert next.ns - now.ns >= 1_000_000
+            assert next.ns - now.ns >= std.num.min<u64>(1_000_000, rtt * 1_000_000 / 8)
             now = next
             begin_sending(mut r, now)
             while !r.pacer.paused {
