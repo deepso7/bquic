@@ -173,6 +173,9 @@ pub fn Client.peer(c: Client) -> Option<view bquic.tls.Peer> { c.driver.engine.p
 /// The server's address.
 pub fn Client.peer_address(c: Client) -> std.sys.SocketAddr { c.driver.engine.peer_address() }
 
+/// The UDP socket, for options that `std.sys.Net` has no call for. See `Server.socket`.
+pub fn Client.socket(c: Client) -> view std.os.Fd { c.driver.socket.fd }
+
 /// How the connection is doing.
 pub fn Client.stats(c: Client) -> Stats { stats_of(c.driver.engine) }
 

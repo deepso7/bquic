@@ -192,6 +192,17 @@ pub fn Server.connection_count(v: Server) -> u64 { v.driver.engine.connection_co
 /// Where the server listens.
 pub fn Server.address(v: Server) -> std.sys.SocketAddr { v.address }
 
+/// The UDP socket, for options that `std.sys.Net` has no call for. Don't read, write or connect it.
+///
+/// Linux gives a socket room for about 100 datagrams, and drops more if they come while the program is busy.
+/// On long or busy paths that costs much of the speed. An application whose `package.blood` has
+/// `ffi: Ffi {}` can ask for more. Linux grants up to `net.core.rmem_max`:
+///
+/// ```blood
+/// provide { std.os.Libc } { std.os.set_option(server.socket(), std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4_000_000)? }
+/// ```
+pub fn Server.socket(v: Server) -> view std.os.Fd { v.driver.socket.fd }
+
 /// Has a client acknowledge something, which puts off the idle timeout on both sides.
 pub fn Server.ping(mut v: Server, connection: bquic.ConnId) { let _ = v.driver.engine.with(connection) { mut c => c.ping() } }
 

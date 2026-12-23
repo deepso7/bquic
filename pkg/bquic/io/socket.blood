@@ -12,8 +12,8 @@ priv const MAX_RECEIVED: u64 = 65_535
 
 priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
 
-/// A socket that exchanges datagrams with one server, or with any number of clients. Its buffers are as large as the system makes
-/// them, because `std` can't change that.
+/// A socket that exchanges datagrams with one server, or with any number of clients. Its buffers are as large as
+/// the system makes them, because only `std.os.Libc` can change that. See `Server.socket`.
 priv linear struct Socket {
     priv fd: std.os.Fd
     /// The only one it exchanges datagrams with. `.None` for a server's.
