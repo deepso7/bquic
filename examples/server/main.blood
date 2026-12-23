@@ -1,0 +1,62 @@
+/// Sends back whatever clients write, on every stream they open:
+///
+/// ```sh
+/// blood run bquic_example_server.main -- 127.0.0.1:4433 cert.pem key.pem
+/// ```
+///
+/// The files hold a certificate, with those that lead to its root, and its key. Try it with
+/// `examples/client`.
+namespace bquic_example_server
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: server ADDRESS:PORT CERT.PEM KEY.PEM")
+        return 2
+    }
+    try {
+        let address = std.sys.SocketAddr.parse(args[0])?
+        let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?, [])?
+        let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"] })?
+        defer server.close()
+        std.sys.Stdio.write_out("listening on ${server.address().text()}\n")?
+
+        let buf = std.bytes.Bytes.new()
+        while server.next()? is .Some(e) {
+            match e {
+                // If one stream fails, the others go on.
+                .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
+                _ => {}
+            }
+        }
+        0
+    } catch {
+        std.Malformed { .. } => complain("not an address and port: ${args[0]}")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        bquic.io.Error.Io(e) => complain("${e.path}: ${e.kind}")
+        tls.ServerConfigError.KeyMismatch => complain("the key isn't the certificate's")
+        _ => complain("the certificate or its key can't be used")
+    }
+}
+
+/// Sends back what has arrived on a stream, as far as there is room. Another event comes when there is more
+/// of either.
+priv fn echo(mut server: bquic.io.Server, s: bquic.io.Stream, mut buf: std.bytes.Bytes) fails { bquic.io.Error } {
+    loop {
+        buf.clear()
+        let room = server.writable(s)?
+        // No more than can be written, so nothing is left over.
+        let r = server.read(s, mut buf, room)?
+        server.write(s, buf)?
+        if r.fin {
+            server.finish(s)
+            return
+        }
+        if r.len == 0 { return }
+    }
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
