@@ -74,12 +74,16 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
     let .Some(i) = find_slot(c.streams, s) else { return 0 }
     check_stopped(mut c, i)?
     if !(c.phase is .Open) || !is_writing(c.streams.slots[i].send) { return 0 }
-    make_room(mut c, i)
-    let len = std.num.min<u64>(data.len(), send_room(c.streams.slots[i].send))
-    if len > 0 {
-        queue_data(mut c.streams.slots[i].send.data, data[..len])
-        settle_line(mut c.streams, i)
+    let len: u64 = 0
+    // A buffer that is full now has a reason to grow, and by the next call it may be empty.
+    loop {
+        make_room(mut c, i)
+        let more = std.num.min<u64>(data.len() - len, send_room(c.streams.slots[i].send))
+        if more == 0 { break }
+        queue_data(mut c.streams.slots[i].send.data, data[len..len + more])
+        len += more
     }
+    if len > 0 { settle_line(mut c.streams, i) }
     // A `Writable` that is still queued isn't true of a full buffer, but stays owed.
     let is_stale = c.streams.slots[i].writable_at is .Some(_) && send_room(c.streams.slots[i].send) == 0
     if len < data.len() || is_stale { await_room(mut c, i) }
@@ -154,6 +158,7 @@ pub fn Connection.read(mut c: Connection, s: Stream, mut out: std.bytes.Bytes, m
     if c.streams.slots[i].receive.over { return Read { len: 0, fin: true } }
     let len = read_in_order(mut c.streams.slots[i].receive.data, mut out, max)
     c.streams.consumed += len
+    c.streams.read += len
     if len > 0 {
         trim_ring(mut c.streams.slots[i].receive.data.ring, KEPT_RING)
         settle_line(mut c.streams, i)

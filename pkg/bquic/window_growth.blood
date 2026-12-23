@@ -12,7 +12,8 @@ namespace bquic
 @derive(Copy)
 priv struct WindowPace {
     priv from: u64 = 0
-    priv since: std.time.Instant = std.time.Instant { ns: 0 }
+    /// `.None` until half a window was read for the first time: nobody knows when that began.
+    priv since: Option<std.time.Instant> = .None
 }
 
 /// Judges a window each time that half of it was read. It is too small if a whole one is read in less than
@@ -23,8 +24,10 @@ priv struct WindowPace {
 priv fn is_too_small(mut p: WindowPace, window: u64, read: u64, rtt: Option<std.time.Duration>, now: std.time.Instant) -> bool {
     let done = read - p.from
     if done < window / 2 { return false }
-    let took = now.ns.saturating_sub(p.since.ns)
-    p = WindowPace { from: read, since: now }
+    let since = p.since
+    p = WindowPace { from: read, since: .Some(now) }
+    let .Some(start) = since else { return false }
+    let took = now.ns.saturating_sub(start.ns)
     rtt is .Some(trip) && took.saturating_mul(window) < trip.ns.to_u64().saturating_mul(2).saturating_mul(done)
 }
 
@@ -40,12 +43,13 @@ priv fn widen_connection(mut st: Streams, wanted: u64) {
 
 /// Call this when MAX_DATA is about to be sent.
 priv fn review_connection_window(mut st: Streams, rtt: Option<std.time.Duration>, now: std.time.Instant) {
-    if !is_too_small(mut st.pace, st.window, st.consumed, rtt, now) { return }
+    if !is_too_small(mut st.pace, st.window, st.read, rtt, now) { return }
     let most = most_window(st)
     widen_connection(mut st, std.num.min<u64>(st.window.saturating_mul(2), most + most / 2))
 }
 
-/// Call this when MAX_STREAM_DATA is about to be sent for stream `i`.
+/// Call this when MAX_STREAM_DATA is about to be sent for stream `i`. Its window needs no allowance as long
+/// as that of the connection has room for it: together no more arrives than that lets in.
 priv fn review_stream_window(mut st: Streams, i: u64, rtt: Option<std.time.Duration>, now: std.time.Instant) {
     let window = st.slots[i].receive.data.limit
     if !is_too_small(mut st.slots[i].receive.pace, window, st.slots[i].receive.data.ring.start, rtt, now) { return }
@@ -57,11 +61,14 @@ priv fn review_stream_window(mut st: Streams, i: u64, rtt: Option<std.time.Durat
 }
 
 /// Makes the send buffer of stream `i` larger if it is at least half full and holds less than twice what
-/// may be in flight: that, and as much again to follow it.
+/// may be in flight: that, and as much again to follow it. The limits of the peer count too, for this stream
+/// and for all together.
 priv fn review_send_buffer(mut st: Streams, i: u64, congestion_window: u64) {
     let size = st.slots[i].send.size
     if send_room(st.slots[i].send) > size / 2 { return }
-    let flight = std.num.min<u64>(congestion_window, st.slots[i].send.data.limit - st.slots[i].send.data.ring.start)
+    let start = st.slots[i].send.data.ring.start
+    let credit = std.num.min<u64>(st.slots[i].send.data.limit - start, st.slots[i].send.data.next - start + send_credit(st))
+    let flight = std.num.min<u64>(congestion_window, credit)
     let wanted = std.num.min<u64>(flight.saturating_mul(2), most_window(st))
     // All streams together take no more than one alone could.
     let left = most_window(st).saturating_sub(st.limits.send_buffer + st.send_growth)

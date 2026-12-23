@@ -122,6 +122,8 @@ priv struct Streams {
     pub received: u64 = 0
     /// How much of that was read or thrown away.
     pub consumed: u64 = 0
+    /// How much of that the application has read. The rest was thrown away.
+    pub read: u64 = 0
     /// Whether the MAX_DATA that gave `limit` was lost.
     pub limit_lost: bool = false
 }
@@ -480,7 +482,9 @@ priv fn stream_frame_acked(mut st: Streams, mut events: EventQueue, f: SentFrame
                 trim_ring(mut st.slots[i].send.data.ring, KEPT_RING)
                 if st.slots[i].send.wants_room { queue_writable(mut st.slots[i], mut events) }
             }
-            if st.slots[i].send.data.ring.start == st.slots[i].send.data.ring.end { shrink_send_buffer(mut st, i) }
+            // Not if the application has more, and only hasn't had its turn yet.
+            let is_awaited = st.slots[i].send.wants_room || st.slots[i].writable_at is .Some(_)
+            if st.slots[i].send.data.ring.start == st.slots[i].send.data.ring.end && !is_awaited { shrink_send_buffer(mut st, i) }
             check_sending_over(mut st.slots[i].send)
             settle_stream(mut st, mut events, i)
         }
