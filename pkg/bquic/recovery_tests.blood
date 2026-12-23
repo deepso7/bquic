@@ -572,6 +572,22 @@ test "a packet for another address doesn't make those before it late" {
     assert numbers_of(r.resend) == [2]
 }
 
+test "nor do several, however often they are acknowledged" {
+    let r = steady()?
+    for i in 0..3 { send_at(mut r, .Application, .Eliciting, 100) }
+    send_at(mut r, .Application, .Elsewhere, 100)
+    ack_at(mut r, .Application, only(4), 0, 105)?
+    send_at(mut r, .Application, .Elsewhere, 106)
+    ack_at(mut r, .Application, only(4), 0, 107)?
+    ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 5 }], 0, 108)?
+    assert r.resend.is_empty() && r.window == Window {} && r.spaces[2].largest_acked == .Some(0)
+    ack_at(mut r, .Application, [AckRange { smallest: 2, largest: 2 }, AckRange { smallest: 4, largest: 5 }], 0, 109)?
+    assert numbers_of(r.acked) == [2] && r.spaces[2].largest_acked == .Some(2) && r.resend.is_empty()
+    // A client that moves for ever doesn't make the list grow.
+    for i in 0..100 { send_at(mut r, .Application, .Elsewhere, 110) }
+    assert r.spaces[2].elsewhere.len() == MAX_ELSEWHERE
+}
+
 test "a loss from before a cut doesn't undo it, though found at the same time" {
     let r = overtaken()?
     assert r.window.size == 50_000
