@@ -1,0 +1,417 @@
+/// Frames (RFC 9000 section 19).
+namespace bquic
+
+/// A run of acknowledged packet numbers, both ends included.
+@derive(Copy, Eq, Show)
+priv struct AckRange {
+    pub smallest: u64
+    pub largest: u64
+}
+
+/// How many packets arrived with each ECN mark (RFC 9000 section 19.3.2).
+@derive(Copy, Eq, Show)
+priv struct EcnCounts {
+    pub ect0: u64
+    pub ect1: u64
+    pub ce: u64
+}
+
+/// The ranges of an ACK frame that `next_ack_range` has yet to return.
+@derive(Copy, Eq, Show)
+priv struct AckRanges {
+    /// The next varint to read.
+    priv at: u64
+    /// How many ranges are left.
+    priv left: u64
+    /// The largest packet of the first range, or the smallest of the one before.
+    priv edge: u64
+    /// Whether the first range is still to come.
+    priv first: bool = true
+}
+
+/// One frame. Every `Chunk` is relative to the payload it was parsed from.
+@derive(Copy, Eq, Show)
+priv enum Frame {
+    /// A run of padding, each byte of which is a frame of its own.
+    Padding { len: u64 }
+    Ping
+    /// `delay` is not yet scaled by the peer's ack_delay_exponent (RFC 9000 section 19.3). Every
+    /// range has been checked: read them with `next_ack_range`.
+    Ack { largest: u64, delay: u64, ranges: AckRanges, ecn: Option<EcnCounts> }
+    ResetStream { stream: Stream, code: u64, final_size: u64 }
+    StopSending { stream: Stream, code: u64 }
+    Crypto { offset: u64, data: Chunk }
+    /// Never empty. Only a server may send one (RFC 9000 section 19.7).
+    NewToken { token: Chunk }
+    Stream { stream: Stream, offset: u64, data: Chunk, fin: bool }
+    MaxData { max: u64 }
+    MaxStreamData { stream: Stream, max: u64 }
+    MaxStreams { dir: Dir, max: u64 }
+    DataBlocked { limit: u64 }
+    StreamDataBlocked { stream: Stream, limit: u64 }
+    StreamsBlocked { dir: Dir, limit: u64 }
+    /// `id` is never empty, and `retire_prior_to` is at most `sequence`.
+    NewConnectionId { sequence: u64, retire_prior_to: u64, id: ConnectionId, reset_token: [u8; 16] }
+    RetireConnectionId { sequence: u64 }
+    PathChallenge { data: [u8; 8] }
+    PathResponse { data: [u8; 8] }
+    /// QUIC itself closed the connection. `frame_type` is 0 if no frame was to blame.
+    Close { error: TransportError, frame_type: u64, reason: Chunk }
+    /// The application closed the connection.
+    ApplicationClose { code: u64, reason: Chunk }
+    /// Only a server may send one (RFC 9000 section 19.20).
+    HandshakeDone
+}
+
+/// Why a payload is invalid, with what to put in the CONNECTION_CLOSE frame (RFC 9000 section
+/// 19.19).
+@derive(Copy, Eq, Show)
+priv struct FrameError {
+    pub error: TransportError
+    /// The type of the frame at fault, or 0 if it isn't known.
+    pub frame_type: u64
+}
+
+/// The next frame of `payload`, the decrypted content of a packet, or `.None` at its end. Start
+/// with `at` 0. After a failure `at` has not moved, and the connection must close.
+///
+/// This checks everything a frame says about itself, and that this kind of packet may carry it (RFC
+/// 9000 section 12.4). What depends on the connection is the caller's to check, including that only
+/// servers send `NewToken` and `HandshakeDone`.
+priv fn next_frame(payload: [u8], mut at: u64, kind: PacketKind) -> Option<Frame> fails { FrameError } {
+    // A packet must hold at least one frame (RFC 9000 section 12.4).
+    if payload.is_empty() { fail FrameError { error: .ProtocolViolation, frame_type: 0 } }
+    if at >= payload.len() { return .None }
+    let type_ = decode_varint(payload[at..]) ?? fail FrameError { error: .FrameEncodingError, frame_type: 0 }
+    let frame_type = type_.value
+    if frame_type > 0x1e { fail FrameError { error: .FrameEncodingError, frame_type } }
+    // Every type we know fits in one byte, and must use only one (RFC 9000 section 12.4).
+    if type_.len != 1 || !may_carry(kind, frame_type) { fail FrameError { error: .ProtocolViolation, frame_type } }
+    let end = at + 1
+    let frame = parse_frame_body(payload, mut end, frame_type) catch { error => fail FrameError { error, frame_type } }
+    at = end
+    .Some(frame)
+}
+
+/// Whether a packet of this kind may carry this type of frame (RFC 9000 section 12.4, table 3).
+///
+/// RETIRE_CONNECTION_ID is refused in 0-RTT packets. Table 3 allows it, but section 12.5 says it
+/// can't be sent there.
+priv fn may_carry(kind: PacketKind, frame_type: u64) -> bool {
+    match kind {
+        .OneRtt => true
+        .Initial | .Handshake => match frame_type {
+            0x00 | 0x01 | 0x02 | 0x03 | 0x06 | 0x1c => true
+            _ => false
+        }
+        .ZeroRtt => match frame_type {
+            0x02 | 0x03 | 0x06 | 0x07 | 0x19 | 0x1b | 0x1e => false
+            _ => true
+        }
+    }
+}
+
+/// Reads the rest of a frame whose type byte is just before `at`.
+priv fn parse_frame_body(p: [u8], mut at: u64, frame_type: u64) -> Frame fails { TransportError } {
+    match frame_type {
+        0x00 => {
+            let start = at - 1
+            while at < p.len() && p[at] == 0 { at += 1 }
+            .Padding { len: at - start }
+        }
+        0x01 => .Ping
+        0x02 | 0x03 => parse_ack(p, mut at, frame_type == 0x03)?
+        0x04 => {
+            let stream = field_stream(p, mut at)?
+            let code = field(p, mut at)?
+            .ResetStream { stream, code, final_size: field(p, mut at)? }
+        }
+        0x05 => {
+            let stream = field_stream(p, mut at)?
+            .StopSending { stream, code: field(p, mut at)? }
+        }
+        0x06 => {
+            let offset = field(p, mut at)?
+            let data = field_chunk(p, mut at)?
+            check_data_end(offset, data.len)?
+            .Crypto { offset, data }
+        }
+        0x07 => {
+            let token = field_chunk(p, mut at)?
+            if token.len == 0 { fail .FrameEncodingError }
+            .NewToken { token }
+        }
+        0x10 => .MaxData { max: field(p, mut at)? }
+        0x11 => {
+            let stream = field_stream(p, mut at)?
+            .MaxStreamData { stream, max: field(p, mut at)? }
+        }
+        0x12 => .MaxStreams { dir: .Bidi, max: field_stream_count(p, mut at)? }
+        0x13 => .MaxStreams { dir: .Uni, max: field_stream_count(p, mut at)? }
+        0x14 => .DataBlocked { limit: field(p, mut at)? }
+        0x15 => {
+            let stream = field_stream(p, mut at)?
+            .StreamDataBlocked { stream, limit: field(p, mut at)? }
+        }
+        0x16 => .StreamsBlocked { dir: .Bidi, limit: field_stream_count(p, mut at)? }
+        0x17 => .StreamsBlocked { dir: .Uni, limit: field_stream_count(p, mut at)? }
+        0x18 => parse_new_connection_id(p, mut at)?
+        0x19 => .RetireConnectionId { sequence: field(p, mut at)? }
+        0x1a => .PathChallenge { data: field_bytes8(p, mut at)? }
+        0x1b => .PathResponse { data: field_bytes8(p, mut at)? }
+        0x1c => {
+            let error = TransportError.from_code(field(p, mut at)?)
+            let blamed = field(p, mut at)?
+            .Close { error, frame_type: blamed, reason: field_chunk(p, mut at)? }
+        }
+        0x1d => {
+            let code = field(p, mut at)?
+            .ApplicationClose { code, reason: field_chunk(p, mut at)? }
+        }
+        0x1e => .HandshakeDone
+        // The caller refuses types over 0x1e, which leaves STREAM, 0x08 to 0x0f.
+        _ => {
+            let stream = field_stream(p, mut at)?
+            let offset = if frame_type & 0x04 != 0 { field(p, mut at)? } else { 0 }
+            let data = if frame_type & 0x02 != 0 {
+                field_chunk(p, mut at)?
+            } else {
+                let rest = Chunk { at, len: p.len() - at }
+                at = p.len()
+                rest
+            }
+            check_data_end(offset, data.len)?
+            .Stream { stream, offset, data, fin: frame_type & 0x01 != 0 }
+        }
+    }
+}
+
+/// Reads an ACK frame and checks every range (RFC 9000 section 19.3).
+priv fn parse_ack(p: [u8], mut at: u64, has_ecn: bool) -> Frame fails { TransportError } {
+    let largest = field(p, mut at)?
+    let delay = field(p, mut at)?
+    // One more than the count, which leaves out the first range. A varint can't overflow this.
+    let left = field(p, mut at)? + 1
+    let ranges = AckRanges { at, left, edge: largest }
+    let walk = ranges
+    while next_ack_range(p, mut walk) is .Some(_) {}
+    if walk.left != 0 { fail .FrameEncodingError }
+    at = walk.at
+    let ecn: Option<EcnCounts> = .None
+    if has_ecn {
+        let ect0 = field(p, mut at)?
+        let ect1 = field(p, mut at)?
+        ecn = .Some(EcnCounts { ect0, ect1, ce: field(p, mut at)? })
+    }
+    .Ack { largest, delay, ranges, ecn }
+}
+
+/// The next range of an ACK frame, highest first, or `.None` after the last (RFC 9000 section
+/// 19.3.1). `payload` is the one the frame came from. Copy `ranges` to walk them more than once.
+priv fn next_ack_range(payload: [u8], mut ranges: AckRanges) -> Option<AckRange> {
+    if ranges.left == 0 { return .None }
+    let at = ranges.at
+    let largest = ranges.edge
+    if !ranges.first {
+        let gap = take_varint(payload, mut at)?
+        // Can't overflow: a varint is far below 2^64.
+        if ranges.edge < gap + 2 { return .None }
+        largest = ranges.edge - gap - 2
+    }
+    let len = take_varint(payload, mut at)?
+    if len > largest { return .None }
+    let smallest = largest - len
+    ranges = AckRanges { at, left: ranges.left - 1, edge: smallest, first: false }
+    .Some(AckRange { smallest, largest })
+}
+
+/// Reads a NEW_CONNECTION_ID frame (RFC 9000 section 19.15).
+priv fn parse_new_connection_id(p: [u8], mut at: u64) -> Frame fails { TransportError } {
+    let sequence = field(p, mut at)?
+    let retire_prior_to = field(p, mut at)?
+    if retire_prior_to > sequence { fail .FrameEncodingError }
+    let id = take_long_id(p, mut at) ?? fail .FrameEncodingError
+    if id.len == 0 { fail .FrameEncodingError }
+    let id = connection_id_in(p, id) ?? fail .FrameEncodingError
+    let token = take_chunk(p, mut at, 16) ?? fail .FrameEncodingError
+    let reset_token: [u8; 16] = [0; 16]
+    for i in 0..16 { reset_token[i] = p[token.at + i] }
+    .NewConnectionId { sequence, retire_prior_to, id, reset_token }
+}
+
+/// Stream and CRYPTO data must end by 2^62 - 1 (RFC 9000 sections 19.6 and 19.8).
+priv fn check_data_end(offset: u64, len: u64) fails { TransportError } {
+    if offset > MAX_VARINT || len > MAX_VARINT - offset { fail .FrameEncodingError }
+}
+
+/// Reads one varint field.
+priv fn field(p: [u8], mut at: u64) -> u64 fails { TransportError } {
+    take_varint(p, mut at) ?? fail .FrameEncodingError
+}
+
+/// Reads a stream ID.
+priv fn field_stream(p: [u8], mut at: u64) -> Stream fails { TransportError } {
+    Stream { id: field(p, mut at)? }
+}
+
+/// Reads a number of streams, at most 2^60 (RFC 9000 sections 19.11 and 19.14).
+priv fn field_stream_count(p: [u8], mut at: u64) -> u64 fails { TransportError } {
+    let count = field(p, mut at)?
+    if count > MAX_STREAM_COUNT { fail .FrameEncodingError }
+    count
+}
+
+/// Reads bytes that have their length before them.
+priv fn field_chunk(p: [u8], mut at: u64) -> Chunk fails { TransportError } {
+    let len = field(p, mut at)?
+    take_chunk(p, mut at, len) ?? fail .FrameEncodingError
+}
+
+/// Reads the 8 bytes of a path challenge or response (RFC 9000 section 19.17).
+priv fn field_bytes8(p: [u8], mut at: u64) -> [u8; 8] fails { TransportError } {
+    let c = take_chunk(p, mut at, 8) ?? fail .FrameEncodingError
+    let data: [u8; 8] = [0; 8]
+    for i in 0..8 { data[i] = p[c.at + i] }
+    data
+}
+
+/// Appends a frame whose chunks point into `source`. On failure `out` is unchanged.
+///
+/// Use `write_ack` for ACK frames, which this refuses. To send data without copying it, use
+/// `write_stream_header` or `write_crypto_header`.
+priv fn write_frame(mut out: std.bytes.Bytes, frame: Frame, source: [u8]) fails { Unencodable } {
+    let start = out.len()
+    write_frame_parts(mut out, frame, source) catch { Unencodable {} => {
+        out.truncate(start)
+        fail Unencodable {}
+    } }
+}
+
+/// `write_frame`, but a failure can leave part of the frame behind.
+priv fn write_frame_parts(mut out: std.bytes.Bytes, frame: Frame, source: [u8]) fails { Unencodable } {
+    match frame {
+        .Padding(len) => out.resize(out.len() + len, 0)
+        .Ping => out.push_byte(0x01)
+        .Ack { .. } => fail Unencodable {}
+        .ResetStream { stream, code, final_size } => put_fields(mut out, 0x04, [stream.id, code, final_size])?
+        .StopSending { stream, code } => put_fields(mut out, 0x05, [stream.id, code])?
+        .Crypto { offset, data } => {
+            write_crypto_header(mut out, offset, data.len)?
+            out.push_bytes(chunk_bytes(source, data))
+        }
+        .NewToken(token) => {
+            if token.len == 0 { fail Unencodable {} }
+            put_fields(mut out, 0x07, [token.len])?
+            out.push_bytes(chunk_bytes(source, token))
+        }
+        .Stream { stream, offset, data, fin } => {
+            write_stream_header(mut out, stream, offset, data.len, fin, false)?
+            out.push_bytes(chunk_bytes(source, data))
+        }
+        .MaxData(max) => put_fields(mut out, 0x10, [max])?
+        .MaxStreamData { stream, max } => put_fields(mut out, 0x11, [stream.id, max])?
+        .MaxStreams { dir, max } => put_stream_count(mut out, 0x12, dir, max)?
+        .DataBlocked(limit) => put_fields(mut out, 0x14, [limit])?
+        .StreamDataBlocked { stream, limit } => put_fields(mut out, 0x15, [stream.id, limit])?
+        .StreamsBlocked { dir, limit } => put_stream_count(mut out, 0x16, dir, limit)?
+        .NewConnectionId { sequence, retire_prior_to, id, reset_token } => {
+            if retire_prior_to > sequence || id.len() == 0 { fail Unencodable {} }
+            put_fields(mut out, 0x18, [sequence, retire_prior_to])?
+            out.push_byte(id.len().to_u8())
+            out.push_bytes(id.view_of())
+            out.push_bytes(reset_token)
+        }
+        .RetireConnectionId(sequence) => put_fields(mut out, 0x19, [sequence])?
+        .PathChallenge(data) => {
+            out.push_byte(0x1a)
+            out.push_bytes(data)
+        }
+        .PathResponse(data) => {
+            out.push_byte(0x1b)
+            out.push_bytes(data)
+        }
+        .Close { error, frame_type, reason } => {
+            put_fields(mut out, 0x1c, [error.code(), frame_type, reason.len])?
+            out.push_bytes(chunk_bytes(source, reason))
+        }
+        .ApplicationClose { code, reason } => {
+            put_fields(mut out, 0x1d, [code, reason.len])?
+            out.push_bytes(chunk_bytes(source, reason))
+        }
+        .HandshakeDone => out.push_byte(0x1e)
+    }
+}
+
+/// Appends a STREAM frame up to its data, which must follow (RFC 9000 section 19.8). With `last`
+/// the length is left out and the data must fill the rest of the packet. On failure `out` is
+/// unchanged.
+priv fn write_stream_header(mut out: std.bytes.Bytes, stream: Stream, offset: u64, len: u64, fin: bool, last: bool) fails { Unencodable } {
+    if !can_encode_data(offset, len) { fail Unencodable {} }
+    let type_: u8 = 0x08
+    if offset > 0 { type_ |= 0x04 }
+    if !last { type_ |= 0x02 }
+    if fin { type_ |= 0x01 }
+    put_fields(mut out, type_, [stream.id])?
+    if offset > 0 { put_varint(mut out, offset)? }
+    if !last { put_varint(mut out, len)? }
+}
+
+/// Appends a CRYPTO frame up to its data, which must follow (RFC 9000 section 19.6). On failure
+/// `out` is unchanged.
+priv fn write_crypto_header(mut out: std.bytes.Bytes, offset: u64, len: u64) fails { Unencodable } {
+    if !can_encode_data(offset, len) { fail Unencodable {} }
+    put_fields(mut out, 0x06, [offset, len])?
+}
+
+priv fn can_encode_data(offset: u64, len: u64) -> bool { (try check_data_end(offset, len)).is_ok() }
+
+/// Appends an ACK frame (RFC 9000 section 19.3). `delay` is already scaled by our
+/// ack_delay_exponent.
+///
+/// `ranges` goes from the lowest packet numbers to the highest, with at least one missing packet
+/// between neighbours. To make the frame shorter, drop ranges from the front. On failure `out` is
+/// unchanged.
+priv fn write_ack(mut out: std.bytes.Bytes, ranges: [AckRange], delay: u64, ecn: Option<EcnCounts>) fails { Unencodable } {
+    let start = out.len()
+    write_ack_parts(mut out, ranges, delay, ecn) catch { Unencodable {} => {
+        out.truncate(start)
+        fail Unencodable {}
+    } }
+}
+
+/// `write_ack`, but a failure can leave part of the frame behind.
+priv fn write_ack_parts(mut out: std.bytes.Bytes, ranges: [AckRange], delay: u64, ecn: Option<EcnCounts>) fails { Unencodable } {
+    if ranges.is_empty() { fail Unencodable {} }
+    let i = ranges.len() - 1
+    let top = ranges[i]
+    if top.smallest > top.largest { fail Unencodable {} }
+    put_fields(mut out, if ecn is .Some(_) { 0x03 } else { 0x02 }, [top.largest, delay, i, top.largest - top.smallest])?
+    let edge = top.smallest
+    while i > 0 {
+        i -= 1
+        let r = ranges[i]
+        if r.smallest > r.largest || edge < 2 || r.largest > edge - 2 { fail Unencodable {} }
+        put_varint(mut out, edge - 2 - r.largest)?
+        put_varint(mut out, r.largest - r.smallest)?
+        edge = r.smallest
+    }
+    if ecn is .Some(counts) {
+        put_varint(mut out, counts.ect0)?
+        put_varint(mut out, counts.ect1)?
+        put_varint(mut out, counts.ce)?
+    }
+}
+
+/// Appends a frame type and varint fields, or nothing if one is too large.
+priv fn put_fields(mut out: std.bytes.Bytes, frame_type: u8, fields: [u64]) fails { Unencodable } {
+    for f in fields { if f > MAX_VARINT { fail Unencodable {} } }
+    out.push_byte(frame_type)
+    for f in fields { put_varint(mut out, f)? }
+}
+
+/// Appends a frame that carries a number of streams. The type for unidirectional streams is one
+/// more than `bidi_type` (RFC 9000 sections 19.11 and 19.14).
+priv fn put_stream_count(mut out: std.bytes.Bytes, bidi_type: u8, dir: Dir, count: u64) fails { Unencodable } {
+    if count > MAX_STREAM_COUNT { fail Unencodable {} }
+    put_fields(mut out, if dir is .Uni { bidi_type + 1 } else { bidi_type }, [count])?
+}

@@ -1,0 +1,436 @@
+namespace bquic
+
+/// Every frame without a variable end, as laid out in RFC 9000 section 19, with distinct values in
+/// neighbouring fields so that a swap shows.
+priv fn golden_frames() -> Vec<(Vec<u8>, Frame)> {
+    let four = Stream { id: 4 }
+    let reset_token: [u8; 16] = b"0123456789abcdef"
+    let id = ConnectionId { bytes: [0; 20], len: 1 }
+    id.bytes[0] = 0xcc
+    [
+        (b"\x01", .Ping),
+        (b"\x04\x04\x40\x99\x05", .ResetStream { stream: four, code: 0x99, final_size: 5 }),
+        (b"\x05\x04\x06", .StopSending { stream: four, code: 6 }),
+        (b"\x06\x40\x64\x03abc", .Crypto { offset: 100, data: Chunk { at: 4, len: 3 } }),
+        (b"\x07\x02hi", .NewToken { token: Chunk { at: 2, len: 2 } }),
+        (b"\x0a\x04\x02hi", .Stream { stream: four, offset: 0, data: Chunk { at: 3, len: 2 }, fin: false }),
+        (b"\x0b\x04\x00", .Stream { stream: four, offset: 0, data: Chunk { at: 3, len: 0 }, fin: true }),
+        (b"\x0e\x04\x07\x02hi", .Stream { stream: four, offset: 7, data: Chunk { at: 4, len: 2 }, fin: false }),
+        (b"\x0f\x04\x07\x02hi", .Stream { stream: four, offset: 7, data: Chunk { at: 4, len: 2 }, fin: true }),
+        (b"\x10\x09", .MaxData { max: 9 }),
+        (b"\x11\x04\x09", .MaxStreamData { stream: four, max: 9 }),
+        (b"\x12\x09", .MaxStreams { dir: .Bidi, max: 9 }),
+        (b"\x13\x09", .MaxStreams { dir: .Uni, max: 9 }),
+        (b"\x14\x09", .DataBlocked { limit: 9 }),
+        (b"\x15\x04\x09", .StreamDataBlocked { stream: four, limit: 9 }),
+        (b"\x16\x09", .StreamsBlocked { dir: .Bidi, limit: 9 }),
+        (b"\x17\x09", .StreamsBlocked { dir: .Uni, limit: 9 }),
+        (b"\x18\x03\x02\x01\xcc0123456789abcdef", .NewConnectionId { sequence: 3, retire_prior_to: 2, id, reset_token }),
+        (b"\x19\x03", .RetireConnectionId { sequence: 3 }),
+        (b"\x1aabcdefgh", .PathChallenge { data: b"abcdefgh" }),
+        (b"\x1babcdefgh", .PathResponse { data: b"abcdefgh" }),
+        (b"\x1c\x0a\x06\x02no", .Close { error: .ProtocolViolation, frame_type: 6, reason: Chunk { at: 4, len: 2 } }),
+        (b"\x1d\x0a\x02no", .ApplicationClose { code: 10, reason: Chunk { at: 3, len: 2 } }),
+        (b"\x1e", .HandshakeDone),
+    ]
+}
+
+/// The error for the first frame of a 1-RTT payload, or `.None` if it's valid.
+priv fn first_error(payload: [u8]) -> Option<TransportError> {
+    let at: u64 = 0
+    match (try next_frame(payload, mut at, .OneRtt)) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.error)
+    }
+}
+
+/// The first frame of a 1-RTT payload.
+priv fn first_frame(payload: [u8]) -> Option<Frame> {
+    let at: u64 = 0
+    (try next_frame(payload, mut at, .OneRtt)).ok() ?? .None
+}
+
+/// A payload of `frame_type` then varints.
+priv fn varints(frame_type: u8, fields: [u64]) -> std.bytes.Bytes needs { std.test.Asserts } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(frame_type)
+    for f in fields { assert (try encode_varint(f, mut out)).is_ok() }
+    out
+}
+
+test "every frame reads and writes as RFC 9000 section 19 lays it out" {
+    for (wire, frame) in golden_frames() {
+        let at: u64 = 0
+        assert next_frame(wire, mut at, .OneRtt)? == .Some(frame)
+        assert at == wire.len()
+        assert next_frame(wire, mut at, .OneRtt)? is .None
+        let out = std.bytes.Bytes.new()
+        write_frame(mut out, frame, wire)?
+        assert out.view_of().eq(wire)
+    }
+}
+
+test "no truncation of a frame parses" {
+    for (wire, _) in golden_frames() {
+        for n in 1..wire.len() { assert first_error(wire.view_of()[..n]) == .Some(.FrameEncodingError) }
+    }
+    let ack = b"\x03\x40\xc8\x05\x01\x02\x03\x04\x07\x08\x09"
+    assert first_error(ack) is .None
+    for n in 1..ack.len() { assert first_error(ack[..n]) == .Some(.FrameEncodingError) }
+}
+
+test "a STREAM frame without a length runs to the end of the payload" {
+    let at: u64 = 1
+    let frame = next_frame(b"\x01\x0d\x04\x07hello", mut at, .OneRtt)?
+    assert frame == .Some(.Stream { stream: Stream { id: 4 }, offset: 7, data: Chunk { at: 4, len: 5 }, fin: true })
+    assert at == 9
+    let out = std.bytes.Bytes.new()
+    write_stream_header(mut out, Stream { id: 4 }, 7, 5, true, true)?
+    assert out.view_of().eq(b"\x0d\x04\x07")
+}
+
+test "a payload must hold a frame" {
+    let at: u64 = 0
+    assert (try next_frame(b"", mut at, .OneRtt)) == .Err(FrameError { error: .ProtocolViolation, frame_type: 0 })
+}
+
+test "a run of padding is one frame and stops at the next" {
+    let at: u64 = 0
+    let payload = b"\x00\x00\x00\x01\x00"
+    assert next_frame(payload, mut at, .Initial)? == .Some(.Padding { len: 3 })
+    assert next_frame(payload, mut at, .Initial)? == .Some(.Ping)
+    assert next_frame(payload, mut at, .Initial)? == .Some(.Padding { len: 1 })
+    assert next_frame(payload, mut at, .Initial)? is .None
+}
+
+test "unknown and overlong frame types are refused, and the position stays put" {
+    let cases: [([u8], TransportError, u64); 5] = [
+        (b"\x01\x1f"[..], .FrameEncodingError, 0x1f),
+        (b"\x01\x40\x40"[..], .FrameEncodingError, 0x40),
+        (b"\x01\x40\x01"[..], .ProtocolViolation, 0x01),
+        (b"\x01\xc0\x00\x00\x00\x00\x00\x00\x00"[..], .ProtocolViolation, 0x00),
+        (b"\x01\x40"[..], .FrameEncodingError, 0),
+    ]
+    for (payload, error, frame_type) in cases {
+        let at: u64 = 1
+        assert (try next_frame(payload, mut at, .OneRtt)) == .Err(FrameError { error, frame_type })
+        assert at == 1
+    }
+}
+
+test "each packet kind carries only the frames RFC 9000 table 3 allows" {
+    let handshake: Vec<u64> = [0x00, 0x01, 0x02, 0x03, 0x06, 0x1c]
+    let not_zero_rtt: Vec<u64> = [0x02, 0x03, 0x06, 0x07, 0x19, 0x1b, 0x1e]
+    for t in 0..0x1f {
+        // Everything after the type is missing, so an allowed frame fails differently or is fine.
+        let payload: [u8; 1] = [t.to_u8()]
+        for (kind, allowed) in [
+            (PacketKind.Initial, handshake.contains(t)),
+            (PacketKind.Handshake, handshake.contains(t)),
+            (PacketKind.ZeroRtt, !not_zero_rtt.contains(t)),
+            (PacketKind.OneRtt, true),
+        ] {
+            let at: u64 = 0
+            let refused = (try next_frame(payload, mut at, kind)) == .Err(FrameError { error: .ProtocolViolation, frame_type: t })
+            assert refused != allowed
+        }
+    }
+}
+
+test "ACK ranges come out highest first" {
+    // 200 down to 198, then 193 to 189 after a gap of 3 + 1 packets, then 187 alone.
+    let payload = b"\x03\x40\xc8\x05\x02\x02\x03\x04\x00\x00\x07\x08\x09"
+    let .Some(.Ack { largest, delay, ranges, ecn }) = first_frame(payload) else { fail NotFound {} }
+    assert largest == 200 && delay == 5
+    assert ecn == .Some(EcnCounts { ect0: 7, ect1: 8, ce: 9 })
+    assert next_ack_range(payload, mut ranges) == .Some(AckRange { smallest: 198, largest: 200 })
+    assert next_ack_range(payload, mut ranges) == .Some(AckRange { smallest: 189, largest: 193 })
+    assert next_ack_range(payload, mut ranges) == .Some(AckRange { smallest: 187, largest: 187 })
+    assert next_ack_range(payload, mut ranges) is .None
+    let out = std.bytes.Bytes.new()
+    let sent: [AckRange; 3] = [
+        AckRange { smallest: 187, largest: 187 }, AckRange { smallest: 189, largest: 193 }, AckRange { smallest: 198, largest: 200 },
+    ]
+    write_ack(mut out, sent, 5, ecn)?
+    assert out.view_of().eq(payload)
+}
+
+test "an ACK that reaches below packet 0 is refused in any range" {
+    // Largest, delay, count, first range, then gap and range pairs.
+    assert first_error(varints(0x02, [5, 0, 0, 5])) is .None
+    assert first_error(varints(0x02, [5, 0, 0, 6])) == .Some(.FrameEncodingError)
+    assert first_error(varints(0x02, [5, 0, 1, 1, 2, 0])) is .None
+    assert first_error(varints(0x02, [5, 0, 1, 1, 3, 0])) == .Some(.FrameEncodingError)
+    assert first_error(varints(0x02, [5, 0, 1, 1, 1, 2])) == .Some(.FrameEncodingError)
+    assert first_error(varints(0x02, [5, 0, 1, 5, MAX_VARINT, 0])) == .Some(.FrameEncodingError)
+    assert first_error(varints(0x02, [MAX_VARINT, 0, 0, MAX_VARINT])) is .None
+    // A huge count is refused when the ranges run out.
+    assert first_error(varints(0x02, [MAX_VARINT, 0, MAX_VARINT, 0, 0, 0, 0, 0])) == .Some(.FrameEncodingError)
+}
+
+test "stream and CRYPTO data may end at 2^62 - 1 and no later" {
+    for frame_type in [0x06u8, 0x0e] {
+        for (offset, ok) in [(MAX_VARINT - 2, true), (MAX_VARINT - 1, false)] {
+            let fields: Vec<u64> = if frame_type == 0x06 { [offset, 2] } else { [4, offset, 2] }
+            let payload = varints(frame_type, fields)
+            payload.push_bytes(b"hi")
+            assert first_error(payload) == (if ok { .None } else { .Some(.FrameEncodingError) })
+        }
+    }
+    // The same without a length field.
+    let payload = varints(0x0c, [4, MAX_VARINT - 1])
+    payload.push_byte('h')
+    assert first_error(payload) is .None
+    payload.push_byte('i')
+    assert first_error(payload) == .Some(.FrameEncodingError)
+}
+
+test "stream counts stop at 2^60" {
+    for frame_type in [0x12u8, 0x13, 0x16, 0x17] {
+        assert first_error(varints(frame_type, [1 << 60])) is .None
+        assert first_error(varints(frame_type, [(1 << 60) + 1])) == .Some(.FrameEncodingError)
+    }
+}
+
+test "NEW_CONNECTION_ID needs an ID of 1 to 20 bytes and can't retire what it hasn't issued" {
+    for (retire, len, ok) in [(3u64, 1u64, true), (3u64, 20u64, true), (4u64, 1u64, false), (3u64, 0u64, false), (3u64, 21u64, false)] {
+        let payload = varints(0x18, [3, retire])
+        payload.push_byte(len.to_u8())
+        payload.resize(payload.len() + len + 16, 0xab)
+        assert first_error(payload) == (if ok { .None } else { .Some(.FrameEncodingError) })
+    }
+}
+
+test "an empty token is refused" {
+    assert first_error(b"\x07\x00") == .Some(.FrameEncodingError)
+}
+
+test "frames that can't be written leave nothing behind" {
+    let over = MAX_VARINT + 1
+    let id = ConnectionId.from_bytes(b"\x01")?
+    let none = ConnectionId.from_bytes(b"")?
+    let four = Stream { id: 4 }
+    let bad: Vec<Frame> = [
+        .ResetStream { stream: four, code: 1, final_size: over },
+        .MaxData { max: over },
+        .MaxStreams { dir: .Bidi, max: MAX_STREAM_COUNT + 1 },
+        .StreamsBlocked { dir: .Uni, limit: MAX_STREAM_COUNT + 1 },
+        .Crypto { offset: MAX_VARINT, data: Chunk { at: 0, len: 1 } },
+        .Stream { stream: four, offset: MAX_VARINT, data: Chunk { at: 0, len: 1 }, fin: false },
+        .Stream { stream: four, offset: std.u64.MAX, data: Chunk { at: 0, len: 1 }, fin: false },
+        .NewToken { token: Chunk {} },
+        .NewConnectionId { sequence: 1, retire_prior_to: 2, id, reset_token: [0; 16] },
+        .NewConnectionId { sequence: 1, retire_prior_to: 0, id: none, reset_token: [0; 16] },
+        .ApplicationClose { code: over, reason: Chunk {} },
+        .Ack { largest: 0, delay: 0, ranges: AckRanges { at: 0, left: 0, edge: 0 }, ecn: .None },
+    ]
+    let out = std.bytes.Bytes.new()
+    for frame in bad { assert (try write_frame(mut out, frame, b"x")).is_err() }
+    let range = AckRange { smallest: 5, largest: 6 }
+    // Backwards, touching, overlapping and out of order.
+    let below: [AckRange; 4] = [
+        AckRange { smallest: 3, largest: 2 }, AckRange { smallest: 1, largest: 4 },
+        AckRange { smallest: 1, largest: 5 }, AckRange { smallest: 8, largest: 9 },
+    ]
+    for r in below { assert (try write_ack(mut out, [r, range], 0, .None)).is_err() }
+    assert (try write_ack(mut out, [range, AckRange { smallest: 0, largest: 0 }], 0, .None)).is_err()
+    assert (try write_ack(mut out, [], 0, .None)).is_err()
+    assert (try write_ack(mut out, [range], 0, .Some(EcnCounts { ect0: 0, ect1: 0, ce: over }))).is_err()
+    assert out.is_empty()
+}
+
+/// Draws a varint, small and large ones alike.
+priv fn draw_varint(mut t: std.Tape) -> u64 { (t.draw<u64>() & MAX_VARINT) >> t.uint_span(0, 61) }
+
+priv fn draw_id(mut t: std.Tape) -> ConnectionId {
+    let id = ConnectionId { bytes: [0; 20], len: t.uint_span(1, 20).to_u8() }
+    for i in 0..id.len() { id.bytes[i] = t.draw<u8>() }
+    id
+}
+
+/// Draws a frame that `write_frame` accepts, whose chunks point into a 100-byte source.
+priv fn draw_frame(mut t: std.Tape) -> Frame {
+    let stream = Stream { id: draw_varint(mut t) }
+    let a = draw_varint(mut t)
+    let b = draw_varint(mut t)
+    let at = t.uint_span(0, 100)
+    let data = Chunk { at, len: t.uint_span(0, 100 - at) }
+    let dir: Dir = if t.bool() { .Uni } else { .Bidi }
+    let offset = a % (MAX_VARINT - 100)
+    let bytes8: [u8; 8] = [0; 8]
+    for i in 0..8 { bytes8[i] = t.draw<u8>() }
+    match t.pick(19) {
+        0 => .Ping
+        1 => .ResetStream { stream, code: a, final_size: b }
+        2 => .StopSending { stream, code: a }
+        3 => .Crypto { offset, data }
+        4 => .NewToken { token: Chunk { at: 0, len: 1 + data.len % 100 } }
+        5 => .Stream { stream, offset, data, fin: t.bool() }
+        6 => .MaxData { max: a }
+        7 => .MaxStreamData { stream, max: a }
+        8 => .MaxStreams { dir, max: a >> 2 }
+        9 => .DataBlocked { limit: a }
+        10 => .StreamDataBlocked { stream, limit: a }
+        11 => .StreamsBlocked { dir, limit: a >> 2 }
+        12 => {
+            let reset_token: [u8; 16] = [0; 16]
+            for i in 0..16 { reset_token[i] = t.draw<u8>() }
+            .NewConnectionId { sequence: std.num.max(a, b), retire_prior_to: std.num.min(a, b), id: draw_id(mut t), reset_token }
+        }
+        13 => .RetireConnectionId { sequence: a }
+        14 => .PathChallenge { data: bytes8 }
+        15 => .PathResponse { data: bytes8 }
+        16 => .Close { error: TransportError.from_code(a), frame_type: b, reason: data }
+        17 => .ApplicationClose { code: a, reason: data }
+        _ => .HandshakeDone
+    }
+}
+
+/// `f` with its chunk moved to the start of `out`, which gets the chunk's bytes. Frames from
+/// different payloads can then be compared.
+priv fn detach(f: Frame, source: [u8], mut out: std.bytes.Bytes) -> Frame {
+    let c = match f {
+        .Crypto { data, .. } | .Stream { data, .. } => data
+        .NewToken(token) => token
+        .Close { reason, .. } | .ApplicationClose { reason, .. } => reason
+        _ => return f
+    }
+    out.push_bytes(chunk_bytes(source, c))
+    let moved = Chunk { at: 0, len: c.len }
+    match f {
+        .Crypto { offset, .. } => .Crypto { offset, data: moved }
+        .Stream { stream, offset, fin, .. } => .Stream { stream, offset, data: moved, fin }
+        .NewToken(_) => .NewToken { token: moved }
+        .Close { error, frame_type, .. } => .Close { error, frame_type, reason: moved }
+        .ApplicationClose { code, .. } => .ApplicationClose { code, reason: moved }
+        _ => f
+    }
+}
+
+test "payloads of generated frames round-trip" {
+    verify.property(seed: 190, trials: 1500) { mut t =>
+        let source = std.bytes.Bytes.new()
+        for i in 0..100 { source.push_byte(i.to_u8()) }
+        let payload = std.bytes.Bytes.new()
+        let sent: Vec<Frame> = []
+        for _ in 0..t.uint_span(1, 5) {
+            let frame = draw_frame(mut t)
+            (try write_frame(mut payload, frame, source)).ok() ?? return false
+            sent.push(frame)
+        }
+        let at: u64 = 0
+        for want in sent {
+            let .Ok(.Some(got)) = (try next_frame(payload, mut at, .OneRtt)) else { return false }
+            let a = std.bytes.Bytes.new()
+            let b = std.bytes.Bytes.new()
+            if detach(got, payload, mut a) != detach(want, source, mut b) { return false }
+            if !a.view_of().eq(b) { return false }
+        }
+        at == payload.len()
+    }
+}
+
+test "generated ACK frames round-trip, and no truncation of one parses" {
+    verify.property(seed: 191, trials: 500) { mut t =>
+        let sent: Vec<AckRange> = []
+        // Small and huge steps, with neighbours sometimes as close as they may be.
+        let next: u64 = t.draw<u64>() >> t.uint_span(5, 63)
+        for _ in 0..t.uint_span(1, 12) {
+            let largest = next + (t.draw<u64>() >> t.uint_span(7, 63))
+            sent.push(AckRange { smallest: next, largest })
+            next = largest + 2 + (t.draw<u64>() >> t.uint_span(7, 63))
+        }
+        // Up to 2^59 to start with and 12 times 2 * 2^57 after that stay under 2^62.
+        let ecn: Option<EcnCounts> = if t.bool() {
+            .Some(EcnCounts { ect0: draw_varint(mut t), ect1: draw_varint(mut t), ce: draw_varint(mut t) })
+        } else { .None }
+        let delay = draw_varint(mut t)
+        let wire = std.bytes.Bytes.new()
+        (try write_ack(mut wire, sent, delay, ecn)).ok() ?? return false
+        for n in 1..wire.len() {
+            if first_error(wire.view_of()[..n]) is .None { return false }
+        }
+        let .Some(.Ack { largest, delay: got_delay, ranges, ecn: got_ecn }) = first_frame(wire) else { return false }
+        let i = sent.len()
+        if largest != sent[i - 1].largest || got_delay != delay || got_ecn != ecn { return false }
+        while i > 0 {
+            i -= 1
+            if next_ack_range(wire, mut ranges) != .Some(sent[i]) { return false }
+        }
+        next_ack_range(wire, mut ranges) is .None
+    }
+}
+
+test "random payloads never trap, and what they parse to stays inside them" {
+    verify.property(seed: 192, trials: 6000) { mut t =>
+        let payload = std.bytes.Bytes.new()
+        for _ in 0..t.uint_span(1, 4) {
+            // Most random bytes aren't frame types.
+            payload.push_byte(t.pick(0x20).to_u8())
+            for _ in 0..t.pick(5) {
+                // Mostly plausible fields, with the largest varint among them.
+                let value = if t.pick(4) == 0 { MAX_VARINT } else { t.pick(30) }
+                (try encode_varint(value, mut payload)).ok() ?? return false
+            }
+            payload.push_bytes(t.bytes(24))
+        }
+        let kinds: [PacketKind; 4] = [.Initial, .ZeroRtt, .Handshake, .OneRtt]
+        let kind = kinds[t.pick(4)]
+        let at: u64 = 0
+        loop {
+            let before = at
+            let .Ok(next) = (try next_frame(payload, mut at, kind)) else { return at == before }
+            let .Some(frame) = next else { return at == payload.len() }
+            if at <= before || at > payload.len() { return false }
+            let bytes = std.bytes.Bytes.new()
+            let _ = detach(frame, payload, mut bytes)
+            if frame is .Ack { largest, ranges, .. } {
+                let below = largest + 1
+                while next_ack_range(payload, mut ranges) is .Some(r) {
+                    if r.smallest > r.largest || r.largest >= below { return false }
+                    below = r.smallest
+                }
+                if ranges.left != 0 { return false }
+            }
+        }
+    }
+}
+
+/// Reads a whole datagram the way a connection would, and returns how many bytes of stream data
+/// and how many ACK ranges it held.
+@budget(max_heap_allocs: 0)
+priv fn read_without_allocating(datagram: [u8]) -> (u64, u64) fails { FrameError, NotFound } {
+    let walk = PacketWalk { short_id_len: 8 }
+    let bytes: u64 = 0
+    let ranges_seen: u64 = 0
+    while next_packet(datagram, mut walk) is .Some(.Protected(p)) {
+        let .Some(h) = read_header(datagram, p, .Some(41)) else { fail NotFound {} }
+        let payload = datagram[h.payload_at..p.end]
+        let at: u64 = 0
+        while next_frame(payload, mut at, p.kind)? is .Some(frame) {
+            if frame is .Stream { data, .. } { bytes += chunk_bytes(payload, data).len() }
+            if frame is .Ack { ranges, .. } {
+                while next_ack_range(payload, mut ranges) is .Some(_) { ranges_seen += 1 }
+            }
+        }
+    }
+    (bytes, ranges_seen)
+}
+
+/// Writes a packet into a buffer that is already large enough.
+@budget(max_heap_allocs: 0)
+priv fn write_without_allocating(mut out: std.bytes.Bytes, dcid: ConnectionId, ranges: [AckRange], data: [u8]) fails { Unencodable } {
+    write_short_header(mut out, dcid, false, true, 42, 2)?
+    write_ack(mut out, ranges, 25, .None)?
+    write_frame(mut out, .MaxData { max: 1 << 20 }, b"")?
+    write_stream_header(mut out, Stream { id: 4 }, 100_000, data.len(), false, true)?
+    out.push_bytes(data)
+}
+
+test "writing and reading a typical packet does not allocate" {
+    let out = std.bytes.Bytes.with_capacity(1500)
+    let data = std.bytes.Bytes.zeroed(1100)
+    let ranges: Vec<AckRange> = [AckRange { smallest: 0, largest: 9 }, AckRange { smallest: 12, largest: 40 }]
+    write_without_allocating(mut out, ConnectionId.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08")?, ranges, data)?
+    assert read_without_allocating(out)? == (1100, 2)
+}
