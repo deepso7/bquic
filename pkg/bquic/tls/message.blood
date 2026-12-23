@@ -354,7 +354,8 @@ priv fn read_alpn(msg: [u8], body: Reader, offered: Vec<str>) -> u64 fails { Han
     for i in 0..offered.len() {
         if std.bytes.eq(offered[i], msg[name.at..name.end]) { return i }
     }
-    fail broken(.IllegalParameter)
+    // Nothing was agreed (RFC 9001 section 8.1).
+    fail broken(.NoApplicationProtocol)
 }
 
 /// Checks a CertificateRequest (RFC 8446 section 4.3.2). We answer it with no certificate, so only

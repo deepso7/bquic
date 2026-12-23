@@ -275,7 +275,7 @@ test "EncryptedExtensions must answer ALPN and transport parameters, and nothing
     let parameters = parameters_extension()?
     let cases: Vec<(Vec<Vec<u8>>, tls.Rule)> = [
         ([parameters.clone()], .NoApplicationProtocol),
-        ([alpn_extension("other"), parameters.clone()], .IllegalParameter),
+        ([alpn_extension("other"), parameters.clone()], .NoApplicationProtocol),
         // Two protocols, none, and an empty name.
         ([extension(EXT_ALPN, b"\x00\x0b\x04echo\x05first"), parameters.clone()], .IllegalParameter),
         ([extension(EXT_ALPN, b"\x00\x00"), parameters.clone()], .Decode),
