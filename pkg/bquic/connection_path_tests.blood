@@ -383,3 +383,23 @@ test "an ACK that the amplification limit leaves no room for waits" {
     say(mut n, b"\x01", new_address(false))?
     assert server_sends(mut n, 0).len() == 1 && host_side(n, 0).seen[2].ack_at is .None
 }
+
+test "a close fits in the shortest datagram that the amplification limit allows" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    // The longest packet number and code.
+    n.server.slots[0].connection[0].recovery.spaces[2].next_number = 1 << 24
+    say(mut n, Vec.filled(20, 1u8), new_address(false))?
+    let now = at_ms(n.ms)
+    n.server.with(n.host.connected[0]) { mut c => c.close(MAX_VARINT, "why", now) }
+    let lens: Vec<u64> = []
+    for left in 30..50 {
+        n.server.slots[0].connection[0].path.sent = 3 * host_side(n, 0).path.received - left
+        n.server.with(n.host.connected[0]) { mut c => c.closing.due = true }
+        for d in server_sends(mut n, 0) {
+            assert d.len <= left
+            lens.push(d.len)
+        }
+    }
+    assert lens.len() == 11 && lens[0] == 39
+}
