@@ -1,0 +1,116 @@
+/// Received packet numbers, and when to acknowledge them (RFC 9000 section 13.2).
+///
+/// 1. Once a packet has opened, drop it unless `is_new_number`.
+/// 2. After processing its frames, call `record_received`.
+/// 3. By `ack_at`, or in any packet sent before then, include `write_received_ack`.
+/// 4. When a packet with that ACK is acknowledged, call `forget_received`.
+namespace bquic
+
+/// The most ranges remembered, which also keeps an ACK frame under 530 bytes.
+priv const MAX_RECEIVED_RANGES: u64 = 32
+
+/// The ack_delay_exponent we write ACK frames with. It is the default, so it needs no transport
+/// parameter (RFC 9000 section 18.2).
+priv const ACK_DELAY_EXPONENT: u64 = 3
+
+/// The packet numbers received in one packet number space.
+priv struct ReceivedNumbers {
+    /// The longest an ACK may wait: our max_ack_delay, or 0 in the Initial and Handshake spaces
+    /// (RFC 9000 section 13.2.1).
+    pub max_delay: std.time.Duration
+    /// The largest number so far, for `uncover_packet`.
+    pub largest: Option<u64> = .None
+    /// When an ACK is due, if one is.
+    pub ack_at: Option<std.time.Instant> = .None
+    priv largest_at: std.time.Instant = std.time.Instant { ns: 0 }
+    priv largest_eliciting: Option<u64> = .None
+    /// Lowest first, with a missing number between neighbours.
+    priv ranges: Vec<AckRange> = []
+    /// Every number below this counts as received.
+    priv floor: u64 = 0
+}
+
+/// The index of the first range that ends at `number` or later.
+priv fn find_received(r: ReceivedNumbers, number: u64) -> u64 {
+    let i = r.ranges.len()
+    while i > 0 && r.ranges[i - 1].largest >= number { i -= 1 }
+    i
+}
+
+/// Whether to process a packet. False for a duplicate, and for a number so old that it can't be
+/// told from one (RFC 9000 section 12.3).
+priv fn is_new_number(r: ReceivedNumbers, number: u64) -> bool {
+    if number < r.floor { return false }
+    let i = find_received(r, number)
+    i == r.ranges.len() || r.ranges[i].smallest > number
+}
+
+/// Records a packet whose frames have all been processed. `now` is when it arrived. `number` is at
+/// most 2^62 - 1.
+priv fn record_received(mut r: ReceivedNumbers, number: u64, ack_eliciting: bool, now: std.time.Instant) {
+    if !is_new_number(r, number) { return }
+    let i = find_received(r, number)
+    let range = AckRange { smallest: number, largest: number }
+    if i < r.ranges.len() && r.ranges[i].smallest == number + 1 {
+        range.largest = r.ranges[i].largest
+        let _ = r.ranges.try_remove(i)
+    }
+    if i > 0 && r.ranges[i - 1].largest + 1 == number {
+        range.smallest = r.ranges[i - 1].smallest
+        r.ranges[i - 1] = range
+    } else {
+        r.ranges.insert_copy(i, range) ?? ()
+    }
+    if r.ranges.len() > MAX_RECEIVED_RANGES { forget_received(mut r, r.ranges[0].largest) }
+
+    if !(r.largest is .Some(top) && number < top) {
+        r.largest = .Some(number)
+        r.largest_at = now
+    }
+    if !ack_eliciting { return }
+    // At once for every second packet, and for one that is out of order or follows a gap (RFC 9000
+    // sections 13.2.1 and 13.2.2).
+    let at_once = r.ack_at is .Some(_)
+    if r.largest_eliciting is .Some(top) {
+        at_once = at_once || number < top || range.smallest > std.num.max<u64>(top, r.floor)
+    }
+    let due = if at_once { now } else { later(now, r.max_delay) }
+    r.ack_at = .Some(earliest(r.ack_at, due))
+    r.largest_eliciting = .Some(std.num.max<u64>(r.largest_eliciting ?? 0, number))
+}
+
+/// Appends an ACK frame of at most `room` bytes, leaving out the oldest ranges if need be (RFC 9000
+/// section 13.2.3). Returns its largest number, for `SentFrame.Ack`. `.None` if there is nothing to
+/// acknowledge or no room.
+priv fn write_received_ack(mut r: ReceivedNumbers, mut out: std.bytes.Bytes, now: std.time.Instant, room: u64) -> Option<u64> fails { Unencodable } {
+    if r.ranges.is_empty() { return .None }
+    let first = r.ranges.len() - 1
+    let top = r.ranges[first]
+    let waited = std.num.max<i64>(std.time.since(r.largest_at, now).ns, 0).to_u64()
+    let delay = (waited / 1000) >> ACK_DELAY_EXPONENT
+    // The type and the number of ranges take one byte each.
+    let size = 2 + ack_field_len(top.largest) + ack_field_len(delay) + ack_field_len(top.largest - top.smallest)
+    if size > room { return .None }
+    while first > 0 {
+        let below = r.ranges[first - 1]
+        size += ack_field_len(r.ranges[first].smallest - below.largest - 2) + ack_field_len(below.largest - below.smallest)
+        if size > room { break }
+        first -= 1
+    }
+    write_ack(mut out, r.ranges.view_of()[first..], delay, .None)?
+    r.ack_at = .None
+    .Some(top.largest)
+}
+
+priv fn ack_field_len(value: u64) -> u64 { varint_len(value) ?? 8 }
+
+/// Stops acknowledging numbers up to `largest`, because the peer has seen an ACK frame with that
+/// largest number (RFC 9000 section 13.2.4). Those that never arrived now count as received.
+priv fn forget_received(mut r: ReceivedNumbers, largest: u64) {
+    if largest < r.floor { return }
+    r.floor = largest + 1
+    let gone = find_received(r, r.floor)
+    r.ranges.copy_within(0, gone, r.ranges.len() - gone)
+    r.ranges.truncate(r.ranges.len() - gone)
+    if !r.ranges.is_empty() && r.ranges[0].smallest < r.floor { r.ranges[0].smallest = r.floor }
+}

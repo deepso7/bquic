@@ -1,0 +1,178 @@
+namespace bquic
+
+/// `n` milliseconds after the tests' clock started, which isn't at 0.
+priv fn at_ms(n: u64) -> std.time.Instant { std.time.Instant { ns: 1_000_000_000 + n * 1_000_000 } }
+
+priv fn received(max_delay_ms: i64) -> ReceivedNumbers { ReceivedNumbers { max_delay: std.time.millis(max_delay_ms) } }
+
+/// Records ack-eliciting packets that all arrive at once.
+priv fn receive_numbers(mut r: ReceivedNumbers, numbers: [u64], ms: u64) {
+    for n in numbers { record_received(mut r, n, true, at_ms(ms)) }
+}
+
+/// The delay field and the ranges of the ACK frame that `r` writes, highest first.
+priv fn read_own_ack(mut r: ReceivedNumbers, ms: u64, room: u64, mut ranges: Vec<AckRange>) -> u64 fails { Unencodable, FrameError, NotFound } {
+    let out = std.bytes.Bytes.new()
+    ranges.clear()
+    let .Some(largest) = write_received_ack(mut r, mut out, at_ms(ms), room)? else { fail NotFound {} }
+    if out.len() > room { fail Unencodable {} }
+    let at: u64 = 0
+    let .Some(.Ack { largest: sent, delay, ranges: walk, .. }) = next_frame(out, mut at, .Initial)? else { fail NotFound {} }
+    if sent != largest { fail NotFound {} }
+    let rest = walk
+    while next_ack_range(out, mut rest) is .Some(range) { ranges.push(range) }
+    delay
+}
+
+test "an ACK frame lists what arrived, and how long the largest number waited" {
+    let r = received(25)
+    receive_numbers(mut r, [3, 0, 1], 0)
+    receive_numbers(mut r, [7], 10)
+    receive_numbers(mut r, [6], 14)
+    let ranges: Vec<AckRange> = []
+    // 8 ms since 7 arrived is 8000 us, sent in units of 8 us.
+    assert read_own_ack(mut r, 18, 1200, mut ranges)? == 1000
+    assert ranges == [AckRange { smallest: 6, largest: 7 }, AckRange { smallest: 3, largest: 3 }, AckRange { smallest: 0, largest: 1 }]
+}
+
+test "handshake packets are acknowledged at once" {
+    let r = received(0)
+    receive_numbers(mut r, [0], 5)
+    assert r.ack_at == .Some(at_ms(5))
+}
+
+test "an ACK waits for a second ack-eliciting packet or max_ack_delay" {
+    let r = received(25)
+    record_received(mut r, 0, false, at_ms(0))
+    assert r.ack_at is .None
+    record_received(mut r, 1, true, at_ms(1))
+    assert r.ack_at == .Some(at_ms(26))
+    record_received(mut r, 2, false, at_ms(2))
+    assert r.ack_at == .Some(at_ms(26))
+    record_received(mut r, 3, true, at_ms(3))
+    assert r.ack_at == .Some(at_ms(3))
+    // A later packet must not put it off.
+    record_received(mut r, 4, true, at_ms(9))
+    assert r.ack_at == .Some(at_ms(3))
+    let ranges: Vec<AckRange> = []
+    read_own_ack(mut r, 9, 1200, mut ranges)?
+    assert r.ack_at is .None
+    record_received(mut r, 5, true, at_ms(10))
+    assert r.ack_at == .Some(at_ms(35))
+}
+
+test "gaps and reordering are acknowledged at once, but only for ack-eliciting packets" {
+    let r = received(25)
+    let ranges: Vec<AckRange> = []
+    receive_numbers(mut r, [0], 0)
+    read_own_ack(mut r, 0, 1200, mut ranges)?
+    record_received(mut r, 2, false, at_ms(1))
+    assert r.ack_at is .None
+    // 1 is still missing.
+    record_received(mut r, 3, true, at_ms(2))
+    assert r.ack_at == .Some(at_ms(2))
+    read_own_ack(mut r, 2, 1200, mut ranges)?
+    // It arrives late.
+    record_received(mut r, 1, true, at_ms(3))
+    assert r.ack_at == .Some(at_ms(3))
+    read_own_ack(mut r, 3, 1200, mut ranges)?
+    // Nothing is missing now, even though 4 wasn't ack-eliciting.
+    record_received(mut r, 4, false, at_ms(4))
+    record_received(mut r, 5, true, at_ms(4))
+    assert r.ack_at == .Some(at_ms(29))
+    read_own_ack(mut r, 5, 1200, mut ranges)?
+    // Nor is it when what came before 7 has been forgotten.
+    record_received(mut r, 6, false, at_ms(6))
+    forget_received(mut r, 6)
+    record_received(mut r, 7, true, at_ms(6))
+    assert r.ack_at == .Some(at_ms(31))
+}
+
+test "the oldest range is forgotten at the cap, and nothing below it is new" {
+    let r = received(0)
+    // Every other number, starting from 10.
+    for i in 0..MAX_RECEIVED_RANGES { record_received(mut r, 10 + 2 * i, true, at_ms(0)) }
+    assert is_new_number(r, 9) && is_new_number(r, 11)
+    let ranges: Vec<AckRange> = []
+    read_own_ack(mut r, 0, 1200, mut ranges)?
+    assert ranges.len() == MAX_RECEIVED_RANGES
+    record_received(mut r, 10 + 2 * MAX_RECEIVED_RANGES, true, at_ms(0))
+    for n in 0..11 { assert !is_new_number(r, n) }
+    assert is_new_number(r, 11) && !is_new_number(r, 12)
+    read_own_ack(mut r, 0, 1200, mut ranges)?
+    assert ranges.len() == MAX_RECEIVED_RANGES && ranges[MAX_RECEIVED_RANGES - 1].largest == 12
+}
+
+test "ranges the peer knows of are no longer sent, but still count as received" {
+    let r = received(0)
+    receive_numbers(mut r, [0, 1, 4, 5, 6, 9], 0)
+    forget_received(mut r, 5)
+    let ranges: Vec<AckRange> = []
+    read_own_ack(mut r, 0, 1200, mut ranges)?
+    assert ranges == [AckRange { smallest: 9, largest: 9 }, AckRange { smallest: 6, largest: 6 }]
+    for n in 0..7 { assert !is_new_number(r, n) }
+    assert is_new_number(r, 7)
+    // An older acknowledgment changes nothing.
+    forget_received(mut r, 1)
+    assert !is_new_number(r, 5)
+    forget_received(mut r, 9)
+    assert write_received_ack(mut r, mut std.bytes.Bytes.new(), at_ms(0), 1200)? is .None
+    assert r.largest == .Some(9)
+}
+
+test "an ACK frame leaves out old ranges to fit its room" {
+    let r = received(0)
+    for i in 0..20 { record_received(mut r, 1000 * i, true, at_ms(0)) }
+    let ranges: Vec<AckRange> = []
+    // The first range takes 8 bytes and each other 3.
+    for room in 8..72 {
+        read_own_ack(mut r, 0, room, mut ranges)?
+        assert ranges.len() == std.num.min<u64>(1 + (room - 8) / 3, 20)
+        assert ranges[0].largest == 19_000
+    }
+    r.ack_at = .Some(at_ms(0))
+    assert write_received_ack(mut r, mut std.bytes.Bytes.new(), at_ms(0), 7)? is .None
+    // It's still due.
+    assert r.ack_at is .Some(_)
+}
+
+test "received numbers match a set of every number seen" {
+    verify.property(seed: 210, trials: 400) { mut t =>
+        // Sometimes against the top of the range.
+        let base = if t.bool() { MAX_VARINT - 199 } else { 0 }
+        let r = received(25)
+        let seen: [bool; 200] = [false; 200]
+        // Everything below this has been forgotten.
+        let floor: u64 = 0
+        let ranges: Vec<AckRange> = []
+        let reach = t.uint_span(1, 200)
+        for _ in 0..t.uint_span(1, 250) {
+            if t.pick(30) == 0 {
+                let known = t.pick(reach)
+                forget_received(mut r, base + known)
+                floor = std.num.max<u64>(floor, known + 1)
+            }
+            let n = t.pick(reach)
+            if is_new_number(r, base + n) != (n >= floor && !seen[n]) { return false }
+            record_received(mut r, base + n, true, at_ms(0))
+            if n >= floor { seen[n] = true }
+            // Count the runs from the top. Those over the cap are gone.
+            let runs: u64 = 0
+            let i: u64 = 200
+            while i > floor {
+                i -= 1
+                if seen[i] && (i == 199 || !seen[i + 1]) {
+                    runs += 1
+                    if runs > MAX_RECEIVED_RANGES { floor = i + 1 }
+                }
+            }
+        }
+        let expected: Vec<u64> = []
+        for n in floor..200 { if seen[199 - (n - floor)] { expected.push(base + 199 - (n - floor)) } }
+        let delay: Option<u64> = try read_own_ack(mut r, 0, 1200, mut ranges)
+        if delay.is_some() == expected.is_empty() { return false }
+        let got: Vec<u64> = []
+        for range in ranges { for k in 0..range.largest - range.smallest + 1 { got.push(range.largest - k) } }
+        got == expected
+    }
+}
