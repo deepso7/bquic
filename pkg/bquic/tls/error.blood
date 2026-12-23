@@ -1,0 +1,34 @@
+/// Why a handshake failed, and the QUIC error that says so.
+namespace bquic.tls
+
+/// Why a handshake failed. `transport_error` is what goes in the CONNECTION_CLOSE frame.
+@derive(Copy, Eq, Show)
+pub enum HandshakeError {
+    /// The server broke a TLS rule.
+    Protocol { rule: tls.Rule }
+    /// The server's certificate was refused, `depth` certificates above its own.
+    Certificate { fault: tls.CertError, depth: u8 }
+    /// The server's transport parameters were refused.
+    TransportParameters { fault: ParameterError }
+    /// CRYPTO bytes at a level the handshake isn't reading, or left over when a level ended
+    /// (RFC 9001 section 4.1.3).
+    WrongLevel
+    /// A session ticket with a max_early_data_size QUIC forbids (RFC 9001 section 4.6.1).
+    BadTicket
+}
+
+/// The TLS alert, for a failure that is TLS's own.
+pub fn HandshakeError.alert(e: HandshakeError) -> Option<tls.Alert> {
+    match e {
+        .Protocol(rule) => .Some(rule.alert())
+        .Certificate { fault, .. } => .Some(fault.alert())
+        .TransportParameters(_) | .WrongLevel | .BadTicket => .None
+    }
+}
+
+/// The error to close the connection with (RFC 9000 section 20.1): CRYPTO_ERROR with the alert for a
+/// TLS failure (RFC 9001 section 4.8), otherwise TRANSPORT_PARAMETER_ERROR or PROTOCOL_VIOLATION.
+pub fn HandshakeError.transport_error(e: HandshakeError) -> bquic.TransportError {
+    if e.alert() is .Some(alert) { return .Crypto(alert.code()) }
+    if e is .TransportParameters(_) { .TransportParameterError } else { .ProtocolViolation }
+}

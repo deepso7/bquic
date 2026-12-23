@@ -1,0 +1,481 @@
+/// TLS 1.3 handshake messages (RFC 8446 section 4) as QUIC uses them (RFC 9001 sections 4 and 8).
+///
+/// Adapted from `pkg/tls/handshake.blood` and `pkg/tls/handshake/wire.blood` in Blood. See
+/// THIRD-PARTY-NOTICES.md.
+namespace bquic.tls
+
+/// HandshakeType (RFC 8446 section 4).
+priv const CLIENT_HELLO: u8 = 1
+priv const SERVER_HELLO: u8 = 2
+priv const NEW_SESSION_TICKET: u8 = 4
+priv const ENCRYPTED_EXTENSIONS: u8 = 8
+priv const CERTIFICATE: u8 = 11
+priv const CERTIFICATE_REQUEST: u8 = 13
+priv const CERTIFICATE_VERIFY: u8 = 15
+priv const FINISHED: u8 = 20
+/// The message that stands in for the first ClientHello after a retry (RFC 8446 section 4.4.1).
+priv const MESSAGE_HASH: u8 = 254
+
+/// ExtensionType (RFC 8446 section 4.2, RFC 9001 section 8.2).
+priv const EXT_SERVER_NAME: u16 = 0
+priv const EXT_SUPPORTED_GROUPS: u16 = 10
+priv const EXT_SIGNATURE_ALGORITHMS: u16 = 13
+priv const EXT_ALPN: u16 = 16
+priv const EXT_EARLY_DATA: u16 = 42
+priv const EXT_SUPPORTED_VERSIONS: u16 = 43
+priv const EXT_COOKIE: u16 = 44
+priv const EXT_KEY_SHARE: u16 = 51
+priv const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x39
+
+priv const LEGACY_VERSION: u16 = 0x0303
+priv const TLS13: u16 = 0x0304
+
+/// ServerHello.random in a HelloRetryRequest (RFC 8446 section 4.1.3).
+priv const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+/// How ServerHello.random ends, before a last byte of 0 or 1, when a TLS 1.3 server was talked
+/// down to an older version (RFC 8446 section 4.1.3).
+priv const DOWNGRADE: [u8; 7] = b"DOWNGRD"
+
+/// At most this many certificates in one Certificate message.
+priv const MAX_CERTIFICATES: u64 = 32
+
+/// The longest body accepted for each message, which caps what a server can make us buffer.
+priv fn max_body_len(ty: u8) -> u64 {
+    match ty {
+        // Most of a HelloRetryRequest is its cookie.
+        SERVER_HELLO => 8192
+        CERTIFICATE | CERTIFICATE_REQUEST => 65536
+        // Room for a signature by the largest RSA key `tls` takes, 8192 bits.
+        CERTIFICATE_VERIFY => 1028
+        FINISHED => 48
+        _ => 16384
+    }
+}
+
+priv fn broken(rule: tls.Rule) -> HandshakeError { .Protocol(rule) }
+
+/// A cursor over `at..end` of one message. A read past `end` fails with `Decode`, so lengths are
+/// checked before anything is indexed.
+@derive(Copy)
+priv struct Reader { priv at: u64, priv end: u64 }
+
+/// The body of a whole message, after its type and 24-bit length.
+priv fn body_of(msg: [u8]) -> Reader { Reader { at: 4, end: msg.len() } }
+
+priv fn left(r: Reader) -> u64 { r.end - r.at }
+
+/// Takes `n` bytes and returns where they start.
+priv fn take(mut r: Reader, n: u64) -> u64 fails { HandshakeError } {
+    if left(r) < n { fail broken(.Decode) }
+    let at = r.at
+    r.at = at + n
+    at
+}
+
+priv fn take_uint(mut r: Reader, src: [u8], width: u64) -> u64 fails { HandshakeError } {
+    let at = take(mut r, width)?
+    let value: u64 = 0
+    for i in 0..width { value = (value << 8) | src[at + i].to_u64() }
+    value
+}
+
+priv fn take_u16(mut r: Reader, src: [u8]) -> u16 fails { HandshakeError } {
+    take_uint(mut r, src, 2)?.to_u16()
+}
+
+/// Takes a vector led by its length in `width` bytes (RFC 8446 section 3.4).
+priv fn take_vec(mut r: Reader, src: [u8], width: u64) -> Reader fails { HandshakeError } {
+    let len = take_uint(mut r, src, width)?
+    let at = take(mut r, len)?
+    Reader { at, end: at + len }
+}
+
+priv fn finish(r: Reader) fails { HandshakeError } {
+    if r.at != r.end { fail broken(.Decode) }
+}
+
+/// Keeps the body of an extension that may come once (RFC 8446 section 4.2).
+priv fn keep(mut slot: Option<Reader>, body: Reader) fails { HandshakeError } {
+    if slot is .Some(_) { fail broken(.IllegalParameter) }
+    slot = .Some(body)
+}
+
+/// Checks that no extension type repeats, known or not (RFC 8446 section 4.2).
+priv fn check_unique(mut types: Vec<u16>) fails { HandshakeError } {
+    types.sort()
+    for i in 1..types.len() {
+        if types[i] == types[i - 1] { fail broken(.IllegalParameter) }
+    }
+}
+
+/// What an extension that doesn't belong in a server message breaks (RFC 8446 section 4.2): one we
+/// know from another message is `IllegalParameter`, one we never sent is `UnsupportedExtension`.
+priv fn misplaced(ty: u16, sent_name: bool) -> HandshakeError {
+    match ty {
+        EXT_SUPPORTED_GROUPS | EXT_SIGNATURE_ALGORITHMS | EXT_ALPN | EXT_SUPPORTED_VERSIONS
+        | EXT_COOKIE | EXT_KEY_SHARE | EXT_QUIC_TRANSPORT_PARAMETERS => broken(.IllegalParameter)
+        EXT_SERVER_NAME if sent_name => broken(.IllegalParameter)
+        _ => broken(.UnsupportedExtension)
+    }
+}
+
+/// Reserves a `width`-byte length and returns where the bytes it counts start.
+priv fn open_len(mut out: std.bytes.Bytes, width: u64) -> u64 {
+    for _ in 0..width { out.push_byte(0) }
+    out.len()
+}
+
+/// Fills in the length reserved before `body`. Only our own capped fields come through here.
+priv fn close_len(mut out: std.bytes.Bytes, body: u64, width: u64)
+    requires width >= 1 && width <= 3 && body >= width && body <= out.len() && (out.len() - body) >> (8 * width) == 0 {
+    let len = out.len() - body
+    for i in 0..width { out.set(body - 1 - i, (len >> (8 * i)).to_u8()) }
+}
+
+priv fn open_extension(mut out: std.bytes.Bytes, ty: u16) -> u64 {
+    out.push_u16_be(ty)
+    open_len(mut out, 2)
+}
+
+/// What a ClientHello says. A second one after a HelloRetryRequest changes only the share and the
+/// cookie (RFC 8446 section 4.1.2).
+priv struct HelloParts {
+    priv random: [u8; 32]
+    priv server_name: tls.ServerName
+    priv alpn: Vec<str>
+    /// Encoded quic_transport_parameters.
+    priv transport_parameters: std.bytes.Bytes
+}
+
+/// Appends a ClientHello (RFC 8446 section 4.1.2) with one key share. Its session ID is empty,
+/// since QUIC has no middlebox compatibility mode (RFC 9001 section 8.4).
+priv fn push_client_hello(parts: HelloParts, group: tls.Group, share: [u8], cookie: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(CLIENT_HELLO)
+    let body = open_len(mut out, 3)
+    out.push_u16_be(LEGACY_VERSION)
+    out.push_bytes(parts.random)
+    out.push_byte(0)
+    let suites = open_len(mut out, 2)
+    for s in tls.SUITES { out.push_u16_be(s.code()) }
+    close_len(mut out, suites, 2)
+    // The only compression method is none.
+    out.push_bytes([1, 0])
+    let extensions = open_len(mut out, 2)
+    push_extensions(parts, group, share, cookie, mut out)
+    close_len(mut out, extensions, 2)
+    close_len(mut out, body, 3)
+}
+
+priv fn push_extensions(parts: HelloParts, group: tls.Group, share: [u8], cookie: [u8], mut out: std.bytes.Bytes) {
+    // IP addresses are never sent as a name (RFC 6066 section 3).
+    if parts.server_name is .Dns(name) {
+        let ext = open_extension(mut out, EXT_SERVER_NAME)
+        let list = open_len(mut out, 2)
+        out.push_byte(0)
+        let host = open_len(mut out, 2)
+        out.push_str(name)
+        close_len(mut out, host, 2)
+        close_len(mut out, list, 2)
+        close_len(mut out, ext, 2)
+    }
+    let versions = open_extension(mut out, EXT_SUPPORTED_VERSIONS)
+    out.push_byte(2)
+    out.push_u16_be(TLS13)
+    close_len(mut out, versions, 2)
+    let groups = open_extension(mut out, EXT_SUPPORTED_GROUPS)
+    let group_list = open_len(mut out, 2)
+    for g in tls.GROUPS { out.push_u16_be(g.code()) }
+    close_len(mut out, group_list, 2)
+    close_len(mut out, groups, 2)
+    let signatures = open_extension(mut out, EXT_SIGNATURE_ALGORITHMS)
+    let schemes = open_len(mut out, 2)
+    for s in tls.SIG_SCHEMES { out.push_u16_be(s.code()) }
+    for code in tls.SIG_CERT_ONLY { out.push_u16_be(code) }
+    close_len(mut out, schemes, 2)
+    close_len(mut out, signatures, 2)
+    let key_share = open_extension(mut out, EXT_KEY_SHARE)
+    let shares = open_len(mut out, 2)
+    out.push_u16_be(group.code())
+    let entry = open_len(mut out, 2)
+    out.push_bytes(share)
+    close_len(mut out, entry, 2)
+    close_len(mut out, shares, 2)
+    close_len(mut out, key_share, 2)
+    let alpn = open_extension(mut out, EXT_ALPN)
+    let names = open_len(mut out, 2)
+    for name in parts.alpn {
+        let one = open_len(mut out, 1)
+        out.push_str(name)
+        close_len(mut out, one, 1)
+    }
+    close_len(mut out, names, 2)
+    close_len(mut out, alpn, 2)
+    let transport = open_extension(mut out, EXT_QUIC_TRANSPORT_PARAMETERS)
+    out.push_bytes(parts.transport_parameters)
+    close_len(mut out, transport, 2)
+    if !cookie.is_empty() {
+        let ext = open_extension(mut out, EXT_COOKIE)
+        let held = open_len(mut out, 2)
+        out.push_bytes(cookie)
+        close_len(mut out, held, 2)
+        close_len(mut out, ext, 2)
+    }
+}
+
+/// A ServerHello or HelloRetryRequest (RFC 8446 sections 4.1.3 and 4.1.4).
+@derive(Copy)
+priv struct ServerHello {
+    priv retry: bool
+    priv suite: tls.CipherSuite
+    priv key_share: Option<Reader>
+    /// Only a HelloRetryRequest has one.
+    priv cookie: Option<Reader>
+}
+
+/// Reads a ServerHello or HelloRetryRequest and makes the checks they share.
+priv fn read_server_hello(msg: [u8], sent_name: bool) -> ServerHello fails { HandshakeError } {
+    let r = body_of(msg)
+    let version = take_u16(mut r, msg)?
+    let random_at = take(mut r, 32)?
+    let random = msg[random_at..random_at + 32]
+    let session_id = take_vec(mut r, msg, 1)?
+    let suite_code = take_u16(mut r, msg)?
+    let compression = take_uint(mut r, msg, 1)?
+    // TLS 1.2 may leave the extensions out.
+    let extensions = if left(r) == 0 { r } else { take_vec(mut r, msg, 2)? }
+    finish(r)?
+    let retry = std.bytes.eq(random, RETRY_RANDOM)
+    if !retry && std.bytes.eq(random[24..31], DOWNGRADE) && random[31] <= 1 { fail broken(.IllegalParameter) }
+
+    let versions: Option<Reader> = .None
+    let key_share: Option<Reader> = .None
+    let cookie: Option<Reader> = .None
+    let stray: Option<HandshakeError> = .None
+    while left(extensions) > 0 {
+        let ty = take_u16(mut extensions, msg)?
+        let body = take_vec(mut extensions, msg, 2)?
+        match ty {
+            EXT_SUPPORTED_VERSIONS => keep(mut versions, body)?
+            EXT_KEY_SHARE => keep(mut key_share, body)?
+            EXT_COOKIE if retry => keep(mut cookie, body)?
+            _ => if stray is .None { stray = .Some(misplaced(ty, sent_name)) }
+        }
+    }
+    // Judge the version first: an older server's hello may have extensions of its own.
+    let .Some(selected) = versions else { fail broken(.VersionDowngrade) }
+    let selected_version = take_u16(mut selected, msg)?
+    finish(selected)?
+    if selected_version != TLS13 || version != LEGACY_VERSION { fail broken(.IllegalParameter) }
+    if stray is .Some(e) { fail e }
+    // The echo of our empty session ID (RFC 9001 section 8.4).
+    if left(session_id) != 0 || compression != 0 { fail broken(.IllegalParameter) }
+    let .Some(suite) = tls.CipherSuite.from_code(suite_code) else { fail broken(.IllegalParameter) }
+    ServerHello { retry, suite, key_share, cookie }
+}
+
+/// Reads ServerHello's key_share and returns the server's public key (RFC 8446 section 4.2.8).
+priv fn read_share(msg: [u8], key_share: Option<Reader>, group: tls.Group) -> [u8] fails { HandshakeError } {
+    let .Some(entry) = key_share else { fail broken(.MissingExtension) }
+    let code = take_u16(mut entry, msg)?
+    let share = take_vec(mut entry, msg, 2)?
+    finish(entry)?
+    if code != group.code() { fail broken(.IllegalParameter) }
+    msg[share.at..share.end]
+}
+
+/// Reads a cookie, which is never empty (RFC 8446 section 4.2.2).
+priv fn read_cookie(msg: [u8], body: Reader) -> [u8] fails { HandshakeError } {
+    let r = body
+    let cookie = take_vec(mut r, msg, 2)?
+    finish(r)?
+    if left(cookie) == 0 { fail broken(.Decode) }
+    msg[cookie.at..cookie.end]
+}
+
+/// What EncryptedExtensions said (RFC 8446 section 4.3.1).
+@derive(Copy)
+priv struct ServerExtensions {
+    /// Index of the chosen protocol in the ALPN list we sent.
+    priv alpn: u64
+    priv transport_parameters: Reader
+}
+
+/// Reads EncryptedExtensions. The server must choose an application protocol (RFC 9001 section 8.1)
+/// and send transport parameters (RFC 9001 section 8.2).
+priv fn read_encrypted_extensions(msg: [u8], offered: Vec<str>, sent_name: bool) -> ServerExtensions fails { HandshakeError } {
+    let r = body_of(msg)
+    let extensions = take_vec(mut r, msg, 2)?
+    finish(r)?
+    let name: Option<Reader> = .None
+    let groups: Option<Reader> = .None
+    let alpn: Option<Reader> = .None
+    let transport: Option<Reader> = .None
+    while left(extensions) > 0 {
+        let ty = take_u16(mut extensions, msg)?
+        let body = take_vec(mut extensions, msg, 2)?
+        match ty {
+            EXT_SERVER_NAME if sent_name => {
+                keep(mut name, body)?
+                finish(body)?
+            }
+            EXT_SUPPORTED_GROUPS => {
+                keep(mut groups, body)?
+                read_codes(msg, body)?
+            }
+            EXT_ALPN => keep(mut alpn, body)?
+            EXT_QUIC_TRANSPORT_PARAMETERS => keep(mut transport, body)?
+            _ => fail misplaced(ty, sent_name)
+        }
+    }
+    let .Some(transport_parameters) = transport else { fail broken(.MissingExtension) }
+    let .Some(chosen) = alpn else { fail broken(.NoApplicationProtocol) }
+    ServerExtensions { alpn: read_alpn(msg, chosen, offered)?, transport_parameters }
+}
+
+/// Checks a list of 16-bit codes that fills its extension.
+priv fn read_codes(msg: [u8], body: Reader) fails { HandshakeError } {
+    let r = body
+    let list = take_vec(mut r, msg, 2)?
+    finish(r)?
+    if left(list) == 0 || left(list) % 2 != 0 { fail broken(.Decode) }
+}
+
+/// Finds the one protocol the server named among those we offered (RFC 7301 section 3.1).
+priv fn read_alpn(msg: [u8], body: Reader, offered: Vec<str>) -> u64 fails { HandshakeError } {
+    let r = body
+    let list = take_vec(mut r, msg, 2)?
+    finish(r)?
+    let name = take_vec(mut list, msg, 1)?
+    if left(name) == 0 { fail broken(.Decode) }
+    if left(list) != 0 { fail broken(.IllegalParameter) }
+    for i in 0..offered.len() {
+        if std.bytes.eq(offered[i], msg[name.at..name.end]) { return i }
+    }
+    fail broken(.IllegalParameter)
+}
+
+/// Checks a CertificateRequest (RFC 8446 section 4.3.2). We answer it with no certificate, so only
+/// its form matters.
+priv fn read_certificate_request(msg: [u8]) fails { HandshakeError } {
+    let r = body_of(msg)
+    let context = take_vec(mut r, msg, 1)?
+    let extensions = take_vec(mut r, msg, 2)?
+    finish(r)?
+    // Only a request after the handshake names a context.
+    if left(context) != 0 { fail broken(.IllegalParameter) }
+    let types: Vec<u16> = []
+    while left(extensions) > 0 {
+        let ty = take_u16(mut extensions, msg)?
+        let body = take_vec(mut extensions, msg, 2)?
+        types.push(ty)
+        if ty == EXT_SIGNATURE_ALGORITHMS {
+            read_codes(msg, body)?
+        } else if misplaced(ty, true) == broken(.IllegalParameter) || ty == EXT_EARLY_DATA {
+            fail broken(.IllegalParameter)
+        }
+    }
+    let signed = types.contains(EXT_SIGNATURE_ALGORITHMS)
+    check_unique(mut types)?
+    if !signed { fail broken(.MissingExtension) }
+}
+
+/// Reads the certificates in a Certificate message, the server's own first (RFC 8446 section
+/// 4.4.2). Every entry extension answers one in ClientHello, and we send none that apply.
+priv fn read_certificates(msg: [u8]) -> Vec<std.bytes.Span> fails { HandshakeError } {
+    let r = body_of(msg)
+    let context = take_vec(mut r, msg, 1)?
+    let list = take_vec(mut r, msg, 3)?
+    finish(r)?
+    if left(context) != 0 { fail broken(.IllegalParameter) }
+    let certificates: Vec<std.bytes.Span> = []
+    while left(list) > 0 {
+        if certificates.len() == MAX_CERTIFICATES { fail broken(.ChainTooLarge) }
+        let certificate = take_vec(mut list, msg, 3)?
+        let extensions = take_vec(mut list, msg, 2)?
+        if left(certificate) == 0 { fail broken(.Decode) }
+        if left(extensions) != 0 { fail broken(.UnsupportedExtension) }
+        certificates.push(std.bytes.Span { off: certificate.at.to_u32(), len: left(certificate).to_u32() })
+    }
+    if certificates.is_empty() { fail broken(.Decode) }
+    certificates
+}
+
+/// Checks a CertificateVerify over `transcript`, the messages up to Certificate (RFC 8446 section
+/// 4.4.3), and returns the scheme it was signed with. `key` is a range of `leaf`.
+priv fn verify_certificate_verify(msg: [u8], key: tls.PublicKey, leaf: [u8], transcript: tls.Sha2) -> tls.SigScheme fails { HandshakeError } {
+    let r = body_of(msg)
+    let code = take_u16(mut r, msg)?
+    let signature = take_vec(mut r, msg, 2)?
+    finish(r)?
+    // `from_code` knows only schemes we offer for handshake signatures.
+    let .Some(scheme) = tls.SigScheme.from_code(code) else { fail broken(.BadSignatureScheme) }
+    if !scheme.takes(key) { fail broken(.BadSignatureScheme) }
+    let digest: [u8; 64] = [0; 64]
+    let digest_len = transcript.alg().len()
+    transcript.finish_into(mut digest[..digest_len])
+    let signed = certificate_verify_input(digest[..digest_len])
+    try {
+        tls.verify_signature(scheme.alg(), key, leaf, signed, msg[signature.at..signature.end])?
+    } catch {
+        tls.BadSignature { .. } => fail broken(.BadCertificateVerify)
+    }
+    scheme
+}
+
+/// What a server's CertificateVerify signs (RFC 8446 section 4.4.3).
+priv fn certificate_verify_input(transcript_hash: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(162)
+    out.resize(64, ' ')
+    out.push_str("TLS 1.3, server CertificateVerify")
+    out.push_byte(0)
+    out.push_bytes(transcript_hash)
+    out
+}
+
+/// Appends a Finished message (RFC 8446 section 4.4.4) for the side whose handshake traffic secret
+/// is `secret`, over the messages in `transcript`.
+priv fn push_finished(transcript: tls.Sha2, secret: [u8], mut out: std.bytes.Bytes)
+    requires secret.len() == transcript.alg().len() {
+    let hash = transcript.alg()
+    let len = hash.len()
+    let digest: [u8; 64] = [0; 64]
+    transcript.finish_into(mut digest[..len])
+    let key: [u8; 64] = [0; 64]
+    tls.hkdf_expand_label(hash, secret, "finished", b"", mut key[..len])
+    let mac: [u8; 64] = [0; 64]
+    tls.hmac_into(hash, key[..len], digest[..len], mut mac[..len])
+    std.mem.volatile_zero(mut key)
+    out.push_byte(FINISHED)
+    out.push_u24_be(len.to_u32())
+    out.push_bytes(mac[..len])
+    std.mem.volatile_zero(mut mac)
+}
+
+/// Checks a NewSessionTicket (RFC 8446 section 4.6.1), which we never use.
+priv fn read_ticket(msg: [u8]) fails { HandshakeError } {
+    let r = body_of(msg)
+    // Lifetime and age_add.
+    let _ = take(mut r, 8)?
+    let _ = take_vec(mut r, msg, 1)?
+    let ticket = take_vec(mut r, msg, 2)?
+    let extensions = take_vec(mut r, msg, 2)?
+    finish(r)?
+    if left(ticket) == 0 { fail broken(.Decode) }
+    let types: Vec<u16> = []
+    while left(extensions) > 0 {
+        let ty = take_u16(mut extensions, msg)?
+        let body = take_vec(mut extensions, msg, 2)?
+        types.push(ty)
+        if ty == EXT_EARLY_DATA {
+            let max = take_uint(mut body, msg, 4)?
+            finish(body)?
+            if max != 0xffff_ffff { fail .BadTicket }
+        } else if misplaced(ty, true) == broken(.IllegalParameter) {
+            fail broken(.IllegalParameter)
+        }
+    }
+    check_unique(mut types)?
+}

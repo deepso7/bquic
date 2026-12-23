@@ -1,0 +1,540 @@
+namespace bquic.tls
+
+/// Passes `bytes` on in pieces of `chunk` bytes, or whole when it's 0.
+priv fn feed(mut h: ClientHandshake, level: Level, bytes: [u8], chunk: u64) fails { HandshakeError } {
+    if chunk == 0 { return h.receive(level, bytes)? }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + chunk, bytes.len())
+        h.receive(level, bytes[at..end])?
+        at = end
+    }
+}
+
+/// How `receive` fails, if it does.
+priv fn received(mut h: ClientHandshake, level: Level, bytes: [u8]) -> Option<HandshakeError> {
+    try {
+        h.receive(level, bytes)?
+        Option<HandshakeError>.None
+    } catch {
+        error => .Some(error)
+    }
+}
+
+priv fn output(mut h: ClientHandshake, level: Level) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    h.take_output(level, mut out)
+    out.into_vec()
+}
+
+/// Runs the ClientHello side, with a HelloRetryRequest if the script needs one, and returns what the
+/// server says next.
+priv fn greet(mut h: ClientHandshake, script: Script, chunk: u64) -> Served
+    needs { std.test.Asserts }
+    fails { HandshakeError, SetupFailed } {
+    let first = output(mut h, .Initial)
+    if script.group is .X25519 && script.cookie.is_empty() { return serve(script, b"", first)? }
+    let request = retry_request(script)
+    feed(mut h, .Initial, request, chunk)?
+    let second = output(mut h, .Initial)
+    let hash = script.suite.hash()
+    let prefix = message(MESSAGE_HASH, digest_of(hash, first))
+    prefix.push_bytes(request)
+    // Only the share and the cookie may change (RFC 8446 section 4.1.2).
+    for ty in [EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, EXT_SIGNATURE_ALGORITHMS, EXT_ALPN, EXT_QUIC_TRANSPORT_PARAMETERS] {
+        assert hello_extension(first, ty) == hello_extension(second, ty)
+    }
+    assert first.view_of()[4..38].eq(second.view_of()[4..38])
+    let cookie: Option<Vec<u8>> = if script.cookie.is_empty() { .None } else { .Some(vec16(script.cookie)) }
+    assert hello_extension(second, EXT_COOKIE) == cookie
+    serve(script, prefix, second)?
+}
+
+/// What the usual server sends to the usual ClientHello, which is always the same.
+priv fn usual_flight() -> Served needs { std.test.Asserts } fails { BadConfig, HandshakeError, SetupFailed } {
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    defer h.wipe()
+    greet(mut h, usual_script()?, 0)?
+}
+
+/// Checks a pair of secrets against the server's.
+priv fn check_secrets(move secrets: Option<LevelSecrets>, suite: tls.CipherSuite, client: [u8], server: [u8])
+    needs { std.test.Asserts } {
+    match move secrets {
+        .Some(pair) => {
+            let (ours, theirs) = pair.into_parts()
+            assert ours.suite() == suite && theirs.suite() == suite
+            assert ours.bytes.expose_bytes()[..client.len()].eq(client)
+            assert theirs.bytes.expose_bytes()[..server.len()].eq(server)
+            ours.wipe()
+            theirs.wipe()
+        }
+        .None => assert false
+    }
+}
+
+priv fn check_no_secrets(mut h: ClientHandshake) needs { std.test.Asserts } {
+    for level in [Level.Handshake, Level.OneRtt] {
+        let secrets = h.take_secrets(level)
+        assert secrets is .None
+        end_secrets(move secrets)
+    }
+}
+
+/// Runs a whole handshake that must succeed, checking everything it hands out and when.
+priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fails { BadConfig, HandshakeError, SetupFailed } {
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    defer h.wipe()
+    let served = greet(mut h, script, chunk)?
+    check_no_secrets(mut h)
+    feed(mut h, .Initial, served.hello, chunk)?
+    // Nothing needs the private key after the key exchange.
+    assert std.bytes.eq(h.slot[0].seed, [0u8; 32])
+    check_secrets(h.take_secrets(.Handshake), script.suite, served.client_handshake, served.server_handshake)
+    check_no_secrets(mut h)
+    // Everything but the last byte of Finished: nothing may be trusted yet.
+    let last = served.flight.len() - 1
+    feed(mut h, .Handshake, served.flight.view_of()[..last], chunk)?
+    assert !h.is_complete() && h.peer() is .None
+    assert output(mut h, .Handshake).is_empty()
+    check_no_secrets(mut h)
+    h.receive(.Handshake, served.flight.view_of()[last..])?
+    assert h.is_complete() && h.level() == .OneRtt
+    check_wiped(h)
+    check_secrets(h.take_secrets(.OneRtt), script.suite, served.client_one_rtt, served.server_one_rtt)
+    check_no_secrets(mut h)
+    assert output(mut h, .Handshake) == served.reply
+    assert output(mut h, .Initial).is_empty()
+    let .Some(peer) = h.peer() else { assert false; return }
+    assert peer.suite == script.suite && peer.group == script.group && peer.scheme == script.scheme
+    assert peer.alpn == "echo"
+    assert peer.transport_parameters == server_parameters()
+    assert peer.raw_transport_parameters == encoded(server_parameters(), .Server)?
+}
+
+/// Runs a handshake and returns how it failed. A failed handshake must hold nothing and stay failed.
+priv fn failure(move config: ClientConfig, script: Script) -> Option<HandshakeError>
+    needs { std.test.Asserts }
+    fails { BadConfig, SetupFailed } {
+    let h = ClientHandshake.new(move config, SEED, NOW)?
+    defer h.wipe()
+    let result = try {
+        let served = greet(mut h, script, 0)?
+        h.receive(.Initial, served.hello)?
+        h.receive(.Handshake, served.flight)?
+        Option<HandshakeError>.None
+    } catch {
+        SetupFailed {} => fail SetupFailed {}
+        error => .Some(error)
+    }
+    let .Some(error) = result else { return .None }
+    check_failed(mut h, error)
+    .Some(error)
+}
+
+priv fn code_of(error: Option<HandshakeError>) -> u64 {
+    if error is .Some(e) { e.transport_error().code() } else { 0 }
+}
+
+/// Checks that no handshake secret is left in place.
+priv fn check_wiped(h: ClientHandshake) needs { std.test.Asserts } {
+    let state = h.slot[0]
+    assert std.bytes.eq(state.seed, [0u8; 32])
+    assert std.bytes.eq(state.client_secret, [0u8; 48]) && std.bytes.eq(state.server_secret, [0u8; 48])
+    assert state.transcript.is_wiped()
+}
+
+priv fn check_failed(mut h: ClientHandshake, error: HandshakeError) needs { std.test.Asserts } {
+    check_no_secrets(mut h)
+    assert output(mut h, .Initial).is_empty() && output(mut h, .Handshake).is_empty()
+    assert !h.is_complete() && h.peer() is .None
+    check_wiped(h)
+    assert received(mut h, .Handshake, b"\x08") == .Some(error)
+}
+
+test "every suite and group completes with the server's secrets" {
+    for suite in tls.SUITES {
+        for group in tls.GROUPS {
+            check_success(Script { suite, group, ..usual_script()? }, 0)?
+        }
+    }
+}
+
+test "a cookie is sent back, with and without a new group" {
+    let cookie: Vec<u8> = Vec.filled(4000, 0xc0)
+    check_success(Script { cookie: cookie.clone(), ..usual_script()? }, 0)?
+    check_success(Script { cookie, group: .Secp256r1, suite: .Aes256GcmSha384, ..usual_script()? }, 0)?
+}
+
+test "one byte at a time" {
+    check_success(Script { group: .Secp256r1, ..usual_script()? }, 1)?
+}
+
+test "CRYPTO bytes split at every boundary" {
+    let served = usual_flight()?
+    for cut in 0..=served.hello.len() {
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        defer h.wipe()
+        h.receive(.Initial, served.hello.view_of()[..cut])?
+        h.receive(.Initial, served.hello.view_of()[cut..])?
+        assert h.level() == .Handshake
+    }
+    for cut in 0..=served.flight.len() {
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        defer h.wipe()
+        h.receive(.Initial, served.hello)?
+        h.receive(.Handshake, served.flight.view_of()[..cut])?
+        assert h.is_complete() == (cut == served.flight.len())
+        h.receive(.Handshake, served.flight.view_of()[cut..])?
+        assert output(mut h, .Handshake) == served.reply
+    }
+}
+
+/// A script and a config for a self-signed test certificate, trusted as itself.
+priv fn check_signer(signer: Signer, certificate: str, schemes: Vec<tls.SigScheme>)
+    needs { std.test.Asserts }
+    fails { BadConfig, HandshakeError, SetupFailed, std.Malformed } {
+    let der = std.enc.hex_decode_vec(certificate)?
+    for scheme in schemes {
+        let h = ClientHandshake.new(ClientConfig { roots: trusting(der)?, ..usual_config()? }, SEED, NOW)?
+        defer h.wipe()
+        let served = greet(mut h, Script { signer, scheme, chain: [der.clone()], ..usual_script()? }, 0)?
+        h.receive(.Initial, served.hello)?
+        h.receive(.Handshake, served.flight)?
+        assert h.peer() is .Some(peer) && peer.scheme == scheme && peer.chain_len == 1 && peer.not_after == 2_208_988_800
+    }
+}
+
+test "every signature scheme" {
+    check_signer(.Ed25519, ED25519_CERTIFICATE, [.Ed25519])?
+    check_signer(.P384, P384_CERTIFICATE, [.EcdsaP384Sha384])?
+    check_signer(.Rsa, RSA_CERTIFICATE, [.RsaPssRsaeSha256, .RsaPssRsaeSha384, .RsaPssRsaeSha512])?
+    check_signer(.Rsa, RSA_PSS_CERTIFICATE, [.RsaPssPssSha256, .RsaPssPssSha384, .RsaPssPssSha512])?
+}
+
+test "certificates are checked for name, time and trust" {
+    let half = YEAR_NS / 2
+    let bad_name = failure(usual_config()?, Script { chain: [leaf_certificate("other.test", NOW.ns + half)?], ..usual_script()? })?
+    assert bad_name == .Some(.Certificate { fault: .NameMismatch, depth: 0 })
+    let expired = failure(usual_config()?, Script { chain: [leaf_certificate(NAME, NOW.ns - 1_000_000_000)?], ..usual_script()? })?
+    assert expired == .Some(.Certificate { fault: .Expired, depth: 0 })
+    let early = failure(usual_config()?, Script { chain: [leaf_certificate(NAME, NOW.ns + YEAR_NS + 1_000_000_000)?], ..usual_script()? })?
+    assert early == .Some(.Certificate { fault: .NotYetValid, depth: 0 })
+    let unknown = failure(ClientConfig { roots: trusting(root_certificate("stranger")?)?, ..usual_config()? }, usual_script()?)?
+    assert unknown == .Some(.Certificate { fault: .UnknownIssuer, depth: 0 })
+    let nobody = failure(ClientConfig { roots: tls.TrustStore.new(), ..usual_config()? }, usual_script()?)?
+    assert nobody == .Some(.Certificate { fault: .UnknownIssuer, depth: 0 })
+    // RFC 8446 section 6.2: bad_certificate, certificate_expired and unknown_ca.
+    assert code_of(bad_name) == 0x012a
+    assert code_of(expired) == 0x012d
+    assert code_of(unknown) == 0x0130
+}
+
+test "an IP address is matched but never sent as a name" {
+    let config = ClientConfig { server_name: .Ip4(0xc0000207), ..usual_config()? }
+    let h = ClientHandshake.new(move config, SEED, NOW)?
+    defer h.wipe()
+    let first = output(mut h, .Initial)
+    assert hello_extension(first, EXT_SERVER_NAME) is .None
+    let script = Script { chain: [leaf_certificate("192.0.2.7", NOW.ns + YEAR_NS / 2)?], ..usual_script()? }
+    let served = serve(script, b"", first)?
+    h.receive(.Initial, served.hello)?
+    h.receive(.Handshake, served.flight)?
+    assert h.is_complete()
+    // Answering a name we didn't send is unsolicited.
+    let answered = join([usual_script()?.extensions, extension(EXT_SERVER_NAME, b"")])
+    assert failure(ClientConfig { server_name: .Ip4(0xc0000207), ..usual_config()? }, Script { extensions: answered.clone(), ..usual_script()? })?
+        == .Some(.Protocol(.UnsupportedExtension))
+    assert failure(usual_config()?, Script { extensions: answered, ..usual_script()? })? is .None
+}
+
+test "the server must prove its key and the transcript" {
+    let rules: Vec<(Script, tls.Rule)> = [
+        (Script { tampered: CERTIFICATE_VERIFY, ..usual_script()? }, .BadCertificateVerify),
+        (Script { tampered: FINISHED, ..usual_script()? }, .BadFinished),
+        // A key the certificate doesn't hold.
+        (Script { signer: .P384, scheme: .EcdsaP384Sha384, claimed: .Some(0x0403), ..usual_script()? }, .BadCertificateVerify),
+        // Schemes that don't fit the key, aren't for handshakes, or don't exist.
+        (Script { claimed: .Some(0x0503), ..usual_script()? }, .BadSignatureScheme),
+        (Script { claimed: .Some(0x0401), ..usual_script()? }, .BadSignatureScheme),
+        (Script { claimed: .Some(0xfefe), ..usual_script()? }, .BadSignatureScheme),
+        // Skipping the certificate, or the proof of its key, with a Finished that's still right.
+        (Script { omitted: CERTIFICATE, ..usual_script()? }, .UnexpectedMessage),
+        (Script { omitted: CERTIFICATE_VERIFY, ..usual_script()? }, .UnexpectedMessage),
+        (Script { omitted: ENCRYPTED_EXTENSIONS, ..usual_script()? }, .UnexpectedMessage),
+        (Script { chain: [], ..usual_script()? }, .Decode),
+    ]
+    for (script, rule) in rules {
+        assert failure(usual_config()?, script)? == .Some(.Protocol(rule))
+    }
+    assert HandshakeError.Protocol(.BadFinished).transport_error().code() == 0x0133
+}
+
+test "EncryptedExtensions must answer ALPN and transport parameters, and nothing we didn't send" {
+    let alpn = alpn_extension("echo")
+    let parameters = parameters_extension()?
+    let cases: Vec<(Vec<Vec<u8>>, tls.Rule)> = [
+        ([parameters.clone()], .NoApplicationProtocol),
+        ([alpn_extension("other"), parameters.clone()], .IllegalParameter),
+        // Two protocols, none, and an empty name.
+        ([extension(EXT_ALPN, b"\x00\x0b\x04echo\x05first"), parameters.clone()], .IllegalParameter),
+        ([extension(EXT_ALPN, b"\x00\x00"), parameters.clone()], .Decode),
+        ([extension(EXT_ALPN, b"\x00\x01\x00"), parameters.clone()], .Decode),
+        ([alpn.clone()], .MissingExtension),
+        ([alpn.clone(), parameters.clone(), alpn.clone()], .IllegalParameter),
+        ([alpn.clone(), parameters.clone(), parameters.clone()], .IllegalParameter),
+        // status_request, pre_shared_key, early_data and one nobody knows.
+        ([alpn.clone(), parameters.clone(), extension(5, b"")], .UnsupportedExtension),
+        ([alpn.clone(), parameters.clone(), extension(41, b"\x00\x00")], .UnsupportedExtension),
+        ([alpn.clone(), parameters.clone(), extension(EXT_EARLY_DATA, b"")], .UnsupportedExtension),
+        ([alpn.clone(), parameters.clone(), extension(0xfafa, b"")], .UnsupportedExtension),
+        // We sent this one, but it belongs in ServerHello.
+        ([alpn.clone(), parameters.clone(), extension(EXT_KEY_SHARE, b"")], .IllegalParameter),
+        ([alpn.clone(), parameters.clone(), extension(EXT_SERVER_NAME, b"\x00")], .Decode),
+        ([alpn.clone(), parameters.clone(), b"\x00"], .Decode),
+    ]
+    for (extensions, rule) in cases {
+        assert failure(usual_config()?, Script { extensions: join(extensions), ..usual_script()? })? == .Some(.Protocol(rule))
+    }
+    assert HandshakeError.Protocol(.NoApplicationProtocol).transport_error().code() == 0x0178
+    assert HandshakeError.Protocol(.MissingExtension).transport_error().code() == 0x016d
+    // supported_groups is allowed here and means nothing (RFC 8446 section 4.2.7).
+    let groups = join([alpn, parameters, extension(EXT_SUPPORTED_GROUPS, b"\x00\x02\x00\x17")])
+    assert failure(usual_config()?, Script { extensions: groups, ..usual_script()? })? is .None
+}
+
+test "bad transport parameters fail with their own code" {
+    let bad = extension(EXT_QUIC_TRANSPORT_PARAMETERS, encoded(TransportParameters { initial_source_connection_id: cid([]) }, .Client)?)
+    let error = failure(usual_config()?, Script { extensions: join([alpn_extension("echo"), bad]), ..usual_script()? })?
+    assert error == .Some(.TransportParameters(.Missing { id: ORIGINAL_DESTINATION_CONNECTION_ID }))
+    // TRANSPORT_PARAMETER_ERROR (RFC 9000 section 20.1).
+    assert code_of(error) == 0x08
+    let cut = extension(EXT_QUIC_TRANSPORT_PARAMETERS, b"\x01\x04\x80")
+    assert failure(usual_config()?, Script { extensions: join([alpn_extension("echo"), cut]), ..usual_script()? })?
+        == .Some(.TransportParameters(.Malformed))
+}
+
+/// How a fresh client takes `hello` as the server's first message.
+priv fn answer(hello: [u8]) -> Option<HandshakeError> needs { std.test.Asserts } fails { BadConfig, SetupFailed } {
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    defer h.wipe()
+    let error = received(mut h, .Initial, hello)
+    if error is .Some(e) { check_failed(mut h, e) }
+    error
+}
+
+test "ServerHello checks" {
+    let share = extension(EXT_KEY_SHARE, share_entry(.X25519))
+    let version = tls13_extension()
+    let both = join([version.clone(), share.clone()])
+    let random: [u8; 32] = [0x5a; 32]
+    assert answer(server_hello(random, 0x1301, both))? is .None
+    let downgraded = random
+    let _ = std.slice.copy_bytes(mut downgraded[24..], b"DOWNGRD\x01")
+    // A session ID we never sent, and a compression method.
+    let echoed = message(SERVER_HELLO, join([[3, 3], std.slice.to_vec(random), [1, 9, 0x13, 0x01, 0], vec16(both)]))
+    let compressed = message(SERVER_HELLO, join([[3, 3], std.slice.to_vec(random), [0, 0x13, 0x01, 1], vec16(both)]))
+    let trailing = message(SERVER_HELLO, join([[3, 3], std.slice.to_vec(random), [0, 0x13, 0x01, 0], vec16(both), [0]]))
+    let zero_share: Vec<u8> = [0, 29, 0, 32]
+    zero_share.push_bytes([0u8; 32])
+    let cases: Vec<(Vec<u8>, tls.Rule)> = [
+        (server_hello(random, 0x1301, share), .VersionDowngrade),
+        (server_hello(downgraded, 0x1301, share), .IllegalParameter),
+        (server_hello(random, 0x1301, join([share.clone(), extension(EXT_SUPPORTED_VERSIONS, [3, 3])])), .IllegalParameter),
+        (echoed, .IllegalParameter),
+        (compressed, .IllegalParameter),
+        (trailing, .Decode),
+        (server_hello(random, 0x1304, both), .IllegalParameter),
+        (server_hello(random, 0x1301, version), .MissingExtension),
+        (server_hello(random, 0x1301, join([both.clone(), share.clone()])), .IllegalParameter),
+        (server_hello(random, 0x1301, join([both.clone(), extension(EXT_COOKIE, b"\x00\x01c")])), .IllegalParameter),
+        // Resumption we never offered.
+        (server_hello(random, 0x1301, join([both.clone(), extension(41, b"\x00\x00")])), .UnsupportedExtension),
+        // A group we have no share for, a short key, and one that gives an all-zero secret.
+        (server_hello(random, 0x1301, join([version.clone(), extension(EXT_KEY_SHARE, share_entry(.Secp256r1))])), .IllegalParameter),
+        (server_hello(random, 0x1301, join([version.clone(), extension(EXT_KEY_SHARE, b"\x00\x1d\x00\x01\x09")])), .BadKeyShare),
+        (server_hello(random, 0x1301, join([version.clone(), extension(EXT_KEY_SHARE, zero_share)])), .BadKeyShare),
+    ]
+    for (hello, rule) in cases { assert answer(hello)? == .Some(.Protocol(rule)) }
+}
+
+test "HelloRetryRequest checks" {
+    let version = tls13_extension()
+    let p256 = extension(EXT_KEY_SHARE, b"\x00\x17")
+    let cases: Vec<(Vec<u8>, tls.Rule)> = [
+        // It asks for nothing, for the share we sent, and for a group we don't have.
+        (server_hello(RETRY_RANDOM, 0x1301, version), .IllegalParameter),
+        (server_hello(RETRY_RANDOM, 0x1301, join([version.clone(), extension(EXT_KEY_SHARE, b"\x00\x1d")])), .IllegalParameter),
+        (server_hello(RETRY_RANDOM, 0x1301, join([version.clone(), extension(EXT_KEY_SHARE, b"\x00\x18")])), .IllegalParameter),
+        (server_hello(RETRY_RANDOM, 0x1301, join([version.clone(), extension(EXT_COOKIE, b"\x00\x00")])), .Decode),
+        (server_hello(RETRY_RANDOM, 0x1301, join([version.clone(), p256.clone(), extension(EXT_ALPN, b"")])), .IllegalParameter),
+    ]
+    for (hello, rule) in cases { assert answer(hello)? == .Some(.Protocol(rule)) }
+
+    // Afterwards: a second request, another suite, and the share's old group.
+    let request = server_hello(RETRY_RANDOM, 0x1301, join([version.clone(), p256]))
+    let after: Vec<(Vec<u8>, tls.Rule)> = [
+        (request.clone(), .SecondHelloRetry),
+        (server_hello([1; 32], 0x1303, join([version.clone(), extension(EXT_KEY_SHARE, share_entry(.Secp256r1))])), .IllegalParameter),
+        (server_hello([1; 32], 0x1301, join([version.clone(), extension(EXT_KEY_SHARE, share_entry(.X25519))])), .IllegalParameter),
+        // Not a point on the curve.
+        (server_hello([1; 32], 0x1301, join([version.clone(), extension(EXT_KEY_SHARE, join([b"\x00\x17\x00\x41\x04", Vec.filled(64, 5)]))])), .BadKeyShare),
+    ]
+    for (hello, rule) in after {
+        assert answer(join([request.clone(), hello.clone()]))? == .Some(.Protocol(rule))
+    }
+}
+
+test "bytes at the wrong level or left over when a level ends" {
+    let served = usual_flight()?
+    // RFC 9001 section 4.1.3 makes these PROTOCOL_VIOLATION.
+    assert HandshakeError.WrongLevel.transport_error().code() == 0x0a
+    let early = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    defer early.wipe()
+    assert received(mut early, .Handshake, served.hello) == .Some(.WrongLevel)
+    // The start of the next message right behind ServerHello, at Initial.
+    assert answer(join([served.hello.clone(), [ENCRYPTED_EXTENSIONS]]))? == .Some(.WrongLevel)
+
+    let cases: Vec<(Level, Vec<u8>)> = [
+        (.Initial, served.flight.clone()),
+        (.OneRtt, served.flight.clone()),
+        (.Handshake, join([served.flight.clone(), message(NEW_SESSION_TICKET, b"")])),
+    ]
+    for (level, bytes) in cases {
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        defer h.wipe()
+        h.receive(.Initial, served.hello)?
+        assert received(mut h, level, bytes) == .Some(.WrongLevel)
+        check_failed(mut h, .WrongLevel)
+    }
+}
+
+/// A NewSessionTicket with these extensions.
+priv fn ticket(extensions: [u8]) -> Vec<u8> {
+    message(NEW_SESSION_TICKET, join([b"\x00\x01\x51\x80\x01\x02\x03\x04\x02\x00\x01\x00\x03abc", vec16(extensions)]))
+}
+
+test "after the handshake only well-formed tickets are welcome" {
+    let served = usual_flight()?
+    let early_data = extension(EXT_EARLY_DATA, b"\xff\xff\xff\xff")
+    let good = join([ticket(b""), ticket(early_data), ticket(extension(0xfafa, b"?"))])
+    let cases: Vec<(Vec<u8>, HandshakeError)> = [
+        (message(24, b"\x00"), .Protocol(.UnexpectedMessage)),
+        (message(CERTIFICATE_REQUEST, b""), .Protocol(.UnexpectedMessage)),
+        (message(FINISHED, b""), .Protocol(.UnexpectedMessage)),
+        // QUIC allows only this one early data size (RFC 9001 section 4.6.1).
+        (ticket(extension(EXT_EARLY_DATA, b"\x00\x00\x40\x00")), .BadTicket),
+        (ticket(join([early_data.clone(), early_data])), .Protocol(.IllegalParameter)),
+        (ticket(join([extension(0xfafa, b""), extension(1, b""), extension(0xfafa, b"")])), .Protocol(.IllegalParameter)),
+        (message(NEW_SESSION_TICKET, b"\x00\x01"), .Protocol(.Decode)),
+        // Refused from the header, before anything is buffered.
+        ([NEW_SESSION_TICKET, 0, 0x40, 1], .Protocol(.Decode)),
+    ]
+    for (bytes, error) in cases {
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        defer h.wipe()
+        h.receive(.Initial, served.hello)?
+        h.receive(.Handshake, served.flight)?
+        for byte in good { h.receive(.OneRtt, [byte])? }
+        assert h.is_complete()
+        assert received(mut h, .OneRtt, bytes) == .Some(error)
+        end_secrets(h.take_secrets(.OneRtt))
+    }
+}
+
+test "oversized messages are refused from their header" {
+    assert answer([SERVER_HELLO, 0, 0x20, 1])? == .Some(.Protocol(.Decode))
+    let served = usual_flight()?
+    // Up to the start of each message, then a header one byte over its cap.
+    let cases: Vec<(u64, Vec<u8>, tls.Rule)> = [
+        (0, [ENCRYPTED_EXTENSIONS, 0, 0x40, 1], .Decode),
+        (1, [CERTIFICATE, 1, 0, 1], .ChainTooLarge),
+        (1, [CERTIFICATE_REQUEST, 1, 0, 1], .Decode),
+        (2, [CERTIFICATE_VERIFY, 0, 4, 5], .Decode),
+        (3, [FINISHED, 0, 0, 49], .Decode),
+        // Under the cap, but not this hash's length.
+        (3, join([[FINISHED, 0, 0, 31], Vec.filled(31, 0)]), .Decode),
+    ]
+    for (index, header, rule) in cases {
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        defer h.wipe()
+        h.receive(.Initial, served.hello)?
+        h.receive(.Handshake, served.flight.view_of()[..served.starts[index]])?
+        assert received(mut h, .Handshake, header) == .Some(.Protocol(rule))
+    }
+}
+
+/// A CertificateRequest with an empty context and these extensions.
+priv fn certificate_request(extensions: [u8]) -> Vec<u8> {
+    message(CERTIFICATE_REQUEST, join([[0], vec16(extensions)]))
+}
+
+test "a certificate request is declined" {
+    let signatures = extension(EXT_SIGNATURE_ALGORITHMS, b"\x00\x02\x04\x03")
+    // With certificate_authorities and an unknown extension.
+    let request = certificate_request(join([signatures.clone(), extension(47, b"\x00\x00"), extension(0xfafa, b"")]))
+    check_success(Script { request: request.clone(), suite: .Aes256GcmSha384, ..usual_script()? }, 0)?
+    check_success(Script { request: request.clone(), ..usual_script()? }, 1)?
+    let cases: Vec<(Vec<u8>, tls.Rule)> = [
+        (join([request.clone(), request]), .UnexpectedMessage),
+        (certificate_request(b""), .MissingExtension),
+        (certificate_request(join([signatures.clone(), signatures.clone()])), .IllegalParameter),
+        (certificate_request(join([signatures.clone(), extension(EXT_KEY_SHARE, b"")])), .IllegalParameter),
+        (message(CERTIFICATE_REQUEST, join([[1, 7], vec16(signatures)])), .IllegalParameter),
+    ]
+    for (request, rule) in cases {
+        assert failure(usual_config()?, Script { request: request.clone(), ..usual_script()? })? == .Some(.Protocol(rule))
+    }
+}
+
+test "ClientHello is TLS 1.3 for QUIC" {
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    defer h.wipe()
+    let hello = output(mut h, .Initial)
+    assert hello[0] == CLIENT_HELLO && message_len(hello) == hello.len()
+    // An empty session ID, then three suites (RFC 9001 section 8.4).
+    assert hello.view_of()[38..47].eq(b"\x00\x00\x06\x13\x01\x13\x02\x13\x03")
+    assert hello_extension(hello, EXT_SERVER_NAME) == .Some(b"\x00\x0f\x00\x00\x0cexample.test")
+    assert hello_extension(hello, EXT_SUPPORTED_VERSIONS) == .Some(b"\x02\x03\x04")
+    assert hello_extension(hello, EXT_SUPPORTED_GROUPS) == .Some(b"\x00\x04\x00\x1d\x00\x17")
+    assert hello_extension(hello, EXT_ALPN) == .Some(b"\x00\x0b\x05first\x04echo")
+    let .Some(raw) = hello_extension(hello, EXT_QUIC_TRANSPORT_PARAMETERS) else { assert false; return }
+    assert TransportParameters.decode(raw, .Client)? == usual_config()?.transport_parameters
+    // No early data and no resumption.
+    assert hello_extension(hello, EXT_EARLY_DATA) is .None && hello_extension(hello, 41) is .None
+
+    // Another seed changes the random and the share.
+    let other = ClientHandshake.new(usual_config()?, [8; 32], NOW)?
+    defer other.wipe()
+    let changed = output(mut other, .Initial)
+    assert changed.view_of()[6..38] != hello.view_of()[6..38]
+    assert hello_extension(changed, EXT_KEY_SHARE) != hello_extension(hello, EXT_KEY_SHARE)
+}
+
+/// How `new` refuses `config`.
+priv fn refused(move config: ClientConfig) -> Option<BadConfig> {
+    let made = try ClientHandshake.new(move config, SEED, NOW)
+    match move made {
+        .Ok(h) => {
+            h.wipe()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "configs that can't be sent are refused" {
+    assert refused(usual_config()?) is .None
+    assert refused(ClientConfig { alpn: [], ..usual_config()? }) == .Some(.NoAlpn)
+    assert refused(ClientConfig { alpn: [""], ..usual_config()? }) == .Some(.BadAlpn)
+    let longest = "abcde".repeat(51)
+    assert refused(ClientConfig { alpn: ["${longest}f"], ..usual_config()? }) == .Some(.BadAlpn)
+    assert refused(ClientConfig { alpn: Vec.filled(16, longest.clone()), ..usual_config()? }) is .None
+    assert refused(ClientConfig { alpn: Vec.filled(17, longest), ..usual_config()? }) == .Some(.BadAlpn)
+    for name in ["", "Example.test", "example.test.", "a b", "192.0.2.7"] {
+        assert refused(ClientConfig { server_name: .Dns(name.clone()), ..usual_config()? }) == .Some(.BadServerName)
+    }
+    let server_only = TransportParameters { stateless_reset_token: .Some([1; 16]), initial_source_connection_id: cid([]) }
+    assert refused(ClientConfig { transport_parameters: server_only, ..usual_config()? })
+        == .Some(.BadTransportParameters(.ServerOnly { id: STATELESS_RESET_TOKEN }))
+}
