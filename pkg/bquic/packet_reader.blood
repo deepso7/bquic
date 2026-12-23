@@ -1,0 +1,91 @@
+/// Reading the packets out of received datagrams.
+///
+/// 1. `find_packets` finds the packets of each datagram.
+/// 2. For each packet, in order, `uncover_packet` removes header protection and `open_packet`
+///    checks and decrypts it.
+///
+/// `uncover_packet` takes the header key only when a packet's turn comes, so a packet can use keys
+/// that came from the one before it. If there are no keys yet, skip the packet: its bytes are
+/// untouched.
+namespace bquic
+
+/// The most packets read from one datagram. An honest one holds one for each encryption level, but
+/// 64 KB of tiny packets would fill the list with thousands.
+priv const MAX_PACKETS_PER_DATAGRAM: u64 = 16
+
+/// A packet found in a batch.
+@derive(Eq, Show)
+priv struct ReceivedPacket {
+    /// The index of its datagram. Positions in `packet` count from the start of that datagram.
+    pub datagram: u64
+    pub packet: Packet
+    /// Whether header protection is gone.
+    priv bare: bool = false
+}
+
+/// The packets of a batch. Keep one per connection, and clear `packets` between batches.
+priv struct PacketReader {
+    pub packets: Vec<ReceivedPacket> = []
+    priv spans: Vec<PacketSpan> = []
+}
+
+/// Lists the packets in one datagram of `batch`. `short_id_len` is the length of the connection
+/// IDs we issue. Bytes that can't be a packet are left out (RFC 9000 section 12.2).
+priv fn find_packets(mut r: PacketReader, batch: Batch, datagram: u64, short_id_len: u64) {
+    let bytes = datagram_bytes(batch, datagram)
+    let walk = PacketWalk { short_id_len }
+    for _ in 0..MAX_PACKETS_PER_DATAGRAM {
+        let .Some(packet) = next_packet(bytes, mut walk) else { return }
+        r.packets.push(ReceivedPacket { datagram, packet })
+    }
+}
+
+/// Uncovers the header of packet `i`. The first call for a kind of packet removes header protection
+/// from every later packet of that kind too, so `key` must fit them all, as it does for the life of
+/// an encryption level (RFC 9001 section 6.1).
+///
+/// `largest` is the largest packet number that `open_packet` has accepted in this packet number
+/// space.
+///
+/// `.None` means drop the packet: it isn't a protected one, is too short to sample (RFC 9001
+/// section 5.4.2), or can't have a valid number. Nothing in the result is authentic yet.
+priv fn uncover_packet(mut r: PacketReader, mut batch: Batch, i: u64, key: HeaderKey, largest: Option<u64>) -> Option<UncoveredHeader> {
+    let .Protected(p) = r.packets[i].packet else { return .None }
+    if !r.packets[i].bare {
+        r.spans.clear()
+        for j in i..r.packets.len() {
+            if r.packets[j].bare { continue }
+            let .Protected(q) = r.packets[j].packet else { continue }
+            if q.kind != p.kind { continue }
+            let at = batch.items[r.packets[j].datagram].at
+            r.spans.push(PacketSpan { start: at + q.start, number_at: at + q.number_at, end: at + q.end })
+            r.packets[j].bare = true
+        }
+        let len = batch.bytes.len()
+        key.unprotect(mut batch.bytes.slice_mut(0, len), mut r.spans.view_of_mut())
+    }
+    if p.end - p.number_at < SAMPLE_SKIP + SAMPLE_LEN { return .None }
+    read_header(datagram_bytes(batch, r.packets[i].datagram), p, largest)
+}
+
+/// Opens packet `i` and replaces `payload` with its frames. `h` comes from `uncover_packet`, and
+/// `key` must be the one for `h.key_phase`.
+///
+/// `OpenFailed` means drop the packet and count it towards `integrity_limit`. It may also be a
+/// Stateless Reset, whose token is still intact in the datagram's last 16 bytes (RFC 9000 section
+/// 10.3.1). A `TransportError` means the packet is authentic but its reserved bits aren't 0, so the
+/// connection must close (RFC 9000 section 17.2).
+priv fn open_packet(
+    r: PacketReader,
+    batch: Batch,
+    i: u64,
+    h: UncoveredHeader,
+    key: PacketKey,
+    mut payload: std.bytes.Bytes,
+) fails { OpenFailed, TransportError } {
+    payload.clear()
+    let .Protected(p) = r.packets[i].packet else { fail OpenFailed {} }
+    let bytes = datagram_bytes(batch, r.packets[i].datagram)
+    key.open(h.number, bytes[p.start..h.payload_at], bytes[h.payload_at..p.end], mut payload)?
+    check_reserved_bits(bytes[p.start])?
+}
