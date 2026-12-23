@@ -13,9 +13,6 @@
 /// `pkg/tls/handshake/wire.blood` in Blood. See THIRD-PARTY-NOTICES.md.
 namespace bquic.tls
 
-/// The most bytes the offered application protocols may take in ClientHello.
-priv const MAX_ALPN_LEN: u64 = 4096
-
 /// What a client asks of one connection. The server's certificate is always checked.
 pub struct ClientConfig {
     /// The name the certificate must cover, from `tls.ServerName.parse`.
@@ -173,12 +170,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
 
 priv fn check_config(config: ClientConfig) fails { BadConfig } {
     if config.alpn.is_empty() { fail .NoAlpn }
-    let total: u64 = 0
-    for name in config.alpn {
-        if name.is_empty() || name.len() > 255 { fail .BadAlpn }
-        total += 1 + name.len()
-        if total > MAX_ALPN_LEN { fail .BadAlpn }
-    }
+    if !alpn_fits(config.alpn) { fail .BadAlpn }
     if config.server_name is .Dns(name) {
         // A name built by hand might not be lowercase, or a name at all.
         let parsed = try { tls.ServerName.parse(name)? } catch { tls.BadServerName { .. } => fail .BadServerName }
