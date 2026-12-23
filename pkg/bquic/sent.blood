@@ -1,8 +1,24 @@
 /// Packets sent in one packet number space (RFC 9002 sections 6.1 and A.1).
 namespace bquic
 
-/// kPacketThreshold (RFC 9002 section 6.1.1).
-priv const PACKET_THRESHOLD: u64 = 3
+/// When a packet counts as lost, though a later one was acknowledged (RFC 9002 section 6.1). It starts from
+/// what the RFC recommends, and grows on a path that reorders more than that: see `learn_patience`.
+@derive(Copy, Eq, Show)
+priv struct Patience {
+    /// How many packets later that one was: kPacketThreshold.
+    pub packets: u64 = 3
+    /// How many eighths of an RTT, on top of a whole one, have passed since it was sent: kTimeThreshold.
+    pub eighths: u64 = 1
+}
+
+/// The most that `Patience.packets` grows to. For each ACK we look at as many packets.
+priv const MAX_PACKET_THRESHOLD: u64 = 1000
+
+/// The most that `Patience.eighths` grows to: two RTTs in all.
+priv const MAX_EIGHTHS: u64 = 8
+
+/// The most packets remembered that were lost.
+priv const MAX_LOST_PACKETS: u64 = 256
 
 /// The most packets remembered that aren't ack-eliciting. A peer can make us send any number of
 /// them without ever acknowledging one. Those over the limit are never in flight.
@@ -59,6 +75,14 @@ priv struct SentPacket {
     priv acked: bool = false
 }
 
+/// A packet in flight that was taken for lost. It may only be late.
+@derive(Copy)
+priv struct LostPacket {
+    pub number: u64
+    pub sent_at: std.time.Instant
+    pub lost_at: std.time.Instant
+}
+
 /// Items added at the back and dropped from the front. Unlike `std.VecDeque`, they can be changed
 /// in place.
 priv struct Queue<T> {
@@ -102,6 +126,8 @@ priv struct SentPackets {
     priv frames: Queue<SentFrame> = Queue {}
     /// How many frames were dropped from the front of `frames`.
     priv frames_gone: u64 = 0
+    /// The last packets that were lost, in order of number.
+    priv lost: Vec<LostPacket> = []
 }
 
 /// Records packet `next_number`, now sealed. `bytes` is its size on the wire.
@@ -158,8 +184,8 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
     s.largest_acked = .Some(std.num.max<u64>(s.largest_acked ?? 0, largest))
     let eliciting = false
     let largest_at: Option<std.time.Instant> = .None
-    // Both the ranges and this walk go down. It is short: `detect_lost` leaves almost nothing below
-    // the largest acknowledged number.
+    // Both the ranges and this walk go down. It is short: `detect_lost` leaves no more below the largest
+    // acknowledged number than `Patience.packets`.
     let i = packets_through(s, largest)
     let walk = ranges
     let range = next_ack_range(payload, mut walk)
@@ -181,6 +207,30 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
     result
 }
 
+/// Moves the packets that an ACK frame acknowledges, though they were taken for lost, to `late`.
+priv fn take_late(mut s: SentPackets, payload: [u8], ranges: AckRanges, mut late: Vec<LostPacket>) {
+    if s.lost.is_empty() { return }
+    let before = late.len()
+    let walk = ranges
+    let range = next_ack_range(payload, mut walk)
+    let i = s.lost.len()
+    while i > 0 {
+        i -= 1
+        let p = s.lost[i]
+        while range is .Some(r) && r.smallest > p.number { range = next_ack_range(payload, mut walk) }
+        let .Some(r) = range else { break }
+        if p.number <= r.largest { late.push(p) }
+    }
+    // Lowest last, as they are met here.
+    let next = late.len()
+    if next == before { return }
+    s.lost.retain { p =>
+        let is_late = next > before && late[next - 1].number == p.number
+        if is_late { next -= 1 }
+        !is_late
+    }
+}
+
 /// How many of the packets sent have a number up to `number`.
 priv fn packets_through(s: SentPackets, number: u64) -> u64 {
     let i: u64 = 0
@@ -196,12 +246,15 @@ priv struct NewlyLost {
     /// The longest time between two ack-eliciting ones such that everything sent in between was lost
     /// too (RFC 9002 section 7.6.2).
     pub span: std.time.Duration = std.time.Duration { ns: 0 }
+    /// How many were in flight.
+    pub count: u64 = 0
 }
 
 /// Removes the packets that are lost, and adds their frames to `lost` (RFC 9002 section 6.1). Sets
-/// `loss_at` if others will be. Only packets sent after `sampled_at`, the time of the first RTT
-/// sample, count for the `span` of the result.
-priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, sampled_at: Option<std.time.Instant>, now: std.time.Instant, mut lost: Vec<SentFrame>) -> NewlyLost {
+/// `loss_at` if others will be. A packet is lost if one `threshold` later was acknowledged, or any later one
+/// and `delay` has passed. Only packets sent after `sampled_at`, the time of the first RTT sample, count
+/// for the `span` of the result.
+priv fn detect_lost(mut s: SentPackets, threshold: u64, delay: std.time.Duration, sampled_at: Option<std.time.Instant>, now: std.time.Instant, mut lost: Vec<SentFrame>) -> NewlyLost {
     s.loss_at = .None
     let result = NewlyLost {}
     let .Some(top) = s.largest_acked else { return result }
@@ -212,12 +265,17 @@ priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, sampled_at: Op
     let i = packets_through(s, top)
     // Those that stay are moved up against the later ones, so that the rest can be dropped.
     let gone = i
+    // One that is later still would have been too late for any `Patience`.
+    let old: u64 = 0
+    while old < s.lost.len() && later(later(s.lost[old].lost_at, delay), delay) <= now { old += 1 }
+    s.lost.drop_front(old)
+    let known = s.lost.len()
     while i > 0 {
         i -= 1
         let p = s.packets.items[s.packets.head + i]
         if p.acked { continue }
         let due = later(p.sent_at, delay)
-        if top - p.number >= PACKET_THRESHOLD || due <= now {
+        if top - p.number >= threshold || due <= now {
             leave_flight(mut s, p)
             // A missing number may have been acknowledged before.
             if run_from != .Some(p.number + 1) { run_end = .None }
@@ -229,6 +287,8 @@ priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, sampled_at: Op
             // Only packets in flight can be lost. The others are just forgotten.
             if p.kind is .Passive { continue }
             copy_frames(s, p, mut lost)
+            result.count += 1
+            s.lost.push(LostPacket { number: p.number, sent_at: p.sent_at, lost_at: now })
             if result.latest is .None { result.latest = .Some(p.sent_at) }
             continue
         }
@@ -237,6 +297,14 @@ priv fn detect_lost(mut s: SentPackets, delay: std.time.Duration, sampled_at: Op
         gone -= 1
         s.packets.items[s.packets.head + gone] = p
     }
+    // Packets are lost in order of number, but for the way this walk goes.
+    let end = s.lost.len()
+    for k in 0..(end - known) / 2 {
+        let p = s.lost[known + k]
+        s.lost[known + k] = s.lost[end - 1 - k]
+        s.lost[end - 1 - k] = p
+    }
+    s.lost.drop_front(s.lost.len().saturating_sub(MAX_LOST_PACKETS))
     drop_queued(mut s.packets, gone)
     s.sent -= gone
     let first = if queue_len(s.packets) > 0 { s.packets.items[s.packets.head].first_frame } else { s.frames_gone + queue_len(s.frames) }
@@ -275,6 +343,7 @@ priv fn copy_oldest(s: SentPackets, count: u64, mut out: Vec<SentFrame>) {
 priv fn forget_sent(mut s: SentPackets) {
     drop_queued(mut s.packets, queue_len(s.packets))
     drop_queued(mut s.frames, queue_len(s.frames))
+    s.lost.clear()
     s.sent = 0
     s.passive = 0
     s.eliciting = 0

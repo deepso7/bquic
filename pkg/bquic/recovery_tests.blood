@@ -364,13 +364,14 @@ test "sent packets match a list of what became of each" {
             }
             if numbers_of(r.acked) != acked { return false }
             // The estimator has its own tests.
-            let limit = loss_delay(r.rtt).ns.to_u64()
+            // So has `Patience`, which grew if any of these was taken for lost before.
+            let limit = loss_delay(r.rtt, r.patience.eighths).ns.to_u64()
             let top = state.len()
             while top > 0 && state[top - 1] != 1 { top -= 1 }
             let lost: Vec<u64> = []
-            if !acked.is_empty() {
+            if !acked.is_empty() || !r.late.is_empty() {
                 for i in 0..top {
-                    if state[i] == 0 && (i + 4 <= top || (ms - sent_at[i]) * 1_000_000 >= limit) {
+                    if state[i] == 0 && (i + 1 + r.patience.packets <= top || (ms - sent_at[i]) * 1_000_000 >= limit) {
                         lost.push(i)
                         state[i] = 2
                     }
@@ -412,6 +413,7 @@ test "sending and acknowledging packets don't allocate once warm" {
     confirm_handshake(mut r, at_ms(0))
     r.spaces[2].packets.items.reserve(200)
     r.spaces[2].frames.items.reserve(400)
+    r.spaces[2].lost.reserve(MAX_LOST_PACKETS + 20)
     let seen = received(25)
     seen.ranges.reserve(MAX_RECEIVED_RANGES + 1)
     let frame = std.bytes.Bytes.with_capacity(600)
@@ -426,4 +428,104 @@ test "an ACK for a packet that wasn't remembered still finds older losses" {
     // Packet 71 is over MAX_PASSIVE_PACKETS. Packet 1 is far below it.
     ack_at(mut r, .Application, only(71), 0, 110)?
     assert numbers_of(r.resend) == [1]
+}
+
+/// Ten packets, one per millisecond from 100 on, of a connection whose window is 100,000 bytes and whose first
+/// three are taken for lost.
+priv fn overtaken() -> Recovery fails { Unencodable, FrameError, TransportError, NotFound } {
+    let r = steady()?
+    r.window.size = 100_000
+    r.is_held = true
+    for i in 0..10 { send_at(mut r, .Application, .Eliciting, 100 + i) }
+    ack_at(mut r, .Application, only(6), 0, 185)?
+    r
+}
+
+test "losses that turn out to be delays give the window back" {
+    let r = overtaken()?
+    assert numbers_of(r.resend) == [1, 2, 3] && r.window.size == 50_000
+    // While one of them may be lost, the cut stands.
+    ack_at(mut r, .Application, [AckRange { smallest: 2, largest: 3 }, AckRange { smallest: 6, largest: 6 }], 0, 186)?
+    assert r.window.size == 50_000 && r.late.len() == 2
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 3 }, AckRange { smallest: 6, largest: 6 }], 0, 187)?
+    assert r.window.size == 100_000 && r.window.threshold == std.u64.MAX && r.window.recovery_from is .None
+    // Nothing is counted twice.
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 6 }], 0, 188)?
+    assert r.late.is_empty() && bytes_in_flight(r) == 400
+
+    // A real loss still costs half.
+    for i in 0..10 { send_at(mut r, .Application, .Eliciting, 200 + i) }
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 10 }, AckRange { smallest: 12, largest: 20 }], 0, 290)?
+    assert numbers_of(r.resend) == [11] && r.window.size <= 51_000
+}
+
+test "a cut stands if only the losses before it were delays" {
+    let r = overtaken()?
+    // Packet 4 is lost in earnest, in the same recovery period.
+    ack_at(mut r, .Application, only(7), 0, 186)?
+    assert numbers_of(r.resend) == [4]
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 3 }, AckRange { smallest: 5, largest: 7 }], 0, 187)?
+    assert r.window.size < 60_000
+    // A new period has begun, and what is known of the last one says nothing about it.
+    let r = overtaken()?
+    for i in 0..10 { send_at(mut r, .Application, .Eliciting, 190 + i) }
+    ack_at(mut r, .Application, only(14), 0, 275)?
+    let cut = r.window.size
+    assert cut < 30_000
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 3 }, AckRange { smallest: 14, largest: 14 }], 0, 276)?
+    assert r.window.size == cut
+    // Not even if fewer were lost in the new one.
+    let r = overtaken()?
+    for i in 0..4 { send_at(mut r, .Application, .Eliciting, 190 + i) }
+    ack_at(mut r, .Application, [AckRange { smallest: 4, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 270)?
+    let cut = r.window.size
+    assert numbers_of(r.resend) == [11] && cut < 30_000
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 10 }, AckRange { smallest: 12, largest: 14 }], 0, 271)?
+    assert r.late.len() == 3 && r.window.size == cut
+}
+
+test "a path that reorders is given more time, but only as much as it needed" {
+    let r = overtaken()?
+    ack_at(mut r, .Application, [AckRange { smallest: 3, largest: 6 }], 0, 186)?
+    // Packet 3 came after packet 6, and within 9/8 of an RTT.
+    assert r.patience == Patience { packets: 4, eighths: 1 }
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 6 }], 0, 199)?
+    // Packets 1 and 2 were sent 99 and 98 ms before, and 9/8 of an RTT are 90.
+    assert r.patience == Patience { packets: 6, eighths: 2 }
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 10 }], 0, 200)?
+    for i in 0..10 { send_at(mut r, .Application, .Eliciting, 300 + i) }
+    ack_at(mut r, .Application, only(16), 0, 385)?
+    assert r.resend.is_empty()
+    ack_at(mut r, .Application, only(17), 0, 386)?
+    assert numbers_of(r.resend) == [11]
+    // It says nothing about another path.
+    change_path(mut r, at_ms(390))
+    assert r.patience == Patience {}
+    ack_at(mut r, .Application, [AckRange { smallest: 11, largest: 17 }], 0, 391)?
+    assert r.patience == Patience {} && r.late.len() == 1
+}
+
+test "neither patience nor what is remembered of lost packets has no end" {
+    let r = steady()?
+    for _ in 0..3000 { send_at(mut r, .Application, .Eliciting, 100) }
+    ack_at(mut r, .Application, only(3000), 0, 180)?
+    assert r.resend.len() == 2997 && r.spaces[2].lost.len() == MAX_LOST_PACKETS
+    assert r.spaces[2].lost[0].number == 2742 && r.spaces[2].lost[255].number == 2997
+    let cut = r.window.size
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 3000 }], 0, 200)?
+    // Most were forgotten, so they count as lost.
+    assert r.late.len() == MAX_LOST_PACKETS && r.window.size == cut && r.patience.packets == 259
+
+    let r = steady()?
+    for _ in 0..3000 { send_at(mut r, .Application, .Eliciting, 100) }
+    r.patience.packets = 2900
+    ack_at(mut r, .Application, only(3000), 0, 180)?
+    assert r.resend.len() == 100
+    r.patience.packets = 900
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 1 }, AckRange { smallest: 3000, largest: 3000 }], 0, 5000)?
+    assert r.late.len() == 1 && r.patience.eighths == MAX_EIGHTHS
+    // Two of the longest delays later nobody waits for them any more.
+    send_at(mut r, .Application, .Eliciting, 100_000)
+    ack_at(mut r, .Application, only(3001), 0, 100_080)?
+    assert r.spaces[2].lost.is_empty() || r.spaces[2].lost[0].lost_at == at_ms(100_080)
 }

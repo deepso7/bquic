@@ -76,6 +76,13 @@ priv struct Recovery {
     pub acked: Vec<SentFrame> = []
     /// The frames that the last call wants sent again, all of one space.
     pub resend: Vec<SentFrame> = []
+    pub patience: Patience = Patience {}
+    /// The window as it was before the last recovery period, for as long as that may have been a mistake.
+    priv window_before: Option<Window> = .None
+    /// How many packets were lost since that period began, and haven't been acknowledged after all.
+    priv still_lost: u64 = 0
+    /// Those that the last ACK frame acknowledged after all.
+    priv late: Vec<LostPacket> = []
     /// How often the probe timeout has passed since the peer was last heard from.
     priv pto_count: u64 = 0
     /// When the RTT was first measured.
@@ -199,7 +206,10 @@ priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64,
     r.acked.clear()
     r.resend.clear()
     let found = take_ack(mut r.spaces[i], payload, largest, ranges, r.window.recovery_from, mut r.acked)?
-    if !found.any { return }
+    r.late.clear()
+    take_late(mut r.spaces[i], payload, ranges, mut r.late)
+    if !r.late.is_empty() { learn_patience(mut r, i, now) }
+    if !found.any && r.late.is_empty() { return }
     if found.rtt_from is .Some(sent_at) && !(r.path_since is .Some(since) && sent_at <= since) {
         let latest = std.num.max<i64>(std.time.since(sent_at, now).ns, 0)
         add_rtt_sample(mut r.rtt, std.time.Duration { ns: latest }, peer_ack_delay(r, space, delay))
@@ -212,16 +222,40 @@ priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64,
     arm_timer(mut r, now)
 }
 
+/// Draws the lesson from the packets in `late`: they were reordered, not lost. RFC 9002 section 6.1 allows
+/// for other thresholds then. If nothing is left that was really lost, the window gets back what it lost.
+priv fn learn_patience(mut r: Recovery, i: u64, now: std.time.Instant) {
+    let top = r.spaces[i].largest_acked ?? 0
+    for p in r.late {
+        if r.path_since is .Some(since) && p.sent_at <= since { continue }
+        r.patience.packets = std.num.max<u64>(r.patience.packets, std.num.min<u64>(top - p.number + 1, MAX_PACKET_THRESHOLD))
+        while r.patience.eighths < MAX_EIGHTHS && later(p.sent_at, loss_delay(r.rtt, r.patience.eighths)) <= now { r.patience.eighths *= 2 }
+        if r.window.recovery_from is .Some(from) && p.lost_at >= from { r.still_lost = r.still_lost.saturating_sub(1) }
+    }
+    if r.still_lost > 0 { return }
+    let .Some(before) = r.window_before else { return }
+    r.window = Window { size: std.num.max<u64>(before.size, r.window.size), ..before }
+    r.window_before = .None
+    r.is_recovering = false
+}
+
 /// Moves the frames of lost packets to `resend`. Returns whether the window shrank.
 priv fn find_losses(mut r: Recovery, i: u64, now: std.time.Instant) -> bool {
-    let found = detect_lost(mut r.spaces[i], loss_delay(r.rtt), r.sampled_at, now, mut r.resend)
+    let found = detect_lost(mut r.spaces[i], r.patience.packets, loss_delay(r.rtt, r.patience.eighths), r.sampled_at, now, mut r.resend)
     let .Some(sent_at) = found.latest else { return false }
+    let before = r.window
     let shrunk = shrink_window(mut r.window, sent_at, now)
-    if shrunk { r.is_recovering = true }
+    if shrunk {
+        r.is_recovering = true
+        r.window_before = .Some(before)
+        r.still_lost = 0
+    }
+    r.still_lost += found.count
     // max_ack_delay counts in every space here (RFC 9002 section 7.6.1).
     let limit = pto_interval(r, .Application).ns.to_u64().saturating_mul(PERSISTENT_CONGESTION_THRESHOLD)
     if found.span.ns.to_u64() <= limit { return shrunk }
     collapse_window(mut r.window)
+    r.window_before = .None
     true
 }
 
@@ -342,6 +376,8 @@ priv fn change_path(mut r: Recovery, now: std.time.Instant) {
     r.rtt = RttEstimator {}
     r.window = Window { recovery_from: .Some(now) }
     r.pacer = Pacer { filled_at: now }
+    r.patience = Patience {}
+    r.window_before = .None
     r.path_since = .Some(now)
     r.sampled_at = .None
     r.pto_count = 0
