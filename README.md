@@ -8,6 +8,7 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 |---|---|---|
 | `bquic` | `pkg/bquic` | The engine. No sockets, clock or randomness |
 | `bquic.io` | `pkg/bquic/io` | A client and a server, over UDP |
+| `bquic.io.tune` | `pkg/bquic/io/tune` | Makes their sockets faster |
 
 [interop/](interop/README.md) tries both against quinn, ngtcp2 and aioquic.
 
@@ -37,11 +38,36 @@ while server.next()? is .Some(e) {
 }
 ```
 
-This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write. It has no answer for a stream that only the client can write to, so the server allows none: [examples/server](examples/server/main.blood) has them. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be. For speed on Linux, see `Server.socket` about larger buffers.
+This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write. It has no answer for a stream that only the client can write to, so the server allows none: [examples/server](examples/server/main.blood) has them. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be.
+
+### Speed
+
+`bquic.io.tune` gets more out of the socket: larger buffers, no splitting of datagrams by IP and, on Linux, many datagrams in one system call. There a download over loopback is twice as fast with it. It is one call, right after `listen` or `connect`:
+
+```blood
+provide { std.os.Libc } { bquic.io.tune.server(mut server) }   // or .client(mut c)
+```
+
+It never fails, and returns what the system granted. It has no C code, but Blood wants to be asked for access to the C library. So it is a package of its own, and your `package.blood` needs two more things:
+
+```blood
+ffi: Ffi {}
+deps: [
+    // next to bquic.io, with the same commit
+    Dep {
+        name: "bquic.io.tune"
+        source: .Git { url: "https://github.com/deepso7/bquic", rev: "<commit>", path: "pkg/bquic/io/tune" }
+        caps: [.Clock, .Fs, .Net, .Random]
+        allow_ffi: true
+    }
+]
+```
+
+Only `main` can `provide { std.os.Libc }`. A function that it calls has `needs { std.os.Libc }` instead. For larger buffers than Linux allows, raise `net.core.rmem_max` and `net.core.wmem_max`.
 
 ### Datagram size
 
-Datagrams start at 1200 bytes and grow to 1452 if the path carries that. `max_datagram`, in both configs, changes the limit. Set it to 1200 if this machine reaches its peers through a VPN or another link that takes less than 1500 bytes: `std` can't forbid IP to split datagrams, which works but is slower. Raise it, up to 8952, only on loopback or where every link carries jumbo frames. [PLAN.md](PLAN.md#datagram-size) says how the search works.
+Datagrams start at 1200 bytes and grow to 1452 if the path carries that. `max_datagram`, in both configs, changes the limit. Set it to 1200 if this machine reaches its peers through a VPN or another link that takes less than 1500 bytes: IP may split larger datagrams, which works but is slower. With `bquic.io.tune` it doesn't, and there is no need for that. Raise it, up to 8952, only on loopback or where every link carries jumbo frames. [PLAN.md](PLAN.md#datagram-size) says how the search works.
 
 ### In your package
 
@@ -61,7 +87,7 @@ grants: [
 ]
 ```
 
-Then run `blood pkg lock`. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. To name `tls.TrustStore`, for `Config.roots`, or `tls.ServerIdentity`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`. Workspaces keep `grants` in `workspace.blood`.
+Then run `blood pkg lock`. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. To name `tls.TrustStore`, for `Config.roots`, or `tls.ServerIdentity`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and leave out the grant for it. Workspaces keep `grants` in `workspace.blood`.
 
 ## Status
 

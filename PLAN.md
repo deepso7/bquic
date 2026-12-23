@@ -20,6 +20,7 @@ Status: plan only. Blood 0.0.20, pre-alpha. Blood's crypto is unaudited, so bqui
 | `bquic` | `Connection`, `Endpoint`, streams, recovery, packets | nothing |
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
 | `bquic.io` | `Client` and `Server` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots` |
+| `bquic.io.tune` | Faster sockets for those, if the application wants that | `Net`, `Poll`, `Libc` |
 
 `bquic` and `bquic.io` are separate packages, like `tls` and `tls.io`, so using only the engine never means granting network access. Both manifests must allow `.Fs`, because `pkg/tls` declares it and a `caps: []` package can't depend on it. Engine functions still need nothing.
 
@@ -166,7 +167,8 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 - **A send that fails for one peer,** such as an unreachable host, counts as sent and is treated as lost in the network. The usual timers then back off, instead of retrying in a loop, and other peers carry on. Errors in our own socket are different: they fail the client or server. While a client has never had an answer, "refused" and "unreachable" fail the attempt to connect, as they would with TCP. A datagram that the system refuses as too large is lost in the same way, which is what a size probe needs. An oversized incoming datagram is dropped.
 - **What the driver can see** without taking events: `close_cause`, and `has_unsent` and `is_all_delivered` for `request` and `shutdown`.
 - **Windows** start at 1 MiB for a stream and 4 MiB for a connection, and the buffer for sending on a stream at 1 MiB. A window doubles when all of it is read in less than two round trips, counting the shortest seen, so that a queue which the window itself causes doesn't make it grow. A send buffer grows to twice what may be in flight, and shrinks when it is empty. `Limits.max_window`, 8 MiB, ends this for a stream, and one and a half times that for a connection. A peer can bring about growth by acknowledging late, so all connections of a server share `ServerConfig.max_growth`, 256 MiB. Without any of that left, they work as at the start.
-- **The socket** has buffers of the size that the system gives, since `std` can't change that without `ffi`. `Server.socket` and `Client.socket` lend it to an application that may.
+- **The socket** has the options that the system gives, since `std` can't change those without `ffi`. `bquic.io.tune` does, for applications that allow it. It is a package of its own because Blood makes everyone who depends on a package with `ffi` allow it, whether they use that or not.
+- **Batches.** Linux splits a long write into datagrams of a size that is set for the socket (UDP_SEGMENT). So `tune` opens another socket on the same port for each size in use: 1200, 1232, 1452 and `max_datagram`. Everything else goes through the first one, which has no such size, because one would harm it: longer datagrams would be split, Linux before 6.14 refuses even short ones to a peer whose link is smaller than the size, unless that was fixed later as in Debian's 6.1 and 6.12, and 6.1 and 6.8 refuse all of them on a device that can't compute checksums. If a batch is refused, its datagrams go out one by one, and the driver remembers the last 16 peers and sizes for which that was so. Linux gives what arrives to one of the sockets, so all are read.
 - **Datagram size.** It starts at 1200 bytes, and grows to what the path carries, the peer takes and `max_datagram` allows, which is 1452 unless it is set. See [Datagram size](#datagram-size).
 - **Fairness.** The driver reads until the socket is empty or it hits a per-turn limit, then sends.
 - `Connection` is `linear`, because the TLS key types in `pkg/tls` are. Hash keys come from the seed through `SecureMap.with_key`.
@@ -185,7 +187,7 @@ Once the handshake is confirmed and there is enough to send to fill datagrams, a
 - **A lost probe changes nothing else:** not the window, nor persistent congestion, nor the thresholds for loss.
 - **Black holes.** If three large packets in a row are lost while a small one arrives, we go back to 1200 and search again. From the second probe timeout in a row on, packets are small, so that something gets through. An overflowing queue can look the same, which costs a round trip at 1200. If probes arrive but then no data of that size, the next search waits a minute.
 - **A new path** starts from 1200, and so does everything sent to an address that isn't validated yet. Datagrams with PATH_CHALLENGE or PATH_RESPONSE are always 1200.
-- **Don't Fragment.** `std` can't set it, short of calling C. macOS doesn't set it, and splits what is larger than the interface's MTU, as routers may do later. Linux sets it at first. When a router then says that a datagram was too large, Linux remembers the limit for ten minutes and splits all that is larger. The next probe that is too large then arrives in pieces and proves nothing. That is why each size is tried once, and why 1232 comes after a loss, not something in between: with 1392, every datagram on a path of 1400 went out as two packets. The exception is a probe that was lost along with packets near it, as when a socket's buffer overflows: that says nothing about the size, so it is sent again, twice at most.
+- **Don't Fragment.** `bquic.io.tune` sets it, and then none of the following can happen. `std` can't. macOS doesn't set it, and splits what is larger than the interface's MTU, as routers may do later. Linux sets it at first. When a router then says that a datagram was too large, Linux remembers the limit for ten minutes and splits all that is larger. The next probe that is too large then arrives in pieces and proves nothing. That is why each size is tried once, and why 1232 comes after a loss, not something in between: with 1392, every datagram on a path of 1400 went out as two packets. The exception is a probe that was lost along with packets near it, as when a socket's buffer overflows: that says nothing about the size, so it is sent again, twice at most.
 - **What can still go wrong:** datagrams of 1452 bytes may go out as two packets, which works but costs more and doubles the loss. That happens on both systems if this machine's own interface takes less than 1480 bytes (1500 for IPv6), as those of VPNs do. It also happens on macOS if any link on the way does, unless the pieces get lost, and on Linux if the path shrinks later. Setting `max_datagram` to 1200 avoids it. With more than 1452 it can happen on every ordinary path, so that is only for loopback and networks known to carry jumbo frames. macOS sends no more than 9216 bytes, and Linux 65,507 over IPv4.
 
 ## Performance
@@ -214,17 +216,24 @@ An idle server connection takes 13 KB. Nothing is allocated for a packet once a 
 | UDP loopback: download / upload | 240 / 190 MB/s | 370 / 210 MB/s |
 | The same with 4 MB socket buffers for both | 340 / 240 MB/s | 400 / 210 MB/s |
 
-- **We lose downloads over UDP** on Linux, and many small requests at once by a little. A socket there has room for about 100 datagrams, which `std` can't change (blood#450). More are dropped if they come while the program is away. A server should have `net.core.rmem_default` raised, or enlarge the buffer through `Server.socket`: with 4 MB, downloads and uploads over loopback gain about 15%.
-- **One system call for each datagram** is most of the rest. Linux takes 530 ns to send one with `sendto` and 420 with `sendmmsg` (blood#1132), but 140 if it splits a large one itself (UDP_SEGMENT). To receive one takes 200 ns, 110 with `recvmmsg`, and 40 if it comes in one piece with others (UDP_GRO).
+- **The socket is what costs most.** With one system call for each datagram, and room for about 100 of them, Linux drops some whenever the program is away for a moment. `bquic.io.tune` changes both. In a container on that machine, over loopback, in MB/s, with quinn in the same run:
+
+  | | bquic | tuned | quinn |
+  |---|---|---|---|
+  | 200 MB down | 591 | 1148 | 843 |
+  | 200 MB up | 665 | 876 | 817 |
+  | 20 MB down, 40 ms, no loss but in full sockets | 14 | 31 | 12 |
+
+- **One datagram** takes Linux 530 ns to send with `sendto` and 420 with `sendmmsg` (blood#1132), but 140 in a batch of 16. To receive one takes 200 ns, 110 with `recvmmsg`, and 40 if it comes in one piece with others (UDP_GRO), which needs `recvmsg` and so `std.Unsafe`.
 - **Long paths.** Over 40 ms 20 MB come at 32 MB/s, and over 100 ms at 14, where windows of a fixed 1 MiB gave 16 and 6. Most of that time is slow start. If the socket drops datagrams, that limits it instead.
-- **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 125 MB/s down and 170 up. On Linux they take 0.4, 0.5 and 0.2 us.
+- **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 160 MB/s down and 340 up, and 184 and 421 when tuned. On Linux they take 0.4, 0.5 and 0.2 us.
 - **Larger datagrams** help everywhere: 1452 bytes instead of 1200 gain 15 to 21% over loopback, on macOS and Linux. With 8952, which has to be allowed, macOS downloads are 6 times as fast and Linux ones 2.8 times. Over 40 ms with random loss they gain a fifth or more on top of CUBIC, since the window counts datagrams: in simulation, 10 MB with 0.1% lost take 2.0 s instead of 2.4.
 - **Header protection** goes through a software AES that does 16 blocks at once, because Blood's hardware block isn't public. So 16 packets cost what one does. We never wait to fill a group.
 - **Loss.** CUBIC (RFC 9438) cuts the window to 0.7 where NewReno halves it. In the long run that makes no difference on short or lossy paths: both keep about sqrt(1.5 / loss) datagrams in flight, 12 with 1% lost and 39 with 0.1%. But most transfers end long before that, and live on what slow start gained. Over 40 ms with 0.1% lost, 10 MB take 1.7 s instead of 4.3, and with 1% lost 3 MB come about a quarter sooner. Only with less loss, or over longer paths, does the cubic curve itself matter.
 - **Slow start** ends when the RTT grows (HyStart++, RFC 9406). In simulation, at 100 Mbit/s and 40 ms, that saves 3700 dropped datagrams if the queue holds 4 MB, and half of 1200 if it holds 500 kB. It costs 10% on a path whose delay jumps by 30 ms.
 - **Reordering.** Packets that turn out to be late rather than lost raise the thresholds for loss, up to 1000 packets and two RTTs, and undo the cut of the window (RFC 9002 section 6.1).
 
-What didn't help: pacing at twice the window per RTT in slow start instead of 5/4, which in simulation gains 2% without loss and costs a quarter where the queue is short; reading 16 or 32 datagrams per turn instead of 64, sending ACKs before the application has its turn, and building batches of 16 or 64, and an ACK for every ten packets instead of two: they arrive in batches, each of which gets one ACK already.
+What didn't help: pacing at twice the window per RTT in slow start instead of 5/4, which in simulation gains 2% without loss and costs a quarter where the queue is short; reading 16 or 32 datagrams per turn instead of 64, sending ACKs before the application has its turn, and building batches of 16 or 64, filling a whole batch from one connection if no other waits, which makes untuned downloads 10% faster but tuned ones slower, and an ACK for every ten packets instead of two: they arrive in batches, each of which gets one ACK already.
 
 ## Protocol rules that are easy to miss
 
@@ -262,7 +271,7 @@ Milestones 1 and 2 decide whether to go on.
 
 ## Later
 
-In rough order: server-issued Retry, datagrams, HTTP/3, interop runner, don't-fragment for size probes, once `std` has an option for it.
+In rough order: server-issued Retry, datagrams, HTTP/3, interop runner.
 
 HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
 
