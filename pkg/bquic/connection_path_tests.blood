@@ -229,11 +229,11 @@ test "only the newest packet, and only one that isn't a probe, says where the cl
     defer wipe_net(move n)
     let here = client_address(0)
     let there = new_address(false)
-    let late = forge_from_guest(mut n, 0, b"\x01", 0)?
+    let late = forge_from_guest(mut n, 0, b"\x01\x1a12345678", 0)?
     say(mut n, b"\x01", here)?
     give(mut n, late, there)
-    // It was read all the same.
-    assert host_side(n, 0).path.address == here && host_side(n, 0).seen[2].ranges.len() == 1
+    // It was read all the same, but the answer to its PATH_CHALLENGE could only go to the wrong place.
+    assert host_side(n, 0).path.address == here && host_side(n, 0).seen[2].ranges.len() == 1 && host_side(n, 0).challenges.is_empty()
 
     // PATH_CHALLENGE, PADDING and NEW_CONNECTION_ID only probe. We asked clients not to.
     let ids = new_id_frame(1, 0, 1)
@@ -264,11 +264,19 @@ test "the congestion window and RTT start again on another host, but not for ano
         pass_time(mut n, 1000)
         let window = host_side(n, 0).recovery.window.size
         assert window > 5 * INITIAL_WINDOW
+        // Some are on their way.
+        n.server.with(n.host.connected[0]) { mut c => c.ping() }
+        server_sends(mut n, 0)
+        let moved_at = host_side(n, 0).recovery.spaces[2].next_number
         let to = new_address(other_host)
         say(mut n, Vec.filled(1300, 1u8), to)?
         let said = server_sends(mut n, 0).filter { d => d.to == to && d.challenge is .Some(_) }
         assert said[0].len == 1200
-        let old = host_side(n, 0).recovery.spaces[2].largest_sent ?? 0
+        // The oldest that is still out, so from before the move.
+        let sent = host_side(n, 0).recovery.spaces[2].packets
+        let old = moved_at
+        for i in sent.head..sent.items.len() { if sent.items[i].kind is .Eliciting { old = std.num.min<u64>(old, sent.items[i].number) } }
+        assert old < moved_at
         say(mut n, response(said[0].challenge), to)?
         let r = host_side(n, 0).recovery
         assert r.window.size == (if other_host { INITIAL_WINDOW } else { window }) && r.rtt.sampled != other_host
