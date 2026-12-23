@@ -1,0 +1,376 @@
+/// The server against our own client. `client_hello_tests.blood` covers what it refuses.
+namespace bquic.tls
+
+priv fn server_parameters_of(max_data: u64) -> TransportParameters {
+    TransportParameters {
+        original_destination_connection_id: .Some(cid(b"\x00\x01\x02\x03\x04\x05\x06\x07")),
+        initial_source_connection_id: cid(b"\x88\x99"),
+        initial_max_data: max_data,
+    }
+}
+
+/// An identity for `signer`'s key, with its self-signed certificate or one from the usual root.
+priv fn identity_of(signer: Signer, names: Vec<str>) -> tls.ServerIdentity fails { SetupFailed } {
+    try {
+        let (key, der) = match signer {
+            .Leaf => (tls.ServerKey.p256(LEAF_KEY)?, leaf_certificate(NAME, NOW.ns + YEAR_NS / 2)?)
+            .Ed25519 => (tls.ServerKey.from_pem(ED25519_KEY)?, std.enc.hex_decode_vec(ED25519_CERTIFICATE)?)
+            .P384 => (tls.ServerKey.from_pem(P384_KEY)?, std.enc.hex_decode_vec(P384_CERTIFICATE)?)
+            .Rsa => (tls.ServerKey.from_pem(RSA_KEY)?, std.enc.hex_decode_vec(RSA_CERTIFICATE)?)
+        }
+        tls.ServerIdentity { chain: [der], key, names: names.clone() }
+    } catch {
+        _ => fail SetupFailed {}
+    }
+}
+
+/// A server with one identity that prefers "echo", then "first".
+priv fn server_with(signer: Signer) -> SharedServerConfig fails { SetupFailed } {
+    let identity = identity_of(signer, [])?
+    try {
+        ServerConfig { identities: [move identity], alpn: ["echo", "first"] }.share()?
+    } catch {
+        _ => fail SetupFailed {}
+    }
+}
+
+priv fn start_server(c: SharedServerConfig) -> ServerHandshake fails { SetupFailed } {
+    try { ServerHandshake.new(c, server_parameters_of(9000), [9; 32])? } catch { _ => fail SetupFailed {} }
+}
+
+priv fn server_output(mut h: ServerHandshake, level: Level) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    h.take_output(level, mut out)
+    out.into_vec()
+}
+
+/// How the server's `receive` fails, if it does.
+priv fn server_received(mut h: ServerHandshake, level: Level, bytes: [u8]) -> Option<HandshakeError> {
+    try {
+        h.receive(level, bytes)?
+        Option<HandshakeError>.None
+    } catch {
+        error => .Some(error)
+    }
+}
+
+/// Passes `bytes` to the server in pieces of `chunk` bytes, or whole when it's 0.
+priv fn feed_server(mut h: ServerHandshake, level: Level, bytes: [u8], chunk: u64) fails { HandshakeError } {
+    if chunk == 0 { return h.receive(level, bytes)? }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + chunk, bytes.len())
+        h.receive(level, bytes[at..end])?
+        at = end
+    }
+}
+
+/// What the client offers. Our own always offers everything, so a test takes some of it away.
+@derive(Copy)
+priv struct Offer {
+    priv suite: tls.CipherSuite = .Aes128GcmSha256
+    /// The group of the first share.
+    priv share: tls.Group = .X25519
+    /// Says X448 wherever it means X25519, so that only a retry for P-256 can work.
+    priv retry: bool = false
+    /// A signature scheme to leave out.
+    priv without: Option<tls.SigScheme> = .None
+}
+
+/// Replaces the only place in `bytes` that has `from`.
+priv fn replace_once(mut bytes: Vec<u8>, from: [u8], to: [u8]) needs { std.test.Asserts } {
+    let found: u64 = 0
+    for at in 0..=bytes.len() - from.len() {
+        if bytes.view_of()[at..at + from.len()].eq(from) {
+            for i in 0..to.len() { bytes[at + i] = to[i] }
+            found += 1
+        }
+    }
+    assert found == 1
+}
+
+/// Takes the client's next ClientHello, reduced to `offer`, and has the client remember it that way.
+priv fn offered_hello(mut client: ClientHandshake, offer: Offer) -> Vec<u8> needs { std.test.Asserts } {
+    let retried = client.slot[0].retried
+    if !retried && offer.share != .X25519 {
+        client.slot[0].group = offer.share
+        client.slot[0].hellos.clear()
+        client.slot[0].initial_output.clear()
+        send_client_hello(mut client.slot[0], b"")
+    }
+    let hello = output(mut client, .Initial)
+    for i in 0..3 {
+        // Codes nobody uses (RFC 8701).
+        if tls.SUITES[i] != offer.suite {
+            hello[41 + 2 * i] = 0x1a
+            hello[42 + 2 * i] = 0x1a
+        }
+    }
+    if offer.retry {
+        replace_once(mut hello, b"\x00\x0a\x00\x06\x00\x04\x00\x1d", b"\x00\x0a\x00\x06\x00\x04\x00\x1e")
+        if !retried { replace_once(mut hello, b"\x00\x24\x00\x1d\x00\x20", b"\x00\x24\x00\x1e\x00\x20") }
+    }
+    if offer.without is .Some(scheme) {
+        let code: Vec<u8> = []
+        code.push_u16_be(scheme.code())
+        replace_once(mut hello, code, b"\x1a\x1a")
+    }
+    let kept = client.slot[0].hellos.len() - hello.len()
+    client.slot[0].hellos.truncate(kept)
+    client.slot[0].hellos.push_bytes(hello)
+    hello
+}
+
+priv fn secret_bytes(move secret: Option<bquic.TrafficSecret>) -> Vec<u8> {
+    match move secret {
+        .Some(s) => {
+            let out = std.slice.to_vec(s.bytes.expose_bytes()[..s.suite().hash().len()])
+            s.wipe()
+            out
+        }
+        .None => []
+    }
+}
+
+/// The client's secret, then the server's.
+priv fn pair_bytes(move secrets: Option<LevelSecrets>) -> (Vec<u8>, Vec<u8>) {
+    match move secrets {
+        .Some(pair) => {
+            let (client, server) = pair.into_parts()
+            (secret_bytes(.Some(move client)), secret_bytes(.Some(move server)))
+        }
+        .None => ([], [])
+    }
+}
+
+priv fn check_nothing_to_take(mut h: ServerHandshake) needs { std.test.Asserts } {
+    let (client, server) = pair_bytes(h.take_handshake_secrets())
+    assert client.is_empty() && server.is_empty()
+    assert secret_bytes(h.take_send_secret()).is_empty()
+    assert secret_bytes(h.take_receive_secret()).is_empty()
+    assert server_output(mut h, .Initial).is_empty() && server_output(mut h, .Handshake).is_empty()
+}
+
+/// Runs a whole handshake between our client and our server, checking what each hands out and when.
+priv fn check_exchange(signer: Signer, scheme: tls.SigScheme, offer: Offer, chunk: u64)
+    needs { std.test.Asserts }
+    fails { BadConfig, HandshakeError, SetupFailed } {
+    let config = server_with(signer)?
+    defer config.release()
+    let server = start_server(config)?
+    defer server.wipe()
+    let roots = if signer is .Leaf { trusting(root_certificate("root")?)? } else { trusting(server_chain(signer)?)? }
+    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW)?
+    defer client.wipe()
+
+    feed_server(mut server, .Initial, offered_hello(mut client, offer), chunk)?
+    if offer.retry {
+        assert server.client() is .None && server.level() == .Initial
+        feed(mut client, .Initial, server_output(mut server, .Initial), chunk)?
+        check_nothing_to_take(mut server)
+        feed_server(mut server, .Initial, offered_hello(mut client, offer), chunk)?
+    }
+    assert server.level() == .Handshake && !server.is_complete()
+    // The keys to our certificates and this connection's are needed no more.
+    assert std.sync.Shared.strong_count(config.settings) == 1
+    assert std.bytes.eq(server.slot[0].seed, [0u8; 32])
+
+    feed(mut client, .Initial, server_output(mut server, .Initial), chunk)?
+    feed(mut client, .Handshake, server_output(mut server, .Handshake), chunk)?
+    let theirs = pair_bytes(client.take_secrets(.Handshake))
+    let ours = pair_bytes(server.take_handshake_secrets())
+    assert ours == theirs && ours.0.len() == offer.suite.hash().len() && ours.0 != ours.1
+    let one_rtt = pair_bytes(client.take_secrets(.OneRtt))
+    // Ready to send, and not to receive (RFC 9001 section 5.7).
+    assert secret_bytes(server.take_send_secret()) == one_rtt.1
+    assert secret_bytes(server.take_receive_secret()).is_empty()
+
+    let finished = output(mut client, .Handshake)
+    let last = finished.len() - 1
+    feed_server(mut server, .Handshake, finished.view_of()[..last], chunk)?
+    assert secret_bytes(server.take_receive_secret()).is_empty() && !server.is_complete()
+    server.receive(.Handshake, finished.view_of()[last..])?
+    assert server.is_complete() && server.level() == .OneRtt
+    assert secret_bytes(server.take_receive_secret()) == one_rtt.0
+    check_nothing_to_take(mut server)
+
+    let group: tls.Group = if offer.retry { .Secp256r1 } else { offer.share }
+    let .Some(info) = server.client() else { assert false; return }
+    assert info.suite == offer.suite && info.group == group && info.scheme == scheme && info.alpn == "echo"
+    assert info.server_name == .Some(NAME)
+    assert info.transport_parameters == usual_config()?.transport_parameters
+    let .Some(peer) = client.peer() else { assert false; return }
+    assert peer.suite == offer.suite && peer.group == group && peer.scheme == scheme && peer.alpn == "echo"
+    assert peer.transport_parameters == server_parameters_of(9000)
+}
+
+priv fn server_chain(signer: Signer) -> Vec<u8> fails { SetupFailed } {
+    let identity = identity_of(signer, [])?
+    let der = identity.chain[0].clone()
+    identity.wipe()
+    der
+}
+
+test "our client and server agree with every suite, group and retry" {
+    for suite in tls.SUITES {
+        check_exchange(.Leaf, .EcdsaP256Sha256, Offer { suite }, 0)?
+        check_exchange(.Leaf, .EcdsaP256Sha256, Offer { suite, share: .Secp256r1 }, 0)?
+        check_exchange(.Leaf, .EcdsaP256Sha256, Offer { suite, retry: true }, 0)?
+    }
+}
+
+test "our client and server agree with every kind of key" {
+    check_exchange(.Ed25519, .Ed25519, Offer {}, 0)?
+    check_exchange(.P384, .EcdsaP384Sha384, Offer {}, 0)?
+    check_exchange(.Rsa, .RsaPssRsaeSha256, Offer {}, 0)?
+    // The next one an RSA key can do.
+    check_exchange(.Rsa, .RsaPssRsaeSha384, Offer { without: .Some(.RsaPssRsaeSha256) }, 0)?
+}
+
+test "our client and server agree one byte at a time" {
+    check_exchange(.Ed25519, .Ed25519, Offer { suite: .Aes256GcmSha384, retry: true }, 1)?
+}
+
+/// A finished handshake's messages from the client, which are always the same.
+priv struct ClientSide {
+    priv hello: Vec<u8>
+    priv finished: Vec<u8>
+}
+
+priv fn usual_client(config: SharedServerConfig) -> ClientSide fails { BadConfig, HandshakeError, SetupFailed } {
+    let server = start_server(config)?
+    defer server.wipe()
+    let roots = trusting(server_chain(.Ed25519)?)?
+    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW)?
+    defer client.wipe()
+    let hello = output(mut client, .Initial)
+    server.receive(.Initial, hello)?
+    client.receive(.Initial, server_output(mut server, .Initial))?
+    client.receive(.Handshake, server_output(mut server, .Handshake))?
+    ClientSide { hello, finished: output(mut client, .Handshake) }
+}
+
+test "the client's CRYPTO bytes split at every boundary" {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let said = usual_client(config)?
+    for cut in 0..=said.hello.len() {
+        let h = start_server(config)?
+        defer h.wipe()
+        h.receive(.Initial, said.hello.view_of()[..cut])?
+        assert (h.client() is .Some(_)) == (cut == said.hello.len())
+        h.receive(.Initial, said.hello.view_of()[cut..])?
+        let part = cut % (said.finished.len() + 1)
+        h.receive(.Handshake, said.finished.view_of()[..part])?
+        h.receive(.Handshake, said.finished.view_of()[part..])?
+        assert h.is_complete()
+    }
+}
+
+/// Checks that a failed server holds nothing and stays failed.
+priv fn check_server_failed(mut h: ServerHandshake, error: HandshakeError) needs { std.test.Asserts } {
+    check_nothing_to_take(mut h)
+    assert !h.is_complete() && h.client() is .None
+    let st = h.slot[0]
+    assert std.bytes.eq(st.seed, [0u8; 32]) && st.finished.is_empty() && st.config is .None
+    assert server_received(mut h, .Initial, b"\x01") == .Some(error)
+}
+
+test "what may follow a ClientHello" {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let said = usual_client(config)?
+    let forged = said.finished.clone()
+    forged[35] = forged[35] ^ 1
+    let cases: Vec<(Level, Vec<u8>, HandshakeError, u64)> = [
+        (.Handshake, forged, .Protocol(.BadFinished), 0x0133),
+        // Shorter than the hash, and longer than any.
+        (.Handshake, join([[FINISHED, 0, 0, 31], Vec.filled(31, 0)]), .Protocol(.Decode), 0x0132),
+        (.Handshake, [FINISHED, 0, 0, 49], .Protocol(.Decode), 0x0132),
+        // A certificate nobody asked for.
+        (.Handshake, [CERTIFICATE], .Protocol(.UnexpectedMessage), 0x010a),
+        (.Initial, said.hello.clone(), .WrongLevel, 0x0a),
+        (.OneRtt, said.finished.clone(), .WrongLevel, 0x0a),
+        (.Handshake, join([said.finished.clone(), [0]]), .WrongLevel, 0x0a),
+    ]
+    for (level, bytes, error, code) in cases {
+        let h = start_server(config)?
+        defer h.wipe()
+        h.receive(.Initial, said.hello)?
+        assert server_received(mut h, level, bytes) == .Some(error)
+        assert error.transport_error().code() == code
+        check_server_failed(mut h, error)
+    }
+    // After the handshake, not even a KeyUpdate (RFC 9001 section 6).
+    for ty in [24u8, NEW_SESSION_TICKET, FINISHED, CLIENT_HELLO] {
+        let h = start_server(config)?
+        defer h.wipe()
+        h.receive(.Initial, said.hello)?
+        h.receive(.Handshake, said.finished)?
+        assert server_received(mut h, .OneRtt, [ty]) == .Some(.Protocol(.UnexpectedMessage))
+    }
+}
+
+test "what may come instead of a ClientHello" {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let said = usual_client(config)?
+    let cases: Vec<(Level, Vec<u8>, HandshakeError)> = [
+        (.Handshake, said.hello.clone(), .WrongLevel),
+        (.Initial, [SERVER_HELLO], .Protocol(.UnexpectedMessage)),
+        // Refused from the header, before anything is buffered.
+        (.Initial, [CLIENT_HELLO, 0, 0x40, 1], .Protocol(.Decode)),
+        (.Initial, join([said.hello.clone(), [FINISHED]]), .WrongLevel),
+    ]
+    for (level, bytes, error) in cases {
+        let h = start_server(config)?
+        defer h.wipe()
+        assert server_received(mut h, level, bytes) == .Some(error)
+        check_server_failed(mut h, error)
+    }
+}
+
+priv fn config_fault(move config: ServerConfig) -> Option<BadServerConfig> {
+    let made = try ServerConfig.share(move config)
+    match move made {
+        .Ok(c) => {
+            c.release()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "server configs that can't work are refused" {
+    assert config_fault(ServerConfig { identities: [], alpn: ["echo"] }) == .Some(.NoIdentity)
+    assert config_fault(ServerConfig { identities: [identity_of(.Ed25519, [])?], alpn: [] }) == .Some(.NoAlpn)
+    assert config_fault(ServerConfig { identities: [identity_of(.Ed25519, [])?], alpn: [""] }) == .Some(.BadAlpn)
+    assert config_fault(ServerConfig { identities: [identity_of(.Ed25519, [])?], alpn: ["echo"] }) is .None
+    // Among several, one without names could never be chosen.
+    assert config_fault(ServerConfig { identities: [identity_of(.Ed25519, ["a.test"])?, identity_of(.P384, [])?], alpn: ["echo"] })
+        == .Some(.BadIdentity { index: 1, fault: .BadName })
+    for name in ["", "*", "*.test", "a.*.test", "a..test", "a.test.", "*a.example.test"] {
+        assert config_fault(ServerConfig { identities: [identity_of(.Ed25519, [name.clone()])?], alpn: ["echo"] })
+            == .Some(.BadIdentity { index: 0, fault: .BadName })
+    }
+    let other = server_chain(.P384)?
+    let mixed = identity_of(.Ed25519, [])?
+    mixed.chain = [other]
+    assert config_fault(ServerConfig { identities: [move mixed], alpn: ["echo"] }) == .Some(.BadIdentity { index: 0, fault: .KeyMismatch })
+}
+
+test "our transport parameters are checked before the handshake starts" {
+    let config = server_with(.Ed25519)?
+    defer config.release()
+    let without = TransportParameters { initial_source_connection_id: cid([]) }
+    let made = try ServerHandshake.new(config, without, SEED)
+    let fault: Option<ParameterError> = match move made {
+        .Ok(h) => {
+            h.wipe()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+    assert fault == .Some(.Missing { id: ORIGINAL_DESTINATION_CONNECTION_ID })
+    assert std.sync.Shared.strong_count(config.settings) == 1
+}
