@@ -157,7 +157,7 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
         let last = !more || room - c.work.frames.len() < MIN_PACKET_ROOM
         seal_frames(mut c, mut batch, h, room, limit, eliciting, last)?
         if last {
-            c.sizes.is_busy = s == 2 && batch.items[batch.items.len() - 1].len == limit
+            if !c.sizes.is_saving { c.sizes.is_busy = s == 2 && batch.items[batch.items.len() - 1].len == limit }
             return true
         }
     }
@@ -203,7 +203,9 @@ priv fn has_eliciting_to_send(c: Connection, s: u64) -> bool {
 }
 
 /// Whether the next packet in the space with this index may be ack-eliciting.
-priv fn may_send_eliciting(c: Connection, s: u64) -> bool { c.probe[s] || send_allowance(c.recovery, SPACES[s]) > 0 }
+priv fn may_send_eliciting(c: Connection, s: u64) -> bool {
+    c.probe[s] || (send_allowance(c.recovery, SPACES[s]) > 0 && !(s == 2 && c.sizes.is_saving))
+}
 
 /// When the pacer lets out what is waiting. `.None` if nothing is, or something else is in the way.
 priv fn pacing_deadline(c: Connection) -> Option<std.time.Instant> {

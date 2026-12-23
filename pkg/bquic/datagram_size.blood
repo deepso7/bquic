@@ -44,6 +44,9 @@ priv struct SizeSearch {
     priv rest_until: Option<std.time.Instant> = .None
     /// Whether the last datagram with 1-RTT data was full.
     pub is_busy: bool = false
+    /// Whether a probe is due that the window has no room for yet, so that data has to wait. A busy sender
+    /// would fill whatever becomes free, and never have enough for a large one.
+    pub is_saving: bool = false
 }
 
 /// `most` is from the application, which can ask for anything.
@@ -138,10 +141,15 @@ priv fn full_size(c: Connection) -> u64 {
 /// Adds a size probe to `batch` if one is due and the window has room for it. The pacer only has to allow a
 /// datagram of the usual size, or a slow connection would never send one.
 priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
+    c.sizes.is_saving = false
     if !c.confirmed || !c.sizes.is_busy || c.validation is .Some(_) || full_size(c) != c.recovery.window.datagram { return }
     if !has_stream_frames(c.streams) || !can_seal(c, 2, SEALS_KEPT_BACK) || send_allowance(c.recovery, .Application) == 0 { return }
     let .Some(size) = size_to_try(mut c.sizes, c.recovery.window.datagram, c.recovery.window.size, c.clock) else { return }
-    if window_room(c.recovery, .Application) < size { return }
+    if window_room(c.recovery, .Application) < size {
+        // ACKs for what is in flight will make room, but only up to the whole window.
+        c.sizes.is_saving = size <= c.recovery.window.size
+        return
+    }
     c.sizes.asked = .Some(size)
     let h = next_header(c, .Application)?
     let room = packet_room(c.work.writer, batch, h, 0, size)?
