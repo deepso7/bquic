@@ -162,9 +162,12 @@ priv fn pacer_opens(r: Recovery, space: Space) -> Option<std.time.Instant> {
 }
 
 /// Call this after building packets. `is_waiting` says whether anything ack-eliciting is left to send.
-/// If not, and there was still room, the window doesn't grow (RFC 9002 section 7.8).
-priv fn end_sending(mut r: Recovery, is_waiting: bool) {
+/// If not, and there was still room, the window doesn't grow (RFC 9002 section 7.8), and the time until there
+/// is more to send doesn't count.
+priv fn end_sending(mut r: Recovery, is_waiting: bool, now: std.time.Instant) {
+    let was_held = r.is_held
     r.is_held = is_waiting || bytes_in_flight(r) + MAX_DATAGRAM > r.window.size
+    if r.is_held && !was_held { skip_growth(mut r.window, now) }
     if is_waiting && r.pacer.used { r.pacer.paused = true }
 }
 

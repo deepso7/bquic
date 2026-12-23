@@ -32,7 +32,7 @@ priv struct Window {
     priv peak: u64 = 0
     /// The size before the last cut: cwnd_prior.
     priv prior: u64 = 0
-    /// When this stage last took notice of an ACK. `.None` until it begins.
+    /// Up to when `age_ns` counts. `.None` until this stage begins.
     priv counted_at: Option<std.time.Instant> = .None
     /// How long this stage has lasted, but for the time when the window was underused: t.
     priv age_ns: u64 = 0
@@ -60,9 +60,7 @@ priv fn grow_window(mut w: Window, bytes: u64, rtt: std.time.Duration, now: std.
         return
     }
     let before = w.counted_at ?? begin_stage(mut w, now)
-    // While data flows, ACKs are hardly further apart than an RTT. What is longer was a pause, and doesn't
-    // count (RFC 9438 section 5.8).
-    w.age_ns = w.age_ns.saturating_add(std.num.min<u64>(now.ns.saturating_sub(before.ns), rtt.ns.to_u64()))
+    w.age_ns = w.age_ns.saturating_add(now.ns.saturating_sub(before.ns))
     w.counted_at = .Some(now)
 
     let size = w.size.to_f64()
@@ -91,7 +89,7 @@ priv fn begin_stage(mut w: Window, now: std.time.Instant) -> std.time.Instant {
     now
 }
 
-/// Leaves out the time since the last ACK, because the window is underused (RFC 9438 section 5.8 and RFC 9002
+/// Leaves out the time since the last ACK, because the window was underused (RFC 9438 section 5.8 and RFC 9002
 /// section 7.8).
 priv fn skip_growth(mut w: Window, now: std.time.Instant) { if w.counted_at is .Some(_) { w.counted_at = .Some(now) } }
 

@@ -13,7 +13,7 @@ priv fn send_full(mut r: Recovery, at: std.time.Instant) -> bool {
 priv fn send_burst(mut r: Recovery, at: std.time.Instant) -> u64 {
     let count: u64 = 0
     while send_full(mut r, at) { count += 1 }
-    end_sending(mut r, true)
+    end_sending(mut r, true, at)
     count
 }
 
@@ -27,7 +27,7 @@ priv fn fill_window(mut r: Recovery, ms: u64) -> u64 {
         datagrams_sent(mut r, 1, at_ms(ms))
         count += 1
     }
-    end_sending(mut r, true)
+    end_sending(mut r, true, at_ms(ms))
     count
 }
 
@@ -118,8 +118,9 @@ test "time without data to send doesn't count towards growth" {
     shrink_window(mut w, at_ms(1), at_ms(2))
     let ms: u64 = 0
     grow_until(mut w, 100, mut ms, 1000)
-    // Nothing is sent for an hour. The first ACK after that is worth no more than an RTT.
+    // Nothing is sent for an hour.
     let before = w.age_ns
+    skip_growth(mut w, at_ms(3_599_900))
     grow_window(mut w, 2400, std.time.millis(100), at_ms(3_600_000))
     assert w.age_ns == before + 100_000_000
     // In each of ten seconds, the window is only full for the last 10 ms.
@@ -135,10 +136,28 @@ test "an ACK that finds the window underused stops its clock" {
         let r = steady()?
         r.window = Window { size: 100_000, threshold: 70_000, peak: 100_000, counted_at: .Some(at_ms(100)) }
         send_full(mut r, at_ms(150))
-        end_sending(mut r, waits)
+        end_sending(mut r, waits, at_ms(150))
         ack_at(mut r, .Application, only(1), 0, 230)?
-        assert r.window.counted_at == .Some(at_ms(230)) && r.window.age_ns == (if waits { r.rtt.smoothed.ns.to_u64() } else { 0 })
+        // From when there was enough to send.
+        assert r.window.counted_at == .Some(at_ms(230)) && r.window.age_ns == (if waits { 80_000_000 } else { 0 })
     }
+}
+
+test "the clock runs from when there is enough to send, however rare the ACKs are" {
+    let r = steady()?
+    r.window = Window { size: 100_000, threshold: 70_000, peak: 100_000, counted_at: .Some(at_ms(100)) }
+    // One datagram, a pause, and then much.
+    send_full(mut r, at_ms(150))
+    end_sending(mut r, false, at_ms(150))
+    send_full(mut r, at_ms(220))
+    end_sending(mut r, true, at_ms(220))
+    ack_at(mut r, .Application, only(1), 0, 230)?
+    assert r.window.age_ns == 10_000_000
+    // Three RTTs without an ACK, and there is always more.
+    send_full(mut r, at_ms(235))
+    end_sending(mut r, true, at_ms(235))
+    ack_at(mut r, .Application, only(2), 0, 470)?
+    assert r.window.age_ns == 250_000_000
 }
 
 test "no window, RTT or time makes the sums trap" {
@@ -227,7 +246,7 @@ test "the window doesn't grow while there is room left in it" {
     for (waits, count, size) in [(false, 9u64, 12_000u64), (false, 10, 24_000), (true, 9, 12_000 + 9 * 1200)] {
         let r = steady()?
         for _ in 0..count { send_full(mut r, at_ms(100)) }
-        end_sending(mut r, waits)
+        end_sending(mut r, waits, at_ms(100))
         ack_at(mut r, .Application, range(1, count), 0, 180)?
         assert r.window.size == size
     }
