@@ -1,0 +1,77 @@
+namespace bquic
+
+test "RFC 9000 appendix A.2 examples" {
+    assert packet_number_len(0xac5c02, .Some(0xabe8b3)) == .Some(2)
+    assert packet_number_len(0xace8fe, .Some(0xabe8b3)) == .Some(3)
+}
+
+test "RFC 9000 appendix A.3 example" {
+    assert decode_packet_number(0x9b32, 2, .Some(0xa82f30ea)) == .Some(0xa82f9b32)
+}
+
+test "encoded length grows once twice the unacknowledged range stops fitting" {
+    let limits: [u64; 4] = [1 << 7, 1 << 15, 1 << 23, 1 << 31]
+    for i in 0..4 {
+        assert packet_number_len(1000 + limits[i] - 1, .Some(1000)) == .Some(i + 1)
+        // Before any acknowledgment, packet 0 is unacknowledged too.
+        assert packet_number_len(limits[i] - 2, .None) == .Some(i + 1)
+        let next: Option<u64> = if i < 3 { .Some(i + 2) } else { .None }
+        assert packet_number_len(1000 + limits[i], .Some(1000)) == next
+        assert packet_number_len(limits[i] - 1, .None) == next
+    }
+}
+
+test "numbers that can't be sent have no length" {
+    assert packet_number_len(MAX_VARINT, .Some(MAX_VARINT - 1)) == .Some(1)
+    assert packet_number_len(MAX_VARINT + 1, .Some(MAX_VARINT)) is .None
+    assert packet_number_len(std.u64.MAX, .None) is .None
+    assert packet_number_len(5, .Some(5)) is .None
+    assert packet_number_len(5, .Some(std.u64.MAX)) is .None
+}
+
+test "decoding picks the nearest number at each edge of the window" {
+    // 1000 is expected, so one byte reaches from 873 to 1128.
+    assert decode_packet_number(873 & 0xff, 1, .Some(999)) == .Some(873)
+    assert decode_packet_number(872 & 0xff, 1, .Some(999)) == .Some(1128)
+    // 800 is expected, which has 928 but not 929 within reach above it.
+    assert decode_packet_number(928 & 0xff, 1, .Some(799)) == .Some(928)
+    assert decode_packet_number(929 & 0xff, 1, .Some(799)) == .Some(673)
+    // Nothing is below 0.
+    assert decode_packet_number(0xff, 1, .None) == .Some(0xff)
+    assert decode_packet_number(0xffff_ffff, 4, .Some(3)) == .Some(0xffff_ffff)
+}
+
+test "decoding stays inside 2^62" {
+    assert decode_packet_number(0xff, 1, .Some(MAX_VARINT - 1)) == .Some(MAX_VARINT)
+    assert decode_packet_number(0xff, 1, .Some(MAX_VARINT)) == .Some(MAX_VARINT)
+    // The nearest matches would be 2^62 and 2^62 + 1.
+    assert decode_packet_number(0, 1, .Some(MAX_VARINT)) is .None
+    assert decode_packet_number(1, 1, .Some(MAX_VARINT)) is .None
+    // 2^62 + 5 doesn't exist, so the match is one window lower.
+    assert decode_packet_number(5, 1, .Some(MAX_VARINT - 10)) == .Some(MAX_VARINT - 250)
+}
+
+test "decoding refuses arguments out of range" {
+    assert decode_packet_number(0, 0, .None) is .None
+    assert decode_packet_number(0, 5, .None) is .None
+    assert decode_packet_number(0x100, 1, .None) is .None
+    assert decode_packet_number(0, 4, .Some(std.u64.MAX)) is .None
+}
+
+test "the peer recovers every number whatever it has received since the last acknowledgment" {
+    verify.property(seed: 171, trials: 2000) { mut t =>
+        let number = (t.draw<u64>() & MAX_VARINT) >> t.uint_span(0, 61)
+        let acked: Option<u64> = .None
+        if number > 0 && t.bool() {
+            acked = .Some(number - 1 - (t.draw<u64>() >> t.uint_span(1, 63)) % number)
+        }
+        let .Some(len) = packet_number_len(number, acked) else {
+            let unacked = if acked is .Some(a) { number - a } else { number + 1 }
+            return unacked >= 1 << 31
+        }
+        // The peer has received something from `acked` to `number - 1`.
+        let low = if acked is .Some(a) { a } else { 0 }
+        let largest: Option<u64> = if number > 0 { .Some(t.uint_span(low, number - 1)) } else { .None }
+        decode_packet_number(number & ((1 << (8 * len)) - 1), len, largest) == .Some(number)
+    }
+}
