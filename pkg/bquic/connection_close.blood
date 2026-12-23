@@ -39,12 +39,18 @@ priv fn refuse_handshake(mut c: Connection, error: bquic.tls.HandshakeError) {
     start_closing(mut c, CloseMessage { error: error.transport_error(), frame_type: 0x06 }, .Tls(error))
 }
 
+/// Tells the application that the connection ended.
+priv fn announce_end(mut c: Connection, move cause: CloseCause) {
+    c.cause = .Some(cause.clone())
+    c.events.push(.Closed(cause))
+}
+
 /// Enters the closing state (RFC 9000 section 10.2.1).
 priv fn start_closing(mut c: Connection, move message: CloseMessage, move cause: CloseCause) {
     if !(c.phase is .Open) { return }
     // If nothing has gone out, there is nobody to tell.
     if c.recovery.spaces[0].largest_sent is .None { return end_silently(mut c, move cause) }
-    c.events.push(.Closed(cause))
+    announce_end(mut c, move cause)
     c.closing = message
     c.closing.due = true
     c.phase = .Closing(later(c.clock, three_ptos(c)))
@@ -55,7 +61,7 @@ priv fn start_closing(mut c: Connection, move message: CloseMessage, move cause:
 priv fn start_draining(mut c: Connection, move cause: CloseCause) {
     match c.phase {
         .Open => {
-            c.events.push(.Closed(cause))
+            announce_end(mut c, move cause)
             c.phase = .Draining(later(c.clock, three_ptos(c)))
         }
         .Closing(until) => c.phase = .Draining(until)
@@ -66,7 +72,7 @@ priv fn start_draining(mut c: Connection, move cause: CloseCause) {
 
 /// Ends the connection at once, telling nobody.
 priv fn end_silently(mut c: Connection, move cause: CloseCause) {
-    if c.phase is .Open { c.events.push(.Closed(cause)) }
+    if c.phase is .Open { announce_end(mut c, move cause) }
     c.phase = .Over
     abandon_unsent(mut c.recovery)
 }

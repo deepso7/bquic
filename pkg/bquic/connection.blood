@@ -97,6 +97,8 @@ pub linear struct Connection {
     /// being sent, has to show up in `deadline`.
     priv looked_at: std.time.Instant
     priv events: Vec<Event> = []
+    /// What the `Closed` event says, kept after it was taken.
+    priv cause: Option<CloseCause> = .None
 
     priv handshake: bquic.tls.ClientHandshake
     /// Whether the handshake is complete and its result accepted.
@@ -255,6 +257,9 @@ pub fn Connection.event(mut c: Connection) -> Option<Event> {
     if e is .Some(.Writable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].writable_queued = false }
     e
 }
+
+/// Why the connection ended, or `.None` if it hasn't. The `Closed` event says the same once.
+pub fn Connection.close_cause(c: Connection) -> Option<CloseCause> { c.cause.clone() }
 
 /// What the handshake agreed and proved about the server, from `Connected` on.
 pub fn Connection.peer(c: Connection) -> Option<view bquic.tls.Peer> {

@@ -834,9 +834,40 @@ test "what came before the connection ended can still be read" {
     assert all_events(mut p.client) == [.Opened(THEIRS), .Readable(THEIRS), .Closed(.Application { code: 0, reason: "" })]
     let buf = std.bytes.Bytes.new()
     assert p.client.read(THEIRS, mut buf, 100)? == Read { len: 5, fin: true }
+    assert p.client.close_cause() == .Some(.Application { code: 0, reason: "" })
     assert p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0 && !is_refused(mut p.client, .Uni)
     p.client.abandon(s, 1)
     assert p.client.event() is .None && !p.client.transmit(mut Batch.new(), at_ms(1000))
+}
+
+test "nothing is lost by closing once all is delivered" {
+    let p = stream_pair(Limits {}, 5, 1000, 3)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Bidi)?
+    assert p.client.is_all_delivered() && p.client.close_cause() is .None
+    p.client.write(s, flow_bytes(s, 0, 8))?
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    // Nothing is in flight, but the last three bytes wait for credit.
+    assert p.client.in_flight() == 0 && !p.client.is_all_delivered() && p.client.has_unsent(s)
+    tell_frames(mut p, [.MaxStreamData { stream: s, max: 8 }])?
+    pass_on(mut p.client, mut p.server, 1000)?
+    assert !p.client.has_unsent(s) && !p.client.is_all_delivered()
+    acknowledge_all(mut p)?
+    assert p.client.is_all_delivered()
+    p.client.finish(s)
+    assert !p.client.is_all_delivered()
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert p.client.is_all_delivered()
+
+    let cut = p.client.open(.Bidi)?
+    p.client.write(cut, flow_bytes(cut, 0, 8))?
+    p.client.reset(cut, 1)
+    assert !p.client.is_all_delivered()
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert p.client.is_all_delivered()
 }
 
 /// How much crosses each way. The milestone asks for 10 MB, which takes six seconds in release: set
