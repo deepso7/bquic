@@ -1,0 +1,195 @@
+/// Usage: `speed-ngtcp2 server ADDRESS CERT.PEM KEY.PEM`, or `speed-ngtcp2 client ADDRESS ROOT.PEM TASK
+/// COUNT`. It does what `interop/speed/bquic` does, with Blood's `pkg/quic`.
+namespace ngtcp2_speed
+
+/// Why the run failed, apart from what `quic` says.
+enum Failed { Usage, WrongReply }
+
+const BLOCK: u64 = 65_536
+
+/// What is left to do on a stream of the server's.
+struct Job {
+    conn: u64
+    stream: quic.StreamId
+    /// The first byte: `d`, `u` or `e`. 0 until it came.
+    kind: u8 = 0
+    /// How many bytes came, with the first.
+    got: u64 = 0
+    /// How much of a download is still to be written.
+    left: u64 = 0
+    ended: bool = false
+    /// To be written before all else.
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() == 4 && args[0] == "server" {
+            provide { quic.Native } { serve(args[1], args[2], args[3])? }
+        } else if args.len() == 5 && args[0] == "client" {
+            let count = std.num.parse_u64(args[4]) ?? fail Failed.Usage
+            provide { quic.Native } { run(args[1], args[2], args[3], count)? }
+        } else {
+            fail Failed.Usage
+        }
+        0
+    } catch {
+        Failed.Usage => complain("usage: speed-ngtcp2 server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT")
+        Failed.WrongReply => complain("a wrong reply")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        std.Malformed { .. } => complain("the address isn't one")
+        _ => complain("the connection failed")
+    }
+}
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+fn block() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(BLOCK)
+    for i in 0..BLOCK { b.push_byte(i.to_u8()) }
+    b
+}
+
+fn serve(address: str, chain: str, key: str)
+    needs { quic.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio }
+    fails { quic.Error, std.sys.IoError, std.Malformed } {
+    let server = quic.Server.bind(std.sys.SocketAddr.parse(address)?, quic.ServerConfig {
+        cert_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read(chain)?),
+        key_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read(key)?),
+        alpn: ["speed"],
+    })?
+    defer server.close()
+    std.sys.Stdio.write_out("listening\n")?
+    let data = block()
+    let buf = std.bytes.Bytes.with_capacity(BLOCK)
+    let jobs: Vec<Job> = []
+    loop {
+        server.drive_once(100)?
+        while server.next_event() is .Some(e) {
+            match e {
+                .StreamOpened { conn_id, stream_id } => jobs.push(Job { conn: conn_id, stream: stream_id })
+                .PeerClosed { conn_id, .. } => {
+                    for j in mut jobs { if j.conn == conn_id { j.done = true } }
+                }
+                _ => {}
+            }
+        }
+        for j in mut jobs {
+            // The connection is gone, or the stream.
+            work(mut server, mut j, data, mut buf) catch { _ => j.done = true }
+        }
+        jobs.retain { j => !j.done }
+    }
+}
+
+/// Reads, answers and writes until the stream takes or has no more.
+fn work(mut server: quic.Server, mut j: Job, data: [u8], mut buf: std.bytes.Bytes) needs { quic.Native } fails { quic.Error } {
+    while !j.done {
+        while !j.waiting.is_empty() {
+            let took = server.stream_write(j.conn, j.stream, j.waiting, false)?
+            if took == 0 { return }
+            j.waiting.consume(took)
+        }
+        while j.left > 0 {
+            let took = server.stream_write(j.conn, j.stream, data[..std.num.min<u64>(j.left, BLOCK)], false)?
+            if took == 0 { return }
+            j.left -= took
+        }
+        if j.ended {
+            server.stream_finish(j.conn, j.stream)?
+            j.done = true
+            return
+        }
+        buf.clear()
+        let r = server.stream_read(j.conn, j.stream, mut buf, BLOCK)?
+        if r.bytes_read == 0 && !r.fin { return }
+        take(mut j, buf, r.fin)
+    }
+}
+
+/// Takes in what was read.
+fn take(mut j: Job, bytes: [u8], ended: bool) {
+    if j.got == 0 && bytes.len() > 0 { j.kind = bytes[0] }
+    j.ended = ended
+    if j.kind == 'e' { j.waiting.push_bytes(bytes) }
+    if j.kind == 'd' {
+        for i in 0..bytes.len() {
+            if j.got + i > 0 { j.left = (j.left << 8) | bytes[i].to_u64() }
+        }
+    }
+    j.got += bytes.len()
+    if ended && j.kind == 'u' { j.waiting.push_u64_be(j.got - 1) }
+}
+
+fn run(address: str, root: str, task: str, count: u64)
+    needs { quic.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio }
+    fails { Failed, quic.Error, std.sys.IoError, std.Malformed } {
+    let config = quic.ClientConfig {
+        server_name: "localhost",
+        alpn: ["speed"],
+        ca_pem: .Some(std.bytes.Bytes.from_vec(std.sys.Fs.read(root)?)),
+    }
+    let c = quic.Client.connect(std.sys.SocketAddr.parse(address)?, config)?
+    defer c.destroy()
+    let data = block()
+    let echo = std.bytes.Bytes.new()
+    echo.push_byte('e')
+    echo.push_bytes(data.view_of()[..100])
+    request(mut c, echo, 0, data, 101)?
+    let head = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    if task == "download" {
+        head.push_byte('d')
+        head.push_u64_be(count)
+        request(mut c, head, 0, data, count)?
+    } else if task == "upload" {
+        head.push_byte('u')
+        request(mut c, head, count, data, 8)?
+    } else if task == "many" {
+        for _ in 0..count { request(mut c, echo, 0, data, 101)? }
+    } else {
+        fail Failed.Usage
+    }
+    let us = (std.sys.Clock.now() - started) / 1000
+    std.sys.Stdio.write_out("$us\n")?
+    c.send_close(0, "done")
+}
+
+/// Sends `head` and `body` more bytes on a new stream, and counts what comes back.
+fn request(mut c: quic.Client, head: [u8], body: u64, data: [u8], reply: u64)
+    needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failed, quic.Error } {
+    let buf = std.bytes.Bytes.new()
+    let s = c.open_bidi_stream()?
+    let sent = c.stream_write(s, head, false)?
+    if sent < head.len() { fail Failed.WrongReply }
+    let left = body
+    let finished = false
+    let got: u64 = 0
+    loop {
+        while left > 0 {
+            let took = c.stream_write(s, data[..std.num.min<u64>(left, BLOCK)], false)?
+            if took == 0 { break }
+            left -= took
+        }
+        if left == 0 && !finished {
+            c.stream_finish(s)?
+            finished = true
+        }
+        loop {
+            buf.clear()
+            let r = c.stream_read(s, mut buf, BLOCK)?
+            got += r.bytes_read
+            if r.fin {
+                if got != reply { fail Failed.WrongReply }
+                return
+            }
+            if r.bytes_read == 0 { break }
+        }
+        c.drive_once(100)?
+    }
+}

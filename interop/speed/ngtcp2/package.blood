@@ -1,0 +1,7 @@
+/// Measures the speed of Blood's `pkg/quic`, which is ngtcp2 with OpenSSL. See `interop/speed/README.md`.
+Package {
+    name: "ngtcp2_speed"
+    entry: "ngtcp2_speed.main"
+    caps: [.Fs, .Net, .Clock, .Env, .Stdio]
+    deps: [Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Net, .Clock] }]
+}
