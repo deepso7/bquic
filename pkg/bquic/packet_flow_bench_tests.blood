@@ -1,0 +1,80 @@
+/// Benchmarks of whole packets: run `blood bench -k bench_packets`. Each result covers the batch.
+/// They live in `bquic` because the functions they call are private to it.
+namespace bquic
+
+/// Seals `count` full 1200-byte datagrams and protects their headers.
+priv fn fill_batch(mut w: PacketWriter, mut batch: Batch, k: LevelKeys, count: u64, data: [u8]) fails { Unencodable, Unsampleable } {
+    batch.bytes.clear()
+    batch.items.clear()
+    for n in 0..count {
+        let h = PacketHeader { number_len: 2, ..plain_header(.OneRtt, n) }
+        // An 8-byte STREAM header, and data that wraps around its ring buffer.
+        seal_packet(mut w, mut batch, h, b"", k.packet, b"\x0e\x00\x80\x00\x00\x00\x44\x91", data[..500], data[500..], .Some(peer()))?
+    }
+    protect_packets(mut w, mut batch, .OneRtt, k.header)?
+}
+
+priv fn send_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite, count: u64) -> u64 fails { BadSecretLength, Unencodable, Unsampleable } {
+    let k = level_keys(suite)?
+    defer wipe_level(move k)
+    let data: [u8; 1169] = [3; 1169]
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    while b.step() { fill_batch(mut w, mut batch, k, count, data)? }
+    batch.bytes.len()
+}
+
+/// Includes copying the datagrams into place, since reading them removes header protection.
+priv fn receive_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite, count: u64) -> u64
+    fails { BadSecretLength, Unencodable, Unsampleable, OpenFailed, TransportError } {
+    let k = level_keys(suite)?
+    defer wipe_level(move k)
+    let data: [u8; 1169] = [3; 1169]
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    fill_batch(mut w, mut batch, k, count, data)?
+    let wire = batch.bytes.clone()
+    let r = PacketReader {}
+    let payload = std.bytes.Bytes.new()
+    while b.step() {
+        batch.bytes.clear()
+        batch.bytes.push_bytes(wire)
+        r.packets.clear()
+        for d in 0..count { find_packets(mut r, batch, d, 4) }
+        let largest: Option<u64> = .None
+        for i in 0..count {
+            let h = uncover_packet(mut r, mut batch, i, k.header, largest) ?? fail OpenFailed {}
+            open_packet(r, batch, i, h, k.packet, mut payload)?
+            largest = .Some(h.number)
+        }
+    }
+    payload.len()
+}
+
+pub fn bench_packets_send_aes128_x1(mut b: std.perf.Bencher) -> u64 { send_bench(mut b, .Aes128GcmSha256, 1) ?? 0 }
+pub fn bench_packets_send_aes128_x16(mut b: std.perf.Bencher) -> u64 { send_bench(mut b, .Aes128GcmSha256, 16) ?? 0 }
+pub fn bench_packets_send_chacha20_x1(mut b: std.perf.Bencher) -> u64 { send_bench(mut b, .ChaCha20Poly1305Sha256, 1) ?? 0 }
+pub fn bench_packets_send_chacha20_x16(mut b: std.perf.Bencher) -> u64 { send_bench(mut b, .ChaCha20Poly1305Sha256, 16) ?? 0 }
+pub fn bench_packets_receive_aes128_x1(mut b: std.perf.Bencher) -> u64 { receive_bench(mut b, .Aes128GcmSha256, 1) ?? 0 }
+pub fn bench_packets_receive_aes128_x16(mut b: std.perf.Bencher) -> u64 { receive_bench(mut b, .Aes128GcmSha256, 16) ?? 0 }
+pub fn bench_packets_receive_chacha20_x1(mut b: std.perf.Bencher) -> u64 { receive_bench(mut b, .ChaCha20Poly1305Sha256, 1) ?? 0 }
+pub fn bench_packets_receive_chacha20_x16(mut b: std.perf.Bencher) -> u64 { receive_bench(mut b, .ChaCha20Poly1305Sha256, 16) ?? 0 }
+
+test "the benchmarks work on full 1200-byte datagrams" {
+    let k = level_keys(.Aes128GcmSha256)?
+    defer wipe_level(move k)
+    let w = PacketWriter {}
+    let batch = Batch.new()
+    let data: [u8; 1169] = [3; 1169]
+    fill_batch(mut w, mut batch, k, 16, data)?
+    for d in batch.items { assert d.len == 1200 }
+    let r = PacketReader {}
+    for d in 0..16 { find_packets(mut r, batch, d, 4) }
+    let payload = std.bytes.Bytes.new()
+    for i in 0..16 {
+        let h = uncover_packet(mut r, mut batch, i, k.header, .None) ?? fail OpenFailed {}
+        open_packet(r, batch, i, h, k.packet, mut payload)?
+        let at: u64 = 0
+        assert next_frame(payload, mut at, .OneRtt)? is .Some(.Stream { .. }) && at == payload.len()
+    }
+}
