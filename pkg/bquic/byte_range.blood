@@ -45,7 +45,7 @@ priv fn remove_range(mut set: Vec<ByteRange>, r: ByteRange) {
 }
 
 /// The smallest ring that is allocated.
-priv const MIN_RING: u64 = 4096
+priv const MIN_RING: u64 = 256
 
 /// The bytes of a stream from offset `start` to `end`. Offset `o` is stored at `o` modulo the size,
 /// a power of two.
