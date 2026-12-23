@@ -63,6 +63,7 @@ test "clients have their data echoed, with IPv4 and IPv6" {
             defer server.close()
             let at = server.address()
             assert at.port() != 0 && at.ip() == address.ip()
+            assert (std.sys.Net.local_port(server.socket()) ?? 0) == at.port()
             scope {
                 let a = fork { ask_for_echoes(at, 300_000, 2)? }
                 let b = fork { ask_for_echoes(at, 0, 3)? }
