@@ -401,6 +401,18 @@ test "saving room for a probe holds back neither what was lost nor what is about
     assert pass_on(mut q.client, mut q.server, 1002)?[0] == 1200 && q.client.challenges.is_empty()
 }
 
+test "a little data doesn't wait for a probe" {
+    let p = short_of_room()?
+    defer wipe_pair(move p)
+    // The rest of the long stream is given up, and there is one byte on another.
+    let s = p.client.streams.slots[0].stream
+    p.client.reset(s, 0)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, b"x")?
+    let sizes = pass_on(mut p.client, mut p.server, 1001)?
+    assert sizes.len() == 1 && sizes[0] < 200 && !p.client.sizes.is_saving
+}
+
 test "a sender with a full window is still busy after an ACK alone" {
     let p = short_of_room()?
     defer wipe_pair(move p)
@@ -467,6 +479,18 @@ test "a small packet that was late says nothing about large ones" {
         ack_at(mut r, .Application, [AckRange { smallest: late, largest: late }, AckRange { smallest: 6, largest: 6 }], 0, 186)?
         assert r.spaces[2].large.count == (if late == 1 { 2 } else { 0 })
     }
+    // Nor does a large one from before a fall.
+    let r = steady()?
+    for i in 0..4 {
+        packet_built(mut r, .Application, .Eliciting, 1452, [], true)
+        datagrams_sent(mut r, 1, at_ms(100 + i))
+    }
+    r.spaces[2].large.since = 2
+    for i in 0..3 { send_at(mut r, .Application, .Eliciting, 104 + i) }
+    ack_at(mut r, .Application, only(6), 0, 185)?
+    assert r.spaces[2].large.count == 2
+    ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 1 }, AckRange { smallest: 6, largest: 6 }], 0, 186)?
+    assert r.spaces[2].large.count == 2
 }
 
 /// A window at the start of a stage, 30% below its peak.

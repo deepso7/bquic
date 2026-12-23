@@ -267,7 +267,8 @@ priv fn take_late(mut s: SentPackets, payload: [u8], ranges: AckRanges, mut late
     let next = late.len()
     if next == before { return }
     // If large ones were late, so may the others be.
-    if late[before..].any({ p => p.bytes > BASE_DATAGRAM }) { s.large.count = 0 }
+    let since = s.large.since
+    if late[before..].any({ p => p.bytes > BASE_DATAGRAM && p.number >= since }) { s.large.count = 0 }
     s.lost.retain { p =>
         let is_late = next > before && late[next - 1].number == p.number
         if is_late { next -= 1 }

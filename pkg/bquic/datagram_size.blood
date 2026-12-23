@@ -143,6 +143,12 @@ priv fn is_kept_small(c: Connection) -> bool { !c.path.validated || is_challenge
 /// How large the next datagram with 1-RTT packets may be, if the amplification limit allows it.
 priv fn full_size(c: Connection) -> u64 { if is_kept_small(c) { BASE_DATAGRAM } else { c.recovery.window.datagram } }
 
+/// Whether the stream whose turn it is has at least `bytes` of new data.
+priv fn has_backlog(st: Streams, bytes: u64) -> bool {
+    let .Some(i) = ready_stream(st) else { return false }
+    st.slots[i].send.data.ring.end - st.slots[i].send.data.next >= bytes
+}
+
 /// Adds a size probe to `batch` if one is due and the window has room for it. The pacer only has to allow a
 /// datagram of the usual size, or a slow connection would never send one.
 priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
@@ -153,8 +159,9 @@ priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     if !has_stream_frames(c.streams) || !can_seal(c, 2, SEALS_KEPT_BACK) || send_allowance(c.recovery, .Application) == 0 { return }
     let .Some(size) = size_to_try(mut c.sizes, c.recovery.window.datagram, c.recovery.window.size, c.clock) else { return }
     if window_room(c.recovery, .Application) < size {
-        // ACKs for what is in flight will make room, but only up to the whole window.
-        c.sizes.is_saving = size <= c.recovery.window.size
+        // ACKs for what is in flight will make room, but only up to the whole window. A little data needn't wait
+        // for that.
+        c.sizes.is_saving = size <= c.recovery.window.size && has_backlog(c.streams, c.recovery.window.datagram)
         return
     }
     let h = next_header(c, .Application)?
