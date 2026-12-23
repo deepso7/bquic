@@ -129,6 +129,11 @@ priv fn take_stale_datagram(mut r: Recovery) -> Option<u64> {
     .None
 }
 
+/// Makes every unsent datagram stale, because the connection is ending.
+priv fn abandon_unsent(mut r: Recovery) {
+    for d in mut r.unsent { d = NO_PACKETS }
+}
+
 /// Processes an ACK frame from `payload`, which arrived in `space`. `delay` is as `next_frame` gave
 /// it. Afterwards `acked` and `resend` are about `space`. A failure must close the connection.
 priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64, delay: u64, ranges: AckRanges, now: std.time.Instant) fails { TransportError } {

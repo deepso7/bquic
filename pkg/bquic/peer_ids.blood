@@ -1,0 +1,102 @@
+/// The connection IDs a peer gives us to send to (RFC 9000 section 5.1).
+namespace bquic
+
+/// The most connection IDs we keep: the default active_connection_id_limit, which needs no
+/// transport parameter (RFC 9000 section 18.2).
+priv const ACTIVE_ID_LIMIT: u64 = 2
+
+/// The most RETIRE_CONNECTION_ID frames awaiting acknowledgment. It should be at least twice the
+/// limit above (RFC 9000 section 5.1.2).
+priv const MAX_RETIRING: u64 = 8
+
+/// A connection ID the peer issued.
+@derive(Copy)
+priv struct PeerId {
+    pub sequence: u64
+    pub id: ConnectionId
+    /// What a Stateless Reset for this ID ends with. The peer needn't give one for its first ID.
+    pub reset_token: Option<[u8; 16]> = .None
+}
+
+/// An ID that we no longer use, until the peer has acknowledged that.
+@derive(Copy)
+priv struct RetiringId {
+    priv sequence: u64
+    /// Whether a frame has yet to be sent, or sent again.
+    priv due: bool = true
+}
+
+/// The peer's connection IDs.
+priv struct PeerIds {
+    /// Never empty. We send to the first.
+    pub active: Vec<PeerId>
+    priv retiring: Vec<RetiringId> = []
+    /// Every ID with a lower sequence number must be retired.
+    priv retire_prior_to: u64 = 0
+}
+
+/// The ID to send to.
+priv fn current_id(p: PeerIds) -> ConnectionId { p.active[0].id }
+
+/// Takes the ID of a NEW_CONNECTION_ID frame, and stops using those the frame retires (RFC 9000
+/// sections 5.1.2 and 19.15). `retire_prior_to` is at most `new.sequence`. A failure must close the
+/// connection.
+priv fn add_peer_id(mut p: PeerIds, new: PeerId, retire_prior_to: u64) fails { TransportError } {
+    // A peer that chose an empty ID can't change it.
+    if current_id(p).len() == 0 { fail .ProtocolViolation }
+    if new.sequence < p.retire_prior_to { return retire_id(mut p, new.sequence)? }
+    for known in p.active {
+        if known.sequence != new.sequence && known.id != new.id { continue }
+        // The same frame can arrive twice, but an ID or number can't stand for two things.
+        if known.sequence != new.sequence || known.id != new.id { fail .ProtocolViolation }
+        if known.reset_token is .Some(_) && known.reset_token != new.reset_token { fail .ProtocolViolation }
+        return
+    }
+    p.active.push(new)
+    if retire_prior_to > p.retire_prior_to {
+        p.retire_prior_to = retire_prior_to
+        let i: u64 = 0
+        while i < p.active.len() {
+            let sequence = p.active[i].sequence
+            if sequence >= retire_prior_to {
+                i += 1
+                continue
+            }
+            let _ = p.active.try_remove(i)
+            retire_id(mut p, sequence)?
+        }
+    }
+    if p.active.len() > ACTIVE_ID_LIMIT { fail .ConnectionIdLimitError }
+}
+
+priv fn retire_id(mut p: PeerIds, sequence: u64) fails { TransportError } {
+    for r in p.retiring { if r.sequence == sequence { return } }
+    if p.retiring.len() == MAX_RETIRING { fail .ConnectionIdLimitError }
+    p.retiring.push(RetiringId { sequence })
+}
+
+/// Whether there is an ID to retire in the next packet.
+priv fn has_id_to_retire(p: PeerIds) -> bool {
+    for r in p.retiring { if r.due { return true } }
+    false
+}
+
+/// The sequence number for the next RETIRE_CONNECTION_ID frame.
+priv fn take_id_to_retire(mut p: PeerIds) -> Option<u64> {
+    for r in mut p.retiring {
+        if !r.due { continue }
+        r.due = false
+        return .Some(r.sequence)
+    }
+    .None
+}
+
+/// The peer knows that this ID is retired.
+priv fn id_retired(mut p: PeerIds, sequence: u64) {
+    p.retiring.retain { r => r.sequence != sequence }
+}
+
+/// The frame that retired this ID was lost, or goes into a probe.
+priv fn retire_again(mut p: PeerIds, sequence: u64) {
+    for r in mut p.retiring { if r.sequence == sequence { r.due = true } }
+}
