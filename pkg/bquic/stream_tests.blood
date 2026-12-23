@@ -1,0 +1,18 @@
+namespace bquic
+
+test "stream IDs match RFC 9000 table 1" {
+    let table: [(u64, Role, Dir); 4] = [
+        (0, .Client, .Bidi), (1, .Server, .Bidi), (2, .Client, .Uni), (3, .Server, .Uni),
+    ]
+    for (low, role, dir) in table {
+        let .Some(s) = nth_stream(role, dir, 5) else { fail NotFound {} }
+        assert s.id() == 20 + low
+        assert s.initiator() == role
+        assert s.dir() == dir
+    }
+}
+
+test "the last stream ID is the largest varint" {
+    assert nth_stream(.Server, .Uni, MAX_STREAM_COUNT - 1) == .Some(Stream { id: MAX_VARINT })
+    assert nth_stream(.Client, .Bidi, MAX_STREAM_COUNT) is .None
+}
