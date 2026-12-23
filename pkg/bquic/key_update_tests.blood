@@ -26,17 +26,22 @@ test "we update when asked, once the server has acknowledged a packet with the c
     let p = confirmed_pair()?
     defer wipe_pair(move p)
     p.client.update_keys()
-    // Nothing of ours was acknowledged yet, so this PING goes with the first keys.
+    // Nothing of ours was acknowledged yet, so a PING goes with the first keys.
+    let batch = Batch.new()
+    assert p.client.transmit(mut batch, at_ms(1000)) && p.client.updates.sealing == 0
+    for d in 0..batch.items.len() { server_receive(mut p.server, datagram_bytes(batch, d), at_ms(1000))? }
+    p.client.sent(mut batch, batch.items.len(), at_ms(1000))
+    assert p.client.key_updates() == 0 && p.server.opening == 0 && p.server.frames.any({ f => f.frame is .Ping })
     let ms = round_trip(mut p, 1000)?
-    assert p.client.key_updates() == 0 && p.server.opening == 0
-    ms = round_trip(mut p, ms)?
     assert p.client.key_updates() == 1 && p.server.opening == 1 && p.server.sealing == 1
 
     // The next has to wait for three probe timeouts from the ACK on, to the nanosecond.
     p.client.update_keys()
     let .Some(acked_at) = p.client.updates.acked_at else { fail NotFound {} }
     let due = later(acked_at, three_ptos(p.client))
-    let batch = Batch.new()
+    // The old key can be gone before that, if the RTT has grown since.
+    wipe_old_key(mut p.client.updates)
+    assert p.client.deadline() == .Some(due)
     p.client.ping()
     p.client.transmit(mut batch, std.time.Instant { ns: due.ns - 1 })
     p.client.sent(mut batch, 1, std.time.Instant { ns: due.ns - 1 })

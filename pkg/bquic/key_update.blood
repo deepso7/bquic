@@ -219,6 +219,13 @@ priv fn may_update(u: KeyUpdates, now: std.time.Instant, three_ptos: std.time.Du
     u.next_seal is .Some(_) && u.sealing == u.opening && (u.sealing == 0 || later(acked_at, three_ptos) <= now)
 }
 
+/// When an update is allowed, if only time is in the way.
+priv fn update_opens(u: KeyUpdates, three_ptos: std.time.Duration) -> Option<std.time.Instant> {
+    let .Some(acked_at) = u.acked_at else { return .None }
+    if u.sealing == 0 || u.sealing != u.opening { return .None }
+    .Some(later(acked_at, three_ptos))
+}
+
 /// Seals with the next key from packet `next_number` on.
 priv fn update_sealing(mut keys: SpaceKeys, mut u: KeyUpdates, next_number: u64) {
     let .Some(next) = std.mem.replace(mut u.next_seal, .None) else { return }
