@@ -129,6 +129,55 @@ test "the first server to answer decides" {
     } }
 }
 
+test "a server that has answered gets all the time there is" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        // It answers after 600 ms, but is done only after 1200.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 300_000_000 })
+        Peer.serve(bquic.RemotePlan { asks_again: true })
+        std.sys.DnsTable.set("example.test", ["127.0.0.1", "192.0.2.1"])
+        let start = now_ms()
+        connect("example.test:4433", usual_config()?)?.close()
+        assert now_ms() < start + 1300
+    } }
+}
+
+test "an address that stays silent past the idle timeout isn't the end" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        // The server needs more than two seconds, so the silent address gets four before it.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 1_100_000_000 })
+        std.sys.DnsTable.set("example.test", ["192.0.2.1", "127.0.0.1"])
+        let config = usual_config()?
+        config.timeout = std.time.seconds(20)
+        config.idle_timeout = std.time.seconds(1)
+        connect("example.test:4433", move config)?.close()
+        // With no other address, that is what went wrong.
+        assert connect_failure("example.test:4434", Config { idle_timeout: std.time.seconds(1), ..usual_config()? }) is .Some(.Timeout | .Closed(_))
+    } }
+}
+
+test "the server has all it needs once connect returns" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        let c = connect("example.test:4433", usual_config()?)?
+        defer c.close()
+        let before = Peer.seen().arrived
+        // The client does nothing meanwhile.
+        let_pass(30)
+        assert Peer.seen().arrived > before
+    } }
+}
+
+test "a server that closes at once isn't connected to" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        // Its goodbye comes with the rest of the handshake.
+        Peer.after(20, .Server(.Closes(9)))
+        assert connect_failure("example.test:4433", usual_config()?) == .Some(.Closed(.Application { code: 9, reason: "" }))
+    } }
+}
+
 test "a cancelled task doesn't connect, and leaves nothing behind" {
     provide { Simulation, std.tasks.PoolTasks } { provide { ClientSide } {
         begin_simulation()
