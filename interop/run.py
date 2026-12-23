@@ -22,8 +22,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-IMAGE = "bquic-interop-ngtcp2"
-
 
 def write_certificates(folder):
     """A root, and a certificate from it for localhost."""
@@ -66,23 +64,23 @@ class Proxy(asyncio.DatagramProtocol):
             self.transport.sendto(data, self.client if address == self.server else self.server)
 
 
-async def run_client(client, root, server, drop):
+async def run_client(client, root, server, drop, mode):
     """Returns whether it worked, how many datagrams there were, and what it said."""
     transport, proxy = await asyncio.get_running_loop().create_datagram_endpoint(
         lambda: Proxy(server, drop), local_addr=("127.0.0.1", 0)
     )
     host, port = transport.get_extra_info("sockname")
     process = await asyncio.create_subprocess_exec(
-        client, f"{host}:{port}", root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        client, f"{host}:{port}", root, *mode, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
     output, _ = await process.communicate()
     transport.close()
     return process.returncode == 0, proxy.count, output.decode().strip()
 
 
-async def check_server(name, client, root, server, closes):
+async def check_server(name, client, root, server, closes, mode=()):
     """Runs without loss, then once for each datagram of that run. `closes` counts clean closes."""
-    ok, count, output = await run_client(client, root, server, None)
+    ok, count, output = await run_client(client, root, server, None, mode)
     print(f"{name}: {'ok' if ok else 'FAILED'}, {count} datagrams\n  " + output.replace("\n", "\n  "), flush=True)
     if not ok:
         return False
@@ -90,7 +88,7 @@ async def check_server(name, client, root, server, closes):
 
     async def one(drop):
         async with gate:
-            return drop, *(await run_client(client, root, server, drop))
+            return drop, *(await run_client(client, root, server, drop, mode))
 
     results = await asyncio.gather(*(one(drop) for drop in range(count)))
     for drop, good, _, output in results:
@@ -100,7 +98,11 @@ async def check_server(name, client, root, server, closes):
     return all(good for _, good, _, _ in results)
 
 
-async def check_aioquic(client, folder, retry, port):
+def describe(mode):
+    return {(): "", ("update",): ", the client updates keys", ("follow",): ", the server updates keys"}[tuple(mode)]
+
+
+async def check_aioquic(client, folder, port, retry=False, mode=()):
     log = []
 
     class Protocol(QuicConnectionProtocol):
@@ -108,21 +110,24 @@ async def check_aioquic(client, folder, retry, port):
             log.append(event)
             if isinstance(event, HandshakeCompleted):
                 self._quic.send_ping(1)
+            if isinstance(event, PingAcknowledged) and event.uid == 1 and "follow" in mode:
+                self._quic.request_key_update()
+                self._quic.send_ping(2)
 
     configuration = QuicConfiguration(is_client=False, alpn_protocols=["echo"])
     configuration.load_cert_chain(folder / "cert.pem", folder / "key.pem")
     server = await serve("127.0.0.1", port, configuration=configuration, create_protocol=Protocol, retry=retry)
     closes = lambda: sum(isinstance(e, ConnectionTerminated) and (e.error_code, e.reason_phrase) == (0, "done") for e in log)
-    name = f"aioquic {aioquic.__version__}{' with Retry' if retry else ''}"
-    ok = await check_server(name, client, folder / "root.pem", ("127.0.0.1", port), closes)
+    name = f"aioquic {aioquic.__version__}{' with Retry' if retry else ''}{describe(mode)}"
+    ok = await check_server(name, client, folder / "root.pem", ("127.0.0.1", port), closes, mode)
     print(f"  the server had {sum(isinstance(e, PingAcknowledged) for e in log)} PINGs acknowledged", flush=True)
     server.close()
     return ok
 
 
-async def check_ngtcp2(client, folder, port):
+async def check_ngtcp2(client, folder, port, image, mode=()):
     run = lambda *args: subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout.strip()
-    container = run("run", "-d", "--rm", "-v", f"{folder}:/certs:ro", "-p", f"127.0.0.1:{port}:4433/udp", IMAGE)
+    container = run("run", "-d", "--rm", "-v", f"{folder}:/certs:ro", "-p", f"127.0.0.1:{port}:4433/udp", image)
     try:
         for _ in range(50):
             if "listening" in run("logs", container):
@@ -130,7 +135,8 @@ async def check_ngtcp2(client, folder, port):
             await asyncio.sleep(0.1)
         closes = lambda: run("logs", container).count("is_application: true, code: 0")
         version = run("exec", container, "dpkg-query", "-W", "-f", "${Version}", "libngtcp2-16")
-        return await check_server(f"ngtcp2 {version} (Blood's pkg/quic)", client, folder / "root.pem", ("127.0.0.1", port), closes)
+        name = f"ngtcp2 {version} (Blood's pkg/quic){describe(mode)}"
+        return await check_server(name, client, folder / "root.pem", ("127.0.0.1", port), closes, mode)
     finally:
         run("rm", "-f", container)
 
@@ -138,19 +144,26 @@ async def check_ngtcp2(client, folder, port):
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("client", help="the built interop client")
-    parser.add_argument("servers", nargs="*", default=["aioquic", "aioquic-retry", "ngtcp2"])
+    parser.add_argument("servers", nargs="*", help="which checks to run; all if none is named")
+    parser.add_argument("--port", type=int, default=44330, help="the first of the ports the servers use")
+    parser.add_argument("--image", default="bquic-interop-ngtcp2", help="the image built from ngtcp2/")
     args = parser.parse_args()
-    ports = itertools.count(44330)
+    ports = itertools.count(args.port)
     with tempfile.TemporaryDirectory(prefix="bquic-interop-") as name:
         folder = pathlib.Path(name).resolve()
         write_certificates(folder)
+        aioquic_with = lambda **options: lambda port: check_aioquic(args.client, folder, port, **options)
+        ngtcp2_with = lambda **options: lambda port: check_ngtcp2(args.client, folder, port, args.image, **options)
         checks = {
-            "aioquic": lambda port: check_aioquic(args.client, folder, False, port),
-            "aioquic-retry": lambda port: check_aioquic(args.client, folder, True, port),
-            "ngtcp2": lambda port: check_ngtcp2(args.client, folder, port),
+            "aioquic": aioquic_with(),
+            "aioquic-retry": aioquic_with(retry=True),
+            "aioquic-update": aioquic_with(mode=["update"]),
+            "aioquic-follow": aioquic_with(mode=["follow"]),
+            "ngtcp2": ngtcp2_with(),
+            "ngtcp2-update": ngtcp2_with(mode=["update"]),
         }
         # Not in parallel: they would share this process's time.
-        results = [await checks[server](next(ports)) for server in args.servers]
+        results = [await checks[server](next(ports)) for server in args.servers or checks]
     raise SystemExit(0 if all(results) else 1)
 
 
