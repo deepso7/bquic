@@ -1,0 +1,28 @@
+namespace bquic
+
+test "a connection ID holds 0 to 20 bytes" {
+    let bytes = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14"
+    for n in 0..21 {
+        let id = ConnectionId.from_bytes(bytes[..n])?
+        assert id.len() == n
+        assert id.view_of().eq(bytes[..n])
+    }
+    assert (try ConnectionId.from_bytes(bytes)) == .Err(ConnectionIdTooLong { len: 21 })
+}
+
+test "IDs that differ only in trailing zeros are different keys" {
+    let short = ConnectionId.from_bytes(b"\x07")?
+    let long = ConnectionId.from_bytes(b"\x07\x00")?
+    assert short != long
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let map = std.SecureMap.with_key<ConnectionId, u64>(key)
+    map.insert(short, 1)
+    map.insert(long, 2)
+    assert map.get_cloned(ConnectionId.from_bytes(b"\x07")?) == .Some(1)
+    assert map.get_cloned(long) == .Some(2)
+    assert std.SipHash.sip_hash(short, key) != std.SipHash.sip_hash(long, key)
+}
+
+test "a connection ID prints as hex" {
+    assert "${ConnectionId.from_bytes(b"\x0a\xff")?}" == "0aff"
+}
