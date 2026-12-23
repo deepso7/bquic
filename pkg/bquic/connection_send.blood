@@ -157,7 +157,7 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
         let last = !more || room - c.work.frames.len() < MIN_PACKET_ROOM
         seal_frames(mut c, mut batch, h, room, limit, eliciting, last)?
         if last {
-            if !c.sizes.is_saving { c.sizes.is_busy = s == 2 && batch.items[batch.items.len() - 1].len == limit }
+            if c.work.sent_frames.any({ f => f is .Stream { .. } }) { c.sizes.is_busy = batch.items[batch.items.len() - 1].len == limit }
             return true
         }
     }

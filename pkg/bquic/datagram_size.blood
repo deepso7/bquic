@@ -32,17 +32,17 @@ priv const SEARCH_AGAIN: std.time.Duration = std.time.Duration { ns: 600_000_000
 priv const FALL_AGAIN: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
 
 /// The search for the largest datagram.
-@derive(Copy)
 priv struct SizeSearch {
     /// The most that we and the peer allow.
     priv most: u64
     /// The size of the last probe that was lost in this search.
     priv lost: Option<u64> = .None
-    /// The size of the probe on its way.
+    /// The size of the probe on its way, and its packet number.
     priv asked: Option<u64> = .None
+    priv asked_in: u64 = 0
     /// When to start again.
     priv rest_until: Option<std.time.Instant> = .None
-    /// Whether the last datagram with 1-RTT data was full.
+    /// Whether the last datagram with stream data was full.
     pub is_busy: bool = false
     /// Whether a probe is due that the window has no room for yet, so that data has to wait. A busy sender
     /// would fill whatever becomes free, and never have enough for a large one.
@@ -78,18 +78,18 @@ priv fn size_to_try(mut s: SizeSearch, size: u64, window: u64, now: std.time.Ins
     if next > size { .Some(next) } else { .None }
 }
 
-/// The probe of `size` bytes was acknowledged or lost, and now datagrams of `works` bytes get through. Returns
-/// false if it no longer matters.
-priv fn probe_answered(mut s: SizeSearch, size: u64, works: u64, now: std.time.Instant) -> bool {
-    if s.asked != .Some(size) { return false }
+/// Probe `number` of `size` bytes was acknowledged or lost, and now datagrams of `works` bytes get through.
+/// Returns false if it no longer matters, because the search has started again since.
+priv fn probe_answered(mut s: SizeSearch, number: u64, size: u64, works: u64, now: std.time.Instant) -> bool {
+    if s.asked != .Some(size) || s.asked_in != number { return false }
     s.asked = .None
     if works < size { s.lost = .Some(size) }
     if works < s.most && next_size(s, works) is .None { s.rest_until = .Some(later(now, SEARCH_AGAIN)) }
     true
 }
 
-/// Starts again from `BASE_DATAGRAM`: at once if larger data `was_carried` since the last time, since the
-/// losses may have been chance.
+/// Starts again from `BASE_DATAGRAM`: at once if data of the size in use `was_carried` since the last time,
+/// since the losses may have been chance.
 priv fn search_after_fall(mut s: SizeSearch, was_carried: bool, now: std.time.Instant) {
     let rest_until: Option<std.time.Instant> = if was_carried { .None } else { .Some(later(now, FALL_AGAIN)) }
     s = SizeSearch { most: s.most, rest_until }
@@ -110,39 +110,43 @@ priv struct LargeLosses {
     /// The last large packet acknowledged.
     priv acked: u64 = 0
     priv acked_bytes: u64 = 0
-    /// Whether any of those acknowledged had data.
-    pub was_carried: bool = false
+    /// The size of the largest with data that was acknowledged.
+    pub carried: u64 = 0
+    /// The first packet that counts. Those before it were sent when larger ones were in use.
+    pub since: u64 = 0
 }
 
 priv fn large_acked(mut l: LargeLosses, number: u64, bytes: u64) {
-    if bytes <= BASE_DATAGRAM || number < l.acked { return }
+    if bytes <= BASE_DATAGRAM || number < l.since || number < l.acked { return }
     l.acked = number
     l.acked_bytes = bytes
     if number > l.first && bytes >= l.smallest { l.count = 0 }
 }
 
 priv fn large_lost(mut l: LargeLosses, number: u64, bytes: u64) {
-    if bytes <= BASE_DATAGRAM || (l.acked > number && l.acked_bytes >= bytes) { return }
+    if bytes <= BASE_DATAGRAM || number < l.since || (l.acked > number && l.acked_bytes >= bytes) { return }
     l.first = if l.count == 0 { number } else { std.num.min<u64>(l.first, number) }
     l.smallest = if l.count == 0 { bytes } else { std.num.min<u64>(l.smallest, bytes) }
     l.count += 1
 }
 
-/// How large the next datagram with 1-RTT packets may be, if the amplification limit allows it.
+/// Whether the next datagram must not be larger than `BASE_DATAGRAM`.
 ///
 /// Those to an address that isn't validated, or that are about one, have the size that shows whether QUIC
 /// works there at all (RFC 9000 section 8.2.1). So have all from the second probe timeout in a row on: if the
 /// path has become a black hole, that is what gets through.
-priv fn full_size(c: Connection) -> u64 {
-    if !c.path.validated || is_challenge_due(c) || !c.challenges.is_empty() || c.recovery.pto_count > 1 { return BASE_DATAGRAM }
-    c.recovery.window.datagram
-}
+priv fn is_kept_small(c: Connection) -> bool { !c.path.validated || is_challenge_due(c) || !c.challenges.is_empty() || c.recovery.pto_count > 1 }
+
+/// How large the next datagram with 1-RTT packets may be, if the amplification limit allows it.
+priv fn full_size(c: Connection) -> u64 { if is_kept_small(c) { BASE_DATAGRAM } else { c.recovery.window.datagram } }
 
 /// Adds a size probe to `batch` if one is due and the window has room for it. The pacer only has to allow a
 /// datagram of the usual size, or a slow connection would never send one.
 priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     c.sizes.is_saving = false
-    if !c.confirmed || !c.sizes.is_busy || c.validation is .Some(_) || full_size(c) != c.recovery.window.datagram { return }
+    if !c.confirmed || !c.sizes.is_busy || c.validation is .Some(_) || is_kept_small(c) { return }
+    // What was lost goes first.
+    if c.recovery.is_recovering { return }
     if !has_stream_frames(c.streams) || !can_seal(c, 2, SEALS_KEPT_BACK) || send_allowance(c.recovery, .Application) == 0 { return }
     let .Some(size) = size_to_try(mut c.sizes, c.recovery.window.datagram, c.recovery.window.size, c.clock) else { return }
     if window_room(c.recovery, .Application) < size {
@@ -150,8 +154,9 @@ priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
         c.sizes.is_saving = size <= c.recovery.window.size
         return
     }
-    c.sizes.asked = .Some(size)
     let h = next_header(c, .Application)?
+    c.sizes.asked = .Some(size)
+    c.sizes.asked_in = h.number
     let room = packet_room(c.work.writer, batch, h, 0, size)?
     c.work.frames.clear()
     c.work.frames.push_byte(0x01)
@@ -163,19 +168,19 @@ priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     }
     c.sealed[2] += 1
     c.path.sent += batch.bytes.len() - start
-    packet_built(mut c.recovery, .Application, .SizeProbe, batch.bytes.len() - start, [.SizeProbe { size }], true)
+    packet_built(mut c.recovery, .Application, .SizeProbe, batch.bytes.len() - start, [.SizeProbe { number: h.number, size }], true)
 }
 
 /// Uses datagrams of `size` bytes, of which one got through.
-priv fn take_size(mut c: Connection, size: u64) {
-    if probe_answered(mut c.sizes, size, size, c.clock) { set_datagram(mut c.recovery, size) }
+priv fn take_size(mut c: Connection, number: u64, size: u64) {
+    if probe_answered(mut c.sizes, number, size, size, c.clock) { set_datagram(mut c.recovery, size) }
 }
 
 /// Goes back to `BASE_DATAGRAM` if the path has become a black hole for larger ones.
 priv fn check_black_hole(mut c: Connection) {
     if c.recovery.spaces[2].large.count < BLACK_HOLE_LOSSES { return }
-    let was_carried = c.recovery.spaces[2].large.was_carried
-    c.recovery.spaces[2].large = LargeLosses {}
+    let was_carried = c.recovery.spaces[2].large.carried >= c.recovery.window.datagram
+    c.recovery.spaces[2].large = LargeLosses { since: c.recovery.spaces[2].next_number }
     set_datagram(mut c.recovery, BASE_DATAGRAM)
     search_after_fall(mut c.sizes, was_carried, c.clock)
 }

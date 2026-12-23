@@ -244,7 +244,7 @@ priv fn host_side_size(n: TestNet) -> u64 { if n.server.connection_count() == 0 
 
 /// A lost size probe, between packets that are lost at the same time or not.
 priv fn send_probe(mut r: Recovery, ms: u64) {
-    packet_built(mut r, .Application, .SizeProbe, 1452, [.SizeProbe { size: 1452 }], true)
+    packet_built(mut r, .Application, .SizeProbe, 1452, [.SizeProbe { number: r.spaces[2].next_number, size: 1452 }], true)
     datagrams_sent(mut r, 1, at_ms(ms))
 }
 
@@ -254,7 +254,7 @@ test "a lost probe leaves the window, the thresholds and persistent congestion a
     assert bytes_in_flight(r) == 1452
     for i in 0..3 { send_at(mut r, .Application, .Eliciting, 101 + i) }
     ack_at(mut r, .Application, [AckRange { smallest: 2, largest: 4 }], 0, 183)?
-    assert r.resend == [.SizeProbe { size: 1452 }] && bytes_in_flight(r) == 0
+    assert r.resend == [.SizeProbe { number: 1, size: 1452 }] && bytes_in_flight(r) == 0
     assert r.window.size >= INITIAL_WINDOW && r.period == 0 && r.spaces[2].large.count == 0
     // It was only late, which is no news about reordering.
     ack_at(mut r, .Application, [AckRange { smallest: 1, largest: 4 }], 0, 184)?
@@ -319,22 +319,15 @@ test "larger datagrams keep the window and the pacer in proportion" {
     let r = steady()?
     r.pacer = Pacer { budget: 1300 }
     set_datagram(mut r, 1452)
-    assert r.window.size == 14_520 && min_window(r.window.datagram) == 2904
+    // As many bytes as before (RFC 8899 section 3).
+    assert r.window.size == INITIAL_WINDOW && min_window(r.window.datagram) == 2904
     // Not enough for a full one, so there has to be a time when there is.
     assert send_allowance(r, .Application) == 0
     let .Some(at) = pacer_opens(r, .Application) else { fail NotFound {} }
     begin_sending(mut r, at)
     assert send_allowance(r, .Application) >= 1452
-    // 14720 bytes, or two datagrams (RFC 9002 section 7.2).
-    set_datagram(mut r, 9000)
-    assert r.window.size == 18_000
-    // After a loss it isn't made larger than it has to be.
-    let r = steady()?
-    r.window = Window { size: 2400, threshold: 2400 }
-    set_datagram(mut r, 1452)
-    assert r.window.size == 2904
     set_datagram(mut r, 1200)
-    assert r.window.size == 2904 && min_window(r.window.datagram) == 2400
+    assert r.window.size == INITIAL_WINDOW && min_window(r.window.datagram) == 2400
 }
 
 test "a window that comes back is for datagrams of the size there is now" {
@@ -420,6 +413,92 @@ test "a sender that always fills its window still gets a large probe out" {
     }
     // Data waits for no more than what makes room for it.
     assert probed_at is .Some(_) && idle <= 4
+}
+
+/// A client with a full window that has just come to have room for 1200 bytes, but not for a probe, and is due
+/// to send one.
+priv fn short_of_room() -> Pair needs { std.test.Asserts }
+    fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, StreamLimit, Closed, StreamStopped, ServerBroken, FrameError, TransportError } {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
+    errdefer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, Vec.filled(100_000, 1u8))?
+    p.client.sizes = new_search(1200)
+    p.client.recovery.window.size = 6000
+    assert pass_on(mut p.client, mut p.server, 1000)?.len() == 5
+    p.client.recovery.window.size = 7300
+    p.client.recovery.pacer = Pacer { filled_at: at_ms(1000) }
+    p.client.sizes = SizeSearch { is_busy: true, ..new_search(1452) }
+    p
+}
+
+test "saving room for a probe holds back neither what was lost nor what is about the path" {
+    let p = short_of_room()?
+    defer wipe_pair(move p)
+    // Nothing goes out, until there is room.
+    assert pass_on(mut p.client, mut p.server, 1001)? == [] && p.client.sizes.is_saving
+    p.client.recovery.is_recovering = true
+    assert pass_on(mut p.client, mut p.server, 1002)? == [1200]
+
+    let q = short_of_room()?
+    defer wipe_pair(move q)
+    tell(mut q, 1001, b"\x1a12345678")?
+    assert pass_on(mut q.client, mut q.server, 1002)?[0] == 1200 && q.client.challenges.is_empty()
+}
+
+test "a sender with a full window is still busy after an ACK alone" {
+    let p = short_of_room()?
+    defer wipe_pair(move p)
+    p.client.recovery.window.size = 6000
+    for i in 0..2 { tell(mut p, 1001 + i, b"\x01")? }
+    let sizes = pass_on(mut p.client, mut p.server, 1003)?
+    assert sizes.len() == 1 && sizes[0] < 100 && p.client.sizes.is_busy
+}
+
+test "the answer to a probe from before a fall is no answer to the next" {
+    let s = SizeSearch { asked: .Some(1452), asked_in: 7, ..new_search(1452) }
+    search_after_fall(mut s, true, at_ms(0))
+    s.asked = .Some(1452)
+    s.asked_in = 12
+    assert !probe_answered(mut s, 7, 1452, 1200, at_ms(1)) && s.asked == .Some(1452) && s.lost is .None
+    assert probe_answered(mut s, 12, 1452, 1452, at_ms(2)) && s.asked is .None
+}
+
+test "what was sent before a fall doesn't bring about another" {
+    let l = LargeLosses { since: 10 }
+    for n in 5..10 { large_lost(mut l, n, 9000) }
+    large_acked(mut l, 9, 9000)
+    assert l.count == 0 && l.acked == 0
+    for n in 10..13 { large_lost(mut l, n, 1452) }
+    assert l.count == 3
+}
+
+test "after a fall the search rests, unless data of the size in use got through" {
+    for (carried, rests) in [(1452u64, true), (9000, false)] {
+        let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
+        defer wipe_pair(move p)
+        set_datagram(mut p.client.recovery, 9000)
+        p.client.recovery.spaces[2].large = LargeLosses { count: 3, carried }
+        check_black_hole(mut p.client)
+        assert p.client.sizes.rest_until.is_some() == rests && p.client.datagram_size() == 1200
+        assert p.client.recovery.spaces[2].large.since == p.client.recovery.spaces[2].next_number
+    }
+}
+
+test "a small packet that was late says nothing about large ones" {
+    for late in [1u64, 2] {
+        let r = steady()?
+        send_at(mut r, .Application, .Eliciting, 100)
+        for i in 0..2 {
+            packet_built(mut r, .Application, .Eliciting, 1452, [], true)
+            datagrams_sent(mut r, 1, at_ms(101 + i))
+        }
+        for i in 0..3 { send_at(mut r, .Application, .Eliciting, 103 + i) }
+        ack_at(mut r, .Application, only(6), 0, 185)?
+        assert r.spaces[2].large.count == 2
+        ack_at(mut r, .Application, [AckRange { smallest: late, largest: late }, AckRange { smallest: 6, largest: 6 }], 0, 186)?
+        assert r.spaces[2].large.count == (if late == 1 { 2 } else { 0 })
+    }
 }
 
 /// A window at the start of a stage, 30% below its peak.

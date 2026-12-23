@@ -49,8 +49,8 @@ priv enum SentFrame {
     DataBlocked { limit: u64 }
     StreamDataBlocked { stream: Stream, limit: u64 }
     StreamsBlocked { kind: u64, limit: u64 }
-    /// A size probe, and nothing else. `size` is that of its datagram. Never sent again.
-    SizeProbe { size: u64 }
+    /// Size probe `number`, and nothing else. `size` is that of its datagram. Never sent again.
+    SizeProbe { number: u64, size: u64 }
 }
 
 /// How a packet counts (RFC 9002 section 2).
@@ -90,6 +90,7 @@ priv struct SentPacket {
 @derive(Copy)
 priv struct LostPacket {
     pub number: u64
+    pub bytes: u64
     pub sent_at: std.time.Instant
     pub lost_at: std.time.Instant
     /// `Recovery.period` once the loss was counted.
@@ -228,7 +229,7 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
         result.any = true
         if is_eliciting(p.kind) { eliciting = true }
         large_acked(mut s.large, p.number, p.bytes.to_u64())
-        if p.kind is .Eliciting && p.bytes.to_u64() > BASE_DATAGRAM { s.large.was_carried = true }
+        if p.kind is .Eliciting { s.large.carried = std.num.max<u64>(s.large.carried, p.bytes.to_u64()) }
         if !(p.kind is .Passive) && !(since is .Some(from) && p.sent_at <= from) { result.bytes += p.bytes.to_u64() }
         if p.number == largest { largest_at = .Some(p.sent_at) }
     }
@@ -265,8 +266,8 @@ priv fn take_late(mut s: SentPackets, payload: [u8], ranges: AckRanges, mut late
     // Lowest last, as they are met here.
     let next = late.len()
     if next == before { return }
-    // Large packets that were late, for all we know.
-    s.large.count = 0
+    // If large ones were late, so may the others be.
+    if late[before..].any({ p => p.bytes > BASE_DATAGRAM }) { s.large.count = 0 }
     s.lost.retain { p =>
         let is_late = next > before && late[next - 1].number == p.number
         if is_late { next -= 1 }
@@ -336,7 +337,7 @@ priv fn detect_lost(mut s: SentPackets, threshold: u64, delay: std.time.Duration
             copy_frames(s, p, mut lost)
             large_lost(mut s.large, p.number, p.bytes.to_u64())
             result.count += 1
-            s.lost.push(LostPacket { number: p.number, sent_at: p.sent_at, lost_at: now })
+            s.lost.push(LostPacket { number: p.number, bytes: p.bytes.to_u64(), sent_at: p.sent_at, lost_at: now })
             if result.latest is .None { result.latest = .Some(p.sent_at) }
             continue
         }
