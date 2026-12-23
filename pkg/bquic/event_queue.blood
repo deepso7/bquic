@@ -1,0 +1,51 @@
+/// Events on their way to the application, oldest first.
+///
+/// Readiness that is no longer true is taken back out of the middle. The events are linked to each
+/// other, so that this takes as long among a hundred thousand of them as among two.
+namespace bquic
+
+priv struct EventNode {
+    /// `.None` in a node that is free.
+    priv event: Option<Event> = .None
+    priv before: Option<u64> = .None
+    priv after: Option<u64> = .None
+}
+
+priv struct EventQueue {
+    priv nodes: Vec<EventNode> = []
+    priv free: Vec<u64> = []
+    priv first: Option<u64> = .None
+    priv last: Option<u64> = .None
+}
+
+priv fn event_count(q: EventQueue) -> u64 { q.nodes.len() - q.free.len() }
+
+/// Adds an event at the end. Returns its place, for `drop_event`, which is good until it is taken.
+priv fn push_event(mut q: EventQueue, move e: Event) -> u64 {
+    let node = EventNode { event: .Some(e), before: q.last }
+    let place = q.nodes.len()
+    if q.free.try_pop() is .Some(old) {
+        place = old
+        q.nodes[place] = move node
+    } else {
+        q.nodes.push(node)
+    }
+    if q.last is .Some(before) { q.nodes[before].after = .Some(place) } else { q.first = .Some(place) }
+    q.last = .Some(place)
+    place
+}
+
+/// Takes the oldest event.
+priv fn take_event(mut q: EventQueue) -> Option<Event> {
+    let first = q.first?
+    drop_event(mut q, first)
+}
+
+/// Takes the event at `place`, wherever in line that is.
+priv fn drop_event(mut q: EventQueue, place: u64) -> Option<Event> {
+    let node = std.mem.replace(mut q.nodes[place], EventNode {})
+    if node.before is .Some(before) { q.nodes[before].after = node.after } else { q.first = node.after }
+    if node.after is .Some(after) { q.nodes[after].before = node.before } else { q.last = node.before }
+    q.free.push(place)
+    std.mem.replace(mut node.event, .None)
+}

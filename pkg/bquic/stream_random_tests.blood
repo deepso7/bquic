@@ -453,16 +453,17 @@ priv fn check_events(mut w: Watch, a: OddApp, c: Connection) {
         if one.echoes { continue }
         let .Some(i) = find_slot(c.streams, one.id) else { continue }
         let state = c.streams.slots[i]
-        if seen_now(c, one.id) is .Some(now) && now != one.seen && !state.readable_queued { blame(mut w, "no Readable for a change") }
+        if seen_now(c, one.id) is .Some(now) && now != one.seen && state.readable_at is .None { blame(mut w, "no Readable for a change") }
         let has_room = is_writing(state.send) && send_room(state.send, c.streams.limits.send_buffer) > 0
         let is_stopped = state.send.stopped is .Some(_) && !state.send.told
-        if one.wants && (has_room || is_stopped) && !state.writable_queued { blame(mut w, "no Writable for a change") }
+        if one.wants && (has_room || is_stopped) && state.writable_at is .None { blame(mut w, "no Writable for a change") }
     }
     for d in 0..2 {
-        let is_queued = c.events.contains(.StreamsAvailable([Dir.Bidi, .Uni][d]))
+        let is_queued = queued_events(c).contains(.StreamsAvailable([Dir.Bidi, .Uni][d]))
         if a.refused[d] && c.streams.kinds[d * 2].limit > c.streams.kinds[d * 2].opened && !is_queued { blame(mut w, "no StreamsAvailable") }
     }
-    for k in 0..c.events.len() { for j in 0..k { if c.events[j] == c.events[k] { blame(mut w, "an event queued twice") } } }
+    let queued = queued_events(c)
+    for k in 0..queued.len() { for j in 0..k { if queued[j] == queued[k] { blame(mut w, "an event queued twice") } } }
 }
 
 /// Reads and writes what can be, and ends the stream.
@@ -671,7 +672,7 @@ priv fn odd_closes(mut t: std.Tape, mut w: Watch, mut c: Connection, f: Foe, mut
 /// What was written has arrived, unless someone gave up, and nothing is left behind.
 priv fn odd_judges(mut w: Watch, c: Connection, s: TestServer, f: Foe, a: OddApp) {
     if c.streams.received != c.streams.consumed || c.streams.received != f.used { blame(mut w, "credit was lost") }
-    if c.streams.ready.len() > 0 || c.events.any({ e => !(e is .StreamsAvailable(_)) }) { blame(mut w, "something is left behind") }
+    if c.streams.ready.len() > 0 || queued_events(c).any({ e => !(e is .StreamsAvailable(_)) }) { blame(mut w, "something is left behind") }
     for one in a.streams {
         if !writes(one.id) || one.cut { continue }
         let .Some(n) = s.streams.all.find_index({ x => x.id == one.id }) else {
