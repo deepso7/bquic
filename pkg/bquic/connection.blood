@@ -8,7 +8,8 @@
 /// 3. Take what `event` returns, and use the streams: see `connection_streams`.
 /// 4. Call `transmit`, send the batch, and say how much of it went with `sent`. If the socket took
 ///    only some, wait until it takes more, call `sent` with 0 to drop what may no longer go, and
-///    send the rest. `transmit` adds nothing until the batch is empty.
+///    send the rest. `transmit` adds nothing until the batch is empty. Repeat this step until it
+///    returns false: `deadline` doesn't cover what could be sent already.
 ///
 /// It is over when `deadline` returns `.None`.
 ///
