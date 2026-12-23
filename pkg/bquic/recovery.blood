@@ -212,10 +212,11 @@ priv fn ack_received(mut r: Recovery, space: Space, payload: [u8], largest: u64,
     if found.rtt_from is .Some(sent_at) {
         let latest = std.num.max<i64>(std.time.since(sent_at, now).ns, 0)
         add_rtt_sample(mut r.rtt, std.time.Duration { ns: latest }, peer_ack_delay(r, space, delay))
+        watch_delay(mut r.window, sent_at, r.rtt.latest, now)
         if r.sampled_at is .None { r.sampled_at = .Some(now) }
     }
     let shrunk = find_losses(mut r, i, now)
-    if r.is_held && !shrunk { grow_window(mut r.window, found.bytes) }
+    if !r.is_held { skip_growth(mut r.window, now) } else if !shrunk { grow_window(mut r.window, found.bytes, r.rtt.smoothed, now) }
     if space is .Handshake { r.handshake_acked = true }
     if knows_client_validated(r) { r.pto_count = 0 }
     arm_timer(mut r, now)
@@ -231,9 +232,9 @@ priv fn learn_patience(mut r: Recovery, i: u64, now: std.time.Instant) {
         if p.period == r.period { r.still_lost = r.still_lost.saturating_sub(1) }
     }
     if r.still_lost > 0 { return }
-    let .Some(before) = r.window_before else { return }
-    r.window = Window { size: std.num.max<u64>(before.size, r.window.size), ..before }
-    r.window_before = .None
+    let .Some(before) = std.mem.replace(mut r.window_before, .None) else { return }
+    // Unless it has grown further since (RFC 9438 section 4.9.2).
+    if r.window.size <= before.size { r.window = move before }
     r.is_recovering = false
 }
 
@@ -241,11 +242,11 @@ priv fn learn_patience(mut r: Recovery, i: u64, now: std.time.Instant) {
 priv fn find_losses(mut r: Recovery, i: u64, now: std.time.Instant) -> bool {
     let found = detect_lost(mut r.spaces[i], r.patience.packets, loss_delay(r.rtt, r.patience.eighths), r.sampled_at, now, mut r.resend)
     let .Some(sent_at) = found.latest else { return false }
-    let before = r.window
+    let before = r.window.clone()
     let shrunk = shrink_window(mut r.window, sent_at, now)
     if shrunk {
         r.is_recovering = true
-        r.window_before = .Some(before)
+        r.window_before = .Some(move before)
         r.period += 1
         r.still_lost = 0
     }

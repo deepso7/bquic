@@ -128,12 +128,12 @@ test "one sender fills a bottleneck, and its window stays near what fits" {
     // 10 Mbit/s and 40 ms, and 100 Mbit/s and 20 ms.
     for (speed, delay_ms) in [(1250u64, 20u64), (12_500, 10)] {
         let fits = speed * 2 * delay_ms
-        // Half as much again may wait, so the window goes from 3/4 to 3/2 of what fits.
+        // Half as much again may wait, so the window goes from about 1 to 3/2 of what fits.
         let s = run_bottleneck(Bottleneck { speed, delay_ms, queue: fits / 2 }, [0], 3000, 13_000)?
         assert s[0].received > speed * 10_000 * 90 / 100
         assert s[0].largest < fits * 16 / 10
         let mean = s[0].total / s[0].samples
-        assert mean > fits && mean < fits * 13 / 10
+        assert mean > fits && mean < fits * 14 / 10
         // At the higher speed that is about once per ms.
         if speed == 12_500 { assert s[0].sent / s[0].bursts >= 10 }
     }
@@ -149,7 +149,7 @@ test "random loss slows a sender down as far as it must, and no further" {
     // With one in 1000 lost the window is about sqrt(3 / 2 * 1000) datagrams, of the
     // 417 that fit. That is 34.8 MB in 30 s.
     let s = run_bottleneck(Bottleneck { speed: 12_500, delay_ms: 20, queue: 500_000, loss: 1000 }, [0], 3000, 33_000)?
-    assert s[0].received > 28_000_000 && s[0].received < 44_000_000
+    assert s[0].received > 28_000_000 && s[0].received < 48_000_000
 }
 
 test "pauses don't cost speed on a short path" {
