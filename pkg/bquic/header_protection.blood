@@ -1,0 +1,140 @@
+/// Header protection (RFC 9001 section 5.4), for one packet or many under the same key.
+///
+/// Software AES encrypts sixteen blocks for the price of one, so pass every packet at hand in one
+/// call.
+namespace bquic
+
+/// How much ciphertext header protection samples (RFC 9001 section 5.4.2).
+priv const SAMPLE_LEN: u64 = 16
+
+/// How far after the start of the packet number the sample begins, whatever the packet number's
+/// real length (RFC 9001 section 5.4.2).
+priv const SAMPLE_SKIP: u64 = 4
+
+/// How many samples go through the cipher at once.
+priv const MASK_BATCH: u64 = 16
+
+/// Where one packet lies in a buffer. Packets passed together must not overlap.
+@derive(Copy, Eq, Show)
+pub struct PacketSpan {
+    /// Its first byte.
+    pub start: u64
+    /// The first byte of its packet number.
+    pub number_at: u64
+    /// Just past its tag.
+    pub end: u64
+    /// Bytes in its packet number, 1 to 4. `unprotect` sets it, or sets `.None` for a packet too
+    /// short to sample, which must be dropped (RFC 9001 section 5.4.2). `protect` ignores it.
+    pub number_len: Option<u64> = .None
+}
+
+/// A packet that doesn't fit in the buffer, or is too short to sample. Pad the payload so that it
+/// and the packet number come to at least 4 bytes (RFC 9001 section 5.4.2).
+@derive(Copy, Eq, Show)
+pub struct Unsampleable {
+    /// Its place in the list.
+    pub index: u64
+}
+
+/// Whether `p` lies inside a buffer of `len` bytes with room for a sample.
+@inline
+priv fn can_sample(p: PacketSpan, len: u64) -> bool {
+    p.start < p.number_at && p.number_at < p.end && p.end <= len
+        && p.end - p.number_at >= SAMPLE_SKIP + SAMPLE_LEN
+}
+
+/// Turns the first `count` samples in `blocks`, 16 bytes each, into masks in place. Only the first
+/// 5 bytes of each mask are used (RFC 9001 sections 5.4.3 and 5.4.4).
+priv fn fill_masks(k: HeaderKey, mut blocks: [u8; 256], count: u64) requires count <= 16 {
+    if count == 0 { return }
+    k.body.with_secret { body =>
+        if k.suite is .ChaCha20Poly1305Sha256 {
+            for i in 0..count { chacha20_mask(body.chacha, mut blocks[16 * i..16 * i + 16]) }
+        } else {
+            aes_encrypt_blocks(body.round_keys, body.rounds, mut blocks)
+        }
+    }
+}
+
+/// Replaces a sample with the first 16 keystream bytes it selects: 4 bytes of little-endian block
+/// counter, then the nonce (RFC 9001 section 5.4.4).
+priv fn chacha20_mask(key: [u8; 32], mut block: [u8]) requires block.len() == 16 {
+    let nonce: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut nonce, block[4..16])
+    let stream: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, std.bytes.load_u32_le(block, 0), nonce, mut stream)
+    let _ = std.slice.copy_bytes(mut block, stream[..16])
+}
+
+/// XORs a mask into a packet's first byte and packet number, and returns the packet number's
+/// length (RFC 9001 section 5.4.1). The length is only readable while the first byte is bare, so
+/// `removing` says which side of the XOR to read it from.
+@inline
+priv fn apply_mask(mut buffer: [u8], p: PacketSpan, mask: [u8], removing: bool) -> u64 requires mask.len() >= 5 {
+    let before = buffer[p.start]
+    let bits: u8 = if before & 0x80 != 0 { 0x0f } else { 0x1f }
+    let after = before ^ (mask[0] & bits)
+    buffer[p.start] = after
+    let bare = if removing { after } else { before }
+    let len = (bare & 0x03).to_u64() + 1
+    for i in 0..len { buffer[p.number_at + i] = buffer[p.number_at + i] ^ mask[1 + i] }
+    len
+}
+
+/// Protects the headers of sealed packets in `buffer`, all under this key (RFC 9001 section
+/// 5.4.1). If any packet can't be sampled it fails without changing one, so nothing is sent half
+/// protected.
+pub fn HeaderKey.protect(k: HeaderKey, mut buffer: [u8], packets: [PacketSpan]) fails { Unsampleable } {
+    for i in 0..packets.len() {
+        if !can_sample(packets[i], buffer.len()) { fail Unsampleable { index: i } }
+    }
+    let blocks: [u8; 256] = [0; 256]
+    let from: u64 = 0
+    while from < packets.len() {
+        let count = std.num.min<u64>(packets.len() - from, MASK_BATCH)
+        for i in 0..count { load_sample(mut blocks, i, buffer, packets[from + i]) }
+        fill_masks(k, mut blocks, count)
+        for i in 0..count {
+            let _ = apply_mask(mut buffer, packets[from + i], blocks[16 * i..16 * i + 16], false)
+        }
+        from += count
+    }
+}
+
+/// Removes header protection from received packets in `buffer`, all under this key (RFC 9001
+/// section 5.4.1), and sets each `number_len`. A packet that can't be sampled is left alone and
+/// gets `.None`; the rest still work. Nothing is authentic until `PacketKey.open` accepts it, and
+/// only then may the reserved bits be judged (RFC 9000 section 17.2).
+pub fn HeaderKey.unprotect(k: HeaderKey, mut buffer: [u8], mut packets: [PacketSpan]) {
+    let blocks: [u8; 256] = [0; 256]
+    let from: u64 = 0
+    while from < packets.len() {
+        let until = from + std.num.min<u64>(packets.len() - from, MASK_BATCH)
+        let count: u64 = 0
+        for i in from..until {
+            if can_sample(packets[i], buffer.len()) {
+                load_sample(mut blocks, count, buffer, packets[i])
+                count += 1
+            }
+        }
+        fill_masks(k, mut blocks, count)
+        let next: u64 = 0
+        for i in from..until {
+            if can_sample(packets[i], buffer.len()) {
+                let len = apply_mask(mut buffer, packets[i], blocks[16 * next..16 * next + 16], true)
+                packets[i].number_len = .Some(len)
+                next += 1
+            } else {
+                packets[i].number_len = .None
+            }
+        }
+        from = until
+    }
+}
+
+/// Copies a packet's sample into slot `i`.
+@inline
+priv fn load_sample(mut blocks: [u8; 256], i: u64, buffer: [u8], p: PacketSpan) requires i < 16 {
+    let at = p.number_at + SAMPLE_SKIP
+    let _ = std.slice.copy_bytes(mut blocks[16 * i..16 * i + 16], buffer[at..at + SAMPLE_LEN])
+}
