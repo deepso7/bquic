@@ -1,0 +1,84 @@
+namespace bquic
+
+/// The bytes of a range, as a packet would carry them.
+priv fn range_bytes(b: SendBuffer, r: ByteRange) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let first = ring_run(b.ring, r)
+    out.push_bytes(first)
+    out.push_bytes(ring_run(b.ring, ByteRange { start: r.start + first.len(), end: r.end }))
+    out
+}
+
+test "lost data goes out again before new data, but not what was acknowledged meanwhile" {
+    let b = SendBuffer {}
+    queue_data(mut b, stream_bytes(0, 100))
+    assert take_to_send(mut b, 40) == .Some(ByteRange { start: 0, end: 40 })
+    assert take_to_send(mut b, 40) == .Some(ByteRange { start: 40, end: 80 })
+    data_acked(mut b, ByteRange { start: 10, end: 20 })
+    data_acked(mut b, ByteRange { start: 50, end: 60 })
+    send_again(mut b, ByteRange { start: 0, end: 40 })
+    assert take_to_send(mut b, 1000) == .Some(ByteRange { start: 0, end: 10 })
+    // It was only slow.
+    data_acked(mut b, ByteRange { start: 0, end: 30 })
+    assert take_to_send(mut b, 4) == .Some(ByteRange { start: 30, end: 34 })
+    assert take_to_send(mut b, 1000) == .Some(ByteRange { start: 34, end: 40 })
+    assert take_to_send(mut b, 1000) == .Some(ByteRange { start: 80, end: 100 })
+    assert !has_data_to_send(b) && take_to_send(mut b, 1000) is .None
+}
+
+test "after a Retry everything is sent again" {
+    let b = SendBuffer {}
+    queue_data(mut b, stream_bytes(0, 300))
+    take_to_send(mut b, 200)
+    send_all_again(mut b)
+    assert take_to_send(mut b, 1000) == .Some(ByteRange { start: 0, end: 200 })
+    assert take_to_send(mut b, 1000) == .Some(ByteRange { start: 200, end: 300 })
+}
+
+test "the send buffer matches a state for every byte" {
+    verify.property(seed: 240, trials: 400) { mut t =>
+        let b = SendBuffer {}
+        // 0 is never sent, 1 in flight, 2 lost and 3 acknowledged.
+        let state: Vec<u8> = []
+        let flights: Vec<ByteRange> = []
+        for _ in 0..t.uint_span(1, 150) {
+            let what = t.pick(5)
+            if what == 0 {
+                // At most 9000 bytes are outstanding, so the ring wraps.
+                let len = std.num.min<u64>(t.pick(3000), 9000 - (b.ring.end - b.ring.start))
+                queue_data(mut b, stream_bytes(state.len(), len))
+                for _ in 0..len { state.push(0) }
+            } else if what < 3 || flights.is_empty() {
+                let max = 1 + t.pick(2000)
+                let lost = state.index_of(2) ?? state.len()
+                let expected = if lost < state.len() { lost } else { state.index_of(0) ?? state.len() }
+                let .Some(r) = take_to_send(mut b, max) else {
+                    if expected != state.len() { return false }
+                    continue
+                }
+                if r.start != expected || r.end - r.start > max { return false }
+                for i in r.start..r.end {
+                    if state[i] != state[r.start] { return false }
+                }
+                for i in r.start..r.end { state[i] = 1 }
+                if !range_bytes(b, r).view_of().eq(stream_bytes(r.start, r.end - r.start)) { return false }
+                flights.push(r)
+            } else {
+                let r = flights.swap_remove(t.pick(flights.len())) ?? ByteRange { start: 0, end: 0 }
+                if what == 3 {
+                    data_acked(mut b, r)
+                    for i in r.start..r.end { state[i] = 3 }
+                } else {
+                    send_again(mut b, r)
+                    // A probe leaves the packet in flight, so it can still be acknowledged.
+                    if t.bool() { flights.push(r) }
+                    for i in r.start..r.end { if state[i] != 3 { state[i] = 2 } }
+                }
+            }
+            let done: u64 = 0
+            while done < state.len() && state[done] == 3 { done += 1 }
+            if b.ring.start != done { return false }
+        }
+        true
+    }
+}
