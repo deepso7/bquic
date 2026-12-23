@@ -257,6 +257,31 @@ test "a Retry after the server's Initial is ignored" {
     assert current_id(c.peer_ids) == id_of(b"server-1")
 }
 
+test "a long ACK beside a long Retry token leaves room for the ClientHello" {
+    let c = test_client(30_000)?
+    defer c.wipe()
+    let _ = first_datagram(mut c, 0)
+    let id = id_of(b"a server ID of 20 b.")
+    c.receive(mut retry_for(c, id, Vec.filled(MAX_TOKEN_LEN, 1u8), 0)?, at_ms(10))
+    let s = new_server(usual_server())
+    defer wipe_server(move s)
+    set_server_keys(mut s, 0, .Some(server_initial_keys(id)))
+    s.client_id = c.local_id
+    // Packet numbers so far apart that an ACK of them all would fill a packet.
+    for _ in 0..40 {
+        c.receive(mut one_datagram(forge_packet_from(mut s, id, b"", .Initial, b"\x01")?), at_ms(20))
+        s.recovery.spaces[0].next_number += 1_000_000
+    }
+    let batch = Batch.new()
+    let count: u64 = 0
+    // Not `transmit`, which would never return if this went wrong.
+    while build_datagram(mut c, mut batch)? {
+        count += 1
+        assert count < 20
+    }
+    assert !has_data_to_send(c.output[0])
+}
+
 test "an Initial that no server would send is ignored" {
     let c = test_client(30_000)?
     defer c.wipe()
@@ -512,6 +537,15 @@ test "new connection IDs are used and retired as asked" {
     assert retired == [0, 1, 2] && p.server.faults.is_empty()
 }
 
+test "a repeated connection ID can still retire older ones" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    tell(mut p, 1000, new_id_frame(1, 0, 1))?
+    tell(mut p, 1000, new_id_frame(1, 1, 1))?
+    assert p.client.event() is .None && current_id(p.client.peer_ids) == id_of(b"other-1")
+    assert has_id_to_retire(p.client.peer_ids)
+}
+
 test "a server can go on replacing its connection ID" {
     let p = confirmed_pair()?
     defer wipe_pair(move p)
@@ -684,6 +718,19 @@ test "closing replaces what was waiting, and answers late packets less and less"
     tell(mut p, 1010, b"\x1c\x00\x00\x00")?
     for _ in 0..20 { tell(mut p, 1010, b"\x01")? }
     assert !p.client.transmit(mut batch, at_ms(1010)) && p.client.deadline() == until && p.client.event() is .None
+}
+
+test "a close still waiting when the connection is over never leaves" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    p.client.close(7, "done", at_ms(1000))
+    let batch = Batch.new()
+    assert p.client.transmit(mut batch, at_ms(1000))
+    let .Some(end) = p.client.deadline() else { fail NotFound {} }
+    p.client.expire(end)
+    assert p.client.deadline() is .None
+    p.client.sent(mut batch, 0, end)
+    assert !p.client.transmit(mut batch, end)
 }
 
 test "an application's close during the handshake says nothing about the application" {

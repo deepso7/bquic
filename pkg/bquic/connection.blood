@@ -254,7 +254,10 @@ pub fn Connection.expire(mut c: Connection, now: std.time.Instant) {
     match c.phase {
         .Over => return
         .Closing(until) | .Draining(until) => {
-            if until <= c.clock { c.phase = .Over }
+            if until <= c.clock {
+                c.phase = .Over
+                abandon_unsent(mut c.recovery)
+            }
             return
         }
         .Open => {}

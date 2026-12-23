@@ -45,14 +45,15 @@ priv fn add_peer_id(mut p: PeerIds, new: PeerId, retire_prior_to: u64) fails { T
     // A peer that chose an empty ID can't change it.
     if current_id(p).len() == 0 { fail .ProtocolViolation }
     if new.sequence < p.retire_prior_to { return retire_id(mut p, new.sequence)? }
+    let is_known = false
     for known in p.active {
         if known.sequence != new.sequence && known.id != new.id { continue }
         // The same frame can arrive twice, but an ID or number can't stand for two things.
         if known.sequence != new.sequence || known.id != new.id { fail .ProtocolViolation }
         if known.reset_token is .Some(_) && known.reset_token != new.reset_token { fail .ProtocolViolation }
-        return
+        is_known = true
     }
-    p.active.push(new)
+    if !is_known { p.active.push(new) }
     if retire_prior_to > p.retire_prior_to {
         p.retire_prior_to = retire_prior_to
         let i: u64 = 0
