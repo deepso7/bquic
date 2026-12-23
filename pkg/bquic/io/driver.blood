@@ -73,12 +73,12 @@ priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time
 priv fn send_batches<E: Engine + ?Discard>(mut d: Driver<E>) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     // Drops what may no longer go out.
     d.engine.count_sent(mut d.socket.unsent, 0, instant())
-    d.socket.blocked = false
+    d.socket.blocked = .None
     for _ in 0..BATCHES_PER_TURN {
         if !d.engine.fill(mut d.socket.unsent, instant()) { return false }
         let count = send_unsent(mut d.socket)?
         d.engine.count_sent(mut d.socket.unsent, count, instant())
-        if d.socket.blocked { return false }
+        if d.socket.blocked is .Some(_) { return false }
     }
     true
 }

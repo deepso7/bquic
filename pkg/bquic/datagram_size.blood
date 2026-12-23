@@ -8,7 +8,8 @@
 /// size, and up to three probes are sent, as in RFC 8899. After a loss that counts comes a size that fits nearly
 /// everywhere. That is because `std` can't forbid IP to split datagrams. Linux does forbid it at first, and a
 /// probe that is too large is lost. But if a router says why, Linux knows the limit from then on and splits
-/// what is larger. The next probe that is too large would arrive in pieces, and prove nothing.
+/// what is larger. The next probe that is too large would arrive in pieces, and prove nothing. `bquic.io.tune` does
+/// forbid it, so with that a size could be tried again. But the engine isn't told, and one try is right for both.
 ///
 /// Later the path may carry less than it did. Then the large packets are lost and small ones still arrive.
 /// `LargeLosses` notices, and we go back to `BASE_DATAGRAM` and search again.
@@ -69,6 +70,21 @@ priv fn next_size(s: SizeSearch, size: u64) -> Option<u64> {
     let next = if s.lost is .Some(lost) { smaller_size(lost) } else if size < ETHERNET_DATAGRAM { std.num.min<u64>(s.most, ETHERNET_DATAGRAM) } else { s.most }
     if next > size { .Some(next) } else { .None }
 }
+
+/// The sizes that datagrams usually have when there is enough to send, on one path or another.
+priv fn usual_sizes(most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for size in [BASE_DATAGRAM, TUNNEL_DATAGRAM, ETHERNET_DATAGRAM, most] {
+        if size <= most && !out.contains(size) { out.push(size) }
+    }
+    out
+}
+
+/// Those of a connection, for a driver that can send many datagrams of one size at once.
+pub fn Connection.datagram_sizes(c: Connection) -> Vec<u64> { usual_sizes(c.sizes.most) }
+
+/// Those of all connections.
+pub fn Endpoint.datagram_sizes(e: Endpoint) -> Vec<u64> { usual_sizes(new_search(e.max_datagram).most) }
 
 /// What to try once a probe of `lost` bytes was lost.
 priv fn smaller_size(lost: u64) -> u64 {

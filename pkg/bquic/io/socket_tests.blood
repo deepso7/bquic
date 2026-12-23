@@ -1,0 +1,176 @@
+/// Batches: which datagrams go out in one call, and what happens when the system won't have them.
+namespace bquic.io
+
+priv fn to_port(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+
+/// Datagrams one after the other, of these lengths and to these ports.
+priv fn datagrams(of: [(u64, u16)]) -> Vec<bquic.Datagram> {
+    let out: Vec<bquic.Datagram> = []
+    let at: u64 = 0
+    for (len, port) in of {
+        out.push(bquic.Datagram { at, len, peer: to_port(port) })
+        at += len
+    }
+    out
+}
+
+/// How the datagrams divide into runs.
+priv fn runs(items: [bquic.Datagram]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(run_length(items, i))
+        i += out[out.len() - 1]
+    }
+    out
+}
+
+test "only datagrams that the system would split as they were go out together" {
+    let full = (1200u64, 1u16)
+    assert runs(datagrams([full, full, full])) == [3]
+    // A shorter one can only be the last.
+    assert runs(datagrams([full, (50, 1), full, full])) == [2, 2]
+    assert runs(datagrams([(50, 1), full])) == [1, 1]
+    // Another peer, and a longer one, such as a size probe.
+    assert runs(datagrams([full, (1200, 2), (1200, 2)])) == [1, 2]
+    assert runs(datagrams([full, full, (1452, 1), (1452, 1)])) == [2, 2]
+    // One was taken out of the batch.
+    let gap = datagrams([full, full, full, full])
+    let _ = gap.try_remove(1)
+    assert runs(gap) == [1, 2]
+    // And where the short one of 50 and the gap make up for a full one.
+    let even = datagrams([full, (50, 1), (1150, 1), full])
+    let _ = even.try_remove(2)
+    assert runs(even) == [2, 1]
+    // As many as fit in the longest datagram there is, which 1200 divides into 54 and 1452 into 45.
+    for (len, expected) in [(1200u64, [54u64, 46, 0]), (1452, [45, 45, 10])] {
+        let many: Vec<(u64, u16)> = []
+        for _ in 0..100 { many.push((len, 1)) }
+        assert runs(datagrams(many)) == [n for n in expected if n > 0]
+    }
+}
+
+/// A system that splits what is longer than `size`, as Linux does, or fails with `code`.
+priv layer Splitter(size: u64, code: i32): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() <= size { return std.sys.Net.send_to(fd, addr, bytes)? }
+        if code != 0 { fail std.sys.io_of(code, "") }
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min<u64>(at + size, bytes.len())
+            let _ = std.sys.Net.send_to(fd, addr, bytes[at..end])?
+            at = end
+        }
+        bytes.len()
+    }
+    ..
+}
+
+/// A socket like one that was tuned, but with a port of its own for batches of 1200.
+priv fn split_socket() -> Socket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let s = bind_socket(to_port(0))?
+    errdefer close_socket(move s)
+    let fd = std.sys.bind_udp(to_port(0))?
+    add_outlet(mut s, move fd, 1200)
+    s
+}
+
+/// Has six datagrams sent to `port`, the last of them short. Returns how many are dealt with.
+priv fn send_six(mut s: Socket, port: u16) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let full = (1200u64, port)
+    s.unsent.items = datagrams([full, full, full, full, full, (50, port)])
+    s.unsent.bytes.clear()
+    for i in 0..6050 { s.unsent.bytes.push_byte((i / 1200).to_u8()) }
+    s.blocked = .None
+    send_unsent(mut s)?
+}
+
+/// The lengths of what arrived, if each datagram has the bytes it should.
+priv fn arrivals(mut to: Socket) -> Vec<u64> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let out: Vec<u64> = []
+    while out.len() < 6 && wait_for_socket(mut to, .Some(200_000_000))?.readable && read_arrived(mut to)? {
+        for d in to.arrived.items {
+            let bytes = to.arrived.bytes.view_of()[d.at..d.at + d.len]
+            let is_right = bytes.all({ b => b.to_u64() == out.len() % 6 })
+            out.push(if is_right { d.len } else { 0 })
+        }
+    }
+    out
+}
+
+priv const SIX: [u64; 6] = [1200, 1200, 1200, 1200, 1200, 50]
+
+test "a batch arrives as the datagrams it was made of" {
+    provide { std.sys.Host } { provide { Splitter(1200, 0) } {
+        let s = split_socket()?
+        defer close_socket(move s)
+        let to = bind_socket(to_port(0))?
+        defer close_socket(move to)
+        assert send_six(mut s, std.sys.Net.local_port(to.fd)?)? == 6
+        assert arrivals(mut to)? == SIX && s.refused.is_empty()
+    } }
+}
+
+test "datagrams go out one by one where the system won't have a batch" {
+    // It is too large for the link, for old kernels and new ones, or the device can't do it. Those are remembered.
+    // That the system is short of memory isn't.
+    for (code, lasts) in [(std.os.EINVAL, true), (std.os.EMSGSIZE, true), (std.os.EIO, true), (std.os.ENOBUFS, false)] {
+        provide { std.sys.Host } { provide { Splitter(1200, code) } {
+            let s = split_socket()?
+            defer close_socket(move s)
+            let to = bind_socket(to_port(0))?
+            defer close_socket(move to)
+            let port = std.sys.Net.local_port(to.fd)?
+            for _ in 0..3 {
+                assert send_six(mut s, port)? == 6
+                assert arrivals(mut to)? == SIX
+            }
+            assert s.refused.len() == (if lasts { 1 } else { 0 })
+            // Only for this peer.
+            let first = datagrams([(1200, port), (1200, 1), (1232, port)])
+            assert outlet_for(s, first[0]).is_none() == lasts && outlet_for(s, first[1]) == .Some(1) && outlet_for(s, first[2]) is .None
+        } }
+    }
+}
+
+test "no more peers are remembered than there is room for" {
+    provide { std.sys.Host } {
+        let s = split_socket()?
+        defer close_socket(move s)
+        for port in 1..100 { note_refusal(mut s, bquic.Datagram { at: 0, len: 1200, peer: to_port(port.to_u16()) }, .Invalid) }
+        assert s.refused.len() == MAX_REFUSALS
+        assert outlet_for(s, bquic.Datagram { at: 0, len: 1200, peer: to_port(99) }) is .None
+        assert outlet_for(s, bquic.Datagram { at: 0, len: 1200, peer: to_port(1) }) is .Some(_)
+    }
+}
+
+test "when the socket for batches is full, that one is waited for" {
+    provide { std.sys.Host } { provide { Splitter(1200, std.os.EAGAIN) } {
+        let s = split_socket()?
+        defer close_socket(move s)
+        assert send_six(mut s, 9)? == 0 && s.blocked == .Some(1)
+        // It has room all the time, so this doesn't wait.
+        let _ = wait_for_socket(mut s, .Some(5_000_000_000))?
+        assert s.watched == .Some(1)
+        assert s.ready.any({ e => e.token == outlet_token(1) && e.writable })
+        s.blocked = .None
+        let _ = wait_for_socket(mut s, .Some(1_000_000))?
+        assert s.watched is .None && s.ready.is_empty()
+    } }
+}
+
+test "what arrives is read, whichever socket it comes in on" {
+    provide { std.sys.Host } {
+        let s = split_socket()?
+        defer close_socket(move s)
+        let from = std.sys.bind_udp(to_port(0))?
+        defer std.sys.Net.close_quiet(move from)
+        for (number, text) in [(0u64, "first"), (1, "second")] {
+            let port = if number == 0 { std.sys.Net.local_port(s.fd)? } else { std.sys.Net.local_port(s.outlets[0].fd)? }
+            let _ = std.sys.Net.send_to(from, to_port(port), std.bytes.of_str(text))?
+            assert wait_for_socket(mut s, .Some(5_000_000_000))?.readable && read_arrived(mut s)?
+            assert s.readable == [number] && s.arrived.bytes.view_of().eq(std.bytes.of_str(text)) && s.arrived.items.len() == 1
+            assert !wait_for_socket(mut s, .Some(0))?.readable
+        }
+    }
+}

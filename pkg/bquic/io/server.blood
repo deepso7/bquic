@@ -192,17 +192,18 @@ pub fn Server.connection_count(v: Server) -> u64 { v.driver.engine.connection_co
 /// Where the server listens.
 pub fn Server.address(v: Server) -> std.sys.SocketAddr { v.address }
 
-/// The UDP socket, for options that `std.sys.Net` has no call for. Don't read, write or connect it.
-///
-/// Linux gives a socket room for about 100 datagrams, and drops more if they come while the program is busy.
-/// On long or busy paths that costs much of the speed. An application whose `package.blood` has
-/// `ffi: Ffi {}` can ask for more. Linux grants up to `net.core.rmem_max`:
-///
-/// ```blood
-/// std.os.set_option(server.socket(), std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4_000_000)?
-/// ```
-///
-/// That needs `std.os.Libc`, which only `main` can `provide`.
+/// The sizes that datagrams usually have when there is much to send, on one path or another. For `bquic.io.tune`.
+pub fn Server.datagram_sizes(v: Server) -> Vec<u64> { v.driver.engine.datagram_sizes() }
+
+/// Hands over a socket that sends batches: the system splits what is written to it into datagrams of `size` bytes,
+/// and it has the same address as `socket`. For `bquic.io.tune`, which makes such sockets on Linux.
+pub fn Server.add_batch_socket(mut v: Server, move fd: std.os.Fd, size: u64) needs { std.sys.Net, std.sys.Poll } { add_outlet(mut v.driver.socket, move fd, size) }
+
+/// How many of those there are.
+pub fn Server.batch_socket_count(v: Server) -> u64 { v.driver.socket.outlets.len_linear() }
+
+/// The UDP socket, for options that `std.sys.Net` has no call for. `bquic.io.tune` sets those that matter for speed.
+/// Don't read, write or connect it. There can be more beside it, for batches, which options set here don't reach.
 pub fn Server.socket(v: Server) -> view std.os.Fd { v.driver.socket.fd }
 
 /// Has a client acknowledge something, which puts off the idle timeout on both sides.
