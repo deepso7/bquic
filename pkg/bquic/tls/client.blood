@@ -16,10 +16,6 @@ namespace bquic.tls
 /// The most bytes the offered application protocols may take in ClientHello.
 priv const MAX_ALPN_LEN: u64 = 4096
 
-/// The encryption level CRYPTO bytes travel at (RFC 9001 section 4.1.4). There is no 0-RTT.
-@derive(Copy, Eq, Show)
-pub enum Level { Initial, Handshake, OneRtt }
-
 /// What a client asks of one connection. The server's certificate is always checked.
 pub struct ClientConfig {
     /// The name the certificate must cover, from `tls.ServerName.parse`.
@@ -57,27 +53,6 @@ pub struct Peer {
     pub chain_len: u8
     /// When the server's certificate expires, in Unix seconds.
     pub not_after: i64
-}
-
-/// Both sides' secrets for one level.
-pub linear struct LevelSecrets {
-    /// What we send with.
-    pub client: bquic.TrafficSecret
-    /// What the server sends with.
-    pub server: bquic.TrafficSecret
-}
-
-/// Splits the pair into `(client, server)`, each to be wiped on its own.
-pub fn LevelSecrets.into_parts(move s: LevelSecrets) -> (bquic.TrafficSecret, bquic.TrafficSecret) {
-    let LevelSecrets { client, server } = s
-    (move client, move server)
-}
-
-/// Zeroes both secrets and frees them.
-pub fn LevelSecrets.wipe(move s: LevelSecrets) {
-    let LevelSecrets { client, server } = s
-    client.wipe()
-    server.wipe()
 }
 
 /// The message a handshake waits for.
@@ -244,11 +219,6 @@ pub fn ClientHandshake.take_output(mut h: ClientHandshake, level: Level, mut out
     }
 }
 
-priv fn move_bytes(mut from: std.bytes.Bytes, mut out: std.bytes.Bytes) {
-    out.push_bytes(from)
-    from.clear()
-}
-
 /// Takes the secrets for `level`, once. Those for `.Handshake` are ready after ServerHello, and
 /// those for `.OneRtt` when the handshake completes, not before (RFC 9001 section 5.7). Initial
 /// secrets come from `bquic.InitialSecrets`.
@@ -295,17 +265,6 @@ priv fn wipe_handshake_secrets(mut st: State) {
     st.transcript.zeroize()
 }
 
-priv fn set_secrets(mut slot: Option<LevelSecrets>, move value: Option<LevelSecrets>) {
-    end_secrets(std.mem.replace(mut slot, move value))
-}
-
-priv fn end_secrets(move secrets: Option<LevelSecrets>) {
-    match move secrets {
-        .Some(pair) => pair.wipe()
-        .None => {}
-    }
-}
-
 /// Consumes the linear parts of a state `wipe_state` has zeroed.
 priv fn end_state(move st: State) {
     let State { transcript, schedule, handshake_secrets, one_rtt_secrets, .. } = st
@@ -337,34 +296,16 @@ priv fn expects(st: State, ty: u8) -> bool {
     }
 }
 
-/// Takes `bytes` one message at a time. A message's type is judged from its first byte and its
-/// length from its fourth, so nothing beyond the cap is ever buffered, and how the bytes were split
-/// can't change the outcome.
+/// Takes `bytes` one message at a time. A message's type is judged from its first byte, so how the
+/// bytes were split can't change the outcome.
 priv fn read_messages(mut st: State, level: Level, bytes: [u8]) fails { HandshakeError } {
     let at: u64 = 0
     while at < bytes.len() {
         // Also catches bytes left over when a message moved the handshake to the next level.
         if level != reading_level(st.phase) { fail .WrongLevel }
         if st.inbox.is_empty() && !expects(st, bytes[at]) { fail broken(.UnexpectedMessage) }
-        let want = if st.inbox.len() < 4 { 4 } else { message_len(st.inbox) }
-        let n = std.num.min(want - st.inbox.len(), bytes.len() - at)
-        st.inbox.push_bytes(bytes[at..at + n])
-        at += n
-        if st.inbox.len() == 4 { check_message_len(st)? }
-        if st.inbox.len() >= 4 && st.inbox.len() == message_len(st.inbox) {
-            let msg = std.mem.replace(mut st.inbox, std.bytes.Bytes.new())
-            read_message(mut st, msg)?
-        }
+        if take_message(mut st.inbox, bytes, mut at)? is .Some(msg) { read_message(mut st, msg)? }
     }
-}
-
-/// How long the message starting with this 4-byte header is, header included.
-priv fn message_len(header: [u8]) -> u64 { 4 + std.bytes.load_u24_be(header, 1).to_u64() }
-
-priv fn check_message_len(st: State) fails { HandshakeError } {
-    let ty = st.inbox.byte(0)
-    let len = message_len(st.inbox) - 4
-    if len > max_body_len(ty) { fail broken(if ty == CERTIFICATE { .ChainTooLarge } else { .Decode }) }
 }
 
 priv fn read_message(mut st: State, msg: [u8]) fails { HandshakeError } {
@@ -387,37 +328,10 @@ priv fn read_message(mut st: State, msg: [u8]) fails { HandshakeError } {
     }
 }
 
-/// Fills `out` with randomness of its own for `label`: HKDF-Expand with the seed as its key.
-priv fn expand_seed(seed: [u8; 32], label: str, mut out: [u8; 32]) {
-    tls.hkdf_expand(.Sha256, seed, label, mut out)
-}
-
-/// Writes our private key for `group`. It comes from the seed each time, so it's stored nowhere.
-priv fn private_key(seed: [u8; 32], group: tls.Group, mut out: [u8; 32]) {
-    if group is .X25519 {
-        expand_seed(seed, "x25519", mut out)
-        return
-    }
-    let i: u64 = 0
-    loop {
-        expand_seed(seed, "p256 $i", mut out)
-        // Almost always the first: 1 in 2^32 falls outside the curve's order.
-        if tls.p256_scalar_valid(out) { return }
-        i += 1
-    }
-}
-
 /// Queues a ClientHello for the state's group and adds it to the hellos.
 priv fn send_client_hello(mut st: State, cookie: [u8]) {
-    let key: [u8; 32] = [0; 32]
-    private_key(st.seed, st.group, mut key)
     let share = std.bytes.Bytes.with_capacity(65)
-    if st.group is .X25519 {
-        share.push_bytes(std.crypto.x25519_public(key))
-    } else {
-        tls.p256_public(key, mut share)
-    }
-    std.mem.volatile_zero(mut key)
+    push_public_key(st.seed, st.group, mut share)
     let start = st.hellos.len()
     push_client_hello(st.hello, st.group, share, cookie, mut st.hellos)
     st.initial_output.push_bytes(st.hellos.view_of()[start..])
@@ -465,59 +379,10 @@ priv fn on_retry_request(mut st: State, hello: ServerHello, msg: [u8]) fails { H
     if hello.cookie is .Some(body) { cookie.push_bytes(read_cookie(msg, body)?) }
     st.retried = true
     st.suite = .Some(hello.suite)
-    // The first ClientHello becomes a message holding its hash (RFC 8446 section 4.4.1).
-    let hash = hello.suite.hash()
-    let digest: [u8; 64] = [0; 64]
-    tls.hash_into(hash, st.hellos, mut digest[..hash.len()])
-    st.hellos.clear()
-    st.hellos.push_byte(MESSAGE_HASH)
-    st.hellos.push_u24_be(hash.len().to_u32())
-    st.hellos.push_bytes(digest[..hash.len()])
+    let first = std.mem.replace(mut st.hellos, std.bytes.Bytes.new())
+    push_message_hash(hello.suite.hash(), first, mut st.hellos)
     st.hellos.push_bytes(msg)
     send_client_hello(mut st, cookie)
-}
-
-/// Moves the schedule to the Handshake Secret with the (EC)DHE secret (RFC 8446 sections 7.1 and
-/// 7.4). It doesn't return that secret: Blood leaves a copy behind when a function that can fail
-/// returns one by value.
-priv fn enter_handshake(mut schedule: tls.KeySchedule, seed: [u8; 32], group: tls.Group, share: [u8]) fails { HandshakeError } {
-    if share.len() != group.share_len() { fail broken(.BadKeyShare) }
-    let key: [u8; 32] = [0; 32]
-    defer std.mem.volatile_zero(mut key)
-    private_key(seed, group, mut key)
-    if group is .X25519 {
-        let out: [u8; 32] = [0; 32]
-        defer std.mem.volatile_zero(mut out)
-        // Refuses an all-zero result (RFC 8446 section 7.4.2).
-        try {
-            std.crypto.x25519_shared_into(key, tls.array32(share), mut out)?
-        } catch {
-            _ => fail broken(.BadKeyShare)
-        }
-        schedule.enter_handshake(tls.Secret32.from_array(out))
-    } else {
-        // `tls` has no public form of this that writes in place.
-        let shared = try { tls.p256_shared(key, share)? } catch { tls.BadKeyShare { .. } => fail broken(.BadKeyShare) }
-        schedule.enter_handshake(move shared)
-    }
-}
-
-/// Derives both sides' secrets from the schedule over the messages so far (RFC 8446 section 7.1).
-priv fn derive_pair(schedule: tls.KeySchedule, transcript: tls.Sha2, client_label: str, server_label: str, mut client: [u8; 48], mut server: [u8; 48]) {
-    let len = transcript.alg().len()
-    let digest: [u8; 64] = [0; 64]
-    transcript.finish_into(mut digest[..len])
-    schedule.derive(client_label, digest[..len], mut client[..len])
-    schedule.derive(server_label, digest[..len], mut server[..len])
-}
-
-priv fn level_secrets(suite: tls.CipherSuite, client: [u8; 48], server: [u8; 48]) -> LevelSecrets fails { HandshakeError } {
-    let len = suite.hash().len()
-    LevelSecrets { client: traffic_secret(suite, client[..len])?, server: traffic_secret(suite, server[..len])? }
-}
-
-priv fn traffic_secret(suite: tls.CipherSuite, bytes: [u8]) -> bquic.TrafficSecret fails { HandshakeError } {
-    try { bquic.TrafficSecret.new(suite, bytes)? } catch { bquic.BadSecretLength { .. } => fail broken(.InternalError) }
 }
 
 priv fn on_encrypted_extensions(mut st: State, msg: [u8]) fails { HandshakeError } {

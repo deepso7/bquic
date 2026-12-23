@@ -42,7 +42,7 @@ priv const DOWNGRADE: [u8; 7] = b"DOWNGRD"
 /// At most this many certificates in one Certificate message.
 priv const MAX_CERTIFICATES: u64 = 32
 
-/// The longest body accepted for each message, which caps what a server can make us buffer.
+/// The longest body accepted for each message, which caps what a peer can make us buffer.
 priv fn max_body_len(ty: u8) -> u64 {
     match ty {
         // Most of a HelloRetryRequest is its cookie.
@@ -120,6 +120,42 @@ priv fn misplaced(ty: u16, sent_name: bool) -> HandshakeError {
         EXT_SERVER_NAME if sent_name => broken(.IllegalParameter)
         _ => broken(.UnsupportedExtension)
     }
+}
+
+/// How long the message starting with this 4-byte header is, header included.
+priv fn message_len(header: [u8]) -> u64 { 4 + std.bytes.load_u24_be(header, 1).to_u64() }
+
+/// Moves bytes from `bytes[at..]` into `inbox` until it holds one whole message, and returns that.
+/// The length is judged from the header, so nothing beyond `max_body_len` is ever buffered.
+priv fn take_message(mut inbox: std.bytes.Bytes, bytes: [u8], mut at: u64) -> Option<std.bytes.Bytes> fails { HandshakeError } {
+    while at < bytes.len() {
+        let want = if inbox.len() < 4 { 4 } else { message_len(inbox) }
+        let n = std.num.min(want - inbox.len(), bytes.len() - at)
+        inbox.push_bytes(bytes[at..at + n])
+        at += n
+        if inbox.len() == 4 {
+            let ty = inbox.byte(0)
+            if message_len(inbox) - 4 > max_body_len(ty) { fail broken(if ty == CERTIFICATE { .ChainTooLarge } else { .Decode }) }
+        }
+        if inbox.len() >= 4 && inbox.len() == message_len(inbox) { return .Some(std.mem.replace(mut inbox, std.bytes.Bytes.new())) }
+    }
+    .None
+}
+
+/// Moves everything in `from` to the end of `out`.
+priv fn move_bytes(mut from: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    out.push_bytes(from)
+    from.clear()
+}
+
+/// Appends the message that stands for the first ClientHello in the transcript after a
+/// HelloRetryRequest (RFC 8446 section 4.4.1).
+priv fn push_message_hash(hash: tls.HashAlg, client_hello: [u8], mut out: std.bytes.Bytes) {
+    let digest: [u8; 64] = [0; 64]
+    tls.hash_into(hash, client_hello, mut digest[..hash.len()])
+    out.push_byte(MESSAGE_HASH)
+    out.push_u24_be(hash.len().to_u32())
+    out.push_bytes(digest[..hash.len()])
 }
 
 /// Reserves a `width`-byte length and returns where the bytes it counts start.
@@ -323,7 +359,7 @@ priv fn read_encrypted_extensions(msg: [u8], offered: Vec<str>, sent_name: bool)
             }
             EXT_SUPPORTED_GROUPS => {
                 keep(mut groups, body)?
-                read_codes(msg, body)?
+                let _ = read_codes(msg, body, 2)?
             }
             EXT_ALPN => keep(mut alpn, body)?
             EXT_QUIC_TRANSPORT_PARAMETERS => keep(mut transport, body)?
@@ -335,12 +371,13 @@ priv fn read_encrypted_extensions(msg: [u8], offered: Vec<str>, sent_name: bool)
     ServerExtensions { alpn: read_alpn(msg, chosen, offered)?, transport_parameters }
 }
 
-/// Checks a list of 16-bit codes that fills its extension.
-priv fn read_codes(msg: [u8], body: Reader) fails { HandshakeError } {
+/// Reads a list of 16-bit codes that fills its extension, led by its length in `width` bytes.
+priv fn read_codes(msg: [u8], body: Reader, width: u64) -> Reader fails { HandshakeError } {
     let r = body
-    let list = take_vec(mut r, msg, 2)?
+    let list = take_vec(mut r, msg, width)?
     finish(r)?
     if left(list) == 0 || left(list) % 2 != 0 { fail broken(.Decode) }
+    list
 }
 
 /// Finds the one protocol the server named among those we offered (RFC 7301 section 3.1).
@@ -373,7 +410,7 @@ priv fn read_certificate_request(msg: [u8]) fails { HandshakeError } {
         let body = take_vec(mut extensions, msg, 2)?
         types.push(ty)
         if ty == EXT_SIGNATURE_ALGORITHMS {
-            read_codes(msg, body)?
+            let _ = read_codes(msg, body, 2)?
         } else if misplaced(ty, true) == broken(.IllegalParameter) || ty == EXT_EARLY_DATA {
             fail broken(.IllegalParameter)
         }

@@ -2,9 +2,9 @@
 
 ## Blood
 
-`pkg/bquic/aes.blood` is adapted from `std/crypto/aes.blood`, and `pkg/bquic/tls/message.blood` and
-`pkg/bquic/tls/client.blood` from `pkg/tls/handshake.blood`, `pkg/tls/handshake/client.blood` and
-`pkg/tls/handshake/wire.blood`, in [Blood](https://github.com/anomalyco/blood) at commit
+`pkg/bquic/aes.blood` is adapted from `std/crypto/aes.blood`, and `client.blood`, `message.blood` and
+`secrets.blood` in `pkg/bquic/tls` from `pkg/tls/handshake.blood`, `pkg/tls/handshake/client.blood`
+and `pkg/tls/handshake/wire.blood`, in [Blood](https://github.com/anomalyco/blood) at commit
 `5bb951ca797fef0d9739e72dbc77c32522b5405b`.
 
 ```
