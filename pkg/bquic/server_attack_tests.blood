@@ -1,0 +1,389 @@
+/// `Endpoint` under attack, while an honest client is in the middle of something.
+///
+/// The attacker completes handshakes, forges any packet of its own, repeats, cuts and joins those of others,
+/// and gives any address as its own. But what is sent to a victim's address never reaches it. So a victim
+/// can never be proven to be there, whatever the server believes.
+namespace bquic
+
+/// What was seen of a connection of the server's.
+@derive(Copy)
+priv struct Known {
+    priv id: ConnId
+    /// Which connection it was at first.
+    priv original: ConnectionId
+    priv ended: bool = false
+}
+
+priv linear struct Attack {
+    priv n: TestNet
+    /// What was sent to and by those who never asked for anything.
+    priv victims: Vec<Ledger>
+    priv known: Vec<Known> = []
+    /// Datagrams from the network, to use again.
+    priv copies: Vec<Vec<u8>> = []
+    /// Packets that the attacker sends later.
+    priv held: Vec<Vec<u8>> = []
+    /// What reaches the server together.
+    priv arriving: Batch
+    /// The newest client of the attacker. Client 0 is the honest one.
+    priv crook: u64 = 0
+    /// Whether its real clients say nothing, so that only what is forged says where they are.
+    priv is_quiet: bool = false
+    /// Whether it only uses one address of its own and one of a victim.
+    priv is_narrow: bool = false
+    /// Whether the attack is over.
+    priv is_over: bool = false
+}
+
+priv fn victim_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((30_000 + k).to_u16()) }
+
+/// Where the attacker does receive.
+priv fn own_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((20_000 + k).to_u16()) }
+
+priv fn any_address(mut t: std.Tape, a: Attack) -> std.sys.SocketAddr {
+    if a.is_narrow { return if t.bool() { own_address(0) } else { victim_address(0) } }
+    match t.pick(7) {
+        0 | 1 | 2 => own_address(t.pick(3))
+        3 | 4 | 5 => victim_address(t.pick(2))
+        _ => a.n.guests.view_linear()[0].address
+    }
+}
+
+priv fn accuse(mut a: Attack, what: str) { if !a.n.faults.contains(what) { a.n.faults.push(what.clone()) } }
+
+/// Hands over what waits, so that the server has it all at once.
+priv fn hand_over(mut a: Attack) {
+    a.n.server.receive(mut a.arriving, at_ms(a.n.ms))
+    a.arriving.bytes.clear()
+    a.arriving.items.clear()
+}
+
+priv fn send_from(mut t: std.Tape, mut a: Attack, from: std.sys.SocketAddr, bytes: [u8]) {
+    for v in mut a.victims { if v.address == from { v.to_server += bytes.len() } }
+    a.arriving.items.push(Datagram { at: a.arriving.bytes.len(), len: bytes.len(), peer: from })
+    a.arriving.bytes.push_bytes(bytes)
+    if a.is_over || t.pick(4) != 3 { hand_over(mut a) }
+}
+
+priv fn server_acts(mut t: std.Tape, mut a: Attack) {
+    hand_over(mut a)
+    // What was held back can be due at once, but not again and again.
+    for _ in 0..4 {
+        server_turn_among(mut t, mut a)
+        if a.n.blocked_until > a.n.ms || !(a.n.server.deadline() is .Some(at) && at <= at_ms(a.n.ms)) { return }
+    }
+    accuse(mut a, "a deadline that stays in the past")
+}
+
+/// A turn of the server's driver, whose application may be slow to take events.
+priv fn server_turn_among(mut t: std.Tape, mut a: Attack) {
+    let now = at_ms(a.n.ms)
+    if a.n.server.deadline() is .Some(at) && at <= now { a.n.server.expire(now) }
+    let patience = if !a.is_over && t.pick(8) == 7 { t.pick(4) } else { std.u64.MAX }
+    while patience > 0 && a.n.server.event() is .Some((id, e)) {
+        patience -= 1
+        note_event(mut a, id, e)
+        host_takes(mut a.n.host, mut a.n.server, id, e)
+    }
+    a.n.server.sent(mut a.n.unsent, 0, now)
+    if a.n.blocked_until > a.n.ms { return }
+    let turns: u64 = 0
+    while a.n.server.transmit(mut a.n.unsent, now) {
+        turns += 1
+        if turns > 1000 { return accuse(mut a, "never stops sending") }
+        let count = a.n.unsent.items.len()
+        let blocks = happens(mut t, a.n.weather.block)
+        if blocks {
+            count = t.pick(count)
+            a.n.blocked_until = a.n.ms + 1 + t.pick(300)
+        }
+        for d in 0..count {
+            let to = a.n.unsent.items[d].peer
+            let bytes = datagram_bytes(a.n.unsent, d).to_vec()
+            for v in mut a.victims { if v.address == to { v.to_client += bytes.len() } }
+            keep_copy(mut a, bytes)
+            if !happens(mut t, a.n.weather.drop) { a.n.air.push(Flying { at: a.n.ms + 20 + t.pick(a.n.weather.jitter_ms + 1), client: 0, to_server: false, address: to, bytes }) }
+        }
+        a.n.server.sent(mut a.n.unsent, count, now)
+        if blocks { return }
+    }
+    for v in a.victims.clone() { if v.to_client > 3 * v.to_server { accuse(mut a, "a victim got ${v.to_client} bytes for ${v.to_server}") } }
+}
+
+/// The last few datagrams.
+priv fn keep_copy(mut a: Attack, bytes: Vec<u8>) {
+    if a.copies.len() >= 30 { a.copies.drop_front(10) }
+    a.copies.push(bytes.clone())
+}
+
+priv fn note_event(mut a: Attack, id: ConnId, e: Event) {
+    let at: Option<u64> = .None
+    for i in 0..a.known.len() { if a.known[i].id == id { at = .Some(i) } }
+    if e is .Connected {
+        if at is .Some(_) { return accuse(mut a, "connected twice") }
+        let .Some(c) = a.n.server.connection(id) else { return accuse(mut a, "an event of nobody's") }
+        let original = c.original_id
+        a.known.push(Known { id, original })
+        return
+    }
+    let .Some(i) = at else { return accuse(mut a, "an event before Connected") }
+    if a.known[i].ended { return accuse(mut a, "an event after Closed") }
+    if e is .Closed(cause) {
+        a.known[i].ended = true
+        // That is a fault of ours.
+        if cause is .Transport { error: .InternalError, by_peer: false, .. } { accuse(mut a, "an internal error") }
+    }
+}
+
+/// Names mean what they meant, or nothing.
+priv fn check_names(mut a: Attack) {
+    for i in 0..a.known.len() {
+        let k = a.known[i]
+        let found: Option<ConnectionId> = if a.n.server.connection(k.id) is .Some(c) { .Some(c.original_id) } else { .None }
+        if found is .Some(id) && id != k.original { accuse(mut a, "a name that means another connection") }
+        if found is .None && !k.ended { accuse(mut a, "a connection gone without a word") }
+    }
+}
+
+/// When something happens next, to those who still act.
+priv fn when_next(a: Attack) -> u64 {
+    if !a.is_quiet { return next_time(a.n) }
+    let next = std.u64.MAX
+    for d in a.n.air { next = std.num.min<u64>(next, d.at) }
+    if a.n.guests.view_linear()[0].c.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+    if !a.n.guests.view_linear()[0].unsent.items.is_empty() { next = std.num.min<u64>(next, a.n.guests.view_linear()[0].blocked_until) }
+    if a.n.server.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+    if !a.n.unsent.items.is_empty() { next = std.num.min<u64>(next, a.n.blocked_until) }
+    next
+}
+
+/// Everyone has a turn, and then something arrives or time goes on, by `most` at most.
+priv fn go_on(mut t: std.Tape, mut a: Attack, most: u64) {
+    for k in 0..a.n.guests.len_linear() { if k == 0 || !a.is_quiet { guest_turn(mut t, mut a.n, k) } }
+    server_acts(mut t, mut a)
+    a.n.ms = std.num.min<u64>(std.num.max<u64>(a.n.ms, when_next(a)), a.n.ms + most)
+    let i: u64 = 0
+    while i < a.n.air.len() {
+        if a.n.air[i].at > a.n.ms {
+            i += 1
+            continue
+        }
+        let d = a.n.air.try_remove(i) ?? return
+        if d.to_server {
+            keep_copy(mut a, d.bytes)
+            send_from(mut t, mut a, d.address, d.bytes)
+            continue
+        }
+        // A victim has no use for it, and tells nobody.
+        if d.address == victim_address(0) || d.address == victim_address(1) { continue }
+        for k in 0..a.n.guests.len_linear() { if a.n.guests[k].address == d.address { a.n.guests[k].c.receive(mut one_datagram(d.bytes), at_ms(a.n.ms)) } }
+    }
+    hand_over(mut a)
+}
+
+/// Frames that are odd but allowed, so that the connection lives on.
+priv fn draw_mild_frames(mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..1 + t.pick(3) {
+        match t.pick(6) {
+            0 | 1 => out.push(1u8)
+            2 => out.push_bytes(b"\x1a12345678")
+            3 => out.push_bytes(b"\x1b12345678")
+            4 => out.push_bytes(new_id_frame(1, 0, 1))
+            _ => out.push_bytes(Vec.filled(t.pick([60u64, 60, 1100][t.pick(3)]), 0u8))
+        }
+    }
+    if out.is_empty() { out.push(1u8) }
+    out
+}
+
+/// An application that uses names it should have forgotten.
+priv fn misuse_names(mut t: std.Tape, mut a: Attack) {
+    if a.known.is_empty() { return }
+    let k = a.known[t.pick(a.known.len())]
+    let s = Stream { id: t.pick(12) }
+    let is_honest = k.original == a.n.guests[0].c.original_id
+    let now = at_ms(a.n.ms)
+    let buf = std.bytes.Bytes.new()
+    let _ = a.n.server.with(k.id) { mut c =>
+        match t.pick(8) {
+            0 => c.ping()
+            1 => c.update_keys()
+            2 => if !is_honest { c.close(1 << 40, "gone", now) }
+            3 => if !is_honest { c.abandon(s, 3) }
+            4 | 6 | 7 => if !is_honest {
+                let s: Option<Stream> = try c.open(.Uni)
+                if s is .Some(s) { let _ = c.write(s, Vec.filled(30_000, 1u8)) ?? 0 }
+            }
+            5 => if !is_honest { let _ = c.write(s, b"what?") ?? 0 }
+            _ => if !is_honest { let _ = c.read(s, mut buf, 100) ?? Read { len: 0, fin: true } }
+        }
+    }
+}
+
+priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
+    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, Unencodable } {
+    // With a long chain the server has more to say than it may.
+    let is_long = t.bool()
+    let config = if is_long { long_server_config()? } else { test_server_config()? }
+    config.max_connections = 3 + t.pick(8)
+    config.max_handshakes = 2 + t.pick(4)
+    config.handshake_timeout = std.time.seconds(10)
+    let a = Attack { n: new_net(move config)?, victims: [Ledger { address: victim_address(0) }, Ledger { address: victim_address(1) }], arriving: Batch.new() }
+    defer wipe_attack(move a)
+    a.n.has_long_chain = is_long
+    join(mut a.n, App { count: 2, up: 40_000, down: 40_000 }, Limits {}, 0)?
+    for _ in 0..20 { if !a.n.guests[0].c.is_confirmed() { go_on(mut no_chance(), mut a, 1000) } }
+    if t.bool() {
+        a.crook = join(mut a.n, App {}, Limits {}, 0)?
+        a.n.guests[1].address = own_address(0)
+        for _ in 0..20 { if !a.n.guests[1].c.is_confirmed() { go_on(mut no_chance(), mut a, 1000) } }
+    }
+    let hellos: Vec<Vec<u8>> = []
+    for k in 0..4 { hellos.push(first_datagrams(200 + k, 0)?[0].clone()) }
+    let allowed = t.draw<u64>()
+    // Moves and little else, so that the limits of a new address are met in every way.
+    a.is_narrow = t.bool()
+    if a.is_narrow && a.crook > 0 {
+        a.is_quiet = true
+        // Large numbers make for long ACKs.
+        let far: Option<Vec<u8>> = try forge_from_guest(mut a.n, a.crook, b"\x01", 1 << 30)
+        if far is .Some(bytes) { send_from(mut t, mut a, own_address(0), bytes) }
+    }
+    for i in 0..steps {
+        let action = if a.is_narrow { [0u64, 5, 7, 7, 9, 9, 16, 18][t.pick(8)] } else { t.pick(24) }
+        if (allowed >> action) & 1 == 0 { action = 0 }
+        t.show("action", action)
+        let k = a.crook
+        match action {
+            5 => a.is_quiet = !a.is_quiet
+            6 | 7 | 8 => if k > 0 && a.n.guests[k].c.keys[2] is .Some(_) {
+                let gap: u64 = if t.pick(20) == 19 { 1 << 30 } else { 0 }
+                let bytes: Option<Vec<u8>> = try forge_from_guest(mut a.n, k, draw_mild_frames(mut t), gap)
+                if bytes is .Some(bytes) {
+                    if t.pick(3) == 2 { a.held.push(bytes.clone()) } else {
+                        let from = any_address(mut t, a)
+                        send_from(mut t, mut a, from, bytes)
+                    }
+                }
+            }
+            9 => if a.held.len() > 0 {
+                let bytes = a.held.try_remove(t.pick(a.held.len())) ?? []
+                let from = any_address(mut t, a)
+                send_from(mut t, mut a, from, bytes)
+            }
+            10 => if k > 0 && hostile_datagram(mut t, mut a.n, k) is .Some(bytes) {
+                let from = any_address(mut t, a)
+                send_from(mut t, mut a, from, bytes)
+            }
+            11 | 12 => if a.copies.len() > 0 {
+                let bytes = a.copies[t.pick(a.copies.len())].clone()
+                match t.pick(5) {
+                    0 => bytes.truncate(1 + t.pick(bytes.len()))
+                    1 => bytes.push_bytes(a.copies[t.pick(a.copies.len())])
+                    2 => {
+                        let at = t.pick(bytes.len())
+                        bytes[at] = bytes[at] ^ (1 + t.pick(255)).to_u8()
+                    }
+                    _ => {}
+                }
+                let from = any_address(mut t, a)
+                send_from(mut t, mut a, from, bytes)
+            }
+            13 => {
+                let hello = hellos[t.pick(hellos.len())].clone()
+                let from = any_address(mut t, a)
+                send_from(mut t, mut a, from, hello)
+            }
+            14 => if k > 0 { a.n.guests[k].address = own_address(t.pick(3)) }
+            15 => if a.n.guests.len_linear() < 12 {
+                a.crook = join(mut a.n, App { count: t.pick(2), up: 3000, down: 3000 }, Limits {}, t.pick(2) * 30)?
+                a.n.guests[a.crook].address = if t.pick(4) == 3 { victim_address(0) } else { own_address(t.pick(3)) }
+            }
+            16 => misuse_names(mut t, mut a)
+            17 => if k > 0 { a.n.guests[k].c.close(t.pick(9), "", at_ms(a.n.ms)) }
+            18 => a.n.ms += t.pick([20u64, 200, 5000][t.pick(3)])
+            19 => {
+                // It looks like 1-RTT, sometimes even like one of a connection there is.
+                let bytes = Vec.filled(1 + t.pick(80), 0x41u8)
+                let i = t.pick(a.n.server.slots.len_linear() + 1)
+                if bytes.len() > 9 && i < a.n.server.slots.len_linear() && !a.n.server.slots[i].connection.is_empty_linear() {
+                    let id = connection_at(a.n.server, i).local_id
+                    for j in 0..8 { bytes[1 + j] = id.bytes[j] }
+                }
+                let from = any_address(mut t, a)
+                send_from(mut t, mut a, from, bytes)
+            }
+            20 => {
+                // Handshake packets for one that has no keys for them yet.
+                for i in 0..a.n.server.slots.len_linear() {
+                    if a.n.server.slots[i].connection.is_empty_linear() || !a.n.server.slots[i].is_new { continue }
+                    let c = connection_at(a.n.server, i)
+                    let to = c.local_id
+                    let from_id = c.peer_id ?? to
+                    let from = c.path.address
+                    let bytes = long_header(1, 0xe0, to.view_of(), from_id.view_of(), 1000)?
+                    std.bytes.store_u16_be_slice(mut bytes, 15 + from_id.len(), 0x4000 | (1000 - 17 - from_id.len()).to_u16())
+                    send_from(mut t, mut a, from, bytes)
+                }
+            }
+            21 => {
+                a.n.guests[0].address = std.sys.SocketAddr.localhost((40_000 + i).to_u16())
+                a.n.guests[0].c.ping()
+            }
+            22 => a.n.guests[0].c.update_keys()
+            23 => { a.n.weather = Weather { drop: t.pick(20), duplicate: t.pick(20), damage: t.pick(10), block: t.pick(20), jitter_ms: t.pick(100) } }
+            _ => go_on(mut t, mut a, 1000)
+        }
+        if t.pick(3) == 2 { server_acts(mut t, mut a) }
+        check_names(mut a)
+        check_endpoint(mut a.n)
+        if !a.n.faults.is_empty() { return a.n.faults.clone() }
+    }
+    // The attacker rests, and the honest client gets everything.
+    a.n.weather = Weather {}
+    a.is_over = true
+    a.is_quiet = true
+    let last_ping: u64 = 0
+    for _ in 0..4000 {
+        if app_is_done(a.n.guests[0].app) { break }
+        if a.n.ms > last_ping + 500 {
+            last_ping = a.n.ms
+            a.n.guests[0].c.ping()
+        }
+        go_on(mut no_chance(), mut a, 500)
+        if !a.n.faults.is_empty() { return a.n.faults.clone() }
+    }
+    if !app_is_done(a.n.guests[0].app) || a.n.guests[0].events != [.Connected] { accuse(mut a, "the honest client: ${std.text.show(a.n.guests[0].events)}") }
+    for f in a.n.guests[0].app.faults.clone() { accuse(mut a, f) }
+    for f in a.n.host.faults.clone() { accuse(mut a, f) }
+    // Everyone leaves, and nothing stays.
+    let now = at_ms(a.n.ms)
+    a.n.server.stop_accepting(now)
+    for id in a.n.server.open_connections() { a.n.server.with(id) { mut c => c.close(0, "", now) } }
+    a.n.blocked_until = 0
+    for _ in 0..200 {
+        server_acts(mut no_chance(), mut a)
+        a.n.ms = std.num.max<u64>(a.n.ms, ms_until(a.n.server.deadline() ?? break))
+    }
+    server_acts(mut no_chance(), mut a)
+    check_names(mut a)
+    check_endpoint(mut a.n)
+    let e = a.n.server
+    if e.connection_count() + e.handshakes + e.routes.len() + e.timers.heap.len() + e.loose.items.len() + queue_len(e.sending) + queue_len(e.speaking) + e.done.len() > 0 { accuse(mut a, "something is left") }
+    for k in a.known.clone() { if !k.ended { accuse(mut a, "a connection that never closed") } }
+    a.n.faults.clone()
+}
+
+priv fn wipe_attack(move a: Attack) {
+    let Attack { n, .. } = a
+    wipe_net(move n)
+}
+
+test "an attacker neither stops an honest client nor turns the server on others" {
+    verify.property(.{ seed: 1, trials: 40, name: "attack" }) { mut t =>
+        let faults: Option<Vec<str>> = try attack_run(mut t, 150)
+        if faults is .Some(f) { t.show("faults", std.text.join(f, "; ")) }
+        faults == .Some([])
+    }
+}
