@@ -1,0 +1,53 @@
+/// Putting received stream data back in order (RFC 9000 section 2.2).
+namespace bquic
+
+/// The most CRYPTO data held for one encryption level. It must be at least 4096 (RFC 9000 section
+/// 7.5), and a long certificate chain should fit.
+priv const MAX_CRYPTO_BUFFER: u64 = 65536
+
+/// Data past the limit of a `Reassembly`, or in too many pieces. For CRYPTO data the connection must
+/// close with `CryptoBufferExceeded` (RFC 9000 section 7.5).
+@derive(Copy, Eq, Show)
+priv struct ReassemblyFull {}
+
+/// Received data that hasn't been read, in any order and with gaps.
+priv struct Reassembly {
+    /// How far past the last byte read data may reach.
+    pub limit: u64
+    /// Starts at the first byte not read yet.
+    priv ring: ByteRing = ByteRing {}
+    /// Everything received, including what was read.
+    priv have: Vec<ByteRange> = []
+}
+
+/// Takes in data, which may repeat or overlap what came before. It must end by 2^62 - 1, as
+/// `next_frame` checks. After a failure `r` can't be used.
+priv fn add_received_data(mut r: Reassembly, offset: u64, data: [u8]) fails { ReassemblyFull } {
+    let end = offset + data.len()
+    let start = std.num.max<u64>(offset, r.ring.start)
+    if start >= end { return }
+    if end - r.ring.start > r.limit { fail ReassemblyFull {} }
+    add_range(mut r.have, ByteRange { start, end })
+    // Without this, single bytes with gaps between them would take 16 times their size. Full
+    // packets can't get near it, even if every other one is lost.
+    if r.have.len() > 64 + r.limit / 1024 { fail ReassemblyFull {} }
+    extend_ring(mut r.ring, end)
+    write_ring(mut r.ring, start, data[start - offset..])
+}
+
+/// How many bytes can be read now.
+priv fn readable_len(r: Reassembly) -> u64 {
+    if r.have.is_empty() || r.have[0].start > r.ring.start { return 0 }
+    r.have[0].end - r.ring.start
+}
+
+/// Moves up to `max` bytes, in order, to the end of `out`. Returns how many.
+priv fn read_in_order(mut r: Reassembly, mut out: std.bytes.Bytes, max: u64) -> u64 {
+    let len = std.num.min<u64>(max, readable_len(r))
+    let range = ByteRange { start: r.ring.start, end: r.ring.start + len }
+    let first = ring_run(r.ring, range)
+    out.push_bytes(first)
+    out.push_bytes(ring_run(r.ring, ByteRange { start: range.start + first.len(), end: range.end }))
+    r.ring.start = range.end
+    len
+}

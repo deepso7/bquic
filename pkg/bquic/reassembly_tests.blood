@@ -1,0 +1,62 @@
+namespace bquic
+
+/// The byte at `offset` of the stream that the tests send. It doesn't repeat within a ring.
+priv fn stream_byte(offset: u64) -> u8 { (offset ^ (offset >> 8) ^ (offset >> 16)).to_u8() }
+
+priv fn stream_bytes(offset: u64, len: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len { b.push_byte(stream_byte(offset + i)) }
+    b
+}
+
+test "CRYPTO data is taken up to the cap past what was read, and no further" {
+    let r = Reassembly { limit: 4096 }
+    add_received_data(mut r, 4095, stream_bytes(4095, 1))?
+    assert (try add_received_data(mut r, 4096, b"x")).is_err()
+    assert (try add_received_data(mut r, MAX_VARINT - 1, b"x")).is_err()
+    add_received_data(mut r, 0, stream_bytes(0, 100))?
+    let out = std.bytes.Bytes.new()
+    assert read_in_order(mut r, mut out, 60) == 60
+    // Reading made room for 60 more.
+    assert (try add_received_data(mut r, 4100, stream_bytes(4100, 57))).is_err()
+    add_received_data(mut r, 4100, stream_bytes(4100, 56))?
+    assert read_in_order(mut r, mut out, 1000) == 40
+    assert out.view_of().eq(stream_bytes(0, 100))
+}
+
+test "data in countless tiny pieces is refused" {
+    let r = Reassembly { limit: 65536 }
+    // The first flight of the longest chain, with every other packet lost.
+    for i in 0..27 { add_received_data(mut r, 2400 * i + 1200, stream_bytes(2400 * i + 1200, 1200))? }
+    let pieces: u64 = 0
+    while pieces < 1000 && (try add_received_data(mut r, 2 * pieces + 1, b"x")).is_ok() { pieces += 1 }
+    assert pieces < 200
+}
+
+test "reassembly matches an array of bytes" {
+    verify.property(seed: 230, trials: 400) { mut t =>
+        let r = Reassembly { limit: 9000 }
+        let total = t.uint_span(1, 30_000)
+        let have: Vec<bool> = Vec.filled(total, false)
+        let read: u64 = 0
+        let out = std.bytes.Bytes.new()
+        for _ in 0..t.uint_span(1, 60) {
+            // Mostly near what is missing, so that the ring wraps.
+            let from = std.num.min<u64>(read.saturating_sub(500) + t.pick(9500), total - 1)
+            let len = std.num.min<u64>(t.pick(3000), total - from)
+            let fits = len == 0 || from + len <= read + 9000 || from + len <= read
+            let ok = (try add_received_data(mut r, from, stream_bytes(from, len))).is_ok()
+            if ok != fits { return false }
+            if ok { for i in from..from + len { have[i] = true } }
+            if t.bool() {
+                let ready = read
+                while ready < total && have[ready] { ready += 1 }
+                if readable_len(r) != ready - read { return false }
+                let max = t.pick(6000)
+                if read_in_order(mut r, mut out, max) != std.num.min<u64>(max, ready - read) { return false }
+                read = out.len()
+            }
+        }
+        out.view_of().eq(stream_bytes(0, read))
+    }
+}
