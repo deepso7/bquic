@@ -167,8 +167,9 @@ priv fn is_short(c: Connection) -> bool { path_room(c.path) < MAX_DATAGRAM }
 priv fn datagram_limit(c: Connection) -> u64 {
     if !is_short(c) { return MAX_DATAGRAM }
     let left = path_room(c.path)
-    // The first byte, a packet number, a tag and a PATH_CHALLENGE.
-    if c.confirmed && left >= 30 + current_id(c.peer_ids).len() { left } else { 0 }
+    // The first byte, a packet number, a tag, and a CONNECTION_CLOSE without its reason. A PATH_CHALLENGE
+    // takes one byte less.
+    if c.confirmed && left >= 31 + current_id(c.peer_ids).len() { left } else { 0 }
 }
 
 /// Tells the timers what the amplification limit allows. Call it whenever that has changed.
