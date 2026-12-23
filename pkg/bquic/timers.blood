@@ -1,0 +1,65 @@
+/// When each of many connections next needs attention, the earliest first.
+///
+/// It is a binary heap that knows where everyone is in it. So the earliest time is at hand, and to change
+/// one takes a few steps, however many others there are.
+namespace bquic
+
+@derive(Copy)
+priv struct Timer {
+    pub at: std.time.Instant
+    pub slot: u64
+}
+
+priv struct Timers {
+    /// Each is no later than the two at twice its index, plus 1 and 2.
+    priv heap: Vec<Timer> = []
+    /// Where each slot is in `heap`.
+    priv places: Vec<Option<u64>> = []
+}
+
+priv fn earliest_timer(t: Timers) -> Option<Timer> { if t.heap.is_empty() { .None } else { .Some(t.heap[0]) } }
+
+/// Sets, changes or removes the time of a slot.
+priv fn set_timer(mut t: Timers, slot: u64, at: Option<std.time.Instant>) {
+    t.places.reserve((slot + 1).saturating_sub(t.places.len()))
+    while t.places.len() <= slot { t.places.push(.None) }
+    let place = t.places[slot]
+    if at is .Some(due) {
+        let i = place ?? t.heap.len()
+        if place is .None { t.heap.push(Timer { at: due, slot }) }
+        t.heap[i].at = due
+        put_in_order(mut t, i)
+        return
+    }
+    let .Some(i) = place else { return }
+    let last = t.heap[t.heap.len() - 1]
+    t.heap.truncate(t.heap.len() - 1)
+    t.places[slot] = .None
+    if last.slot == slot { return }
+    t.heap[i] = last
+    put_in_order(mut t, i)
+}
+
+/// Moves the timer at `i` up or down to where it belongs.
+priv fn put_in_order(mut t: Timers, i: u64) {
+    let timer = t.heap[i]
+    let at = i
+    while at > 0 && timer.at < t.heap[(at - 1) / 2].at {
+        place_timer(mut t, at, t.heap[(at - 1) / 2])
+        at = (at - 1) / 2
+    }
+    loop {
+        let child = 2 * at + 1
+        if child >= t.heap.len() { break }
+        if child + 1 < t.heap.len() && t.heap[child + 1].at < t.heap[child].at { child += 1 }
+        if t.heap[child].at >= timer.at { break }
+        place_timer(mut t, at, t.heap[child])
+        at = child
+    }
+    place_timer(mut t, at, timer)
+}
+
+priv fn place_timer(mut t: Timers, i: u64, timer: Timer) {
+    t.heap[i] = timer
+    t.places[timer.slot] = .Some(i)
+}

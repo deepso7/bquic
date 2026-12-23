@@ -1,0 +1,311 @@
+/// Clients whose address changes, and those who only make it look so.
+namespace bquic
+
+/// The address a client moves to: the same with another port, or on another host.
+priv fn new_address(other_host: bool) -> std.sys.SocketAddr {
+    if other_host { std.sys.SocketAddr.localhost_v6(999) } else { std.sys.SocketAddr.localhost(999) }
+}
+
+/// The server's side of a client's connection.
+priv fn host_side(n: TestNet, k: u64) -> view Connection from { n } { connection_at(n.server, k) }
+
+/// The frames of a 1-RTT datagram for a client, read with its keys.
+priv fn frames_for_guest(n: TestNet, k: u64, datagram: [u8]) -> Vec<Frame> {
+    let batch = one_datagram(datagram)
+    let reader = PacketReader {}
+    find_packets(mut reader, batch, 0, LOCAL_ID_LEN)
+    let out: Vec<Frame> = []
+    let payload = std.bytes.Bytes.new()
+    let .Some(keys) = n.guests[k].c.keys[2] else { return out }
+    let .Some(open) = keys.open else { return out }
+    let .Some(header) = keys.open_header else { return out }
+    for i in 0..reader.packets.len() {
+        let .Some(h) = uncover_packet(mut reader, mut batch, i, header, n.guests[k].c.seen[2].largest) else { continue }
+        let opened: Option<()> = try open_packet(reader, batch, i, h, open, mut payload)
+        if opened is .None { continue }
+        let at: u64 = 0
+        while (try next_frame(payload, mut at, .OneRtt)) is .Ok(.Some(frame)) { out.push(frame) }
+    }
+    out
+}
+
+/// A datagram the server sent: to whom, how long, and the PATH_CHALLENGE in it.
+@derive(Copy, Eq)
+priv struct Sent {
+    to: std.sys.SocketAddr
+    len: u64
+    challenge: Option<[u8; 8]>
+}
+
+/// What the server sends now, which gets lost.
+priv fn server_sends(mut n: TestNet, k: u64) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    let batch = Batch.new()
+    if n.server.deadline() is .Some(at) && at <= at_ms(n.ms) { n.server.expire(at_ms(n.ms)) }
+    while n.server.transmit(mut batch, at_ms(n.ms)) {
+        for d in 0..batch.items.len() {
+            let challenge: Option<[u8; 8]> = .None
+            for f in frames_for_guest(n, k, datagram_bytes(batch, d)) { if f is .PathChallenge(data) { challenge = .Some(data) } }
+            out.push(Sent { to: batch.items[d].peer, len: batch.items[d].len, challenge })
+        }
+        n.server.sent(mut batch, batch.items.len(), at_ms(n.ms))
+    }
+    out
+}
+
+/// Hands the server a datagram.
+priv fn give(mut n: TestNet, bytes: [u8], from: std.sys.SocketAddr) {
+    let batch = one_datagram(bytes)
+    batch.items[0].peer = from
+    n.server.receive(mut batch, at_ms(n.ms))
+}
+
+/// The next packet of a client with this payload.
+priv fn say(mut n: TestNet, payload: [u8], from: std.sys.SocketAddr) -> u64 fails { ServerBroken, Unencodable, Unsampleable } {
+    let bytes = forge_from_guest(mut n, 0, payload, 0)?
+    give(mut n, bytes, from)
+    bytes.len()
+}
+
+/// A PATH_RESPONSE.
+priv fn response(data: Option<[u8; 8]>) -> Vec<u8> {
+    let out: Vec<u8> = [0x1b]
+    out.push_bytes(data ?? [0; 8])
+    out
+}
+
+/// A quiet connection on which the server has much to send.
+priv fn busy_net() -> TestNet
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = settled_net(test_server_config()?, App {})?
+    for _ in 0..3 {
+        let s = n.server.slots[0].connection[0].open(.Uni) ?? break
+        n.server.with(n.host.connected[0]) { mut c => c.write(s, Vec.filled(500_000, 1u8)) ?? 0 }
+    }
+    n
+}
+
+test "a client whose NAT gives it another port or host goes on as before" {
+    for other_host in [false, true] {
+        let n = new_net(test_server_config()?)?
+        defer wipe_net(move n)
+        n.host.opens = 2
+        n.host.len = 200_000
+        join(mut n, App { count: 3, up: 300_000, down: 300_000, served: 2 }, Limits {}, 0)?
+        let t = no_chance()
+        while n.ms < 200 { step(mut t, mut n) }
+        assert !is_settled(n) && n.guests[0].c.is_confirmed()
+        n.guests[0].address = new_address(other_host)
+        ledger(mut n, new_address(other_host))
+        let moved_at = n.ms
+        while !host_side(n, 0).path.validated || n.ms == moved_at { step(mut t, mut n) }
+        // One round trip to hear of it, and one to be sure.
+        assert n.ms <= moved_at + 120
+        n.ledgers[1].proven = true
+        assert run_net(mut t, mut n, 5000) == []
+        assert host_side(n, 0).peer_address() == new_address(other_host) && host_side(n, 0).validation is .None
+    }
+}
+
+test "an address that is new gets three times what came from it, and the one before is asked too" {
+    for other_host in [false, true] {
+        let n = busy_net()?
+        defer wipe_net(move n)
+        server_sends(mut n, 0)
+        let to = new_address(other_host)
+        let came = say(mut n, b"\x01", to)?
+        let said = server_sends(mut n, 0)
+        let before = said.filter { d => d.to == client_address(0) }
+        let after = said.filter { d => d.to == to }
+        assert before.len() == 1 && before[0].len == 1200 && before[0].challenge is .Some(_)
+        assert after.len() == 1 && after[0].challenge is .Some(_) && after[0].challenge != before[0].challenge
+        // There has to be enough left to ask again.
+        assert 2 * after[0].len <= 3 * came
+
+        // More that comes lets more out, whether it can be read or not, and asks nobody again.
+        let more = say(mut n, Vec.filled(100, 1u8), to)?
+        give(mut n, Vec.filled(50, 0x40u8), to)
+        let garbage = forge_from_guest(mut n, 0, b"\x01", 0)?
+        garbage[garbage.len() - 1] = garbage[garbage.len() - 1] ^ 1
+        give(mut n, garbage, to)
+        came += more + garbage.len()
+        let total = after[0].len
+        for d in server_sends(mut n, 0) {
+            assert d.to == to && d.challenge is .None
+            total += d.len
+        }
+        assert total <= 3 * came
+        assert !host_side(n, 0).path.validated
+    }
+}
+
+test "a client that says only a little is asked again if the first question is lost" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    pass_time(mut n, 500)
+    let to = new_address(false)
+    // The shortest packet there is.
+    let came = say(mut n, b"\x01", to)?
+    assert came <= 30
+    let asked: Vec<Sent> = []
+    let total: u64 = 0
+    for _ in 0..1000 {
+        for d in server_sends(mut n, 0) {
+            if d.to != to { continue }
+            total += d.len
+            if d.challenge is .Some(_) { asked.push(d) }
+        }
+        n.ms += 1
+    }
+    assert asked.len() == 2 && total <= 3 * came
+    say(mut n, response(asked[1].challenge), to)?
+    assert host_side(n, 0).path.validated
+}
+
+test "a client that answers a short challenge is sent a full one" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    server_sends(mut n, 0)
+    let to = new_address(false)
+    say(mut n, b"\x01", to)?
+    let first = server_sends(mut n, 0).filter { d => d.to == to }
+    // Another's answer doesn't count, nor does an ACK.
+    say(mut n, response(.Some([7; 8])), to)?
+    server_sends(mut n, 0)
+    assert !host_side(n, 0).path.validated
+    say(mut n, response(first[0].challenge), to)?
+    assert host_side(n, 0).path.validated && host_side(n, 0).validation is .Some(_)
+    let second = server_sends(mut n, 0).filter { d => d.challenge is .Some(_) }
+    assert second.len() == 1 && second[0].to == to && second[0].len == 1200 && second[0].challenge != first[0].challenge
+    // The first again proves nothing.
+    say(mut n, response(first[0].challenge), to)?
+    assert host_side(n, 0).validation is .Some(_)
+    say(mut n, response(second[0].challenge), to)?
+    assert host_side(n, 0).validation is .None && host_side(n, 0).path.validated
+}
+
+test "without an answer the server asks less and less often, and then goes back" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    // The path is known to be fast.
+    pass_time(mut n, 500)
+    let to = new_address(false)
+    say(mut n, Vec.filled(1300, 1u8), to)?
+    let start = n.ms
+    let asked: Vec<u64> = []
+    while host_side(n, 0).path.address == to {
+        for d in server_sends(mut n, 0) { if d.to == to && d.challenge is .Some(_) { asked.push(n.ms - start) } }
+        n.ms += 1
+    }
+    let gaps: Vec<u64> = []
+    for i in 1..asked.len() { gaps.push(asked[i] - asked[i - 1]) }
+    // The first is full-sized, but takes all but 700 bytes of what may be sent.
+    assert asked.len() >= 3 && asked[0] == 0
+    for i in 1..gaps.len() { assert gaps[i] >= gaps[i - 1] * 19 / 10 }
+    // Three times the probe timeout of an unknown path, which is about a second.
+    assert n.ms - start > 2900 && n.ms - start < 3300
+    assert host_side(n, 0).path.validated && host_side(n, 0).path.address == client_address(0) && host_side(n, 0).close_cause() is .None
+    pass_time(mut n, 200)
+    assert n.guests[0].events == [.Connected]
+}
+
+test "a copy that someone sends on faster doesn't take the connection away" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    let thief = new_address(true)
+    say(mut n, b"\x01", thief)?
+    assert host_side(n, 0).path.address == thief
+    server_sends(mut n, 0)
+    // The client goes on where it is.
+    say(mut n, b"\x01", client_address(0))?
+    assert host_side(n, 0).path.address == client_address(0) && host_side(n, 0).path.validated && host_side(n, 0).validation is .None
+    let said = server_sends(mut n, 0)
+    assert said.len() > 0
+    for d in said { assert d.to == client_address(0) }
+}
+
+test "only the newest packet, and only one that isn't a probe, says where the client is" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    let here = client_address(0)
+    let there = new_address(false)
+    let late = forge_from_guest(mut n, 0, b"\x01", 0)?
+    say(mut n, b"\x01", here)?
+    give(mut n, late, there)
+    // It was read all the same.
+    assert host_side(n, 0).path.address == here && host_side(n, 0).seen[2].ranges.len() == 1
+
+    // PATH_CHALLENGE, PADDING and NEW_CONNECTION_ID only probe. We asked clients not to.
+    let ids = new_id_frame(1, 0, 1)
+    let probes: Vec<Vec<u8>> = [b"\x1a12345678", b"\x00", ids.clone()]
+    for probe in probes {
+        let before = host_side(n, 0).seen[2].largest
+        say(mut n, probe, there)?
+        assert host_side(n, 0).path.address == here && host_side(n, 0).seen[2].largest == before && host_side(n, 0).challenges.is_empty()
+    }
+    // With anything else beside it, it is a move.
+    let both: Vec<u8> = b"\x1a12345678\x01"
+    say(mut n, both, there)?
+    assert host_side(n, 0).path.address == there
+    // The answer goes to where the question came from.
+    let batch = Batch.new()
+    n.server.transmit(mut batch, at_ms(n.ms))
+    let answered = false
+    for d in 0..batch.items.len() {
+        for f in frames_for_guest(n, 0, datagram_bytes(batch, d)) { if f is .PathResponse(_) { answered = batch.items[d].peer == there } }
+    }
+    assert answered
+}
+
+test "the congestion window and RTT start again on another host, but not for another port" {
+    for other_host in [false, true] {
+        let n = busy_net()?
+        defer wipe_net(move n)
+        pass_time(mut n, 1000)
+        let window = host_side(n, 0).recovery.window.size
+        assert window > 5 * INITIAL_WINDOW
+        let to = new_address(other_host)
+        say(mut n, Vec.filled(1300, 1u8), to)?
+        let said = server_sends(mut n, 0).filter { d => d.to == to && d.challenge is .Some(_) }
+        assert said[0].len == 1200
+        let old = host_side(n, 0).recovery.spaces[2].largest_sent ?? 0
+        say(mut n, response(said[0].challenge), to)?
+        let r = host_side(n, 0).recovery
+        assert r.window.size == (if other_host { INITIAL_WINDOW } else { window }) && r.rtt.sampled != other_host
+        // What was sent before changes nothing about the new path.
+        n.ms += 7000
+        let ack = std.bytes.Bytes.new()
+        write_ack(mut ack, [AckRange { smallest: old, largest: old }], 0, .None)?
+        say(mut n, ack, to)?
+        let after = host_side(n, 0).recovery
+        if other_host { assert !after.rtt.sampled && after.window.size == INITIAL_WINDOW }
+    }
+}
+
+test "nobody moves during the handshake" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    let t = no_chance()
+    step(mut t, mut n)
+    step(mut t, mut n)
+    act(mut t, mut n)
+    // The client's Finished comes from somewhere else.
+    let finished = n.air.try_remove(0) ?? return
+    give(mut n, finished.bytes, new_address(false))
+    assert !host_side(n, 0).connected && host_side(n, 0).path.address == client_address(0)
+    give(mut n, finished.bytes, client_address(0))
+    assert host_side(n, 0).connected
+}
+
+test "a server that has closed says nothing to a new address" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    let now = at_ms(n.ms)
+    n.server.with(n.host.connected[0]) { mut c => c.close(1, "", now) }
+    assert server_sends(mut n, 0).len() == 1
+    say(mut n, b"\x01", new_address(false))?
+    assert server_sends(mut n, 0).is_empty()
+    say(mut n, b"\x01", client_address(0))?
+    assert server_sends(mut n, 0).len() == 1
+}

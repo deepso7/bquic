@@ -1,0 +1,74 @@
+/// Filling batches with the datagrams of many connections.
+namespace bquic
+
+/// A batch is full once it holds this many datagrams.
+priv const BATCH_GOAL: u64 = 64
+
+/// The most datagrams of a connection in one batch. Sixteen share a round of header protection.
+priv const DATAGRAMS_PER_TURN: u64 = 16
+
+/// Adds datagrams that can go out now to `batch`, of the connections that are first in line. Returns
+/// whether there is anything to send. Call it until it returns false.
+///
+/// It adds nothing while `batch` still holds datagrams that `sent` hasn't been told about.
+pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instant) -> bool {
+    if !batch.items.is_empty() { return true }
+    sweep(mut e)
+    // Those of strangers first, which are few.
+    batch.bytes.clear()
+    batch.bytes.push_bytes(e.loose.bytes)
+    for d in e.loose.items { batch.items.push(d) }
+    e.loose.bytes.clear()
+    e.loose.items.clear()
+    e.runs.clear()
+    if !batch.items.is_empty() { e.runs.push(Run { of: .None, count: batch.items.len() }) }
+
+    let again: Vec<u64> = []
+    while batch.items.len() < BATCH_GOAL && next_in_line(mut e.sending) is .Some(i) {
+        e.slots[i].is_sending = false
+        if e.slots[i].connection.is_empty() { continue }
+        let before = batch.items.len()
+        if add_datagrams(mut e.slots[i].connection[0], mut batch, DATAGRAMS_PER_TURN, now) { again.push(i) }
+        let count = batch.items.len() - before
+        if count > 0 { e.runs.push(Run { of: .Some(ConnId { slot: i, serial: e.slots[i].serial }), count }) }
+        heed(mut e, i)
+    }
+    for i in again { line_up_to_send(mut e, i) }
+    !batch.items.is_empty()
+}
+
+/// Says that the first `count` datagrams of `batch` went out, or failed for good, and removes them.
+/// Only this starts their timers.
+///
+/// Also removes what may no longer be sent. So call it with 0 before trying again on a socket that was
+/// blocked, whenever `receive` or `expire` was called since.
+pub fn Endpoint.sent(mut e: Endpoint, mut batch: Batch, count: u64, now: std.time.Instant) {
+    let left = std.num.min<u64>(count, batch.items.len())
+    batch.items.drop_front(left)
+    // Where the rest of the run at hand starts in what is left of the batch.
+    let at: u64 = 0
+    for k in 0..e.runs.len() {
+        let gone = std.num.min<u64>(left, e.runs[k].count)
+        left -= gone
+        e.runs[k].count -= gone
+        let .Some(id) = e.runs[k].of else {
+            at += e.runs[k].count
+            continue
+        }
+        if find_connection(e, id) is .Some(i) {
+            note_sent(mut e.slots[i].connection[0], gone, now)
+            while take_stale_datagram(mut e.slots[i].connection[0].recovery) is .Some(d) {
+                let _ = batch.items.try_remove(at + d)
+                e.runs[k].count -= 1
+            }
+            heed(mut e, i)
+        } else {
+            // It is over, and has nothing more to say.
+            for _ in 0..e.runs[k].count { let _ = batch.items.try_remove(at) }
+            e.runs[k].count = 0
+        }
+        at += e.runs[k].count
+    }
+    e.runs.retain { r => r.count > 0 }
+    if batch.items.is_empty() { batch.bytes.clear() }
+}

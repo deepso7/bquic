@@ -1,0 +1,550 @@
+/// `Endpoint` and the server's side of `Connection`, against our own client and against what no client of
+/// ours would send.
+namespace bquic
+
+/// A run of one client that opens a stream, and one stream back. Returns what went wrong, and how many
+/// datagrams it took.
+priv fn usual_run(mut t: std.Tape, weather: Weather, extra: u64, is_long: bool) -> (Vec<str>, u64)
+    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let config = if is_long { long_server_config()? } else { test_server_config()? }
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    n.has_long_chain = is_long
+    n.weather = weather
+    n.host.opens = 1
+    n.host.len = 5000
+    join(mut n, App { count: 1, up: 5000, down: 5000, served: 1 }, Limits {}, extra)?
+    let faults = run_net(mut t, mut n, 3000)
+    if n.server.connection_count() != 1 { faults.push("${n.server.connection_count()} connections") }
+    (faults, n.sent)
+}
+
+test "a server's handshake and streams survive the loss of any one datagram, in either direction" {
+    // A short flight, one that needs several datagrams for the ClientHello, and one that is longer than the
+    // amplification limit allows at once.
+    for (extra, is_long) in [(0u64, false), (30, false), (0, true)] {
+        let (faults, count) = usual_run(mut no_chance(), Weather {}, extra, is_long)?
+        assert faults == [] && count > 8
+        for nth in 0..count {
+            let (faults, _) = usual_run(mut no_chance(), Weather { drop_nth: .Some(nth) }, extra, is_long)?
+            assert faults == []
+        }
+    }
+}
+
+test "a server gets through loss, damage, repeats, reordering and blocked sockets" {
+    verify.property(.{ seed: 1, trials: 60, name: "weather" }) { mut t =>
+        let weather = Weather {
+            drop: t.pick(25), duplicate: t.pick(20), damage: t.pick(10), block: t.pick(15), jitter_ms: [0u64, 10, 200][t.pick(3)], batched: t.bool(),
+        }
+        let run: Option<(Vec<str>, u64)> = try usual_run(mut t, weather, t.pick(3) * 10, t.bool())
+        run is .Some((faults, _)) && faults == []
+    }
+}
+
+test "many clients at once each get their streams, in bad weather" {
+    let config = test_server_config()?
+    config.limits = Limits { stream_window: 20_000, connection_window: 50_000 }
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    n.weather = Weather { drop: 3, duplicate: 3, jitter_ms: 30, block: 3, batched: true }
+    n.host.opens = 1
+    n.host.len = 20_000
+    for _ in 0..25 { join(mut n, App { count: 3, up: 60_000, down: 60_000, served: 1 }, Limits {}, 0)? }
+    assert run_net(mut std.tape.fresh(7), mut n, 30_000) == []
+}
+
+test "both sides change keys during a transfer, over and over" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    n.weather = Weather { drop: 2, jitter_ms: 20 }
+    let t = std.tape.fresh(3)
+    join(mut n, App { count: 1, up: 2_000_000, down: 2_000_000 }, Limits { stream_window: 60_000 }, 0)?
+    for i in 0..60_000 {
+        if !step(mut t, mut n) || is_settled(n) { break }
+        if n.host.connected.is_empty() || i % 40 != 0 { continue }
+        if i % 80 == 0 { n.guests[0].c.update_keys() } else { n.server.with(n.host.connected[0]) { mut c => c.update_keys() } }
+    }
+    assert is_settled(n) && n.faults == [] && n.guests[0].app.faults == [] && n.guests[0].c.key_updates() > 8
+}
+
+/// A net with one client, connected and quiet.
+priv fn settled_net(move config: ServerConfig, app: App) -> TestNet
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(move config)?
+    join(mut n, app, Limits {}, 0) catch { error => {
+        wipe_net(move n)
+        fail error
+    } }
+    assert run_net(mut no_chance(), mut n, 3000) == []
+    // Whatever timers are left for ACKs.
+    pass_time(mut n, 100)
+    n
+}
+
+/// Lets time pass, and everyone act.
+priv fn pass_time(mut n: TestNet, ms: u64) {
+    let until = n.ms + ms
+    let t = no_chance()
+    loop {
+        act(mut t, mut n)
+        let next = next_time(n)
+        if next > until { break }
+        n.ms = std.num.max<u64>(n.ms, next)
+        deliver_due(mut n)
+    }
+    n.ms = until
+}
+
+/// Every datagram the server has for anyone now.
+priv fn server_says_now(mut n: TestNet) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let batch = Batch.new()
+    while n.server.transmit(mut batch, at_ms(n.ms)) {
+        for d in 0..batch.items.len() { out.push(datagram_bytes(batch, d).to_vec()) }
+        n.server.sent(mut batch, batch.items.len(), at_ms(n.ms))
+    }
+    out
+}
+
+/// Gives the server a datagram, and returns what it says at once.
+priv fn answer_to(mut n: TestNet, bytes: [u8], from: std.sys.SocketAddr) -> Vec<Vec<u8>> {
+    let batch = one_datagram(bytes)
+    batch.items[0].peer = from
+    n.server.receive(mut batch, at_ms(n.ms))
+    server_says_now(mut n)
+}
+
+priv fn total_len(datagrams: Vec<Vec<u8>>) -> u64 {
+    let sum: u64 = 0
+    for d in datagrams { sum += d.len() }
+    sum
+}
+
+/// The first datagrams of a client that nobody has answered.
+priv fn first_datagrams(k: u64, extra: u64) -> Vec<Vec<u8>> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let c = guest_connection(n, k, Limits {}, extra)?
+    defer c.wipe()
+    let batch = Batch.new()
+    c.transmit(mut batch, at_ms(0))
+    let out: Vec<Vec<u8>> = []
+    for d in 0..batch.items.len() { out.push(datagram_bytes(batch, d).to_vec()) }
+    out
+}
+
+/// The first datagram of a client that a server with `long_server_config` serves.
+priv fn long_hello() -> Vec<u8> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(long_server_config()?)?
+    defer wipe_net(move n)
+    n.has_long_chain = true
+    join(mut n, App {}, Limits {}, 0)?
+    guest_turn(mut no_chance(), mut n, 0)
+    n.air[0].bytes.clone()
+}
+
+/// What a server sends to a client that says hello and then only sends `more` bytes of garbage, until it gives
+/// up: the first answer, and the rest.
+priv fn sent_for(more: u64) -> (u64, u64) fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(long_server_config()?)?
+    defer wipe_net(move n)
+    let hello = long_hello()?
+    let first = total_len(answer_to(mut n, hello, client_address(0)))
+    let rest: u64 = 0
+    if more > 0 {
+        let garbage = long_header(1, 0xc0, hello.view_of()[6..22], b"abc", more) ?? []
+        // An Initial that says how long it is: no token, and then the rest.
+        garbage[27] = 0
+        std.bytes.store_u16_be_slice(mut garbage, 28, 0x4000 | (more - 30).to_u16())
+        rest += total_len(answer_to(mut n, garbage, client_address(0)))
+    }
+    while n.server.deadline() is .Some(at) {
+        n.ms = ms_until(at)
+        n.server.expire(at_ms(n.ms))
+        rest += total_len(server_says_now(mut n))
+    }
+    (first, rest)
+}
+
+test "an address gets three times what came from it, until it proves itself" {
+    let (first, rest) = sent_for(0)?
+    // Full datagrams but for a few bytes, and no probes, for which nothing is left.
+    assert first > 3 * 1190 && first <= 3600 && rest == 0
+    // Whatever comes counts, even if none of it can be read. Another datagram takes 1200 bytes.
+    let short = (first + 1200 - 3600 - 1) / 3
+    assert sent_for(short)? == (first, 0)
+    let (_, rest) = sent_for(short + 1)?
+    assert rest > 900 && rest <= 1202
+    let (_, rest) = sent_for(1000)?
+    assert rest > 2000 && first + rest <= 3 * 2200
+}
+
+test "a server blocked by the amplification limit has no timer but the last, and is late when it goes on" {
+    let config = long_server_config()?
+    config.handshake_timeout = std.time.seconds(60)
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    let hello = long_hello()?
+    answer_to(mut n, hello, client_address(0))
+    assert n.server.deadline() == .Some(at_ms(60_000))
+    n.ms = 5000
+    // From somewhere else it doesn't count.
+    assert answer_to(mut n, hello, client_address(1)) == [] && n.server.deadline() == .Some(at_ms(60_000))
+    // The hello again, which has nothing new. But the probe that couldn't be sent is due.
+    let said = total_len(answer_to(mut n, hello, client_address(0)))
+    assert n.server.deadline() is .Some(at) && at <= at_ms(n.ms)
+    n.server.expire(at_ms(n.ms))
+    said += total_len(server_says_now(mut n))
+    assert said > 1100 && said <= 3612
+    n.ms = 60_000
+    n.server.expire(at_ms(n.ms))
+    assert n.server.event() is .None && n.server.connection_count() == 0 && n.server.deadline() is .None
+}
+
+test "a close waits for the amplification limit too" {
+    let n = new_net(long_server_config()?)?
+    defer wipe_net(move n)
+    let hello = long_hello()?
+    assert total_len(answer_to(mut n, hello, client_address(0))) > 3500
+    n.server.stop_accepting(at_ms(0))
+    assert server_says_now(mut n) == []
+    assert total_len(answer_to(mut n, hello, client_address(0))) == 1200
+}
+
+test "a server's data can go out before the handshake is complete, and the client's isn't read" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    guest_turn(mut no_chance(), mut n, 0)
+    n.ms = 20
+    deliver_due(mut n)
+    // Nobody is told of this connection yet.
+    assert n.server.event() is .None && n.server.open_connections() == []
+    let s = n.server.slots[0].connection[0].open(.Uni)?
+    assert n.server.slots[0].connection[0].write(s, b"early")? == 5
+    server_turn_at(mut no_chance(), mut n)
+    n.ms = 40
+    deliver_due(mut n)
+    let events: Vec<Event> = []
+    while n.guests[0].c.event() is .Some(e) { events.push(e) }
+    let buf = std.bytes.Bytes.new()
+    assert events == [.Connected, .Opened(s), .Readable(s)] && n.guests[0].c.read(s, mut buf, 9)?.len == 5
+
+    // The client's Finished is lost, but its data arrives.
+    let theirs = n.guests[0].c.open(.Uni)?
+    n.guests[0].c.write(theirs, b"soon")?
+    let batch = Batch.new()
+    n.guests[0].c.transmit(mut batch, at_ms(n.ms))
+    let whole = datagram_bytes(batch, 0).to_vec()
+    let walk = PacketWalk { short_id_len: LOCAL_ID_LEN }
+    let cut: u64 = 0
+    while next_packet(whole, mut walk) is .Some(.Protected(p)) { if p.kind is .OneRtt { cut = p.start } }
+    assert cut > 0
+    answer_to(mut n, whole.view_of()[cut..], client_address(0))
+    assert n.server.event() is .None && n.server.slots[0].connection[0].seen[2].largest is .None
+    // Then the Finished comes.
+    answer_to(mut n, whole.view_of()[..cut], client_address(0))
+    let id = ConnId { slot: 0, serial: 1 }
+    assert n.server.event() == .Some((id, .Connected)) && n.server.event() == .Some((id, .Opened(theirs))) && n.server.event() == .Some((id, .Readable(theirs)))
+}
+
+test "a server throws keys away when the client proves to have the next" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    let has_keys: Vec<bool> = []
+    let t = no_chance()
+    for _ in 0..3 {
+        step(mut t, mut n)
+        if n.server.slots.is_empty_linear() { continue }
+        for s in 0..3 { has_keys.push(n.server.slots[0].connection[0].keys[s] is .Some(_)) }
+    }
+    // After the ClientHello, before the answer has any effect, and after the client's Finished.
+    assert has_keys == [true, true, true, true, true, true, false, false, true]
+    // HANDSHAKE_DONE goes again and again until it arrives.
+    n.air.clear()
+    assert !n.guests[0].c.is_confirmed()
+    for _ in 0..4 {
+        n.ms += 1500
+        server_turn_at(mut t, mut n)
+        assert n.air.len() > 0
+        n.air.clear()
+    }
+    assert run_net(mut t, mut n, 100) == [] && !n.server.slots[0].connection[0].done_due
+}
+
+test "frames that only a server may send, from a client" {
+    // HANDSHAKE_DONE, NEW_TOKEN, and RETIRE_CONNECTION_ID for the only ID there is.
+    let payloads: Vec<Vec<u8>> = [b"\x1e", b"\x07\x01a", b"\x19\x00"]
+    for payload in payloads {
+        let n = settled_net(test_server_config()?, App {})?
+        defer wipe_net(move n)
+        let forged = forge_from_guest(mut n, 0, payload, 0)?
+        answer_to(mut n, forged, client_address(0))
+        let cause: CloseCause = .Transport { error: .ProtocolViolation, reason: "", by_peer: false }
+        assert n.server.event() is .Some((_, .Closed(why))) && why == cause
+    }
+}
+
+/// A 1-RTT packet of a client's with this payload, whose number skips `gap`.
+priv fn forge_from_guest(mut n: TestNet, k: u64, payload: [u8], gap: u64) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
+    n.guests[k].c.recovery.spaces[2].next_number += gap
+    let h = next_header(n.guests[k].c, .Application)?
+    let bytes = {
+        let .Some(keys) = n.guests[k].c.keys[2] else { fail ServerBroken {} }
+        seal_alone(h, b"", keys.seal, keys.seal_header, payload)?
+    }
+    packet_built(mut n.guests[k].c.recovery, .Application, .Passive, 0, [], true)
+    datagrams_sent(mut n.guests[k].c.recovery, 1, at_ms(n.ms))
+    bytes
+}
+
+/// What someone can tell of a long header.
+priv fn long_header(version: u32, first: u8, dcid: [u8], scid: [u8], len: u64) -> Vec<u8> fails { Unencodable } {
+    let out = std.bytes.Bytes.new()
+    write_long_start(mut out, first, version, dcid, scid)?
+    out.resize(len, 0x11)
+    out.into_vec()
+}
+
+test "unknown versions are answered with ours, if the datagram is large enough" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let from = client_address(3)
+    let long: Vec<u8> = Vec.filled(255, 7u8)
+    let cases: Vec<(u32, Vec<u8>, Vec<u8>)> = [(0x0a0a_0a0a, b"12345678", b"abc"), (2, long.clone(), long.clone()), (0xffff_ffff, [], [])]
+    for (version, dcid, scid) in cases {
+        let said = answer_to(mut n, long_header(version, 0xc0, dcid, scid, 1200)?, from)
+        assert said.len() == 1 && said[0].len() < 1200
+        let .Some(.VersionNegotiation { dcid: d, scid: s, versions }) = next_packet(said[0], mut PacketWalk { short_id_len: 8 }) else { assert false; return }
+        // Swapped, whatever they are.
+        assert chunk_bytes(said[0], d).eq(scid) && chunk_bytes(said[0], s).eq(dcid)
+        assert versions.len == 4 && offers_version(said[0], versions, VERSION_1)
+        assert answer_to(mut n, long_header(version, 0xc0, dcid, scid, 1199)?, from) == []
+    }
+    // Never in answer to another.
+    assert answer_to(mut n, long_header(0, 0xc0, b"12345678", b"abc", 1200)?, from) == []
+    assert n.server.connection_count() == 0
+}
+
+test "what isn't a client's first Initial leaves nothing behind" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let from = client_address(0)
+    let hello = first_datagrams(0, 0)?[0].clone()
+    // Too short a datagram, even by a byte, and no matter that the packet is whole.
+    let short = hello.clone()
+    short.truncate(1199)
+    assert answer_to(mut n, short, from) == []
+    let damaged = hello.clone()
+    damaged[700] = damaged[700] ^ 1
+    assert answer_to(mut n, damaged, from) == []
+    // Too short an ID, 0-RTT, Handshake, Retry, and no QUIC at all.
+    let cases: Vec<(u8, Vec<u8>)> = [(0xc0, b"1234567"), (0xd0, b"12345678"), (0xe0, b"12345678"), (0xf0, b"12345678"), (0x80, b"12345678")]
+    for (first, dcid) in cases {
+        assert answer_to(mut n, long_header(1, first, dcid, b"abc", 1200)?, from) == []
+    }
+    let t = std.tape.fresh(5)
+    for _ in 0..300 {
+        let noise = t.bytes(t.pick(1500))
+        if !noise.is_empty() && noise[0] & 0xc0 != 0x40 { answer_to(mut n, noise, from) }
+    }
+    assert n.server.connection_count() == 0 && n.server.routes.is_empty() && n.server.handshakes == 0 && n.server.deadline() is .None
+
+    // 0-RTT beside a good Initial does no harm.
+    let both = hello.clone()
+    both.push_bytes(long_header(1, 0xd0, both.view_of()[6..22], b"abc", 100)?)
+    assert answer_to(mut n, both, from).len() > 0 && n.server.connection_count() == 1
+}
+
+test "a Stateless Reset is for 1-RTT packets that nobody expects, and shorter than they are" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    let from = client_address(9)
+    let earlier: Vec<Vec<u8>> = []
+    for (received, answered) in [(20u64, 0u64), (21, 0), (22, 21), (42, 41), (43, 42), (44, 42), (1500, 42)] {
+        let stray: Vec<u8> = Vec.filled(received, 0x41u8)
+        let said = answer_to(mut n, stray, from)
+        assert total_len(said) == answered && said.len() == std.num.min<u64>(answered, 1)
+        for d in said {
+            assert d[0] & 0xc0 == 0x40 && !earlier.contains(d)
+            earlier.push(d.clone())
+        }
+    }
+    // The same connection ID has the same token, and another has another.
+    let tail = earlier[1].view_of()[25..].to_vec()
+    assert earlier[4].view_of()[26..].eq(tail) && !answer_to(mut n, Vec.filled(100, 0x42u8), from)[0].view_of()[26..].eq(tail)
+}
+
+test "a client whose server forgot it learns so from a Stateless Reset" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    // As after a restart with the same seed.
+    let server = Endpoint.new(test_server_config()?, [5; 32])?
+    std.mem.replace(mut n.server, move server).wipe()
+    n.guests[0].c.ping()
+    pass_time(mut n, 200)
+    assert n.guests[0].events == [.Connected, .Closed(.StatelessReset)]
+}
+
+test "clients over the limits are refused or ignored" {
+    let config = test_server_config()?
+    config.max_connections = 3
+    config.max_handshakes = 2
+    config.handshake_timeout = std.time.seconds(10)
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    let hellos = [first_datagrams(0, 0)?[0].clone(), first_datagrams(1, 0)?[0].clone(), first_datagrams(2, 0)?[0].clone()]
+    assert answer_to(mut n, hellos[0], client_address(0)).len() > 0 && answer_to(mut n, hellos[1], client_address(1)).len() > 0
+    // A third has to wait until one of the two is through, or gives up after ten seconds.
+    assert answer_to(mut n, hellos[2], client_address(2)) == [] && n.server.connection_count() == 2
+    n.ms = 9999
+    n.server.expire(at_ms(n.ms))
+    server_says_now(mut n)
+    assert answer_to(mut n, hellos[2], client_address(2)) == []
+    n.ms = 10_000
+    n.server.expire(at_ms(n.ms))
+    server_says_now(mut n)
+    assert n.server.connection_count() == 0 && n.server.handshakes == 0 && n.server.routes.is_empty()
+
+    for _ in 0..2 { join(mut n, App {}, Limits {}, 0)? }
+    assert run_net(mut no_chance(), mut n, 100) == []
+    join(mut n, App {}, Limits {}, 0)?
+    assert run_net(mut no_chance(), mut n, 100) == [] && n.server.connection_count() == 3
+    let refused = join(mut n, App {}, Limits {}, 0)?
+    pass_time(mut n, 100)
+    assert n.guests[refused].events == [.Closed(.Transport { error: .ConnectionRefused, reason: "", by_peer: true })]
+    assert n.server.connection_count() == 3 && n.host.connected.len() == 3
+}
+
+test "answers to strangers don't pile up" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let batch = Batch.new()
+    for _ in 0..500 {
+        batch.items.push(Datagram { at: batch.bytes.len(), len: 100, peer: client_address(0) })
+        batch.bytes.push_bytes(Vec.filled(100, 0x41u8))
+    }
+    n.server.receive(mut batch, at_ms(0))
+    assert server_says_now(mut n).len() == MAX_LOOSE
+}
+
+test "a ClientHello in two datagrams, in either order and with other clients in between" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let first = first_datagrams(0, 30)?
+    let second = first_datagrams(1, 30)?
+    assert first.len() == 3 && second.len() == 3
+    let batch = Batch.new()
+    for (from, bytes) in [(0u64, first[2].clone()), (1, second[0].clone()), (0, first[0].clone()), (1, second[1].clone()), (0, first[1].clone())] {
+        batch.items.push(Datagram { at: batch.bytes.len(), len: bytes.len(), peer: client_address(from) })
+        batch.bytes.push_bytes(bytes)
+    }
+    n.server.receive(mut batch, at_ms(0))
+    assert n.server.connection_count() == 2
+    assert n.server.slots[0].connection[0].recovery.has_handshake_keys && !n.server.slots[1].connection[0].recovery.has_handshake_keys
+}
+
+test "a client's close reaches the application, and late packets find the connection until it is forgotten" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    let id = n.host.connected[0]
+    let late = forge_from_guest(mut n, 0, b"\x01", 0)?
+    let hello = first_datagrams(0, 0)?[0].clone()
+    n.guests[0].c.close(7, "bye", at_ms(n.ms))
+    pass_time(mut n, 25)
+    assert n.host.closed == [(id, .Application { code: 7, reason: "bye" })]
+    let count = n.server.connection_count()
+    assert count == 1 && answer_to(mut n, late, client_address(0)) == [] && answer_to(mut n, hello, client_address(0)) == []
+    let opened: Option<Stream> = n.server.with(id) { mut c => c.open(.Uni)? } catch { Closed {} | StreamLimit {} => .None }
+    assert opened is .None
+    pass_time(mut n, 1000)
+    let left = n.server.connection_count()
+    assert left == 0 && n.server.routes.is_empty() && n.server.connection(id) is .None
+    // Now it is news again.
+    assert total_len(answer_to(mut n, late, client_address(0))) == late.len() - 1
+}
+
+test "a server closes with a code and a reason, and answers late packets less and less" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    let id = n.host.connected[0]
+    let late: Vec<Vec<u8>> = []
+    for _ in 0..9 { late.push(forge_from_guest(mut n, 0, b"\x01", 0)?) }
+    let now = at_ms(n.ms)
+    n.server.with(id) { mut c => c.close(9, "enough", now) }
+    assert n.server.event() == .Some((id, .Closed(.Local))) && n.server.open_connections() == []
+    let said: Vec<u64> = []
+    said.push(server_says_now(mut n).len())
+    for d in late { said.push(answer_to(mut n, d, client_address(0)).len()) }
+    assert said == [1, 1, 1, 0, 1, 0, 0, 0, 1, 0]
+}
+
+test "a server that closes during the handshake says so at every level" {
+    for rounds in 1..3 {
+        let n = new_net(test_server_config()?)?
+        defer wipe_net(move n)
+        join(mut n, App {}, Limits {}, 0)?
+        for _ in 0..rounds { step(mut no_chance(), mut n) }
+        // First the client knows of nothing but Initial keys, then it has them all.
+        if rounds == 1 { n.air.clear() }
+        n.server.stop_accepting(at_ms(n.ms))
+        pass_time(mut n, 60)
+        let want: CloseCause = .Transport { error: .ConnectionRefused, reason: "", by_peer: true }
+        assert n.guests[0].events[n.guests[0].events.len() - 1] == .Closed(want) && n.host.connected == [] && n.host.closed == []
+    }
+}
+
+test "a ClientHello that TLS refuses is answered with the reason" {
+    let n = new_net(ServerConfig { alpn: ["other"], ..test_server_config()? })?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    pass_time(mut n, 100)
+    // no_application_protocol.
+    assert n.guests[0].events == [.Closed(.Transport { error: .Crypto(120), reason: "", by_peer: true })]
+    assert n.host.closed == [] && n.host.connected == []
+    pass_time(mut n, 5000)
+    let left = n.server.connection_count()
+    assert left == 0
+}
+
+test "a silent client is forgotten after the idle timeout" {
+    let config = test_server_config()?
+    config.idle_timeout = std.time.seconds(20)
+    let n = settled_net(move config, App {})?
+    defer wipe_net(move n)
+    let id = n.host.connected[0]
+    let from = n.ms
+    while n.server.deadline() is .Some(at) {
+        n.ms = ms_until(at)
+        n.server.expire(at_ms(n.ms))
+        server_says_now(mut n)
+        while n.server.event() is .Some((who, e)) { host_takes(mut n.host, mut n.server, who, e) }
+    }
+    assert n.host.closed == [(id, .IdleTimeout)] && n.ms - from <= 20_000 && n.ms - from > 19_000
+    // It can still be read, until something else is asked of the server.
+    assert n.server.connection(id) is .None || n.server.connection_count() == 1
+    n.server.event()
+    assert n.server.connection_count() == 0
+}
+
+/// What is wrong with a config.
+priv fn server_fault(move config: ServerConfig) -> Option<BadServerConfig> {
+    let made: Result<Endpoint, BadServerConfig> = try Endpoint.new(move config, [1; 32])
+    match move made {
+        .Ok(e) => {
+            e.wipe()
+            .None
+        }
+        .Err(fault) => .Some(fault)
+    }
+}
+
+test "a config that no client could be served with is refused" {
+    let good = Limits {}
+    assert server_fault(ServerConfig { identities: [], alpn: ["echo"] }) == .Some(.Tls(.NoIdentity))
+    assert server_fault(ServerConfig { alpn: [], ..test_server_config()? }) == .Some(.Tls(.NoAlpn))
+    assert server_fault(ServerConfig { idle_timeout: std.time.nanos(0), ..test_server_config()? }) == .Some(.Limits(.Invalid { id: 0x01 }))
+    assert server_fault(ServerConfig { limits: Limits { uni_streams: MAX_OPEN_STREAMS + 1, ..good }, ..test_server_config()? }) == .Some(.Limits(.Invalid { id: 0x09 }))
+}

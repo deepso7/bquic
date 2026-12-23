@@ -1,0 +1,236 @@
+/// `Endpoint` through random sequences of events, with clients that keep to the rules and with others.
+/// Nothing here says what the server should do next, only what must hold whatever happened before.
+namespace bquic
+
+/// Checks everything a stranger or a client could make grow, and what must hold between the parts.
+priv fn check_endpoint(mut n: TestNet) {
+    let e = n.server
+    let count = e.connection_count()
+    if count > e.max_connections || e.handshakes > e.max_handshakes { n.faults.push("too many connections") }
+    if e.loose.items.len() > MAX_LOOSE { n.faults.push("too many answers to strangers") }
+    if queue_len(e.sending) > e.slots.len_linear() || queue_len(e.speaking) > e.slots.len_linear() { n.faults.push("too long a line") }
+    let handshakes: u64 = 0
+    let routes: u64 = 0
+    let w = Watch {}
+    for i in 0..e.slots.len_linear() {
+        let timer: Option<u64> = if i < e.timers.places.len() { e.timers.places[i] } else { .None }
+        if e.slots[i].connection.is_empty_linear() {
+            if timer is .Some(_) || !e.free.contains(i) { n.faults.push("something is left of a connection") }
+            continue
+        }
+        let c = connection_at(e, i)
+        if e.slots[i].is_new { handshakes += 1 }
+        if e.routes.get_cloned(c.local_id) != .Some(i) || e.routes.get_cloned(c.original_id) is .None { n.faults.push("a connection that can't be found") }
+        routes += 2
+        if timer is .Some(place) {
+            if e.timers.heap[place].slot != i || c.deadline() != .Some(e.timers.heap[place].at) { n.faults.push("the wrong timer") }
+        } else if c.deadline() is .Some(_) {
+            n.faults.push("no timer")
+        }
+        check_sizes(mut w, c)
+        if c.path.validated { n.ledgers.push(Ledger { address: c.path.address, proven: true }) }
+    }
+    for i in 1..e.timers.heap.len() { if e.timers.heap[i].at < e.timers.heap[(i - 1) / 2].at { n.faults.push("timers out of order") } }
+    if handshakes != e.handshakes { n.faults.push("handshakes miscounted") }
+    // Two clients can make up the same ID, but only on purpose.
+    if e.routes.len() > routes { n.faults.push("a route to nowhere") }
+    for f in w.faults { n.faults.push(f.clone()) }
+    settle_ledgers(mut n)
+}
+
+/// Takes the word of a connection that an address is proven. Other tests see to it that this is right.
+priv fn settle_ledgers(mut n: TestNet) {
+    let i: u64 = 0
+    while i < n.ledgers.len() {
+        let first = ledger(mut n, n.ledgers[i].address)
+        if first == i {
+            i += 1
+            continue
+        }
+        if n.ledgers[i].proven { n.ledgers[first].proven = true }
+        let _ = n.ledgers.swap_remove(i) ?? return
+    }
+}
+
+/// Moves a client to a port that nobody has. It says something there: if it only listened, nobody could know.
+priv fn rebind(mut n: TestNet, k: u64, port: u64) {
+    n.guests[k].address = std.sys.SocketAddr.localhost((60_000 + port % 5000).to_u16())
+    n.guests[k].c.ping()
+}
+
+test "honest clients come through accidents, moves and key changes" {
+    verify.property(.{ seed: 1, trials: 40, name: "honest" }) { mut t =>
+        let faults: Option<Vec<str>> = try honest_run(mut t)
+        faults == .Some([])
+    }
+}
+
+priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let config = test_server_config()?
+    config.limits = draw_limits(mut t)
+    // The clients want this much at once.
+    config.limits.bidi_streams = 100
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    n.weather = Weather { drop: t.pick(8), duplicate: t.pick(8), damage: t.pick(4), block: t.pick(4), jitter_ms: t.pick(60), batched: t.bool() }
+    let clients = 1 + t.pick(4)
+    for _ in 0..clients { join(mut n, App { count: 1 + t.pick(3), up: t.pick(20_000), down: 0 }, Limits {}, t.pick(2) * 20)? }
+    for k in 0..clients { n.guests[k].app.down = n.guests[k].app.up }
+    for i in 0..400 {
+        let k = t.pick(clients)
+        match t.pick(20) {
+            1 => if n.guests[k].c.is_confirmed() { rebind(mut n, k, i) }
+            2 => n.guests[k].c.update_keys()
+            3 => for id in n.server.open_connections() { n.server.with(id) { mut c => c.update_keys() } }
+            4 => for id in n.server.open_connections() { n.server.with(id) { mut c => c.ping() } }
+            _ => {}
+        }
+        // Before the server says anything at this address.
+        for id in n.server.open_connections() {
+            if n.server.connection(id) is .Some(c) && c.path.validated {
+                let address = c.path.address
+                let l = ledger(mut n, address)
+                n.ledgers[l].proven = true
+            }
+        }
+        if is_settled(n) { break }
+        // The server gives up on an address after three seconds without an answer, as when the client's socket
+        // is blocked. A client that waits for something has to ask now and then.
+        if next_time(n) > n.ms + 10_000 { for k in 0..clients { n.guests[k].c.ping() } }
+        if !step(mut t, mut n) { break }
+        check_endpoint(mut n)
+        if !n.faults.is_empty() { return n.faults.clone() }
+    }
+    n.weather = Weather {}
+    for k in 0..clients { n.guests[k].c.ping() }
+    for _ in 0..200 {
+        if is_settled(n) { break }
+        step(mut t, mut n)
+        check_endpoint(mut n)
+    }
+    run_net(mut t, mut n, 20_000)
+}
+
+/// A datagram that a hostile client makes with its own keys, or `.None` if it has none for that.
+priv fn hostile_datagram(mut t: std.Tape, mut n: TestNet, k: u64) -> Option<Vec<u8>> {
+    let s = t.pick(3)
+    let victim: Option<u64> = .None
+    for i in 0..n.server.slots.len_linear() {
+        if !n.server.slots[i].connection.is_empty_linear() && connection_at(n.server, i).original_id == n.guests[k].c.original_id { victim = .Some(i) }
+    }
+    let i = victim?
+    if n.guests[k].c.keys[s] is .None { return .None }
+    let payload = std.bytes.Bytes.new()
+    for _ in 0..1 + t.pick(4) { draw_hostile_frame(mut t, connection_at(n.server, i), SPACES[s], mut payload) }
+    if payload.is_empty() { return .None }
+    if t.pick(4) == 3 { n.guests[k].c.recovery.spaces[s].next_number += t.pick(1 << 30) }
+    let h: Option<PacketHeader> = try next_header(n.guests[k].c, SPACES[s])
+    let h = h?
+    if s == 0 { payload.resize(std.num.max<u64>(payload.len(), 1150), 0) }
+    let bytes: Option<Vec<u8>> = {
+        let .Some(keys) = n.guests[k].c.keys[s] else { return .None }
+        try seal_alone(h, b"", keys.seal, keys.seal_header, payload)
+    }
+    n.guests[k].c.recovery.spaces[s].next_number += 1
+    n.guests[k].c.recovery.spaces[s].largest_sent = .Some(h.number)
+    bytes
+}
+
+priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let config = test_server_config()?
+    config.limits = draw_limits(mut t)
+    config.max_connections = 2 + t.pick(6)
+    config.max_handshakes = 1 + t.pick(5)
+    config.handshake_timeout = std.time.seconds(10)
+    config.idle_timeout = std.time.seconds(30)
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    let clients = 1 + t.pick(4)
+    for _ in 0..clients { join(mut n, App { count: t.pick(3), up: 5000, down: 5000 }, draw_limits(mut t), t.pick(2) * 20)? }
+    let hellos: Vec<Vec<u8>> = []
+    for k in 0..12 { hellos.push(first_datagrams(20 + k, 0)?[0].clone()) }
+    // Leaving out some kinds of action altogether makes the others go further.
+    let allowed = t.draw<u64>()
+    for i in 0..steps {
+        let action = t.pick(20)
+        if (allowed >> action) & 1 == 0 { action = 0 }
+        let k = t.pick(clients)
+        t.show("action", action)
+        match action {
+            0 | 1 | 2 | 3 => step(mut t, mut n)
+            4 => { n.weather = Weather { drop: t.pick(50), duplicate: t.pick(50), damage: t.pick(50), block: t.pick(50), jitter_ms: t.pick(500), batched: t.bool() } }
+            5 => rebind(mut n, k, i)
+            6 | 7 | 8 | 9 => if hostile_datagram(mut t, mut n, k) is .Some(bytes) {
+                // Often enough to matter, and from anywhere.
+                let from = if t.pick(4) == 3 { client_address(t.pick(9)) } else { n.guests[k].address }
+                for _ in 0..1 + t.pick(2) * 30 { arrive(mut n, [Flying { at: 0, client: k, to_server: true, address: from, bytes: bytes.clone() }]) }
+            }
+            10 => {
+                // A new client's hello, from anywhere, and again and again.
+                let hello = hellos[t.pick(hellos.len())].clone()
+                for _ in 0..1 + t.pick(3) { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(100 + t.pick(50)), bytes: hello.clone() }]) }
+            }
+            11 => if !n.air.is_empty() {
+                // Part of something real, or something else after it, from somewhere else.
+                let a = n.air[t.pick(n.air.len())].bytes.clone()
+                a.truncate(1 + t.pick(a.len()))
+                if t.bool() { a.push_bytes(n.air[t.pick(n.air.len())].bytes.clone()) }
+                arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(t.pick(9)), bytes: a }])
+            }
+            12 => {
+                let noise = t.bytes(1500)
+                if !noise.is_empty() { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(t.pick(9)), bytes: noise }]) }
+            }
+            13 => n.ms += t.pick(20_000)
+            14 => n.guests[k].c.close(t.pick(9), "", at_ms(n.ms))
+            15 => for id in n.server.open_connections() {
+                let now = at_ms(n.ms)
+                n.server.with(id) { mut c => if t.pick(4) == 3 { c.close(1, "", now) } else { c.update_keys() } }
+            }
+            16 => for id in n.server.open_connections() {
+                n.server.with(id) { mut c => for d in [Dir.Bidi, .Uni] {
+                    let s: Option<Stream> = try c.open(d)
+                    if s is .Some(s) { c.write(s, Vec.filled(t.pick(9000), 1u8)) ?? 0 }
+                } }
+            }
+            17 => n.server.transmit(mut n.unsent, at_ms(n.ms))
+            18 => n.server.expire(at_ms(n.ms))
+            _ => {
+                let count = t.pick(n.unsent.items.len() + 1)
+                // Those count as sent, but nobody gets them.
+                for d in 0..count {
+                    let l = ledger(mut n, n.unsent.items[d].peer)
+                    n.ledgers[l].to_client += n.unsent.items[d].len
+                }
+                n.server.sent(mut n.unsent, count, at_ms(n.ms))
+            }
+        }
+        check_endpoint(mut n)
+        if !n.faults.is_empty() { return n.faults.clone() }
+    }
+    // Everyone goes away, and everything about them is forgotten in time.
+    n.weather = Weather {}
+    n.blocked_until = 0
+    n.air.clear()
+    let from_ms = n.ms
+    for _ in 0..3000 {
+        server_turn_at(mut t, mut n)
+        n.air.clear()
+        check_endpoint(mut n)
+        let .Some(at) = n.server.deadline() else { break }
+        n.ms = std.num.max<u64>(n.ms, ms_until(at))
+        if !n.faults.is_empty() { break }
+    }
+    server_turn_at(mut t, mut n)
+    if n.server.connection_count() > 0 || !n.server.routes.is_empty() || n.server.handshakes > 0 { n.faults.push("a connection is never forgotten") }
+    // Probe timeouts double, so an RTT that seems long takes a while.
+    if n.ms - from_ms > 400_000 { n.faults.push("it took ${n.ms - from_ms} ms to forget them") }
+    n.faults.clone()
+}
+
+test "no client or stranger makes a server break the rules" {
+    verify.property(.{ seed: 1, trials: 60, name: "strangers" }) { mut t =>
+        let faults: Option<Vec<str>> = try hostile_run(mut t, 120)
+        faults == .Some([])
+    }
+}
