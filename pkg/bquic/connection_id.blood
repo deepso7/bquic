@@ -1,0 +1,45 @@
+/// Connection IDs (RFC 9000 section 5.1).
+namespace bquic
+
+/// The longest connection ID in QUIC v1 (RFC 9000 section 17.2).
+priv const MAX_CONNECTION_ID_LEN: u64 = 20
+
+/// A connection ID of 0 to 20 bytes (RFC 9000 section 17.2).
+@derive(Copy, Eq, Hash)
+pub struct ConnectionId {
+    /// Zero after the first `len` bytes, so derived equality and hashing are right.
+    priv bytes: [u8; 20]
+    priv len: u8
+}
+
+/// Bytes too long for a QUIC v1 connection ID.
+@derive(Copy, Eq, Show)
+pub struct ConnectionIdTooLong {
+    pub len: u64
+}
+
+/// Copies `src` into a connection ID (RFC 9000 section 17.2).
+pub fn ConnectionId.from_bytes(src: [u8]) -> ConnectionId fails { ConnectionIdTooLong } {
+    if src.len() > MAX_CONNECTION_ID_LEN { fail ConnectionIdTooLong { len: src.len() } }
+    let bytes: [u8; 20] = [0; 20]
+    for i in 0..src.len() { bytes[i] = src[i] }
+    ConnectionId { bytes, len: src.len().to_u8() }
+}
+
+/// How many bytes it has, 0 to 20.
+pub fn ConnectionId.len(id: ConnectionId) -> u64 { id.len.to_u64() }
+
+/// Its bytes.
+pub fn ConnectionId.view_of(id: ConnectionId) -> [u8] { id.bytes[..id.len.to_u64()] }
+
+/// Lowercase hex, as QUIC logs write it.
+impl std.Show for ConnectionId {
+    fn show(x: Self, mut s: str) {
+        std.enc.push_hex(mut s, x.view_of(), x.len())
+    }
+}
+
+/// Lets a `SecureMap` use it as a key, since peers choose some connection IDs.
+impl std.SipHash for ConnectionId {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.view_of()) }
+}
