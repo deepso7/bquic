@@ -749,3 +749,16 @@ test "a packet that comes before its keys counts once towards the amplification 
         assert went > 2 * came && went <= 3 * came
     }
 }
+
+test "a connection that can't build a packet leaves the datagrams of the next alone" {
+    let n = two_busy()?
+    defer wipe_net(move n)
+    // It has numbers for one more packet.
+    let first = n.server.sending.items[n.server.sending.head]
+    n.server.slots[first].connection[0].recovery.spaces[2].next_number = MAX_VARINT - 1
+    n.server.slots[first].connection[0].recovery.spaces[2].largest_acked = .Some(MAX_VARINT - 2)
+    let batch = Batch.new()
+    n.server.transmit(mut batch, at_ms(n.ms))
+    assert n.server.slots[first].connection[0].close_cause() is .Some(_) && batch.items.len() == 16
+    for d in 0..16 { assert frames_for_guest(n, 1 - first, datagram_bytes(batch, d)).len() > 0 }
+}

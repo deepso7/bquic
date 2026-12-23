@@ -37,6 +37,8 @@ priv fn add_datagrams(mut c: Connection, mut batch: Batch, most: u64, now: std.t
         Unencodable {} | Unsampleable {} => {
             batch.bytes.truncate(bytes)
             batch.items.truncate(items)
+            // The next connection builds its packets with it.
+            c.work.writer = PacketWriter {}
             end_silently(mut c, .Transport { error: .InternalError, reason: "", by_peer: false })
             false
         }
