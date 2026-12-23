@@ -234,6 +234,28 @@ test "each probe of a server in the handshake is of use to a client that has not
     for nth in 0..2 { assert is_probe_enough(nth)? }
 }
 
+test "a client whose Finished was lost sends its data again with it" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let c = guest_connection(n, 0, Limits {}, 0)?
+    defer c.wipe()
+    let batch = Batch.new()
+    c.transmit(mut batch, at_ms(0))
+    let flight = answer_to(mut n, datagram_bytes(batch, 0), client_address(0))
+    c.sent(mut batch, 1, at_ms(0))
+    for d in flight { c.receive(mut one_datagram(d), at_ms(0)) }
+    let s = c.open(.Bidi)?
+    c.write(s, b"hello")?
+    while c.transmit(mut batch, at_ms(0)) { c.sent(mut batch, batch.items.len(), at_ms(0)) }
+    n.ms = ms_until(c.deadline() ?? at_ms(0))
+    c.expire(at_ms(n.ms))
+    assert c.transmit(mut batch, at_ms(n.ms))
+    for d in 0..batch.items.len() { answer_to(mut n, datagram_bytes(batch, d), client_address(0)) }
+    let events: Vec<Event> = []
+    while n.server.event() is .Some((_, e)) { events.push(e.clone()) }
+    assert events == [.Connected, .Opened(s), .Readable(s)]
+}
+
 test "a close waits for the amplification limit too" {
     let n = new_net(long_server_config()?)?
     defer wipe_net(move n)
