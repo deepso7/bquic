@@ -1,0 +1,10 @@
+/// The smallest useful `bquic` client.
+Package {
+    name: "bquic_example_client"
+    entry: "bquic_example_client.main"
+    caps: [.Fs, .Net, .Clock, .Env, .Random, .Stdio]
+    deps: [
+        Dep { name: "bquic.io", caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}
