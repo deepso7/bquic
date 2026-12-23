@@ -1,0 +1,11 @@
+/// A small program that drives a `bquic.Connection` over UDP, to try it against other servers. It
+/// isn't an API: `bquic.io` will be that.
+Package {
+    name: "bquic_interop"
+    entry: "bquic_interop.main"
+    caps: [.Fs, .Net, .Clock, .Env, .Random, .Stdio]
+    deps: [
+        Dep { name: "bquic", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

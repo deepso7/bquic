@@ -1,0 +1,27 @@
+/// Accepts connections on port 4433 and says what becomes of them. The certificate and key are
+/// `/certs/cert.pem` and `/certs/key.pem`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    try {
+        provide { quic.Native } { serve()? }
+        0
+    } catch {
+        _ => 1
+    }
+}
+
+priv fn serve() needs { quic.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { quic.Error, std.sys.IoError } {
+    let server = quic.Server.bind(std.sys.SocketAddr.unspecified(4433), quic.ServerConfig {
+        cert_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("/certs/cert.pem")?),
+        key_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("/certs/key.pem")?),
+        alpn: ["echo"],
+        transport: quic.TransportConfig {},
+    })?
+    defer server.close()
+    std.sys.Stdio.write_out("listening\n")?
+    // Stops by itself, should nobody stop it.
+    let until = std.sys.Clock.now() + 3_600_000_000_000
+    while std.sys.Clock.now() < until {
+        server.drive_once(100)?
+        while server.next_event() is .Some(e) { std.sys.Stdio.write_out("$e\n")? }
+    }
+}
