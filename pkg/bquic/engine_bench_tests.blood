@@ -1,0 +1,379 @@
+/// Benchmarks of the whole engine: run `blood bench -k bench_engine`. A client and an `Endpoint` hand each
+/// other their datagrams in memory, over a path that takes no time and loses nothing.
+///
+/// The time they are told moves by a millisecond per round, so no result depends on a clock.
+namespace bquic
+
+/// An endpoint, its clients, and the buffers between them.
+priv linear struct BenchLink {
+    pub n: TestNet
+    /// The first client's connection, as the server names it.
+    pub id: ConnId
+    priv out: Batch
+    priv wire: Batch
+    priv buf: std.bytes.Bytes
+}
+
+priv const BENCH_LIMITS: Limits = Limits { stream_window: 4_194_304, connection_window: 16_777_216, bidi_streams: 65_536 }
+
+/// Connects `clients` clients.
+priv fn bench_link(clients: u64, limits: Limits) -> BenchLink fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(ServerConfig { limits, max_connections: 100_000, max_handshakes: 100_000, ..test_server_config()? })?
+    for _ in 0..clients {
+        join(mut n, App {}, limits, 0) catch { error => {
+            wipe_net(move n)
+            fail error
+        } }
+    }
+    let l = BenchLink { n, id: ONLY_CONNECTION, out: Batch.new(), wire: Batch.new(), buf: std.bytes.Bytes.new() }
+    for _ in 0..200 {
+        for k in 0..clients { to_server(mut l, k) }
+        to_clients(mut l)
+        pass_bench_time(mut l)
+    }
+    let first = l.n.server.event()
+    if first is .Some((id, _)) { l.id = id }
+    while l.n.server.event() is .Some(_) {}
+    for k in 0..clients { while l.n.guests[k].c.event() is .Some(_) {} }
+    l
+}
+
+priv fn wipe_link(move l: BenchLink) {
+    let BenchLink { n, .. } = l
+    wipe_net(move n)
+}
+
+/// Moves what was built onto the wire, as if it came from `from`. Only `sent` is left to do.
+priv fn put_on_wire(mut out: Batch, mut wire: Batch, from: std.sys.SocketAddr) {
+    wire.items.clear()
+    for d in out.items { wire.items.push(Datagram { peer: from, ..d }) }
+    std.mem.swap(mut out.bytes, mut wire.bytes)
+}
+
+/// Client `k` sends all it can. Returns how many datagrams that is.
+priv fn to_server(mut l: BenchLink, k: u64) -> u64 {
+    let now = at_ms(l.n.ms)
+    let count: u64 = 0
+    while l.n.guests[k].c.transmit(mut l.out, now) {
+        put_on_wire(mut l.out, mut l.wire, l.n.guests[k].address)
+        count += l.wire.items.len()
+        l.n.guests[k].c.sent(mut l.out, l.wire.items.len(), now)
+        l.n.server.receive(mut l.wire, now)
+    }
+    count
+}
+
+/// The server sends all it can.
+priv fn to_clients(mut l: BenchLink) -> u64 {
+    let now = at_ms(l.n.ms)
+    let count: u64 = 0
+    let mine: Batch = Batch.new()
+    while l.n.server.transmit(mut l.out, now) {
+        let items = l.out.items.clone()
+        put_on_wire(mut l.out, mut l.wire, server_address())
+        count += items.len()
+        l.n.server.sent(mut l.out, items.len(), now)
+        std.mem.swap(mut mine.bytes, mut l.wire.bytes)
+        let d: u64 = 0
+        while d < items.len() {
+            let port = items[d].peer.port()
+            mine.items.clear()
+            while d < items.len() && items[d].peer.port() == port {
+                mine.items.push(l.wire.items[d])
+                d += 1
+            }
+            l.n.guests[port.to_u64() - 10_000].c.receive(mut mine, now)
+        }
+        std.mem.swap(mut mine.bytes, mut l.wire.bytes)
+    }
+    count
+}
+
+/// Goes on to the next millisecond, and runs the timers that are due.
+priv fn pass_bench_time(mut l: BenchLink) {
+    l.n.ms += 1
+    let now = at_ms(l.n.ms)
+    for k in 0..l.n.guests.len() { if is_late(l.n.guests[k].c, now) { l.n.guests[k].c.expire(now) } }
+    if l.n.server.deadline() is .Some(at) && at <= now { l.n.server.expire(now) }
+}
+
+/// Reads all there is on a stream. Returns whether that was the end.
+priv fn drain_stream(mut c: Connection, s: Stream, mut buf: std.bytes.Bytes) -> bool {
+    loop {
+        buf.clear()
+        let r = c.read(s, mut buf, 65_536) ?? return true
+        if r.fin { return true }
+        if r.len == 0 { return false }
+    }
+}
+
+priv fn server_drains(mut e: Endpoint, id: ConnId, s: Stream, mut buf: std.bytes.Bytes) -> bool {
+    e.with(id) { mut c => drain_stream(mut c, s, mut buf) } ?? true
+}
+
+priv fn server_echoes(mut e: Endpoint, id: ConnId, s: Stream, mut buf: std.bytes.Bytes) {
+    let _ = e.with(id) { mut c => echo(mut c, s, mut buf) ?? true }
+}
+
+/// The server sends `len` bytes on a stream of its own, and the client reads them.
+priv fn download(mut l: BenchLink, data: [u8], len: u64) -> bool {
+    let made = l.n.server.with(l.id) { mut c =>
+        let s: Option<Stream> = try c.open(.Uni)
+        s
+    }
+    let .Some(.Some(s)) = made else { return false }
+    let left = len
+    for _ in 0..100_000 {
+        while left > 0 {
+            let took = l.n.server.with(l.id) { mut c => c.write(s, data[..std.num.min<u64>(left, data.len())]) ?? 0 } ?? 0
+            left -= took
+            if took == 0 { break }
+        }
+        if left == 0 { let _ = l.n.server.with(l.id) { mut c => c.finish(s) } }
+        to_clients(mut l)
+        let is_done = drain_stream(mut l.n.guests[0].c, s, mut l.buf) && left == 0
+        while l.n.guests[0].c.event() is .Some(_) {}
+        to_server(mut l, 0)
+        while l.n.server.event() is .Some(_) {}
+        if is_done { return true }
+        pass_bench_time(mut l)
+    }
+    false
+}
+
+/// The same the other way.
+priv fn upload(mut l: BenchLink, data: [u8], len: u64) -> bool {
+    let made: Option<Stream> = try l.n.guests[0].c.open(.Uni)
+    let .Some(s) = made else { return false }
+    let left = len
+    for _ in 0..100_000 {
+        while left > 0 {
+            let took = l.n.guests[0].c.write(s, data[..std.num.min<u64>(left, data.len())]) ?? 0
+            left -= took
+            if took == 0 { break }
+        }
+        if left == 0 { l.n.guests[0].c.finish(s) }
+        to_server(mut l, 0)
+        let is_done = server_drains(mut l.n.server, l.id, s, mut l.buf) && left == 0
+        while l.n.server.event() is .Some(_) {}
+        to_clients(mut l)
+        while l.n.guests[0].c.event() is .Some(_) {}
+        if is_done { return true }
+        pass_bench_time(mut l)
+    }
+    false
+}
+
+/// Client `k` sends 100 bytes on each of `count` new streams, and gets as much back.
+priv fn swap_requests(mut l: BenchLink, k: u64, count: u64) -> bool {
+    let data: [u8; 100] = [7; 100]
+    let back: u64 = 0
+    for _ in 0..count {
+        let made: Option<Stream> = try l.n.guests[k].c.open(.Bidi)
+        let .Some(s) = made else { return false }
+        l.n.guests[k].c.write(s, data) ?? return false
+        l.n.guests[k].c.finish(s)
+    }
+    for _ in 0..1000 {
+        to_server(mut l, k)
+        while l.n.server.event() is .Some((id, e)) {
+            let .Readable(s) = e else { continue }
+            server_echoes(mut l.n.server, id, s, mut l.buf)
+        }
+        to_clients(mut l)
+        while l.n.guests[k].c.event() is .Some(e) {
+            if e is .Readable(s) && drain_stream(mut l.n.guests[k].c, s, mut l.buf) { back += 1 }
+        }
+        if back == count { return true }
+        pass_bench_time(mut l)
+    }
+    false
+}
+
+/// What sixteen datagrams take to build and to have acknowledged, or to read.
+priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
+    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, StreamLimit, Closed, StreamStopped, Unencodable } {
+    let l = bench_link(1, BENCH_LIMITS)?
+    defer wipe_link(move l)
+    let data: [u8; 20_000] = [3; 20_000]
+    if !upload(mut l, data, 20_000_000) { return 0 }
+    let s = l.n.guests[0].c.open(.Uni)?
+    // The server knows of it, so that all is the same each time.
+    l.n.guests[0].c.write(s, data[..1])?
+    to_server(mut l, 0)
+    for _ in 0..50 {
+        to_clients(mut l)
+        to_server(mut l, 0)
+        pass_bench_time(mut l)
+    }
+    while l.n.server.event() is .Some(_) {}
+    let slot = l.id.slot
+    let sum: u64 = 0
+    if receives {
+        server_drains(mut l.n.server, l.id, s, mut l.buf)
+        l.n.guests[0].c.write(s, data[..16 * 1165])?
+        l.n.guests[0].c.transmit(mut l.out, at_ms(l.n.ms))
+        put_on_wire(mut l.out, mut l.wire, l.n.guests[0].address)
+        let sealed = l.wire.bytes.clone()
+        let items = l.wire.items.clone()
+        let seen = l.n.server.slots[slot].connection[0].seen[2].clone()
+        let streams = l.n.server.slots[slot].connection[0].streams.clone()
+        while b.step() {
+            l.wire.bytes.clear()
+            l.wire.bytes.push_bytes(sealed)
+            l.wire.items.clear()
+            for d in items { l.wire.items.push(d) }
+            l.n.server.slots[slot].connection[0].seen[2] = seen.clone()
+            l.n.server.slots[slot].connection[0].streams = streams.clone()
+            l.n.server.receive(mut l.wire, at_ms(l.n.ms))
+            server_drains(mut l.n.server, l.id, s, mut l.buf)
+            while l.n.server.event() is .Some(_) {}
+        }
+        l.n.guests[0].c.sent(mut l.out, items.len(), at_ms(l.n.ms))
+        return items.len()
+    }
+    let ack = std.bytes.Bytes.new()
+    while b.step() {
+        l.n.ms += 1
+        let now = at_ms(l.n.ms)
+        l.n.guests[0].c.write(s, data[..16 * 1165])?
+        l.n.guests[0].c.transmit(mut l.out, now)
+        sum = l.out.items.len()
+        l.n.guests[0].c.sent(mut l.out, sum, now)
+        // Not from a packet, which is the other benchmark's business.
+        let top = l.n.guests[0].c.recovery.spaces[2].largest_sent ?? 0
+        ack.clear()
+        write_ack(mut ack, [AckRange { smallest: top - 15, largest: top }], 0, .None)?
+        take_frames(mut l.n.guests[0].c, ack, .OneRtt, .Application, now) ?? return 0
+        // It has read them.
+        l.n.guests[0].c.streams.send_limit += 16 * 1165
+        l.n.guests[0].c.streams.slots[0].send.data.limit += 16 * 1165
+    }
+    sum
+}
+
+/// `len` bytes on a new stream each time.
+priv fn bulk_bench(mut b: std.perf.Bencher, is_upload: bool, len: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let l = bench_link(1, BENCH_LIMITS)?
+    defer wipe_link(move l)
+    let data: [u8; 65_536] = [3; 65_536]
+    while b.step() {
+        let done = if is_upload { upload(mut l, data, len) } else { download(mut l, data, len) }
+        if !done { return 0 }
+    }
+    len
+}
+
+/// Requests, `at_once` at a time, from one of `clients` clients after the other, each of which has `open`
+/// more streams that do nothing.
+priv fn request_bench(mut b: std.perf.Bencher, clients: u64, open: u64, at_once: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let l = bench_link(clients, BENCH_LIMITS)?
+    defer wipe_link(move l)
+    open_idle(mut l, open)
+    let k: u64 = 0
+    while b.step() {
+        if !swap_requests(mut l, k, at_once) { return 0 }
+        k = (k + 1) % clients
+    }
+    at_once
+}
+
+/// Has the first client open streams, on each of which a byte arrives and nothing more.
+priv fn open_idle(mut l: BenchLink, count: u64) {
+    for n in 0..count {
+        let made: Option<Stream> = try l.n.guests[0].c.open(.Bidi)
+        let .Some(s) = made else { return }
+        let _ = l.n.guests[0].c.write(s, b"x") ?? 0
+        if n % 100 == 99 || n == count - 1 {
+            to_server(mut l, 0)
+            while l.n.server.event() is .Some((id, e)) {
+                if e is .Readable(s) { server_drains(mut l.n.server, id, s, mut l.buf) }
+            }
+            to_clients(mut l)
+            pass_bench_time(mut l)
+        }
+    }
+    for _ in 0..50 {
+        to_server(mut l, 0)
+        to_clients(mut l)
+        pass_bench_time(mut l)
+    }
+}
+
+/// A PING there and an ACK back, while `open` streams do nothing.
+priv fn ping_bench(mut b: std.perf.Bencher, open: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let l = bench_link(1, BENCH_LIMITS)?
+    defer wipe_link(move l)
+    open_idle(mut l, open)
+    let count: u64 = 0
+    while b.step() {
+        l.n.guests[0].c.ping()
+        count += to_server(mut l, 0)
+        l.n.ms += 30
+        pass_bench_time(mut l)
+        count += to_clients(mut l)
+    }
+    count
+}
+
+/// A connection from the first datagram until both sides are done with the handshake.
+priv fn handshake_bench(mut b: std.perf.Bencher) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let l = bench_link(0, BENCH_LIMITS)?
+    defer wipe_link(move l)
+    let made: u64 = 0
+    while b.step() {
+        let c = guest_connection(l.n, made, BENCH_LIMITS, 0)?
+        l.n.guests.push_linear(Guest { c, address: client_address(0), unsent: Batch.new() })
+        for _ in 0..10 {
+            to_server(mut l, 0)
+            to_clients(mut l)
+            if l.n.guests[0].c.is_confirmed() { break }
+        }
+        if l.n.guests[0].c.is_confirmed() { made += 1 }
+        // Both forget it at once.
+        while l.n.server.event() is .Some(_) {}
+        for i in 0..l.n.server.slots.len() { if !l.n.server.slots[i].connection.is_empty() { remove_connection(mut l.n.server, i) } }
+        l.n.server.sending = Queue {}
+        for i in 0..l.n.server.slots.len() { l.n.server.slots[i].is_sending = false }
+        match move (try l.n.guests.pop_linear()) {
+            .Ok(g) => {
+                let Guest { c, .. } = g
+                c.wipe()
+            }
+            .Err(_) => {}
+        }
+    }
+    made
+}
+
+/// Sixteen datagrams.
+pub fn bench_engine_send_x16(mut b: std.perf.Bencher) -> u64 { one_way_bench(mut b, false) ?? 0 }
+pub fn bench_engine_receive_x16(mut b: std.perf.Bencher) -> u64 { one_way_bench(mut b, true) ?? 0 }
+/// Both ends together.
+pub fn bench_engine_download_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mut b, false, 1_000_000) ?? 0 }
+pub fn bench_engine_upload_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mut b, true, 1_000_000) ?? 0 }
+pub fn bench_engine_handshake(mut b: std.perf.Bencher) -> u64 { handshake_bench(mut b) ?? 0 }
+pub fn bench_engine_request_x1(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 1) ?? 0 }
+pub fn bench_engine_request_x100(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 100) ?? 0 }
+pub fn bench_engine_request_1000_clients(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1000, 0, 1) ?? 0 }
+pub fn bench_engine_request_10000_idle_streams(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 10_000, 1) ?? 0 }
+pub fn bench_engine_ping_1_idle_stream(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 1) ?? 0 }
+pub fn bench_engine_ping_10000_idle_streams(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 10_000) ?? 0 }
+
+/// Runs a benchmark a few times.
+priv fn tries(run: (mut std.perf.Bencher) -> u64) -> u64 {
+    let b = std.perf.Bencher.with_config("a test", std.perf.BenchConfig { warmup_batches: 0, samples: 2, fixed_batch_iters: .Some(1) })
+    run(mut b)
+}
+
+test "the engine's benchmarks do what they say" {
+    assert tries({ mut b => bench_engine_send_x16(mut b) }) == 16
+    assert tries({ mut b => bench_engine_receive_x16(mut b) }) == 16
+    assert tries({ mut b => bench_engine_download_1mb(mut b) }) == 1_000_000
+    assert tries({ mut b => bench_engine_upload_1mb(mut b) }) == 1_000_000
+    assert tries({ mut b => bench_engine_handshake(mut b) }) > 1
+    assert tries({ mut b => bench_engine_request_x1(mut b) }) == 1
+    assert tries({ mut b => bench_engine_request_x100(mut b) }) == 100
+    assert tries({ mut b => request_bench(mut b, 20, 100, 1) ?? 0 }) == 1
+    assert tries({ mut b => ping_bench(mut b, 100) ?? 0 }) > 3
+}
