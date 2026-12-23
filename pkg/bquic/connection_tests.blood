@@ -44,24 +44,34 @@ test "the handshake survives the loss of any one datagram, in either direction" 
 }
 
 test "the handshake survives loss, damage, repeats, reordering and a blocked socket" {
-    verify.property(seed: 9000, trials: 400) { mut t =>
+    let trials: u64 = 400
+    let slow: u64 = 0
+    verify.property(seed: 9000, trials: trials) { mut t =>
         let weather = Weather {
             drop: t.pick(25), duplicate: t.pick(40), damage: t.pick(20), block: t.pick(30), jitter_ms: t.pick(100), batched: t.pick(2) == 1,
         }
         let script = slow_servers()[t.pick(3)]
-        let ok: Option<bool> = try survives(mut t, script, weather)
-        ok == .Some(true)
+        let took: Option<Option<u64>> = try survives(mut t, script, weather)
+        if took is .Some(.Some(ms)) && ms >= 600_000 { slow += 1 }
+        took is .Some(.Some(_))
     }
+    // Bad luck alone makes 3 in 1000 take ten minutes. Timers that back off too far make it 13 or more.
+    assert slow <= 1 + trials / 200
 }
 
-priv fn survives(mut t: std.Tape, script: ServerScript, weather: Weather) -> bool fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
-    // Long enough for either side to back off a few times after a socket was blocked for seconds.
-    let c = test_client(600_000)?
+/// How many ms the handshake took. `.None` if it failed, or took longer than bad luck explains.
+priv fn survives(mut t: std.Tape, script: ServerScript, weather: Weather) -> Option<u64> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    // A century. Each probe that is lost doubles the wait for the next (RFC 9002 section 6.2.1), so bad luck
+    // outlasts any usual idle timeout. Only a side that waits for nothing gets to this one.
+    let c = test_client(100 * 365 * 86_400_000)?
     defer c.wipe()
     let s = new_server(script)
     defer wipe_server(move s)
-    let .Some(done) = run_network(mut t, mut c, mut s, weather, 0) else { return false }
-    s.faults.is_empty() && done.events == [.Connected] && done.confirmed && s.confirmed
+    let .Some(done) = run_network(mut t, mut c, mut s, weather, 0) else { return .None }
+    let is_done = s.faults.is_empty() && done.events == [.Connected] && done.confirmed && s.confirmed
+    // The minute is for a blocked socket, and for an RTT that a late ACK made look long.
+    let is_quick = done.ms < 60_000 << std.num.min<u64>(done.lost, 40)
+    if is_done && is_quick { .Some(done.ms) } else { .None }
 }
 
 /// Sends whatever the client has, and gives it to the server. Returns the sizes of the datagrams.

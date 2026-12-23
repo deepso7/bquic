@@ -605,6 +605,8 @@ priv struct Outcome {
     pub ms: u64
     /// How many datagrams were sent.
     pub sent: u64
+    /// How many of them never arrived whole.
+    pub lost: u64
 }
 
 /// A client whose seed is the same every time.
@@ -629,7 +631,7 @@ priv fn run_network(mut t: std.Tape, mut c: Connection, mut s: TestServer, weath
 /// `run_network`, with an application that must be done too. `rounds` limits how often anything
 /// happens.
 priv fn run_with_app(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut app: App, weather: Weather, from_ms: u64, rounds: u64) -> Option<Outcome> {
-    let done: Outcome = Outcome { events: [], confirmed: false, ms: from_ms, sent: 0 }
+    let done: Outcome = Outcome { events: [], confirmed: false, ms: from_ms, sent: 0, lost: 0 }
     let air: Vec<Travelling> = []
     let unsent = Batch.new()
     let blocked_until: u64 = 0
@@ -652,11 +654,11 @@ priv fn run_with_app(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut 
                 count = t.pick(count)
                 blocked_until = ms + 1 + t.pick(3000)
             }
-            for d in 0..count { launch(mut t, mut air, weather, ms, true, datagram_bytes(unsent, d), mut done.sent) }
+            for d in 0..count { launch(mut t, mut air, weather, ms, true, datagram_bytes(unsent, d), mut done) }
             c.sent(mut unsent, count, now)
         }
         let answers: Option<Vec<Vec<u8>>> = try server_transmit(mut s, now)
-        for d in answers? { launch(mut t, mut air, weather, ms, false, d, mut done.sent) }
+        for d in answers? { launch(mut t, mut air, weather, ms, false, d, mut done) }
 
         done.confirmed = c.is_confirmed()
         if c.deadline() is .None { return .Some(done) }
@@ -696,11 +698,13 @@ priv fn run_with_app(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut 
 }
 
 /// Puts a datagram on the network, or loses it.
-priv fn launch(mut t: std.Tape, mut air: Vec<Travelling>, weather: Weather, ms: u64, to_server: bool, bytes: [u8], mut sent: u64) {
-    let nth = sent
-    sent += 1
+priv fn launch(mut t: std.Tape, mut air: Vec<Travelling>, weather: Weather, ms: u64, to_server: bool, bytes: [u8], mut done: Outcome) {
+    let nth = done.sent
+    done.sent += 1
+    done.lost += 1
     if weather.drop_nth == .Some(nth) || happens(mut t, weather.drop) { return }
     let copies: u64 = if happens(mut t, weather.duplicate) { 2 } else { 1 }
+    let is_whole = false
     for _ in 0..copies {
         let copy = bytes.to_vec()
         if happens(mut t, weather.damage) {
@@ -709,6 +713,8 @@ priv fn launch(mut t: std.Tape, mut air: Vec<Travelling>, weather: Weather, ms: 
                 copy[at] = copy[at] ^ (1 + t.pick(255)).to_u8()
             }
         }
+        if bytes.eq(copy) { is_whole = true }
         air.push(Travelling { at: ms + 20 + t.pick(weather.jitter_ms + 1), to_server, bytes: copy })
     }
+    if is_whole { done.lost -= 1 }
 }
