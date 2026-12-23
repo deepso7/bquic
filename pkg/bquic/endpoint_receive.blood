@@ -1,0 +1,157 @@
+/// Finding out which connection a datagram is for (RFC 9000 section 5.2), and answering those that are
+/// for none.
+namespace bquic
+
+/// The most datagrams kept that answer strangers. More are left out until some have been sent.
+priv const MAX_LOOSE: u64 = 64
+
+/// The length of a Stateless Reset, unless what it answers is shorter. It could be an ordinary packet
+/// (RFC 9000 section 10.3).
+priv const RESET_LEN: u64 = 42
+
+/// The shortest one: 5 bytes that look random, and the token.
+priv const MIN_RESET_LEN: u64 = 21
+
+/// A datagram of a batch, and the slot of the connection it is for.
+@derive(Copy)
+priv struct Arrived {
+    priv slot: u64
+    priv datagram: u64
+}
+
+/// Takes in datagrams, wherever they came from. Header protection is removed in place, so `batch` is of
+/// no use afterwards.
+pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant) {
+    sweep(mut e)
+    e.arrived.clear()
+    for d in 0..batch.items.len() {
+        if find_receiver(mut e, batch, d, now) is .Some(slot) { e.arrived.push(Arrived { slot, datagram: d }) }
+    }
+    // All of a connection's together, so that it can unmask their headers in one go.
+    e.arrived.sort_by { a, b => if a.slot == b.slot { a.datagram.cmp(b.datagram) } else { a.slot.cmp(b.slot) } }
+    std.mem.swap(mut e.group.bytes, mut batch.bytes)
+    let k: u64 = 0
+    while k < e.arrived.len() {
+        let i = e.arrived[k].slot
+        e.group.items.clear()
+        while k < e.arrived.len() && e.arrived[k].slot == i {
+            e.group.items.push(batch.items[e.arrived[k].datagram])
+            k += 1
+        }
+        e.slots[i].connection[0].receive(mut e.group, now)
+        // There was nothing in it that only a client could have made.
+        if !is_begun(e.slots[i].connection[0]) {
+            remove_connection(mut e, i)
+            continue
+        }
+        note_touch(mut e, i)
+    }
+    std.mem.swap(mut e.group.bytes, mut batch.bytes)
+}
+
+/// The slot of the connection that a datagram is for, which can be a new one. If it is for none, answers
+/// it where the RFC says so.
+priv fn find_receiver(mut e: Endpoint, batch: Batch, d: u64, now: std.time.Instant) -> Option<u64> {
+    let bytes = datagram_bytes(batch, d)
+    let from = batch.items[d].peer
+    let packet = next_packet(bytes, mut PacketWalk { short_id_len: LOCAL_ID_LEN })?
+    let p = match packet {
+        .Protected(p) => p
+        .UnknownVersion { dcid, scid, .. } => {
+            // RFC 9000 section 5.2.2.
+            if bytes.len() >= MIN_INITIAL_DATAGRAM { offer_version(mut e, from, chunk_bytes(bytes, dcid), chunk_bytes(bytes, scid)) }
+            return .None
+        }
+        .Retry { .. } | .VersionNegotiation { .. } => return .None
+    }
+    if e.routes.get_cloned(p.dcid) is .Some(slot) { return .Some(slot) }
+    match p.kind {
+        .OneRtt => {
+            send_reset(mut e, from, p.dcid, bytes.len())
+            .None
+        }
+        .Initial => accept_client(mut e, p, bytes.len(), from, now)
+        // A client can't have the keys for one, and 0-RTT isn't offered.
+        .Handshake | .ZeroRtt => .None
+    }
+}
+
+/// Makes a connection for what looks like a client's first Initial, in a datagram of `len` bytes.
+priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, len: u64, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<u64> {
+    // RFC 9000 sections 14.1 and 7.2.
+    if len < MIN_INITIAL_DATAGRAM || p.dcid.len() < 8 { return .None }
+    if !e.is_accepting || e.connection_count() >= e.max_connections {
+        refuse_client(mut e, p, from)
+        return .None
+    }
+    // This is where a Retry would go, for a client whose Initial has no token from us (RFC 9000 section
+    // 8.1.2). It would keep out those who can't receive at the address they give, and needs no memory.
+    if e.handshakes >= e.max_handshakes { return .None }
+
+    let id = make_id(mut e)
+    let secrets = ServerSecrets { id, reset_token: reset_token(e, id), seed: make_secret(mut e) }
+    let connect_by = later(now, std.num.max<std.time.Duration>(e.handshake_timeout, std.time.nanos(0)))
+    let first = FirstPacket { address: from, dcid: p.dcid }
+    // `new` has seen the parameters, so this doesn't fail.
+    let made: Option<Connection> = try server_connection(e.tls, e.parameters, e.limits, connect_by, first, secrets, now)
+    let .Some(c) = made else { return .None }
+    .Some(add_connection(mut e, move c))
+}
+
+/// A connection ID that no other connection has.
+priv fn make_id(mut e: Endpoint) -> ConnectionId {
+    loop {
+        let bytes = make_secret(mut e)
+        let id = ConnectionId { bytes: [0; 20], len: LOCAL_ID_LEN.to_u8() }
+        for i in 0..LOCAL_ID_LEN { id.bytes[i] = bytes[i] }
+        if !e.routes.contains(id) { return id }
+    }
+}
+
+/// The token that ends a Stateless Reset for a connection ID of ours (RFC 9000 section 10.3.2).
+priv fn reset_token(e: Endpoint, id: ConnectionId) -> [u8; 16] {
+    let whole = std.crypto.hmac_sha256(e.keys.resets, id.view_of())
+    let token: [u8; 16] = [0; 16]
+    for i in 0..16 { token[i] = whole[i] }
+    token
+}
+
+/// Says that we only speak version 1 (RFC 9000 section 6.1). `dcid` and `scid` are the client's.
+priv fn offer_version(mut e: Endpoint, to: std.sys.SocketAddr, dcid: [u8], scid: [u8]) {
+    if e.loose.items.len() >= MAX_LOOSE { return }
+    let at = e.loose.bytes.len()
+    let unused = make_secret(mut e)[0]
+    write_version_negotiation(mut e.loose.bytes, unused, scid, dcid, [VERSION_1]) ?? return
+    e.loose.items.push(Datagram { at, len: e.loose.bytes.len() - at, peer: to })
+}
+
+/// Tells the sender of a 1-RTT packet that its connection is gone (RFC 9000 section 10.3). The answer is
+/// shorter, so that two endpoints can't go on answering each other (section 10.3.3).
+priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: ConnectionId, received: u64) {
+    if received <= MIN_RESET_LEN || e.loose.items.len() >= MAX_LOOSE { return }
+    let len = std.num.min<u64>(received - 1, RESET_LEN)
+    let noise = make_secret(mut e)
+    let at = e.loose.bytes.len()
+    e.loose.bytes.push_byte(FIXED_BIT | (noise[0] & 0x3f))
+    e.loose.bytes.push_bytes(noise[1..len - 16])
+    e.loose.bytes.push_bytes(reset_token(e, id))
+    e.loose.items.push(Datagram { at, len, peer: to })
+}
+
+/// Turns a client away (RFC 9000 section 5.2.2), without keeping anything of it.
+priv fn refuse_client(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr) {
+    if e.loose.items.len() >= MAX_LOOSE { return }
+    let at = e.loose.bytes.len()
+    let keys = initial_keys(.Server, p.dcid)
+    let writer = PacketWriter {}
+    let h = PacketHeader { kind: .Initial, dcid: p.scid, scid: p.dcid, number: 0, number_len: 1 }
+    let frames = std.bytes.Bytes.new()
+    try {
+        write_frame(mut frames, .Close { error: .ConnectionRefused, frame_type: 0, reason: Chunk {} }, b"")?
+        seal_packet(mut writer, mut e.loose, h, b"", keys.seal, frames, b"", b"", .Some(to))?
+        protect_packets(mut writer, mut e.loose, .Initial, keys.seal_header)?
+    } catch {
+        Unencodable {} | Unsampleable {} => e.loose.bytes.truncate(at)
+    }
+    wipe_keys(.Some(move keys))
+}

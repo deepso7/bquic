@@ -1,0 +1,332 @@
+/// Everything a server does on one socket: many connections, and the packets that belong to none.
+///
+/// Drive it like a `Connection`:
+///
+/// 1. Pass datagrams that arrived to `receive`.
+/// 2. When `deadline` has come, call `expire`.
+/// 3. Take what `event` returns. `with` gives access to the connection it is about.
+/// 4. Call `transmit`, send the batch, and say how much of it went with `sent`, until `transmit` returns
+///    false. If the socket was blocked, call `sent` with 0 before trying again.
+///
+/// **Cost.** Only connections that something happened to are looked at. The others have a place in
+/// `Timers` and two in the table of connection IDs, however many there are.
+///
+/// **Turns.** Connections with something to send stand in line, and each adds up to `DATAGRAMS_PER_TURN`
+/// at a time. So do those with events, for one event.
+///
+/// **Strangers.** What someone can do who never completes a handshake:
+///
+/// - Take up `ServerConfig.max_handshakes` connections. Past that their packets are dropped, unread but
+///   for the header. So no more than that many handshakes are begun in each `handshake_timeout`, and
+///   those are all the keys and signatures there are to compute.
+/// - Have each of those send three times what it received, and then nothing.
+/// - Have up to `MAX_LOOSE` short answers wait to be sent, none longer than what it answers.
+///
+/// The work is split up by file: `endpoint_receive` and `endpoint_send`.
+namespace bquic
+
+/// The name of a connection of an `Endpoint`. It is never used for another.
+@derive(Copy, Eq, Hash, Show)
+pub struct ConnId {
+    priv slot: u64
+    /// Which of the connections of the endpoint it is, counting from 1.
+    priv serial: u64
+}
+
+/// The name of the only connection of a client.
+pub const ONLY_CONNECTION: ConnId = ConnId { slot: 0, serial: 0 }
+
+/// A place for a connection.
+priv linear struct Slot {
+    /// One or none. That is what lets it be changed in place.
+    priv connection: Vec<Connection>
+    priv serial: u64 = 0
+    /// Its handshake isn't complete, so it counts towards `max_handshakes` and isn't spoken of.
+    priv is_new: bool = false
+    /// Whether the slot is in these lines, which may outlast the connection.
+    priv is_sending: bool = false
+    priv is_speaking: bool = false
+    priv is_done: bool = false
+}
+
+/// What an endpoint derives from its seed.
+@derive(Copy)
+priv struct EndpointKeys {
+    /// For connection IDs, the seeds of connections and the noise in a Stateless Reset.
+    priv making: [u8; 32] = [0; 32]
+    /// For Stateless Reset tokens (RFC 9000 section 10.3.2).
+    priv resets: [u8; 32] = [0; 32]
+}
+
+/// A run of datagrams in a batch.
+@derive(Copy)
+priv struct Run {
+    /// `.None` if they belong to no connection.
+    priv of: Option<ConnId>
+    priv count: u64
+}
+
+/// The server side of any number of connections. The compiler refuses to copy or drop one: `wipe` is the
+/// only way to be rid of it.
+pub linear struct Endpoint {
+    priv tls: bquic.tls.SharedServerConfig
+    /// For every connection, but for its IDs and reset token.
+    priv parameters: bquic.tls.TransportParameters
+    priv limits: Limits
+    priv handshake_timeout: std.time.Duration
+    priv max_connections: u64
+    priv max_handshakes: u64
+    priv keys: EndpointKeys
+    /// How many things were made with `EndpointKeys.making`.
+    priv made: u64 = 0
+    priv is_accepting: bool = true
+
+    priv slots: Vec<Slot>
+    priv free: Vec<u64> = []
+    /// How many connections there have been, and how many are in the handshake.
+    priv begun: u64 = 0
+    priv handshakes: u64 = 0
+    /// Slots by the connection ID we gave, and by the one the client made up, which it uses at first.
+    /// Both stay until late packets can no longer be mistaken for new ones.
+    priv routes: std.SecureMap<ConnectionId, u64>
+    priv timers: Timers = Timers {}
+    /// Slots with something to send, with events, and with a connection that is over.
+    priv sending: Queue<u64> = Queue {}
+    priv speaking: Queue<u64> = Queue {}
+    priv done: Vec<u64> = []
+    /// Datagrams that belong to no connection.
+    priv loose: Batch
+    /// Whose datagrams the batch holds that `transmit` filled.
+    priv runs: Vec<Run> = []
+    /// For `receive`: which slot each datagram is for, and those of one slot.
+    priv arrived: Vec<Arrived> = []
+    priv group: Batch
+}
+
+/// Starts a server without any connections.
+///
+/// `seed` must be 32 bytes from a cryptographic random source, never used again.
+pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } {
+    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_connections, max_handshakes } = config
+    let checked: Result<bquic.tls.TransportParameters, bquic.tls.ParameterError> = try own_parameters(limits, idle_timeout)
+    // This also wipes the private keys if it fails.
+    let shared = bquic.tls.ServerConfig { identities, alpn }.share() catch { fault => fail .Tls(fault) }
+    let parameters = match move checked {
+        .Ok(parameters) => parameters
+        .Err(fault) => {
+            shared.release()
+            fail .Limits(fault)
+        }
+    }
+    let keys = EndpointKeys {}
+    tls.hkdf_expand(.Sha256, seed, "making", mut keys.making)
+    tls.hkdf_expand(.Sha256, seed, "resets", mut keys.resets)
+    let route_key: [u8; 16] = [0; 16]
+    tls.hkdf_expand(.Sha256, seed, "routes", mut route_key)
+    Endpoint {
+        tls: move shared,
+        parameters,
+        limits,
+        handshake_timeout,
+        max_connections,
+        max_handshakes,
+        keys,
+        slots: Vec.new_linear(),
+        routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(route_key)),
+        loose: Batch.new(),
+        group: Batch.new(),
+    }
+}
+
+/// A `ServerConfig` that no server can use.
+@derive(Copy, Eq, Show)
+pub enum BadServerConfig {
+    /// Something about the certificates or protocols.
+    Tls { fault: bquic.tls.BadServerConfig }
+    /// `limits` or `idle_timeout` can't be told to a client, with the ID of the transport parameter.
+    Limits { fault: bquic.tls.ParameterError }
+}
+
+/// The next event, and the connection it is about, or `.None` if nothing more has happened. Connections
+/// with events take turns.
+///
+/// A connection is first spoken of with `Connected`, and last with `Closed`. Until the next call here or
+/// to `receive`, `transmit` or `expire`, what it had received can still be read.
+pub fn Endpoint.event(mut e: Endpoint) -> Option<(ConnId, Event)> {
+    sweep(mut e)
+    while next_in_line(mut e.speaking) is .Some(i) {
+        e.slots[i].is_speaking = false
+        if e.slots[i].connection.is_empty() { continue }
+        let event = e.slots[i].connection[0].event()
+        heed(mut e, i)
+        if event is .Some(event) { return .Some((ConnId { slot: i, serial: e.slots[i].serial }, event.clone())) }
+    }
+    .None
+}
+
+/// Has `f` do something with a connection. `.None` if it is gone.
+pub fn Endpoint.with<R>(mut e: Endpoint, id: ConnId, f: (mut Connection) -> R fails E) -> Option<R> fails E {
+    let i = find_connection(e, id)?
+    defer note_touch(mut e, i)
+    .Some(f(mut e.slots[i].connection[0])?)
+}
+
+/// Looks at a connection. `.None` if it is gone.
+pub fn Endpoint.connection(e: Endpoint, id: ConnId) -> Option<view Connection> {
+    let i = find_connection(e, id)?
+    .Some(connection_at(e, i))
+}
+
+/// The connections that `event` has spoken of or is about to, and that haven't ended.
+pub fn Endpoint.open_connections(e: Endpoint) -> Vec<ConnId> {
+    let out: Vec<ConnId> = []
+    for i in 0..e.slots.len() {
+        if e.slots[i].connection.is_empty() || e.slots[i].is_new || !(e.slots[i].connection[0].phase is .Open) { continue }
+        out.push(ConnId { slot: i, serial: e.slots[i].serial })
+    }
+    out
+}
+
+/// How many connections there are, counting those in the handshake, and those that have ended until late
+/// packets are dealt with.
+pub fn Endpoint.connection_count(e: Endpoint) -> u64 { e.slots.len() - e.free.len() }
+
+/// Refuses new clients from now on, and gives up on those in the handshake.
+pub fn Endpoint.stop_accepting(mut e: Endpoint, now: std.time.Instant) {
+    e.is_accepting = false
+    for i in 0..e.slots.len() {
+        if e.slots[i].connection.is_empty() || !e.slots[i].is_new { continue }
+        advance_clock(mut e.slots[i].connection[0], now)
+        close_for(mut e.slots[i].connection[0], .ConnectionRefused, 0)
+        note_touch(mut e, i)
+    }
+}
+
+/// When to call `expire`, if nothing else happens first. `.None` if there are no connections.
+///
+/// It doesn't cover what `transmit` could send already, so call that first.
+pub fn Endpoint.deadline(e: Endpoint) -> Option<std.time.Instant> {
+    let timer = earliest_timer(e.timers)?
+    .Some(timer.at)
+}
+
+/// Runs the timers that are due. Then call `transmit`.
+pub fn Endpoint.expire(mut e: Endpoint, now: std.time.Instant) {
+    sweep(mut e)
+    let due: Vec<u64> = []
+    while earliest_timer(e.timers) is .Some(timer) && timer.at <= now {
+        set_timer(mut e.timers, timer.slot, .None)
+        due.push(timer.slot)
+    }
+    for i in due {
+        e.slots[i].connection[0].expire(now)
+        note_touch(mut e, i)
+    }
+}
+
+/// Zeroes every key and secret, and frees everything. Nothing is sent: close the connections first and
+/// `transmit`, or the clients have to wait for their idle timeout.
+pub fn Endpoint.wipe(move e: Endpoint) {
+    std.mem.volatile_zero(mut e.keys.making)
+    std.mem.volatile_zero(mut e.keys.resets)
+    let Endpoint { tls: shared, slots, .. } = e
+    shared.release()
+    slots.drain_with { move slot =>
+        let Slot { connection, .. } = slot
+        connection.drain_with { move c => c.wipe() }
+    }
+}
+
+priv fn connection_at(e: Endpoint, i: u64) -> view Connection from { e } {
+    let slots = e.slots.view_linear()
+    let one = slots[i].connection.view_linear()
+    one[0]
+}
+
+priv fn find_connection(e: Endpoint, id: ConnId) -> Option<u64> {
+    if id.slot >= e.slots.len() || e.slots[id.slot].serial != id.serial || e.slots[id.slot].connection.is_empty() { return .None }
+    .Some(id.slot)
+}
+
+priv fn next_in_line(mut line: Queue<u64>) -> Option<u64> {
+    if queue_len(line) == 0 { return .None }
+    let first = line.items[line.head]
+    drop_queued(mut line, 1)
+    .Some(first)
+}
+
+priv fn line_up_to_send(mut e: Endpoint, i: u64) {
+    if e.slots[i].is_sending { return }
+    e.slots[i].is_sending = true
+    e.sending.items.push(i)
+}
+
+/// `heed`, for what may also have given the connection something to send.
+priv fn note_touch(mut e: Endpoint, i: u64) {
+    line_up_to_send(mut e, i)
+    heed(mut e, i)
+}
+
+/// Takes note of what changed about a connection. Call this after anything was done to it.
+priv fn heed(mut e: Endpoint, i: u64) {
+    if e.slots[i].is_new && e.slots[i].connection[0].connected {
+        e.slots[i].is_new = false
+        e.handshakes -= 1
+    }
+    let deadline = e.slots[i].connection[0].deadline()
+    set_timer(mut e.timers, i, deadline)
+    // Nobody heard of one that didn't get through the handshake, so nobody hears how it ended.
+    let has_events = !e.slots[i].is_new && event_count(e.slots[i].connection[0].events) > 0
+    if has_events && !e.slots[i].is_speaking {
+        e.slots[i].is_speaking = true
+        e.speaking.items.push(i)
+    }
+    if deadline is .None && !has_events && !e.slots[i].is_done {
+        e.slots[i].is_done = true
+        e.done.push(i)
+    }
+}
+
+/// Frees connections that are over, of which there is nothing more to say.
+priv fn sweep(mut e: Endpoint) {
+    while e.done.try_pop() is .Some(i) {
+        e.slots[i].is_done = false
+        remove_connection(mut e, i)
+    }
+}
+
+priv fn add_connection(mut e: Endpoint, move c: Connection) -> u64 {
+    let i = e.slots.len()
+    if e.free.try_pop() is .Some(old) { i = old } else { e.slots.push_linear(Slot { connection: Vec.new_linear() }) }
+    e.begun += 1
+    e.handshakes += 1
+    e.routes.insert(c.local_id, i)
+    e.routes.insert(c.original_id, i)
+    e.slots[i].serial = e.begun
+    e.slots[i].is_new = true
+    e.slots[i].connection.push_linear(move c)
+    i
+}
+
+priv fn remove_connection(mut e: Endpoint, i: u64) {
+    match move (try e.slots[i].connection.pop_linear()) {
+        .Ok(c) => {
+            let _ = e.routes.remove(c.local_id)
+            let _ = e.routes.remove(c.original_id)
+            c.wipe()
+        }
+        .Err(_) => return
+    }
+    if e.slots[i].is_new { e.handshakes -= 1 }
+    e.slots[i].is_new = false
+    set_timer(mut e.timers, i, .None)
+    e.free.push(i)
+}
+
+/// Bytes that nobody can guess without the seed, different each time.
+priv fn make_secret(mut e: Endpoint) -> [u8; 32] {
+    e.made += 1
+    let count: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut count, 0, e.made)
+    std.crypto.hmac_sha256(e.keys.making, count)
+}

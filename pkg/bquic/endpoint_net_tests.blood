@@ -1,0 +1,418 @@
+/// The identity that servers present in the tests below.
+namespace bquic.tls
+
+/// For example.test, from the root in `trusted_roots`.
+pub fn test_identity() -> tls.ServerIdentity fails { PlanFailed } { identity_of(.Leaf, []) ?? fail PlanFailed {} }
+
+priv const LONG_NAME: str = "a root whose name takes as much room as names like it may take."
+
+/// Another for example.test, whose chain is so long that a server can't send it all before it hears from the
+/// client again. The root in `long_roots` signs itself over and over.
+pub fn long_identity() -> tls.ServerIdentity fails { PlanFailed } {
+    try {
+        let root = root_certificate(LONG_NAME)?
+        let leaf = tls.cert_leaf_p256(NAME, validity(NOW.ns - YEAR_NS / 2, NOW.ns + YEAR_NS / 2), root, ROOT_KEY, LEAF_KEY, [2; 16])?
+        let chain: Vec<Vec<u8>> = [leaf]
+        for _ in 0..7 { chain.push(root.clone()) }
+        tls.ServerIdentity { chain, key: tls.ServerKey.p256(LEAF_KEY)?, names: [] }
+    } catch { _ => fail PlanFailed {} }
+}
+
+pub fn long_roots() -> tls.TrustStore fails { PlanFailed } {
+    try { trusting(root_certificate(LONG_NAME)?)? } catch { _ => fail PlanFailed {} }
+}
+
+/// A simulated network between an `Endpoint` and any number of clients.
+///
+/// It keeps its own books on what the server may send to an address, by what anyone can see on the wire.
+namespace bquic
+
+/// A datagram on its way.
+priv struct Flying {
+    pub at: u64
+    /// The client it is to or from.
+    pub client: u64
+    pub to_server: bool
+    /// Where it comes from if it is to the server, and goes to otherwise.
+    pub address: std.sys.SocketAddr
+    pub bytes: Vec<u8>
+}
+
+/// What the network saw of a client's address.
+@derive(Copy)
+priv struct Ledger {
+    priv address: std.sys.SocketAddr
+    pub to_server: u64 = 0
+    pub to_client: u64 = 0
+    /// Whether a Handshake packet came from there, or a test vouches for it.
+    pub proven: bool = false
+}
+
+/// A client, its application and its socket.
+priv linear struct Guest {
+    pub c: Connection
+    pub app: App = App {}
+    pub events: Vec<Event> = []
+    pub address: std.sys.SocketAddr
+    pub unsent: Batch
+    priv blocked_until: u64 = 0
+}
+
+/// What the server's application does: it echoes the clients' bidirectional streams and reads the others. On
+/// each connection it opens `opens` streams, sends `len` bytes on each, and expects them back.
+priv struct Host {
+    pub opens: u64 = 0
+    pub len: u64 = 0
+    pub connected: Vec<ConnId> = []
+    pub closed: Vec<(ConnId, CloseCause)> = []
+    /// How many of its own streams came back whole.
+    pub returned: u64 = 0
+    priv reading: Vec<HostStream> = []
+    pub faults: Vec<str> = []
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@derive(Copy)
+priv struct HostStream {
+    priv of: ConnId
+    priv stream: Stream
+    priv got: u64 = 0
+}
+
+priv linear struct TestNet {
+    pub server: Endpoint
+    pub host: Host = Host {}
+    pub guests: Vec<Guest>
+    pub unsent: Batch
+    pub air: Vec<Flying> = []
+    pub ledgers: Vec<Ledger> = []
+    pub ms: u64 = 0
+    pub weather: Weather = Weather {}
+    /// How many datagrams were sent, by anyone.
+    pub sent: u64 = 0
+    priv blocked_until: u64 = 0
+    pub faults: Vec<str> = []
+    /// Whether the server has `long_identity`.
+    pub has_long_chain: bool = false
+}
+
+/// Longer than any run, so that a client that is done doesn't leave while others go on.
+priv const LONG_TIME: std.time.Duration = std.time.Duration { ns: 10_000_000_000_000 }
+
+priv fn test_server_config() -> ServerConfig fails { bquic.tls.PlanFailed } {
+    ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"], idle_timeout: LONG_TIME, handshake_timeout: LONG_TIME }
+}
+
+/// The server repeats it in its answer, which makes that a little longer still.
+priv const LONG_PROTOCOL: str = "a protocol for tests that want a server's answer to be too long for the amplification limit, ........................................................................................................................"
+
+priv fn long_server_config() -> ServerConfig fails { bquic.tls.PlanFailed } {
+    ServerConfig { identities: [bquic.tls.long_identity()?], alpn: [LONG_PROTOCOL], idle_timeout: LONG_TIME, handshake_timeout: LONG_TIME }
+}
+
+priv fn new_net(move config: ServerConfig) -> TestNet fails { BadServerConfig } {
+    TestNet { server: Endpoint.new(move config, [5; 32])?, guests: Vec.new_linear(), unsent: Batch.new() }
+}
+
+priv fn wipe_net(move n: TestNet) {
+    let TestNet { server, guests, .. } = n
+    server.wipe()
+    guests.drain_with { move g =>
+        let Guest { c, .. } = g
+        c.wipe()
+    }
+}
+
+priv fn client_address(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((10_000 + n % 50_000).to_u16()) }
+
+/// Adds a client that starts connecting. `extra` more protocol names make its ClientHello longer.
+priv fn join(mut n: TestNet, app: App, limits: Limits, extra: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let k = n.guests.len()
+    let c = guest_connection(n, k, limits, extra)?
+    n.guests.push_linear(Guest { c, app: app.clone(), address: client_address(k), unsent: Batch.new() })
+    k
+}
+
+/// The connection of client `k`, whose IDs and keys follow from that number.
+priv fn guest_connection(n: TestNet, k: u64, limits: Limits, extra: u64) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    let alpn: Vec<str> = [if n.has_long_chain { LONG_PROTOCOL } else { "echo" }]
+    for i in 0..extra { alpn.push("filler protocol number ${i + 10} that is long enough to take room in a hello, so that it does not fit") }
+    let config = ClientConfig {
+        server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
+        roots: if n.has_long_chain { bquic.tls.long_roots()? } else { bquic.tls.trusted_roots()? },
+        alpn,
+        idle_timeout: LONG_TIME,
+        limits,
+    }
+    let seed: [u8; 32] = [9; 32]
+    seed[0] = k.to_u8()
+    seed[1] = (k >> 8).to_u8()
+    Connection.client(config, server_address(), seed, at_ms(n.ms), bquic.tls.wall_time())?
+}
+
+priv fn ledger(mut n: TestNet, address: std.sys.SocketAddr) -> u64 {
+    for i in 0..n.ledgers.len() { if n.ledgers[i].address == address { return i } }
+    n.ledgers.push(Ledger { address })
+    n.ledgers.len() - 1
+}
+
+/// Puts a datagram on the network, or loses it.
+priv fn fly(mut t: std.Tape, mut n: TestNet, client: u64, to_server: bool, address: std.sys.SocketAddr, bytes: [u8]) {
+    let nth = n.sent
+    n.sent += 1
+    if !to_server {
+        let l = ledger(mut n, address)
+        n.ledgers[l].to_client += bytes.len()
+        if !n.ledgers[l].proven && n.ledgers[l].to_client > 3 * n.ledgers[l].to_server { n.faults.push("more than three times what came") }
+    }
+    if n.weather.drop_nth == .Some(nth) || happens(mut t, n.weather.drop) { return }
+    let copies: u64 = if happens(mut t, n.weather.duplicate) { 2 } else { 1 }
+    for _ in 0..copies {
+        let copy = bytes.to_vec()
+        if happens(mut t, n.weather.damage) {
+            let at = t.pick(copy.len())
+            copy[at] = copy[at] ^ (1 + t.pick(255)).to_u8()
+        }
+        n.air.push(Flying { at: n.ms + 20 + t.pick(n.weather.jitter_ms + 1), client, to_server, address, bytes: copy })
+    }
+}
+
+/// Whether a datagram has a Handshake packet, which its first bytes and lengths show.
+priv fn has_handshake_packet(bytes: [u8]) -> bool {
+    let walk = PacketWalk { short_id_len: LOCAL_ID_LEN }
+    while next_packet(bytes, mut walk) is .Some(packet) { if packet is .Protected(p) && p.kind is .Handshake { return true } }
+    false
+}
+
+/// Takes datagrams to the server.
+priv fn arrive(mut n: TestNet, datagrams: Vec<Flying>) {
+    if datagrams.is_empty() { return }
+    let batch = Batch.new()
+    for d in datagrams {
+        let l = ledger(mut n, d.address)
+        n.ledgers[l].to_server += d.bytes.len()
+        if has_handshake_packet(d.bytes) { n.ledgers[l].proven = true }
+        batch.items.push(Datagram { at: batch.bytes.len(), len: d.bytes.len(), peer: d.address })
+        batch.bytes.push_bytes(d.bytes)
+    }
+    n.server.receive(mut batch, at_ms(n.ms))
+}
+
+/// A turn of a client's driver.
+priv fn guest_turn(mut t: std.Tape, mut n: TestNet, k: u64) {
+    let now = at_ms(n.ms)
+    if is_late(n.guests[k].c, now) {
+        n.guests[k].c.expire(now)
+        if is_late(n.guests[k].c, now) { n.faults.push("a client's deadline in the past after expire") }
+    }
+    while n.guests[k].c.event() is .Some(e) { if !app_takes(mut n.guests[k].app, mut n.guests[k].c, e) { n.guests[k].events.push(e) } }
+    n.guests[k].c.sent(mut n.guests[k].unsent, 0, now)
+    if n.guests[k].blocked_until > n.ms { return }
+    while n.guests[k].c.transmit(mut n.guests[k].unsent, now) {
+        let count = n.guests[k].unsent.items.len()
+        let blocks = happens(mut t, n.weather.block)
+        if blocks {
+            count = t.pick(count)
+            n.guests[k].blocked_until = n.ms + 1 + t.pick(3000)
+        }
+        for d in 0..count {
+            let bytes = datagram_bytes(n.guests[k].unsent, d).to_vec()
+            let from = n.guests[k].address
+            fly(mut t, mut n, k, true, from, bytes)
+        }
+        n.guests[k].c.sent(mut n.guests[k].unsent, count, now)
+        if blocks { return }
+    }
+}
+
+/// The client at an address, or one that isn't there.
+priv fn client_at(n: TestNet, address: std.sys.SocketAddr) -> u64 {
+    for k in 0..n.guests.len() { if n.guests[k].address == address { return k } }
+    std.u64.MAX
+}
+
+/// A turn of the server's driver.
+priv fn server_turn_at(mut t: std.Tape, mut n: TestNet) {
+    let now = at_ms(n.ms)
+    if n.server.deadline() is .Some(at) && at <= now {
+        n.server.expire(now)
+        if n.server.deadline() is .Some(at) && at <= now { n.faults.push("a server's deadline in the past after expire") }
+    }
+    while n.server.event() is .Some((id, e)) { host_takes(mut n.host, mut n.server, id, e) }
+    n.server.sent(mut n.unsent, 0, now)
+    if n.blocked_until > n.ms { return }
+    while n.server.transmit(mut n.unsent, now) {
+        if n.unsent.items.len() >= BATCH_GOAL + MAX_LOOSE { n.faults.push("too large a batch") }
+        let count = n.unsent.items.len()
+        let blocks = happens(mut t, n.weather.block)
+        if blocks {
+            count = t.pick(count)
+            n.blocked_until = n.ms + 1 + t.pick(3000)
+        }
+        for d in 0..count {
+            let bytes = datagram_bytes(n.unsent, d).to_vec()
+            let to = n.unsent.items[d].peer
+            let k = client_at(n, to)
+            fly(mut t, mut n, k, false, to, bytes)
+        }
+        n.server.sent(mut n.unsent, count, now)
+        if blocks { return }
+    }
+}
+
+priv fn host_takes(mut h: Host, mut e: Endpoint, id: ConnId, event: Event) {
+    match event {
+        .Connected => {
+            h.connected.push(id)
+            for _ in 0..h.opens { host_opens(mut h, mut e, id) }
+        }
+        .Closed(cause) => h.closed.push((id, cause.clone()))
+        .Opened(_) | .StreamsAvailable(_) => {}
+        .Readable(s) | .Writable(s) => {
+            if s.initiator() is .Server { return host_reads(mut h, mut e, id, s) }
+            // As in PLAN.md.
+            let _ = e.with(id) { mut c =>
+                if s.dir() is .Uni { read_away(mut c, s) } else {
+                    let done: Option<bool> = try echo(mut c, s, mut h.buf)
+                    if done is .None { c.abandon(s, SERVER_STOPS) }
+                }
+            }
+        }
+    }
+}
+
+priv fn host_opens(mut h: Host, mut e: Endpoint, id: ConnId) {
+    let stream = e.with(id) { mut c =>
+        let s: Option<Stream> = try c.open(.Bidi)
+        if s is .Some(s) {
+            let took = c.write(s, flow_bytes(s, 0, h.len)) ?? 0
+            if took < h.len { h.faults.push("the host's stream is full") }
+            c.finish(s)
+        }
+        s
+    }
+    if (stream ?? .None) is .Some(s) { h.reading.push(HostStream { of: id, stream: s }) } else { h.faults.push("the host can't open a stream") }
+}
+
+priv fn host_reads(mut h: Host, mut e: Endpoint, id: ConnId, s: Stream) {
+    for n in 0..h.reading.len() {
+        if h.reading[n].of != id || h.reading[n].stream != s { continue }
+        loop {
+            h.buf.clear()
+            let r = e.with(id) { mut c => c.read(s, mut h.buf, 50_000) ?? Read { len: 0, fin: true } }
+            let r = r ?? return
+            if !h.buf.view_of().eq(flow_bytes(s, h.reading[n].got, r.len)) { h.faults.push("the host read wrong bytes") }
+            h.reading[n].got += r.len
+            if r.fin {
+                if h.reading[n].got != h.len { h.faults.push("the host got ${h.reading[n].got} bytes back") }
+                h.returned += 1
+                let _ = h.reading.swap_remove(n) ?? return
+                return
+            }
+            if r.len == 0 { return }
+        }
+    }
+}
+
+priv fn read_away(mut c: Connection, s: Stream) {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let r = c.read(s, mut buf, 50_000) ?? return
+        if r.fin || r.len == 0 { return }
+    }
+}
+
+/// Everyone has a turn, and time goes on to the next thing that happens. Returns false if nothing ever will.
+priv fn step(mut t: std.Tape, mut n: TestNet) -> bool {
+    act(mut t, mut n)
+    let next = next_time(n)
+    if next == std.u64.MAX { return false }
+    n.ms = std.num.max<u64>(n.ms, next)
+    deliver_due(mut n)
+    true
+}
+
+priv fn act(mut t: std.Tape, mut n: TestNet) {
+    for k in 0..n.guests.len() { guest_turn(mut t, mut n, k) }
+    server_turn_at(mut t, mut n)
+}
+
+/// When something happens next.
+priv fn next_time(n: TestNet) -> u64 {
+    let next = std.u64.MAX
+    for a in n.air { next = std.num.min<u64>(next, a.at) }
+    for k in 0..n.guests.len() {
+        if n.guests[k].c.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+        if !n.guests[k].unsent.items.is_empty() { next = std.num.min<u64>(next, n.guests[k].blocked_until) }
+    }
+    if n.server.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
+    if !n.unsent.items.is_empty() { next = std.num.min<u64>(next, n.blocked_until) }
+    next
+}
+
+/// Hands over what has arrived.
+priv fn deliver_due(mut n: TestNet) {
+    let to_server: Vec<Flying> = []
+    let i: u64 = 0
+    while i < n.air.len() {
+        if n.air[i].at > n.ms {
+            i += 1
+            continue
+        }
+        let a = n.air.try_remove(i) ?? return
+        if a.to_server {
+            to_server.push(a)
+        } else if a.client < n.guests.len() && n.guests[a.client].address == a.address {
+            n.guests[a.client].c.receive(mut one_datagram(a.bytes), at_ms(n.ms))
+        }
+    }
+    if n.weather.batched { return arrive(mut n, to_server) }
+    for a in to_server { arrive(mut n, [a.clone()]) }
+}
+
+/// Whether every client is connected and its application done, and nothing is on its way.
+priv fn is_settled(n: TestNet) -> bool {
+    if !n.air.is_empty() || !n.unsent.items.is_empty() { return false }
+    for k in 0..n.guests.len() {
+        if !n.guests[k].c.is_confirmed() || !app_is_done(n.guests[k].app) || n.guests[k].c.in_flight() > 0 || has_eliciting_to_send(n.guests[k].c, 2) { return false }
+    }
+    for id in n.server.open_connections() { if n.server.connection(id) is .Some(c) && (c.in_flight() > 0 || has_eliciting_to_send(c, 2)) { return false } }
+    n.host.connected.len() == n.guests.len() && n.host.returned == n.host.opens * n.guests.len()
+}
+
+/// Runs until all is settled. Returns what went wrong.
+priv fn run_net(mut t: std.Tape, mut n: TestNet, rounds: u64) -> Vec<str> {
+    let is_done = false
+    for _ in 0..rounds {
+        if !step(mut t, mut n) { break }
+        if is_settled(n) {
+            is_done = true
+            break
+        }
+        if !n.faults.is_empty() { break }
+    }
+    let out = n.faults.clone()
+    if !is_done { out.push("it never settles") }
+    for f in n.host.faults { out.push(f.clone()) }
+    for k in 0..n.guests.len() {
+        for f in n.guests[k].app.faults { out.push(f.clone()) }
+        if n.guests[k].events != [.Connected] { out.push("client $k: ${std.text.show(n.guests[k].events)}") }
+    }
+    out
+}
+
+test "our client and our server agree" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    n.host.opens = 2
+    n.host.len = 30_000
+    join(mut n, App { count: 3, up: 50_000, down: 50_000, served: 2 }, Limits {}, 0)?
+    assert run_net(mut no_chance(), mut n, 2000) == []
+    assert n.host.returned == 2 && n.guests[0].app.closed == 3
+    let id = n.host.connected[0]
+    let info = n.server.connection(id)
+    let .Some(c) = info else { assert false; return }
+    let .Some(client) = c.client_info() else { assert false; return }
+    assert client.alpn == "echo" && client.server_name == .Some("example.test") && c.peer_address() == client_address(0) && c.is_confirmed()
+}
