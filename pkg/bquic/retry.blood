@@ -15,7 +15,7 @@ priv const RETRY_NONCE: [u8; 12] = [
 priv const MAX_RETRY_ID_LEN: u64 = 20
 
 /// The tag for `retry`, a Retry packet without its tag, answering an Initial sent to
-/// `original_dcid` (RFC 9001 section 5.8). `.None` if the ID is over 20 bytes. Allocates once.
+/// `original_dcid` (RFC 9001 section 5.8). `.None` if the ID is over 20 bytes. Allocates.
 pub fn retry_tag(original_dcid: [u8], retry: [u8]) -> Option<[u8; 16]> {
     if original_dcid.len() > MAX_RETRY_ID_LEN { return .None }
     let pseudo = std.bytes.Bytes.with_capacity(1 + original_dcid.len() + retry.len())
