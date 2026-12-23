@@ -331,6 +331,41 @@ test "a question from before a move isn't answered at the new address" {
     }
 }
 
+test "what is on its way to another host leaves the new path's window free" {
+    let n = busy_net()?
+    defer wipe_net(move n)
+    // Five initial windows go out and are never heard of again.
+    n.server.slots[0].connection[0].recovery.window.size = 5 * INITIAL_WINDOW
+    let sent: u64 = 0
+    for _ in 0..30 {
+        sent += server_sends(mut n, 0).len()
+        n.ms += 1
+    }
+    assert sent >= 45
+    let first = host_side(n, 0).recovery.spaces[2].next_number
+    let to = new_address(true)
+    say(mut n, Vec.filled(1300, 1u8), to)?
+    let said = server_sends(mut n, 0).filter { d => d.to == to && d.challenge is .Some(_) }
+    n.ms += 40
+    say(mut n, response(said[0].challenge), to)?
+    let now = server_sends(mut n, 0)
+    assert now.len() == 10 && now[0].to == to && now[0].len == 1200
+    assert host_side(n, 0).in_flight() <= INITIAL_WINDOW
+
+    // They still count as lost once later ones arrive, and are sent again. That costs the window nothing.
+    n.ms += 40
+    let top = host_side(n, 0).recovery.spaces[2].next_number - 1
+    let ack = std.bytes.Bytes.new()
+    write_ack(mut ack, [AckRange { smallest: top - 9, largest: top }], 0, .None)?
+    say(mut n, ack, to)?
+    let r = host_side(n, 0).recovery
+    assert r.window.size == INITIAL_WINDOW && bytes_in_flight(r) == 0 && r.spaces[2].bytes_behind == 0
+    for i in r.spaces[2].packets.head..r.spaces[2].packets.items.len() { assert r.spaces[2].packets.items[i].number >= first }
+    let again: u64 = 0
+    for one in host_side(n, 0).streams.slots { for range in one.send.data.again { again += range.end - range.start } }
+    assert again > 40 * 1100
+}
+
 test "nobody moves during the handshake" {
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)
@@ -418,4 +453,17 @@ test "a client that moves again and again and acknowledges nothing isn't remembe
     n.guests[0].c.seen[2].largest = .Some(sent.next_number - 1)
     say(mut n, b"\x01", new_address(false))?
     assert server_sends(mut n, 0).filter({ d => d.to == new_address(false) && d.challenge is .Some(_) }).len() == 1
+}
+
+test "nor is one that proves each time that it has moved to another host" {
+    let n = settled_net(test_server_config()?, App {})?
+    defer wipe_net(move n)
+    for i in 0..500 {
+        let to = if i % 2 == 0 { new_address(true) } else { client_address(0) }
+        say(mut n, Vec.filled(1300, 1u8), to)?
+        for d in server_sends(mut n, 0) { if d.to == to && d.challenge is .Some(_) { say(mut n, response(d.challenge), to)? } }
+        assert host_side(n, 0).path.validated && host_side(n, 0).path.address == to
+        n.ms += 1
+    }
+    assert queue_len(host_side(n, 0).recovery.spaces[2].packets) < 200 && host_side(n, 0).close_cause() is .None
 }

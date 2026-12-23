@@ -71,6 +71,8 @@ priv struct SentPacket {
     priv frame_count: u32
     priv bytes: u32
     priv kind: SentKind
+    /// Whether the path has changed since, so that it isn't in the way of anything.
+    priv is_behind: bool = false
     /// Set only while an ACK frame is processed.
     priv acked: bool = false
 }
@@ -113,6 +115,8 @@ priv struct SentPackets {
     pub largest_acked: Option<u64> = .None
     /// The size of the packets in flight, counting those built but not sent yet.
     pub bytes_in_flight: u64 = 0
+    /// The same for packets that would be, had the path not changed.
+    pub bytes_behind: u64 = 0
     /// When the next packet will be lost by the time threshold.
     pub loss_at: Option<std.time.Instant> = .None
     /// Ack-eliciting packets that were sent and are still in flight.
@@ -319,7 +323,8 @@ priv fn has_eliciting(s: SentPackets) -> bool { queue_len(s.packets) > s.passive
 /// Stops counting a packet that was sent.
 priv fn leave_flight(mut s: SentPackets, p: SentPacket) {
     if p.kind is .Eliciting { s.eliciting -= 1 } else { s.passive -= 1 }
-    if !(p.kind is .Passive) { s.bytes_in_flight -= p.bytes.to_u64() }
+    if p.kind is .Passive { return }
+    if p.is_behind { s.bytes_behind -= p.bytes.to_u64() } else { s.bytes_in_flight -= p.bytes.to_u64() }
 }
 
 priv fn copy_frames(s: SentPackets, p: SentPacket, mut out: Vec<SentFrame>) {
@@ -339,6 +344,13 @@ priv fn copy_oldest(s: SentPackets, count: u64, mut out: Vec<SentFrame>) {
     }
 }
 
+/// Takes every packet so far out of flight. They are still acknowledged or lost.
+priv fn leave_path(mut s: SentPackets) {
+    for i in s.packets.head..s.packets.items.len() { s.packets.items[i].is_behind = true }
+    s.bytes_behind += s.bytes_in_flight
+    s.bytes_in_flight = 0
+}
+
 /// Forgets every packet, sent or not. Numbers are still never used twice.
 priv fn forget_sent(mut s: SentPackets) {
     drop_queued(mut s.packets, queue_len(s.packets))
@@ -348,5 +360,6 @@ priv fn forget_sent(mut s: SentPackets) {
     s.passive = 0
     s.eliciting = 0
     s.bytes_in_flight = 0
+    s.bytes_behind = 0
     s.loss_at = .None
 }
