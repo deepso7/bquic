@@ -30,7 +30,7 @@ priv struct PacketWriter {
     priv has_initial: bool = false
     /// Indexed by `sending_index`. Positions are in `Batch.bytes`.
     priv bare: [Vec<PacketSpan>; 3] = [[], [], []]
-    /// The header, then the padding and frames if there is padding.
+    /// The header, then the padding and frames if there is padding, then the data if it is worth joining.
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -115,13 +115,21 @@ priv fn seal_packet(
 
     let header_len = w.scratch.len()
     batch.bytes.push_bytes(w.scratch)
-    if pad > 0 {
+    // `std` has a fast ChaCha20-Poly1305 for one slice only: 830 ns for 1200 bytes, and 1330 in three.
+    let joins = key.suite is .ChaCha20Poly1305Sha256 && len > frames.len()
+    if pad > 0 || joins {
         w.scratch.resize(header_len + pad, 0)
         w.scratch.push_bytes(frames)
     }
+    if joins {
+        w.scratch.push_bytes(a)
+        w.scratch.push_bytes(b)
+    }
     let header = w.scratch.view_of()[..header_len]
-    let front = if pad > 0 { w.scratch.view_of()[header_len..] } else { frames }
-    key.seal(h.number, header, front, a, b, mut batch.bytes) catch { _ => {
+    let front = if pad > 0 || joins { w.scratch.view_of()[header_len..] } else { frames }
+    let first = if joins { a[..0] } else { a }
+    let second = if joins { b[..0] } else { b }
+    key.seal(h.number, header, front, first, second, mut batch.bytes) catch { _ => {
         batch.bytes.truncate(start)
         fail Unencodable {}
     } }
