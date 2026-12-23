@@ -25,17 +25,18 @@ priv struct EarlyPacket {
 /// of no use afterwards.
 pub fn Connection.receive(mut c: Connection, mut batch: Batch, now: std.time.Instant) {
     advance_clock(mut c, now)
-    read_batch(mut c, mut batch, c.clock)
+    read_batch(mut c, mut batch, c.clock, true)
     while c.keys_came {
         c.keys_came = false
         // Those still without keys go back in.
         let early = std.mem.replace(mut c.early, [])
-        for e in mut early { read_batch(mut c, mut e.batch, e.at) }
+        for e in mut early { read_batch(mut c, mut e.batch, e.at, false) }
     }
 }
 
-/// Reads datagrams that arrived at `at`.
-priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant) {
+/// Reads datagrams that arrived at `at`. `is_new` is false for early packets, which were counted when they
+/// came.
+priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant, is_new: bool) {
     let reader = std.mem.replace(mut c.work.reader, PacketReader {})
     reader.packets.clear()
     // A client may only move once the handshake is confirmed (RFC 9000 section 9).
@@ -46,14 +47,13 @@ priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant) {
     let i: u64 = 0
     for d in 0..batch.items.len() {
         let is_here = batch.items[d].peer == c.path.address
-        if is_here {
+        if !is_here && !may_move { continue }
+        if is_here && is_new {
             // Whatever is in it (RFC 9000 section 8.1).
             c.path.received += batch.items[d].len
             heed_limit(mut c)
-        } else if !may_move {
-            continue
         }
-        c.datagrams_received += 1
+        if is_new { c.datagrams_received += 1 }
         let good = false
         while i < reader.packets.len() && reader.packets[i].datagram == d {
             if read_packet(mut c, mut reader, mut batch, i, at) { good = true }
