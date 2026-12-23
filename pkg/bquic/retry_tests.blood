@@ -1,0 +1,31 @@
+namespace bquic
+
+test "RFC 9001 appendix A.4 Retry" {
+    let packet = std.enc.hex_decode_vec(RFC_RETRY_PACKET)?
+    let dcid: [u8] = b"\x83\x94\xc8\xf0\x3e\x51\x57\x08"
+    let at = packet.len() - TAG_LEN
+    let .Some(tag) = retry_tag(dcid, packet[..at]) else { fail NotFound {} }
+    assert tag.eq(packet[at..])
+    assert verify_retry(dcid, packet)
+}
+
+test "a Retry with any bit flipped, cut short or for another ID is refused" {
+    let packet = std.enc.hex_decode_vec(RFC_RETRY_PACKET)?
+    let dcid: [u8] = b"\x83\x94\xc8\xf0\x3e\x51\x57\x08"
+    for bit in 0..8 * packet.len() {
+        let copy = packet.clone()
+        let mask: u8 = 1 << (bit % 8).to_u8()
+        copy[bit / 8] = copy[bit / 8] ^ mask
+        assert !verify_retry(dcid, copy)
+    }
+    for n in 0..packet.len() { assert !verify_retry(dcid, packet[..n]) }
+    assert !verify_retry(b"\x83\x94\xc8\xf0\x3e\x51\x57\x09", packet)
+    assert !verify_retry(b"", packet)
+}
+
+test "Retry accepts an original ID of 20 bytes and refuses 21" {
+    let id: [u8; 21] = [1; 21]
+    assert retry_tag(id[..20], b"retry").is_some()
+    assert retry_tag(id, b"retry") is .None
+    assert !verify_retry(id, b"0123456789abcdef")
+}
