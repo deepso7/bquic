@@ -26,7 +26,7 @@ priv layer NoBatches(code: i32): std.sys.Net needs { std.sys.Net } {
 }
 
 /// Whether this system splits what is written to a socket into datagrams. Not every Linux does.
-priv fn can_batch() -> bool needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+priv fn can_batch() -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     if std.os.UDP_SEGMENT == 0 { return false }
     let to = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move to)
@@ -36,8 +36,16 @@ priv fn can_batch() -> bool needs { std.sys.Net, std.os.Libc } fails { std.sys.I
     if is_set is .None { return false }
     let port = std.sys.Net.local_port(to)?
     let sent: Option<u64> = try std.sys.Net.send_to(from, std.sys.SocketAddr.localhost(port), Vec.filled(2400, 1u8))
+    if sent is .None { return false }
+    // It may get lost, so don't wait for ever.
+    std.sys.Net.set_nonblocking(to, true)?
     let buf = std.bytes.Bytes.new()
-    sent is .Some(_) && std.sys.Net.recv_from(to, mut buf, 65_535)?.len == 1200
+    for _ in 0..200 {
+        let arrived: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(to, mut buf, 65_535)
+        if arrived is .Some(d) { return d.len == 1200 }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
 }
 
 /// How many batches were sent.
