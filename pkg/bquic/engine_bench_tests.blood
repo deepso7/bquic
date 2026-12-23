@@ -97,18 +97,20 @@ priv fn pass_bench_time(mut l: BenchLink) {
     if l.n.server.deadline() is .Some(at) && at <= now { l.n.server.expire(now) }
 }
 
-/// Reads all there is on a stream. Returns whether that was the end.
-priv fn drain_stream(mut c: Connection, s: Stream, mut buf: std.bytes.Bytes) -> bool {
+/// Reads all there is on a stream, and adds its length to `got`. Returns whether that was the end, as it also
+/// is for a stream that hasn't arrived.
+priv fn drain_stream(mut c: Connection, s: Stream, mut buf: std.bytes.Bytes, mut got: u64) -> bool {
     loop {
         buf.clear()
         let r = c.read(s, mut buf, 65_536) ?? return true
+        got += r.len
         if r.fin { return true }
         if r.len == 0 { return false }
     }
 }
 
-priv fn server_drains(mut e: Endpoint, id: ConnId, s: Stream, mut buf: std.bytes.Bytes) -> bool {
-    e.with(id) { mut c => drain_stream(mut c, s, mut buf) } ?? true
+priv fn server_drains(mut e: Endpoint, id: ConnId, s: Stream, mut buf: std.bytes.Bytes, mut got: u64) -> bool {
+    e.with(id) { mut c => drain_stream(mut c, s, mut buf, mut got) } ?? true
 }
 
 priv fn server_echoes(mut e: Endpoint, id: ConnId, s: Stream, mut buf: std.bytes.Bytes) {
@@ -123,6 +125,7 @@ priv fn download(mut l: BenchLink, data: [u8], len: u64) -> bool {
     }
     let .Some(.Some(s)) = made else { return false }
     let left = len
+    let got: u64 = 0
     for _ in 0..100_000 {
         while left > 0 {
             let took = l.n.server.with(l.id) { mut c => c.write(s, data[..std.num.min<u64>(left, data.len())]) ?? 0 } ?? 0
@@ -131,7 +134,7 @@ priv fn download(mut l: BenchLink, data: [u8], len: u64) -> bool {
         }
         if left == 0 { let _ = l.n.server.with(l.id) { mut c => c.finish(s) } }
         to_clients(mut l)
-        let is_done = drain_stream(mut l.n.guests[0].c, s, mut l.buf) && left == 0
+        let is_done = drain_stream(mut l.n.guests[0].c, s, mut l.buf, mut got) && got == len
         while l.n.guests[0].c.event() is .Some(_) {}
         to_server(mut l, 0)
         while l.n.server.event() is .Some(_) {}
@@ -146,6 +149,7 @@ priv fn upload(mut l: BenchLink, data: [u8], len: u64) -> bool {
     let made: Option<Stream> = try l.n.guests[0].c.open(.Uni)
     let .Some(s) = made else { return false }
     let left = len
+    let got: u64 = 0
     for _ in 0..100_000 {
         while left > 0 {
             let took = l.n.guests[0].c.write(s, data[..std.num.min<u64>(left, data.len())]) ?? 0
@@ -154,7 +158,7 @@ priv fn upload(mut l: BenchLink, data: [u8], len: u64) -> bool {
         }
         if left == 0 { l.n.guests[0].c.finish(s) }
         to_server(mut l, 0)
-        let is_done = server_drains(mut l.n.server, l.id, s, mut l.buf) && left == 0
+        let is_done = server_drains(mut l.n.server, l.id, s, mut l.buf, mut got) && got == len
         while l.n.server.event() is .Some(_) {}
         to_clients(mut l)
         while l.n.guests[0].c.event() is .Some(_) {}
@@ -168,6 +172,7 @@ priv fn upload(mut l: BenchLink, data: [u8], len: u64) -> bool {
 priv fn swap_requests(mut l: BenchLink, k: u64, count: u64) -> bool {
     let data: [u8; 100] = [7; 100]
     let back: u64 = 0
+    let got: u64 = 0
     for _ in 0..count {
         let made: Option<Stream> = try l.n.guests[k].c.open(.Bidi)
         let .Some(s) = made else { return false }
@@ -182,9 +187,9 @@ priv fn swap_requests(mut l: BenchLink, k: u64, count: u64) -> bool {
         }
         to_clients(mut l)
         while l.n.guests[k].c.event() is .Some(e) {
-            if e is .Readable(s) && drain_stream(mut l.n.guests[k].c, s, mut l.buf) { back += 1 }
+            if e is .Readable(s) && drain_stream(mut l.n.guests[k].c, s, mut l.buf, mut got) { back += 1 }
         }
-        if back == count { return true }
+        if back == count { return got == 100 * count }
         pass_bench_time(mut l)
     }
     false
@@ -209,8 +214,9 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
     while l.n.server.event() is .Some(_) {}
     let slot = l.id.slot
     let sum: u64 = 0
+    let got: u64 = 0
     if receives {
-        server_drains(mut l.n.server, l.id, s, mut l.buf)
+        server_drains(mut l.n.server, l.id, s, mut l.buf, mut got)
         l.n.guests[0].c.write(s, data[..16 * 1165])?
         l.n.guests[0].c.transmit(mut l.out, at_ms(l.n.ms))
         put_on_wire(mut l.out, mut l.wire, l.n.guests[0].address)
@@ -226,7 +232,7 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
             l.n.server.slots[slot].connection[0].seen[2] = seen.clone()
             l.n.server.slots[slot].connection[0].streams = streams.clone()
             l.n.server.receive(mut l.wire, at_ms(l.n.ms))
-            server_drains(mut l.n.server, l.id, s, mut l.buf)
+            server_drains(mut l.n.server, l.id, s, mut l.buf, mut got)
             while l.n.server.event() is .Some(_) {}
         }
         l.n.guests[0].c.sent(mut l.out, items.len(), at_ms(l.n.ms))
@@ -280,6 +286,7 @@ priv fn request_bench(mut b: std.perf.Bencher, clients: u64, open: u64, at_once:
 
 /// Has the first client open streams, on each of which a byte arrives and nothing more.
 priv fn open_idle(mut l: BenchLink, count: u64) {
+    let got: u64 = 0
     for n in 0..count {
         let made: Option<Stream> = try l.n.guests[0].c.open(.Bidi)
         let .Some(s) = made else { return }
@@ -287,7 +294,7 @@ priv fn open_idle(mut l: BenchLink, count: u64) {
         if n % 100 == 99 || n == count - 1 {
             to_server(mut l, 0)
             while l.n.server.event() is .Some((id, e)) {
-                if e is .Readable(s) { server_drains(mut l.n.server, id, s, mut l.buf) }
+                if e is .Readable(s) { server_drains(mut l.n.server, id, s, mut l.buf, mut got) }
             }
             to_clients(mut l)
             pass_bench_time(mut l)
