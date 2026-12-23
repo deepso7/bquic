@@ -176,3 +176,15 @@ test "received numbers match a set of every number seen" {
         got == expected
     }
 }
+
+test "no ACK stays due once there is nothing left to acknowledge" {
+    let r = received(25)
+    receive_numbers(mut r, [1], 0)
+    let ranges: Vec<AckRange> = []
+    let _ = read_own_ack(mut r, 1, 100, mut ranges)?
+    // Packet 0 arrives late, just before the peer acknowledges that ACK.
+    receive_numbers(mut r, [0], 2)
+    assert r.ack_at.is_some()
+    forget_received(mut r, 1)
+    assert r.ack_at is .None
+}
