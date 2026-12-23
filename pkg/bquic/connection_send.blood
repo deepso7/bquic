@@ -196,7 +196,7 @@ priv fn may_send_eliciting(c: Connection, s: u64) -> bool { c.probe[s] || send_a
 /// When the pacer lets out what is waiting. `.None` if nothing is, or something else is in the way.
 priv fn pacing_deadline(c: Connection) -> Option<std.time.Instant> {
     // `transmit` adds nothing before these are gone.
-    if !c.recovery.unsent.is_empty() || is_short(c) { return .None }
+    if !c.recovery.unsent.is_empty() { return .None }
     let at: Option<std.time.Instant> = .None
     for s in 0..3 {
         if has_eliciting_to_send(c, s) && pacer_opens(c.recovery, SPACES[s]) is .Some(due) { at = .Some(earliest(at, due)) }

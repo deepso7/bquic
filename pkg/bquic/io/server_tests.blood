@@ -276,7 +276,14 @@ test "shutdown delivers what was written, refuses new clients, and ends the even
     } }
 }
 
-test "shutdown gives up on a client that doesn't answer" {
+/// `stay`, a little later.
+priv fn stay_later(address: std.sys.SocketAddr) -> Option<bquic.CloseCause>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    std.sys.Clock.sleep(std.time.millis(50))
+    stay(address)?
+}
+
+test "shutdown gives up on a client that doesn't answer, and lets nobody in meanwhile" {
     provide { Real } { provide { CertificateClock } {
         let server = local_server()?
         defer server.close()
@@ -288,9 +295,12 @@ test "shutdown gives up on a client that doesn't answer" {
             let s = opened(mut server, id)
             assert (server.write(s, b"never acknowledged") ?? 0) > 0
             let start = now_ms()
-            assert failure(try server.shutdown(std.time.millis(200))) == .Some(.Timeout)
-            assert now_ms() >= start + 200 && now_ms() < start + 500
+            let late = fork { stay_later(at)? }
+            let failed = failure(try server.shutdown(std.time.millis(200)))
+            let took = now_ms() - start
+            let refused: Option<Option<bquic.CloseCause>> = late.join().ok()
             let _ = client.join()
+            assert failed == .Some(.Timeout) && took >= 200 && took < 500 && refused is .None
         }
     } }
 }
