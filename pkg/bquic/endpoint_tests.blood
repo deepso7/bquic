@@ -727,6 +727,22 @@ priv fn shares(batch: Batch) -> (u64, u64) {
     (first.len(), second.len())
 }
 
+test "a connection finds nothing of another's in the buffers it is lent" {
+    let n = two_busy()?
+    defer wipe_net(move n)
+    let lent = LentBuffers {}
+    lend_buffers(mut n.server.slots[0].connection[0], mut lent)
+    n.server.slots[0].connection[0].recovery.acked.push(.HandshakeDone)
+    n.server.slots[0].connection[0].recovery.resend.push(.HandshakeDone)
+    n.server.slots[0].connection[0].recovery.late.push(LostPacket { number: 1, bytes: 1, sent_at: at_ms(1), lost_at: at_ms(2) })
+    lend_buffers(mut n.server.slots[0].connection[0], mut lent)
+    assert lent.acked.len() == 1 && lent.resend.len() == 1 && lent.late.len() == 1
+    lend_buffers(mut n.server.slots[1].connection[0], mut lent)
+    let r = n.server.slots[1].connection[0].recovery.acked.len() + n.server.slots[1].connection[0].recovery.resend.len() + n.server.slots[1].connection[0].recovery.late.len()
+    assert r == 0
+    lend_buffers(mut n.server.slots[1].connection[0], mut lent)
+}
+
 test "connections take turns, and none is forgotten" {
     let n = two_busy()?
     defer wipe_net(move n)

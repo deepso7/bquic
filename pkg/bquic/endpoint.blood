@@ -131,7 +131,7 @@ pub linear struct Endpoint {
     priv arrived: Vec<Arrived> = []
     priv group: Batch
     /// Lent to the connection that reads or builds packets, so that the others don't each need one.
-    priv work: Workspace = Workspace {}
+    priv lent: LentBuffers = LentBuffers {}
 }
 
 /// Starts a server without any connections.
@@ -295,7 +295,9 @@ pub fn Endpoint.expire(mut e: Endpoint, now: std.time.Instant) {
         due.push(timer.slot)
     }
     for i in due {
+        lend_buffers(mut e.slots[i].connection[0], mut e.lent)
         e.slots[i].connection[0].expire(now)
+        lend_buffers(mut e.slots[i].connection[0], mut e.lent)
         note_touch(mut e, i)
     }
 }
