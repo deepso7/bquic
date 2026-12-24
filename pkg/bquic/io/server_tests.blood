@@ -378,3 +378,22 @@ test "a server gets over errors that are about one client, and a socket that is 
         }
     } }
 }
+
+test "a server that wants every client to come back with a token serves them, and says how often it asked" {
+    provide { Real } { provide { CertificateClock } {
+        for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            let server = listen(address, bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"], retry: .Always })?
+            defer server.close()
+            let at = server.address()
+            assert server.wants_retry() && server.retry_count() == 0
+            scope {
+                let a = fork { ask_for_echoes(at, 50_000, 1)? }
+                let b = fork { ask_for_echoes(at, 5, 3)? }
+                let ended = serve_echo(mut server, 2) ?? []
+                let (a, b) = (a.join().ok(), b.join().ok())
+                assert a == .Some(true) && b == .Some(true) && ended.len() == 2
+            }
+            assert server.retry_count() >= 2
+        }
+    } }
+}
