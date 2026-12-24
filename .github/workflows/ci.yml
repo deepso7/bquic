@@ -31,12 +31,14 @@ jobs:
       - name: Install Blood
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           # The commit that anomalyco/blood v0.0.20 was released from.
           INSTALLER_COMMIT: aca318dd3399d2e5fd63f1c4ac201eb34419c615
         run: |
           version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
-            "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER_COMMIT/tools/install/install.sh"
+          # raw.githubusercontent.com answers some runners with nothing but 503.
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/anomalyco/blood/contents/tools/install/install.sh?ref=$INSTALLER_COMMIT" > "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
