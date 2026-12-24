@@ -39,8 +39,5 @@ jobs:
             "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER_COMMIT/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      # With GNU ld, Blood 0.0.19 can't link some debug tests (a TLS symbol mismatch).
-      - name: Install LLD
-        run: command -v ld.lld || { sudo apt-get update && sudo apt-get install -y lld; }
       - run: blood pkg fetch
       - run: ${{ matrix.run }}
