@@ -176,7 +176,7 @@ test "a finish needs no credit, and data waits for it" {
 }
 
 test "a lost frame is replaced if it still matters, with what is true now" {
-    let p = stream_pair(Limits { stream_window: 100, connection_window: 100, uni_streams: 1 }, 10, 1000, 1)?
+    let p = stream_pair(Limits { stream_window: 100, connection_window: 100, uni_streams: 1, max_window: 0 }, 10, 1000, 1)?
     defer wipe_pair(move p)
     let ours = p.client.open(.Bidi)?
     assert is_refused(mut p.client, .Bidi)

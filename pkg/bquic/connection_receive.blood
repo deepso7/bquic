@@ -270,7 +270,10 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
 /// Processes a frame about one stream.
 priv fn take_stream_frame(mut c: Connection, payload: [u8], frame: Frame) fails { TransportError } {
     match frame {
-        .Stream { stream, offset, data, fin } => take_stream_data(mut c.streams, mut c.events, stream, offset, chunk_bytes(payload, data), fin)?
+        .Stream { stream, offset, data, fin } => {
+            take_stream_data(mut c.streams, mut c.events, stream, offset, chunk_bytes(payload, data), fin)?
+            note_first_data(mut c.streams, stream, c.clock)
+        }
         .ResetStream { stream, code, final_size } => take_stream_reset(mut c.streams, mut c.events, stream, code, final_size)?
         .StopSending { stream, code } => take_stop(mut c.streams, mut c.events, stream, code)?
         .MaxStreamData { stream, max } => take_stream_limit(mut c.streams, mut c.events, stream, max)?
