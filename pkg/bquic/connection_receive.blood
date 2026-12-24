@@ -253,10 +253,10 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         }
         .PathResponse(data) => take_path_response(mut c, data)
         .Close { error, reason, .. } => {
-            start_draining(mut c, .Transport { error, reason: std.text.from_utf8_lossy(chunk_bytes(payload, reason)), by_peer: true })
+            start_draining(mut c, .Transport { error, reason: kept_reason(chunk_bytes(payload, reason)), by_peer: true })
         }
         .ApplicationClose { code, reason } => {
-            start_draining(mut c, .Application { code, reason: std.text.from_utf8_lossy(chunk_bytes(payload, reason)) })
+            start_draining(mut c, .Application { code, reason: kept_reason(chunk_bytes(payload, reason)) })
         }
         .HandshakeDone => confirm(mut c, at)
     }

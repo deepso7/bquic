@@ -1,7 +1,7 @@
 /// The end of a `Connection` (RFC 9000 section 10).
 namespace bquic
 
-/// The longest reason sent, in bytes.
+/// The longest reason sent, and the most that is kept of the peer's, in bytes.
 priv const MAX_REASON_LEN: u64 = 256
 
 /// What our CONNECTION_CLOSE says, and whether to send one.
@@ -26,6 +26,15 @@ pub fn Connection.close(mut c: Connection, code: u64, reason: str, now: std.time
     let end = reason.floor_char_boundary(std.num.min<u64>(reason.len(), MAX_REASON_LEN))
     let kept: view str = reason[..end]
     start_closing(mut c, CloseMessage { application: .Some(code), reason: kept.to_owned() }, .Local)
+}
+
+/// What is kept of the peer's reason, which can fill a packet. A character that doesn't fit whole is left out.
+priv fn kept_reason(bytes: [u8]) -> str {
+    if bytes.len() <= MAX_REASON_LEN { return std.text.from_utf8_lossy(bytes) }
+    let end = MAX_REASON_LEN
+    // The bytes of a character after its first are 0b10xxxxxx, and there are three at most.
+    while end > MAX_REASON_LEN - 3 && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+    std.text.from_utf8_lossy(bytes[..end])
 }
 
 /// Closes because the peer broke a rule. `frame_type` is the frame at fault, or 0.
