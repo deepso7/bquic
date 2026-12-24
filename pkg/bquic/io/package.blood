@@ -6,7 +6,7 @@
 Package {
     name: "bquic.io"
     caps: [.Fs, .Net, .Clock, .Random]
-    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Scheduler]
     ffi: Ffi { symbols: ["getsockopt", "setsockopt"] }
     deps: [
         Dep { name: "bquic", caps: [.Fs] }
