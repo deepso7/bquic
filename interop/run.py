@@ -247,7 +247,8 @@ async def check_ngtcp2(client, folder, port, image, mode=()):
                 break
             await asyncio.sleep(0.1)
         closes = lambda: run("logs", container).count("is_application: true, code: 0")
-        version = run("exec", container, "dpkg-query", "-W", "-f", "${Version}", "libngtcp2-16")
+        # The library's package has its ABI version in its name, which changes. This one doesn't.
+        version = run("exec", container, "dpkg-query", "-W", "-f", "${Version}", "libngtcp2-dev")
         name = f"ngtcp2 {version} (Blood's pkg/quic){describe(mode)}"
         if "transfer" in mode:
             return await check_transfers(name, client, folder / "root.pem", ("127.0.0.1", port))
@@ -354,8 +355,10 @@ async def main():
             if args.example and args.example_server:
                 example = lambda port: check_own_server("the example client", [args.example], folder, port, [args.example_server], mode=["example"])
                 checks["to-us-example"] = example
-        # Not in parallel: they would share this process's time.
         try:
+            if unknown := [name for name in args.servers if name not in checks]:
+                parser.error(f"no such check: {', '.join(unknown)}. With these options there are: {', '.join(checks)}. See README.md for the options that add more.")
+            # Not in parallel: they would share this process's time.
             results = [await checks[server](next(ports)) for server in args.servers or checks]
         finally:
             if container:
