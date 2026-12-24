@@ -1,0 +1,94 @@
+/// How many connections each address has, so that one machine can't take every place.
+///
+/// Anyone can write someone else's address on a packet. So clients are only turned away for connections whose
+/// client has shown that it is at the address: with the token of a Retry, or by completing the handshake. For
+/// that it has to receive what we send there. Of the others there can be as many as `ServerConfig.max_handshakes_per_address`,
+/// and then the next clients from there are sent a Retry. So forging an address costs whoever has it a round
+/// trip, and nothing more.
+///
+/// A connection counts for the address it started from until it is gone, wherever it moves.
+namespace bquic
+
+/// What counts as one address: that of an IPv4 host, or the first 64 bits of an IPv6 one, since a machine
+/// usually has all that start with those. The port doesn't matter.
+@derive(Copy, Eq)
+priv struct Origin {
+    /// With IPv4 as `::ffff:a.b.c.d`, which is also how some systems report it.
+    priv bytes: [u8; 16]
+}
+
+/// Clients choose where they come from.
+impl std.SipHash for Origin {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+/// The connections that started from one address.
+@derive(Copy, Eq)
+priv struct Crowd {
+    /// Those whose client has shown that it is there, and how many of them are still in the handshake.
+    priv proven: u64 = 0
+    priv proven_handshakes: u64 = 0
+    /// The others, which are all in the handshake.
+    priv unproven: u64 = 0
+}
+
+priv fn origin_of(a: std.sys.SocketAddr) -> Origin {
+    let whole = address_bytes(a)
+    let is_v4 = whole[10] == 0xff && whole[11] == 0xff
+    for i in 0..10 { if whole[i] != 0 { is_v4 = false } }
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..(if is_v4 { 16u64 } else { 8 }) { bytes[i] = whole[i] }
+    Origin { bytes }
+}
+
+priv fn crowd_at(e: Endpoint, origin: Origin) -> Crowd { e.crowds.get_cloned(origin) ?? Crowd {} }
+
+/// Whether clients at such an address have to show that they are there, however idle the server is.
+priv fn is_proof_due(e: Endpoint, there: Crowd) -> bool {
+    !(e.retry is .Never) && (there.unproven >= e.max_handshakes_per_address || is_crowded(e, there))
+}
+
+/// Whether an address has all the connections it may have.
+priv fn is_crowded(e: Endpoint, there: Crowd) -> bool { e.max_connections_per_address is .Some(most) && there.proven >= most }
+
+/// Counts the connection in a slot, by what the slot says of it.
+priv fn count_in(mut e: Endpoint, i: u64) {
+    let origin = e.slots[i].origin
+    let there = crowd_at(e, origin)
+    if e.slots[i].is_proven {
+        there.proven += 1
+        if e.slots[i].is_new { there.proven_handshakes += 1 }
+    } else {
+        there.unproven += 1
+    }
+    e.crowds.insert(origin, there)
+}
+
+/// Takes back what `count_in` did. Between the two, nothing about the slot may change.
+priv fn count_out(mut e: Endpoint, i: u64) {
+    let origin = e.slots[i].origin
+    let there = crowd_at(e, origin)
+    if e.slots[i].is_proven {
+        there.proven = there.proven.saturating_sub(1)
+        if e.slots[i].is_new { there.proven_handshakes = there.proven_handshakes.saturating_sub(1) }
+    } else {
+        there.unproven = there.unproven.saturating_sub(1)
+    }
+    if there.proven + there.unproven == 0 { let _ = e.crowds.remove(origin) } else { e.crowds.insert(origin, there) }
+}
+
+/// Deals with a handshake that was completed, which also proves the address. If others have taken all
+/// connections of that since this one began, it is refused after all, and the application never hears of it.
+priv fn settle_connection(mut e: Endpoint, i: u64) {
+    if !e.slots[i].is_proven && is_crowded(e, crowd_at(e, e.slots[i].origin)) {
+        e.slots[i].is_refused = true
+        e.turned_away += 1
+        close_for(mut e.slots[i].connection[0], .ConnectionRefused, 0)
+        return
+    }
+    count_out(mut e, i)
+    e.slots[i].is_new = false
+    e.slots[i].is_proven = true
+    e.handshakes -= 1
+    count_in(mut e, i)
+}

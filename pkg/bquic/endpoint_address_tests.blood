@@ -1,0 +1,342 @@
+/// The limits for each address, against one machine that wants every place, someone who forges the addresses of
+/// others, and many honest people behind one address.
+namespace bquic
+
+/// A host's address, by its last byte.
+priv fn host(n: u64, port: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, n.to_u8()]), port.to_u16()) }
+
+priv fn address_at(text: str) -> std.sys.SocketAddr { std.sys.SocketAddr.parse(text) ?? host(0, 1) }
+
+/// At most `handshakes` for an address, of 1000.
+priv fn limited(retry: RetryPolicy, handshakes: u64) -> ServerConfig fails { bquic.tls.PlanFailed } {
+    ServerConfig { max_handshakes_per_address: handshakes, ..retry_config(retry, 1000)? }
+}
+
+/// What the server did with a first packet.
+@derive(Copy, Eq, Show)
+priv enum Welcome { LetIn, SentRetry, Refused, Ignored }
+
+/// Client `k` starts at an address, with a good token or none, and says no more.
+priv fn start(mut n: TestNet, k: u64, from: std.sys.SocketAddr, has_token: bool) -> Welcome {
+    let before = n.server.connection_count()
+    let retries = n.server.retry_count()
+    let dcid = id_of(made_up(k))
+    let token = std.bytes.Bytes.new()
+    if has_token {
+        let long: [u8; 16] = [0x5a; 16]
+        std.bytes.store_u64_be_slice(mut long, 8, k)
+        dcid = id_of(long)
+        token = seal_token(n.server.keys.retries, dcid, id_of(made_up(k)), from, at_ms(n.ms)) ?? token
+    }
+    let said = answer_to(mut n, first_packet(dcid.view_of(), token), from)
+    if n.server.connection_count() > before { return .LetIn }
+    if n.server.retry_count() > retries { return .SentRetry }
+    if refusal_of(said, dcid) == .Some(.ConnectionRefused) { .Refused } else { .Ignored }
+}
+
+/// How many of ten such clients get in.
+priv fn pour(mut n: TestNet, first: u64, from: std.sys.SocketAddr, has_token: bool) -> u64 {
+    let count: u64 = 0
+    for k in first..first + 10 { if start(mut n, k, from, has_token) is .LetIn { count += 1 } }
+    count
+}
+
+/// Whether nothing is wrong with the endpoint's books, as `check_endpoint` sees it.
+priv fn is_sound(mut n: TestNet) -> bool {
+    check_endpoint(mut n)
+    n.faults.is_empty()
+}
+
+test "one address is an IPv4 host or the /64 of an IPv6 one, whatever the port" {
+    for (a, b, is_same) in [
+        ("10.0.0.1:1000", "10.0.0.1:2000", true),
+        ("10.0.0.1:1000", "10.0.0.2:1000", false),
+        ("10.0.0.1:1000", "[::ffff:10.0.0.1]:3000", true),
+        ("[::ffff:10.0.0.1]:1000", "[::ffff:10.0.0.2]:1000", false),
+        ("[2001:db8:1:2::1]:1000", "[2001:db8:1:2:ffff:ffff:ffff:ffff]:2000", true),
+        ("[2001:db8:1:2::1]:1000", "[2001:db8:1:3::1]:1000", false),
+        // It isn't IPv4 because of two bytes, nor are those of ::/64 all one with it.
+        ("[2001:db8:1:2:0:ffff:a00:1]:1000", "[2001:db8:1:2:0:ffff:a00:2]:1000", true),
+        ("[::1]:1000", "[::ffff:0.0.0.1]:1000", false),
+    ] {
+        let (a, b) = (address_at(a), address_at(b))
+        assert (origin_of(a) == origin_of(b)) == is_same
+        for has_token in [false, true] {
+            let n = new_net(limited(.WhenBusy, 2)?)?
+            defer wipe_net(move n)
+            assert start(mut n, 0, a, has_token) == .LetIn && start(mut n, 1, a, has_token) == .LetIn
+            let want: Welcome = if !is_same { .LetIn } else if has_token { .Ignored } else { .SentRetry }
+            assert start(mut n, 2, b, has_token) == want && is_sound(mut n)
+        }
+    }
+}
+
+test "an address gets as many handshakes as it may have, without a token and then with one" {
+    // Of six places for all.
+    for retry in [RetryPolicy.WhenBusy, .Always, .Never] {
+        for most in [0u64, 1, 2, 3, 100] {
+            let n = new_net(ServerConfig { max_handshakes: 6, ..limited(retry, most)? })?
+            defer wipe_net(move n)
+            let without = pour(mut n, 0, host(1, 1000), false)
+            let with = pour(mut n, 10, host(1, 1000), true)
+            let (want_without, want_with) = match retry {
+                .WhenBusy => (std.num.min<u64>(most, 3), std.num.min<u64>(most, 3))
+                .Always => (0u64, std.num.min<u64>(most, 6))
+                // There it does nothing, since forged ones can't be told from others.
+                .Never => (6u64, 0u64)
+            }
+            assert without == want_without && with == want_with
+            assert n.server.turned_away_count() == (if with == most || most == 0 { 10 - with } else { 0 }) && is_sound(mut n)
+            // Someone else gets in, unless all places are taken or nobody may have one.
+            assert (start(mut n, 20, host(2, 1000), true) is .LetIn) == (without + with < 6 && most > 0)
+        }
+    }
+}
+
+test "both limits together, and those who are refused have shown where they are" {
+    let n = new_net(ServerConfig { max_connections_per_address: .Some(3), ..limited(.WhenBusy, 2)? })?
+    defer wipe_net(move n)
+    let at = host(1, 1000)
+    assert [start(mut n, 0, at, true), start(mut n, 1, at, true), start(mut n, 2, at, true)] == [.LetIn, .LetIn, .Ignored]
+    // They can finish, and then there is room for one more, whose place is one of the last three.
+    for i in 0..2 { settle_connection(mut n.server, i) }
+    assert [start(mut n, 2, at, true), start(mut n, 3, at, true), start(mut n, 4, at, false)] == [.LetIn, .Refused, .SentRetry]
+    assert start(mut n, 5, host(2, 1000), false) == .LetIn && n.server.turned_away_count() == 2 && is_sound(mut n)
+    // Three that can't be had by anyone.
+    let none = new_net(ServerConfig { max_connections_per_address: .Some(0), ..limited(.WhenBusy, 2)? })?
+    defer wipe_net(move none)
+    assert start(mut none, 0, at, false) == .SentRetry && start(mut none, 0, at, true) == .Refused && none.server.connection_count() == 0
+}
+
+test "clients who start together can't get past the limit for connections" {
+    for retry in [RetryPolicy.WhenBusy, .Always, .Never] {
+        for most in [1u64, 2, 3, 4] {
+            let n = new_net(ServerConfig { max_connections_per_address: .Some(most), ..limited(retry, 32)? })?
+            defer wipe_net(move n)
+            for _ in 0..4 { join(mut n, App {}, Limits {}, 0)? }
+            pass_time(mut n, 200)
+            let refused: u64 = 0
+            for k in 0..4 {
+                let end = n.guests[k].events[n.guests[k].events.len() - 1].clone()
+                if end == .Closed(.Transport { error: .ConnectionRefused, reason: "", by_peer: true }) { refused += 1 } else { assert end == .Connected }
+            }
+            assert refused == 4 - most && n.server.turned_away_count() == refused
+            // The application never hears of the others.
+            assert n.host.connected.len() == most && n.host.closed == [] && n.server.open_connections().len() == most
+            pass_time(mut n, 5000)
+            let there = crowd_at(n.server, origin_of(client_address(0)))
+            assert there == Crowd { proven: most } && n.server.connection_count() == most && n.server.handshakes == 0 && is_sound(mut n)
+            // The slots of those who were refused are as good as new.
+            for k in 4..8 {
+                join(mut n, App {}, Limits {}, 0)?
+                n.guests[k].address = host(k, 1000)
+            }
+            pass_time(mut n, 5000)
+            for k in 4..8 { assert n.guests[k].events == [.Connected] }
+            assert n.server.handshakes == 0 && is_sound(mut n)
+        }
+    }
+}
+
+/// How a handshake or a connection ends.
+@derive(Copy)
+priv enum Ending { Success, Refusal, Timeout, ClientCloses, ServerCloses, Stop, StopInHandshake }
+
+test "places come back, however a connection ends" {
+    for ending in [Ending.Success, .Refusal, .Timeout, .ClientCloses, .ServerCloses, .Stop, .StopInHandshake] {
+        for retry in [RetryPolicy.WhenBusy, .Always] {
+            let config = limited(retry, 1)?
+            config.max_connections_per_address = .Some(1)
+            if ending is .Refusal { config.alpn = ["other"] }
+            let n = new_net(move config)?
+            defer wipe_net(move n)
+            let at = client_address(0)
+            let is_short = ending is .Timeout | .StopInHandshake
+            if is_short { start(mut n, 0, at, true) } else {
+                join(mut n, App {}, Limits {}, 0)?
+                pass_time(mut n, 100)
+            }
+            let there = crowd_at(n.server, origin_of(at))
+            assert there.proven + there.unproven == 1 && is_sound(mut n)
+            let now = at_ms(n.ms)
+            match ending {
+                .Success => {
+                    // Only its handshake is over.
+                    assert there == Crowd { proven: 1 } && start(mut n, 9, at, true) is .Refused
+                    continue
+                }
+                .ClientCloses => n.guests[0].c.close(0, "", now)
+                .ServerCloses => n.server.with(n.host.connected[0]) { mut c => c.close(0, "", now) }
+                .Stop => {
+                    n.server.stop_accepting(now)
+                    n.server.with(n.host.connected[0]) { mut c => c.close(0, "", now) }
+                }
+                .StopInHandshake => n.server.stop_accepting(now)
+                .Refusal | .Timeout => {}
+            }
+            // One that ended has its place until late packets are dealt with.
+            pass_time(mut n, 25)
+            if !(ending is .Refusal) { assert n.server.connection_count() == 1 && !n.server.crowds.is_empty() && is_sound(mut n) }
+            pass_time(mut n, 11_000)
+            assert n.server.connection_count() == 0 && n.server.crowds.is_empty() && is_sound(mut n)
+            n.server.is_accepting = true
+            assert start(mut n, 9, at, true) is .LetIn
+        }
+    }
+}
+
+test "an address that was sent a Retry, or sent only noise, leaves nothing" {
+    let n = new_net(limited(.Always, 1)?)?
+    defer wipe_net(move n)
+    for k in 0..200 { assert start(mut n, k, host(k, 1000), false) is .SentRetry }
+    assert n.server.crowds.is_empty()
+    let idle = new_net(limited(.WhenBusy, 1)?)?
+    defer wipe_net(move idle)
+    // A lot at once, so that all are there for a moment.
+    let batch = Batch.new()
+    for k in 0..60 {
+        batch.items.push(Datagram { at: batch.bytes.len(), len: 1200, peer: host(k % 7, 1000 + k) })
+        batch.bytes.push_bytes(hollow_initial(made_up(k), 1200)?)
+    }
+    idle.server.receive(mut batch, at_ms(0))
+    assert idle.server.connection_count() == 0 && idle.server.crowds.is_empty()
+    assert start(mut idle, 99, host(1, 1000), false) is .LetIn
+}
+
+/// How long the slowest of six clients took to connect, one every half second, in ms. Meanwhile one machine asks
+/// for tokens as fast as it can and starts a handshake with each, of which there can be 20. `.None` if any
+/// didn't get in within five seconds.
+priv fn slowest_beside_a_hog(retry: RetryPolicy, for_each: u64) -> Option<u64> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(ServerConfig { max_handshakes_per_address: for_each, ..retry_config(retry, 20)? })?
+    defer wipe_net(move n)
+    let t = no_chance()
+    let tries: u64 = 0
+    let used: u64 = 0
+    let began: Vec<u64> = []
+    let took: Vec<u64> = []
+    while n.ms < 9000 {
+        for _ in 0..10 {
+            arrive(mut n, [Flying { at: 0, client: std.u64.MAX, to_server: true, address: host(66, 1000 + tries % 50), bytes: first_packet(made_up(tries), b"") }])
+            tries += 1
+        }
+        while used < n.retries.len() {
+            let r = SentRetry { to: n.retries[used].to, id: n.retries[used].id, token: n.retries[used].token.clone(), ms: 0 }
+            used += 1
+            if r.to.ip() == host(66, 1).ip() { arrive(mut n, [Flying { at: 0, client: std.u64.MAX, to_server: true, address: r.to, bytes: first_packet(r.id.view_of(), r.token) }]) }
+        }
+        if n.ms >= 1000 && n.ms % 500 == 0 && n.guests.len() < 6 {
+            let k = join(mut n, App {}, Limits {}, 0)?
+            n.guests[k].address = host(100 + k, 1000)
+            began.push(n.ms)
+            took.push(std.u64.MAX)
+        }
+        let until = n.ms + 50
+        while n.ms < until {
+            act(mut t, mut n)
+            n.ms = std.num.min<u64>(until, std.num.max<u64>(n.ms, next_time(n)))
+            deliver_due(mut n)
+        }
+        for k in 0..took.len() { if took[k] == std.u64.MAX && n.guests[k].events == [.Connected] { took[k] = n.ms - began[k] } }
+        check_endpoint(mut n)
+        if !n.faults.is_empty() { return .None }
+    }
+    let most: u64 = 0
+    for ms in took { most = std.num.max<u64>(most, ms) }
+    if most <= 5000 { .Some(most) } else { .None }
+}
+
+test "one machine that takes all it can get doesn't keep others waiting" {
+    for retry in [RetryPolicy.WhenBusy, .Always] {
+        // A round trip takes 40 ms, and there are two with a Retry.
+        let ms = slowest_beside_a_hog(retry, 5)? ?? 9999
+        assert ms <= 150
+        // As it was without the limit.
+        assert slowest_beside_a_hog(retry, 20)? is .None
+    }
+}
+
+/// How long a client takes to connect whose address someone else forges, a hundred times and then again all the
+/// while, in ms. `.None` if it doesn't in a second.
+priv fn victim_waits(move config: ServerConfig, others: u64) -> Option<u64> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    let t = no_chance()
+    for k in 0..others { start(mut n, 5000 + k, host(100 + k, 1), false) }
+    for k in 0..100 { start(mut n, k, host(7, 2000 + k), false) }
+    let from = n.ms
+    let k = join(mut n, App {}, Limits {}, 0)?
+    n.guests[k].address = host(7, 999)
+    for i in 0..100 {
+        for j in 0..5 { arrive(mut n, [Flying { at: 0, client: std.u64.MAX, to_server: true, address: host(7, 3000 + j), bytes: first_packet(made_up(100 + 5 * i + j), b"") }]) }
+        let until = n.ms + 10
+        while n.ms < until {
+            act(mut t, mut n)
+            n.ms = std.num.min<u64>(until, std.num.max<u64>(n.ms, next_time(n)))
+            deliver_due(mut n)
+        }
+        if !is_sound(mut n) || n.server.turned_away_count() > 0 { return .None }
+        if n.guests[k].events == [.Connected] { return .Some(n.ms - from) }
+    }
+    .None
+}
+
+test "whoever forges an address costs its owner a round trip, and no more" {
+    for most in [Option.None<u64>, .Some(1)] {
+        // An idle server, and one of which others have taken all but the half for clients with a token.
+        for (places, others) in [(1000u64, 0u64), (12, 6)] {
+            for retry in [RetryPolicy.WhenBusy, .Always] {
+                let config = ServerConfig { max_handshakes: places, max_connections_per_address: most, ..limited(retry, 3)? }
+                let ms = victim_waits(move config, others)? ?? 9999
+                assert ms <= 110
+            }
+        }
+        // Without Retry too, as long as there are places at all.
+        let ms = victim_waits(ServerConfig { max_connections_per_address: most, ..limited(.Never, 3)? }, 0)? ?? 9999
+        assert ms <= 60
+    }
+}
+
+test "many honest people behind one address all get in" {
+    // They come within a second, and each needs a place for a round trip or two.
+    let n = new_net(limited(.WhenBusy, 3)?)?
+    defer wipe_net(move n)
+    n.weather = Weather { drop: 2, jitter_ms: 60 }
+    let t = std.tape.fresh(5)
+    for k in 0..60 {
+        join(mut n, App {}, Limits {}, 0)?
+        n.guests[k].address = host(1, 1000 + k)
+        let until = n.ms + 15
+        while n.ms < until {
+            act(mut t, mut n)
+            n.ms = std.num.min<u64>(until, std.num.max<u64>(n.ms, next_time(n)))
+            deliver_due(mut n)
+        }
+    }
+    let from = n.ms
+    while n.ms < from + 40_000 && n.host.connected.len() < 60 { step(mut t, mut n) }
+    assert n.faults == [] && n.host.connected.len() == 60 && n.server.turned_away_count() > 0
+    for k in 0..60 { assert n.guests[k].events == [.Connected] }
+}
+
+test "a client that moves to an address at its limit isn't turned away, and counts where it was" {
+    let n = new_net(ServerConfig { max_connections_per_address: .Some(1), ..limited(.WhenBusy, 1)? })?
+    defer wipe_net(move n)
+    for k in 0..2 {
+        join(mut n, App {}, Limits {}, 0)?
+        n.guests[k].address = host(1 + k, 1000)
+    }
+    pass_time(mut n, 200)
+    assert n.host.connected.len() == 2
+    n.guests[0].address = host(2, 2000)
+    n.guests[0].c.ping()
+    pass_time(mut n, 1000)
+    let moved = n.server.connection(n.host.connected[0])
+    let is_moved = moved is .Some(c) && c.peer_address() == host(2, 2000) && c.path.validated
+    let is_one_each = crowd_at(n.server, origin_of(host(1, 0))) == Crowd { proven: 1 } && crowd_at(n.server, origin_of(host(2, 0))) == Crowd { proven: 1 }
+    assert is_moved && is_one_each && n.server.crowds.len() == 2 && n.server.turned_away_count() == 0
+    assert start(mut n, 8, host(1, 1), true) is .Refused && start(mut n, 9, host(2, 1), true) is .Refused
+    // When it goes, the place it started from is free, and the other isn't.
+    n.guests[0].c.close(0, "", at_ms(n.ms))
+    pass_time(mut n, 5000)
+    assert start(mut n, 9, host(2, 1), true) is .Refused && start(mut n, 8, host(1, 1), true) is .LetIn && is_sound(mut n)
+}

@@ -37,10 +37,11 @@ priv linear struct Attack {
     priv is_over: bool = false
 }
 
-priv fn victim_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((30_000 + k).to_u16()) }
+/// Nobody else is at the first one's host.
+priv fn victim_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, if k == 0 { 9 } else { 1 }]), (30_000 + k).to_u16()) }
 
 /// Where the attacker does receive.
-priv fn own_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((20_000 + k).to_u16()) }
+priv fn own_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1 + k.to_u8() / 2]), (20_000 + k).to_u16()) }
 
 priv fn is_own(a: std.sys.SocketAddr) -> bool { a.port() >= 20_000 && a.port() < 20_003 }
 
@@ -238,6 +239,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
     config.max_connections = 3 + t.pick(8)
     config.max_handshakes = 2 + t.pick(4)
     config.retry = draw_policy(mut t)
+    draw_address_limits(mut t, mut config)
     config.handshake_timeout = std.time.seconds(10)
     let a = Attack { n: new_net(move config)?, victims: [Ledger { address: victim_address(0) }, Ledger { address: victim_address(1) }], arriving: Batch.new() }
     defer wipe_attack(move a)
@@ -359,6 +361,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
         if t.pick(3) == 2 { server_acts(mut t, mut a) }
         check_names(mut a)
         check_endpoint(mut a.n)
+        if crowd_at(a.n.server, origin_of(victim_address(0))).proven > 0 { accuse(mut a, "a connection held against someone who never asked for it") }
         if !a.n.faults.is_empty() { return a.n.faults.clone() }
     }
     // The attacker rests, and the honest client gets everything.
@@ -391,7 +394,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
     check_names(mut a)
     check_endpoint(mut a.n)
     let e = a.n.server
-    if e.connection_count() + e.handshakes + e.routes.len() + e.timers.heap.len() + e.loose.items.len() + queue_len(e.sending) + queue_len(e.speaking) + e.done.len() > 0 { accuse(mut a, "something is left") }
+    if e.connection_count() + e.handshakes + e.routes.len() + e.crowds.len() + e.timers.heap.len() + e.loose.items.len() + queue_len(e.sending) + queue_len(e.speaking) + e.done.len() > 0 { accuse(mut a, "something is left") }
     for k in a.known.clone() { if !k.ended { accuse(mut a, "a connection that never closed") } }
     a.n.faults.clone()
 }

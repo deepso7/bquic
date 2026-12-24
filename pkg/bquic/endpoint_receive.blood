@@ -91,10 +91,22 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64
     // before it was started again.
     let claim = open_token(e.keys.retries, token, p.dcid, from, now)
     let is_proven = claim is .Some(c) && c.is_good
-    if !is_proven && e.wants_retry() {
+    let origin = origin_of(from)
+    let there = crowd_at(e, origin)
+    if !is_proven && (e.wants_retry() || is_proof_due(e, there)) {
         // A client takes one Retry and no more (RFC 9000 section 17.2.5.2). So all that is left for one whose
         // token is too old, or whose address has changed, is to start again (section 8.1.2).
         if claim is .Some(_) { refuse_client(mut e, p, from, .InvalidToken) } else { send_retry(mut e, p, from, now) }
+        return .None
+    }
+    if is_crowded(e, there) {
+        e.turned_away += 1
+        refuse_client(mut e, p, from, .ConnectionRefused)
+        return .None
+    }
+    // Those without a token don't count here, since anyone can start them in this address's name.
+    if is_proven && there.proven_handshakes >= e.max_handshakes_per_address {
+        e.turned_away += 1
         return .None
     }
     if e.handshakes >= e.max_handshakes { return .None }
@@ -106,7 +118,7 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64
     // `new` has seen the parameters, so this doesn't fail.
     let made: Option<Connection> = try server_connection(e.tls, e.parameters, e.limits, e.max_datagram, connect_by, first, secrets, now)
     let .Some(c) = made else { return .None }
-    .Some(add_connection(mut e, move c))
+    .Some(add_connection(mut e, move c, origin, is_proven))
 }
 
 /// A connection ID that no other connection has.
