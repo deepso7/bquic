@@ -17,6 +17,8 @@ priv const MIN_RESET_LEN: u64 = 21
 priv struct Arrived {
     priv slot: u64
     priv datagram: u64
+    /// The place in `Endpoint.arrived` of the next one for the same connection.
+    priv next: Option<u64> = .None
 }
 
 /// Takes in datagrams, wherever they came from. Header protection is removed in place, so what is left of the
@@ -25,18 +27,22 @@ pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant
     sweep(mut e)
     e.arrived.clear()
     for d in 0..batch.items.len() {
-        if find_receiver(mut e, batch, d, now) is .Some(slot) { e.arrived.push(Arrived { slot, datagram: d }) }
+        let .Some(slot) = find_receiver(mut e, batch, d, now) else { continue }
+        // All of a connection's together, so that it can unmask their headers in one go.
+        let k = e.arrived.len()
+        if e.slots[slot].last_arrived is .Some(before) { e.arrived[before].next = .Some(k) } else { e.firsts.push(k) }
+        e.slots[slot].last_arrived = .Some(k)
+        e.arrived.push(Arrived { slot, datagram: d })
     }
-    // All of a connection's together, so that it can unmask their headers in one go.
-    e.arrived.sort_by { a, b => if a.slot == b.slot { a.datagram.cmp(b.datagram) } else { a.slot.cmp(b.slot) } }
     std.mem.swap(mut e.group.bytes, mut batch.bytes)
-    let k: u64 = 0
-    while k < e.arrived.len() {
-        let i = e.arrived[k].slot
+    for n in 0..e.firsts.len() {
+        let i = e.arrived[e.firsts[n]].slot
+        e.slots[i].last_arrived = .None
         e.group.items.clear()
-        while k < e.arrived.len() && e.arrived[k].slot == i {
+        let next: Option<u64> = .Some(e.firsts[n])
+        while next is .Some(k) {
             e.group.items.push(batch.items[e.arrived[k].datagram])
-            k += 1
+            next = e.arrived[k].next
         }
         lend_buffers(mut e.slots[i].connection[0], mut e.lent)
         read_arrivals(mut e.slots[i].connection[0], mut e.group, now)
@@ -48,6 +54,7 @@ pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant
         }
         note_touch(mut e, i)
     }
+    e.firsts.clear()
     std.mem.swap(mut e.group.bytes, mut batch.bytes)
     batch.clear()
 }
@@ -57,6 +64,10 @@ pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant
 priv fn find_receiver(mut e: Endpoint, batch: Batch, d: u64, now: std.time.Instant) -> Option<u64> {
     let bytes = datagram_bytes(batch, d)
     let from = batch.items[d].peer
+    // Most start with a 1-RTT packet of a connection we have (RFC 9000 section 17.3.1).
+    if bytes.len() > LOCAL_ID_LEN && bytes[0] & 0xc0 == FIXED_BIT {
+        if e.routes.get_cloned(connection_id(bytes[1..1 + LOCAL_ID_LEN])) is .Some(slot) { return .Some(slot) }
+    }
     let packet = next_packet(bytes, mut PacketWalk { short_id_len: LOCAL_ID_LEN })?
     let p = match packet {
         .Protected(p) => p
