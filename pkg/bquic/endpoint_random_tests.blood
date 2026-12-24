@@ -57,6 +57,8 @@ priv fn settle_ledgers(mut n: TestNet) {
     }
 }
 
+priv fn draw_policy(mut t: std.Tape) -> RetryPolicy { [RetryPolicy.WhenBusy, .Always, .Never][t.pick(3)] }
+
 /// Moves a client to a port that nobody has. It says something there: if it only listened, nobody could know.
 priv fn rebind(mut n: TestNet, k: u64, port: u64) {
     n.guests[k].address = std.sys.SocketAddr.localhost((60_000 + port % 5000).to_u16())
@@ -75,6 +77,9 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
     let config = test_server_config()?
     config.limits = draw_limits(mut t)
     config.max_growth = [1u64 << 40, 5000, 0][t.pick(3)]
+    config.retry = draw_policy(mut t)
+    // Few enough that some clients are sent a Retry and some aren't.
+    config.max_handshakes = [2u64, 4, 1000][t.pick(3)]
     // The clients want this much at once.
     config.limits.bidi_streams = 100
     let n = new_net(move config)?
@@ -122,12 +127,30 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
     run_net(mut t, mut n, 20_000)
 }
 
+/// The connection ID and token of a Retry, one of them damaged now and then, and whom it was sent to.
+priv fn draw_retry(mut t: std.Tape, n: TestNet) -> (ConnectionId, Vec<u8>, std.sys.SocketAddr) {
+    let i = t.pick(n.retries.len())
+    let id = n.retries[i].id
+    let token = n.retries[i].token.clone()
+    match t.pick(8) {
+        0 => token[t.pick(token.len())] ^= (1 + t.pick(255)).to_u8()
+        1 => token.truncate(t.pick(token.len()))
+        2 => token.push_bytes(t.bytes(1 + t.pick(300)))
+        3 => id.bytes[t.pick(RETRY_ID_LEN)] ^= (1 + t.pick(255)).to_u8()
+        _ => {}
+    }
+    (id, token, n.retries[i].to)
+}
+
+/// What a client's Initials go to until it hears of the server's own ID.
+priv fn asked_id(c: Connection) -> ConnectionId { c.retry_id ?? c.original_id }
+
 /// A datagram that a hostile client makes with its own keys, or `.None` if it has none for that.
 priv fn hostile_datagram(mut t: std.Tape, mut n: TestNet, k: u64) -> Option<Vec<u8>> {
     let s = t.pick(3)
     let victim: Option<u64> = .None
     for i in 0..n.server.slots.len_linear() {
-        if !n.server.slots[i].connection.is_empty_linear() && connection_at(n.server, i).original_id == n.guests[k].c.original_id { victim = .Some(i) }
+        if !n.server.slots[i].connection.is_empty_linear() && connection_at(n.server, i).original_id == asked_id(n.guests[k].c) { victim = .Some(i) }
     }
     let i = victim?
     if n.guests[k].c.keys[s] is .None { return .None }
@@ -153,6 +176,7 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
     config.max_growth = [1u64 << 40, 5000, 0][t.pick(3)]
     config.max_connections = 2 + t.pick(6)
     config.max_handshakes = 1 + t.pick(5)
+    config.retry = draw_policy(mut t)
     config.handshake_timeout = std.time.seconds(10)
     config.idle_timeout = std.time.seconds(30)
     let n = new_net(move config)?
@@ -164,7 +188,7 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
     // Leaving out some kinds of action altogether makes the others go further.
     let allowed = t.draw<u64>()
     for i in 0..steps {
-        let action = t.pick(20)
+        let action = t.pick(22)
         if (allowed >> action) & 1 == 0 { action = 0 }
         let k = t.pick(clients)
         t.show("action", action)
@@ -207,6 +231,20 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
             }
             17 => n.server.transmit(mut n.unsent, at_ms(n.ms))
             18 => n.server.expire(at_ms(n.ms))
+            20 => {
+                // One that was sent a Retry comes back, perhaps from elsewhere, or late, or with something else.
+                if !n.retries.is_empty() {
+                    let (id, token, to) = draw_retry(mut t, n)
+                    let bytes = first_packet(id.view_of(), token)
+                    let from = if t.pick(4) == 3 { client_address(t.pick(9)) } else { to }
+                    for _ in 0..1 + t.pick(3) { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: from, bytes: bytes.clone() }]) }
+                }
+            }
+            21 => {
+                // More that have no token of ours.
+                let bytes = first_packet(t.bytes(20), t.bytes(t.pick(200)))
+                arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(t.pick(9)), bytes }])
+            }
             _ => {
                 let count = t.pick(n.unsent.items.len() + 1)
                 // Those count as sent, but nobody gets them.

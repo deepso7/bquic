@@ -1,0 +1,80 @@
+namespace bquic
+
+priv const TOKEN_SECRET: [u8; 32] = [3; 32]
+
+priv fn some_retry_id() -> ConnectionId { id_of(SOME_RETRY_ID) }
+
+/// A token for a client at port 5000 whose first Initial went to `original`, made after 100 s.
+priv fn some_token(original: ConnectionId) -> Vec<u8> {
+    let made = seal_token(TOKEN_SECRET, some_retry_id(), original, client_address(0), at_ms(100_000))
+    if made is .Some(token) { token.view_of().to_vec() } else { [] }
+}
+
+/// What that token says to `id` when it comes from `from`, `ns` after the clock's start. `.None` if nothing.
+priv fn verdict(token: [u8], id: [u8], from: std.sys.SocketAddr, ns: u64) -> Option<bool> {
+    let claim = open_token(TOKEN_SECRET, token, id_of(id), from, std.time.Instant { ns })?
+    .Some(claim.is_good)
+}
+
+priv const MADE_NS: u64 = 101_000_000_000
+priv const SOME_RETRY_ID: [u8; 16] = b"0123456789abcdef"
+
+test "a token says where the first Initial went, whatever the length of that ID" {
+    let all: [u8; 20] = [0xee; 20]
+    for len in 0..=20 {
+        let original = id_of(all[..len])
+        let token = some_token(original)
+        assert token.len() == TOKEN_LEN
+        assert open_token(TOKEN_SECRET, token, some_retry_id(), client_address(0), at_ms(100_000)) == .Some(TokenClaim { original, is_good: true })
+    }
+}
+
+test "a token that is changed, cut short or too long isn't one" {
+    let token = some_token(id_of(b"original"))
+    let from = client_address(0)
+    assert verdict(token, SOME_RETRY_ID, from, MADE_NS) == .Some(true)
+    for bit in 0..8 * token.len() {
+        let copy = token.clone()
+        copy[bit / 8] ^= 1 << (bit % 8).to_u8()
+        assert verdict(copy, SOME_RETRY_ID, from, MADE_NS) is .None
+    }
+    for len in 0..token.len() { assert verdict(token[..len], SOME_RETRY_ID, from, MADE_NS) is .None }
+    for more in 1..40 {
+        let long = token.clone()
+        long.push_bytes(Vec.filled(more, 0u8))
+        assert verdict(long, SOME_RETRY_ID, from, MADE_NS) is .None
+    }
+}
+
+test "a token means nothing with another key or connection ID" {
+    let token = some_token(id_of(b"original"))
+    let other = TOKEN_SECRET
+    other[31] ^= 1
+    assert open_token(other, token, some_retry_id(), client_address(0), at_ms(100_000)) is .None
+    let ids: Vec<Vec<u8>> = [b"0123456789abcdeg", b"1123456789abcdef", b"0123456789abcde", b"0123456789abcdef0", b"", b"original"]
+    for id in ids { assert verdict(token, id, client_address(0), MADE_NS) is .None }
+}
+
+test "a token is good for 15 seconds, and at one address and port" {
+    let token = some_token(id_of(b"original"))
+    let here = client_address(0)
+    let end = MADE_NS + 15_000_000_000
+    assert verdict(token, SOME_RETRY_ID, here, end) == .Some(true) && verdict(token, SOME_RETRY_ID, here, end + 1) == .Some(false)
+    assert verdict(token, SOME_RETRY_ID, here, std.u64.MAX) == .Some(false)
+    // A clock that went back is no reason to turn anyone away.
+    assert verdict(token, SOME_RETRY_ID, here, 0) == .Some(true)
+    // Another port, and another address with the same.
+    assert verdict(token, SOME_RETRY_ID, client_address(1), MADE_NS) == .Some(false)
+    assert verdict(token, SOME_RETRY_ID, std.sys.SocketAddr.parse_ip("127.0.0.2", here.port())?, MADE_NS) == .Some(false)
+}
+
+test "no two addresses look alike in a token" {
+    let texts: Vec<str> = ["127.0.0.1", "127.0.0.2", "1.0.0.127", "::1", "::", "::7f00:1", "fe80::1", "fe80:0:0:1::", "2001:db8::ffff:7f00:1"]
+    let all: Vec<[u8; 22]> = []
+    for t in texts {
+        for port in [1u16, 256, 443] { all.push(address_bytes(std.sys.SocketAddr.parse_ip(t, port)?)) }
+    }
+    let far = std.sys.Ipv6Addr.from_octets([0xfe; 16])
+    for scope in 0..3 { all.push(address_bytes(std.sys.SocketAddr.v6_scoped(far, 1, scope.to_u32()))) }
+    for i in 0..all.len() { for j in 0..i { assert !all[i].eq(all[j]) } }
+}

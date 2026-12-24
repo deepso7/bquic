@@ -72,28 +72,37 @@ priv fn find_receiver(mut e: Endpoint, batch: Batch, d: u64, now: std.time.Insta
             send_reset(mut e, from, p.dcid, bytes.len())
             .None
         }
-        .Initial => accept_client(mut e, p, bytes.len(), from, now)
+        .Initial => accept_client(mut e, p, chunk_bytes(bytes, p.token), bytes.len(), from, now)
         // A client can't have the keys for one, and 0-RTT isn't offered.
         .Handshake | .ZeroRtt => .None
     }
 }
 
-/// Makes a connection for what looks like a client's first Initial, in a datagram of `len` bytes.
-priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, len: u64, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<u64> {
+/// Makes a connection for what looks like a client's first Initial, with this token and in a datagram of `len`
+/// bytes.
+priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<u64> {
     // RFC 9000 sections 14.1 and 7.2.
     if len < MIN_INITIAL_DATAGRAM || p.dcid.len() < 8 { return .None }
     if !e.is_accepting || e.connection_count() >= e.max_connections {
-        refuse_client(mut e, p, from)
+        refuse_client(mut e, p, from, .ConnectionRefused)
         return .None
     }
-    // This is where a Retry would go, for a client whose Initial has no token from us (RFC 9000 section
-    // 8.1.2). It would keep out those who can't receive at the address they give, and needs no memory.
+    // Any other token is as good as none (RFC 9000 section 8.1.3): that of another server, or of this one
+    // before it was started again.
+    let claim = open_token(e.keys.retries, token, p.dcid, from, now)
+    let is_proven = claim is .Some(c) && c.is_good
+    if !is_proven && e.wants_retry() {
+        // A client takes one Retry and no more (RFC 9000 section 17.2.5.2). So all that is left for one whose
+        // token is too old, or whose address has changed, is to start again (section 8.1.2).
+        if claim is .Some(_) { refuse_client(mut e, p, from, .InvalidToken) } else { send_retry(mut e, p, from, now) }
+        return .None
+    }
     if e.handshakes >= e.max_handshakes { return .None }
 
     let id = make_id(mut e)
     let secrets = ServerSecrets { id, reset_token: reset_token(e, id), seed: make_secret(mut e) }
     let connect_by = later(now, std.num.max<std.time.Duration>(e.handshake_timeout, std.time.nanos(0)))
-    let first = FirstPacket { address: from, dcid: p.dcid }
+    let first = FirstPacket { address: from, dcid: p.dcid, claim }
     // `new` has seen the parameters, so this doesn't fail.
     let made: Option<Connection> = try server_connection(e.tls, e.parameters, e.limits, e.max_datagram, connect_by, first, secrets, now)
     let .Some(c) = made else { return .None }
@@ -140,12 +149,31 @@ priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: ConnectionId, re
     e.loose.items.push(Datagram { at, len, peer: to })
 }
 
+/// Has a client come back with a token, to show that it is where it says (RFC 9000 section 8.1.2). Nothing is
+/// kept of it. The answer has about 130 bytes, and what it answers at least 1200.
+priv fn send_retry(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, now: std.time.Instant) {
+    if e.loose.items.len() >= MAX_LOOSE { return }
+    // Nobody can guess it, so it isn't the one that the client made up (RFC 9000 section 17.2.5.1).
+    let id = ConnectionId { bytes: [0; 20], len: RETRY_ID_LEN.to_u8() }
+    let _ = std.slice.copy_bytes(mut id.bytes[..RETRY_ID_LEN], make_secret(mut e)[..RETRY_ID_LEN])
+    let .Some(token) = seal_token(e.keys.retries, id, p.dcid, to, now) else { return }
+    let at = e.loose.bytes.len()
+    write_retry(mut e.loose.bytes, p.scid, id, token) ?? return
+    let .Some(tag) = retry_tag(p.dcid.view_of(), e.loose.bytes.view_of()[at..]) else {
+        e.loose.bytes.truncate(at)
+        return
+    }
+    e.loose.bytes.push_bytes(tag)
+    e.loose.items.push(Datagram { at, len: e.loose.bytes.len() - at, peer: to })
+    e.retries += 1
+}
+
 /// Turns a client away (RFC 9000 section 5.2.2), without keeping anything of it.
 ///
 /// Nobody knows yet whether it is a client. So the answer isn't padded, which only ack-eliciting packets
 /// have to be (RFC 9000 section 14.1): in 1200 bytes, another server that is full would refuse it in turn,
 /// and so on for ever.
-priv fn refuse_client(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr) {
+priv fn refuse_client(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, error: TransportError) {
     if e.loose.items.len() >= MAX_LOOSE { return }
     let at = e.loose.bytes.len()
     let keys = initial_keys(.Server, p.dcid)
@@ -153,7 +181,7 @@ priv fn refuse_client(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAdd
     let h = PacketHeader { kind: .Initial, dcid: p.scid, scid: p.dcid, number: 0, number_len: 1 }
     let frames = std.bytes.Bytes.new()
     try {
-        write_frame(mut frames, .Close { error: .ConnectionRefused, frame_type: 0, reason: Chunk {} }, b"")?
+        write_frame(mut frames, .Close { error, frame_type: 0, reason: Chunk {} }, b"")?
         // As if more would follow, or it would be padded.
         seal_packet(mut writer, mut e.loose, h, b"", keys.seal, frames, b"", b"", .None)?
         protect_packets(mut writer, mut e.loose, .Initial, keys.seal_header)?
