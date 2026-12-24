@@ -5,12 +5,17 @@ namespace bquic.io
 ///
 /// It reads while it writes, so a server that answers before it has read everything can't get stuck. If
 /// the reply ends first, the rest of `data` isn't sent. `ClientConfig.timeout` covers all of it, including
-/// the wait until the server allows another stream.
+/// the wait until the server allows another stream. `request_within` takes another time.
 ///
 /// Events about other streams stay in line for `next`. If it fails, both directions are abandoned with
 /// code 0.
 pub fn Client.request(mut c: Client, data: [u8], limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let until = time_limit(c.timeout)
+    c.request_within(data, limit, c.timeout)?
+}
+
+/// `request`, but it may take as long as `timeout` says, and not as `ClientConfig.timeout` does.
+pub fn Client.request_within(mut c: Client, data: [u8], limit: u64, timeout: std.time.Duration) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let until = time_limit(timeout)
     let s = open_by(mut c, until)?
     errdefer c.driver.engine.abandon(s, 0)
     let reply = std.bytes.Bytes.new()

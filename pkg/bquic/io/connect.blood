@@ -7,7 +7,7 @@ pub struct ClientConfig {
     pub alpn: Vec<str>
     /// The certificates that the server's must lead to. `.None` takes the system's.
     pub roots: Option<tls.TrustStore> = .None
-    /// How long `connect` and each `request` may take.
+    /// How long `connect` and each `request` may take. See also `Client.request_within`.
     pub timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
     /// How long nothing may arrive before the connection ends. The server can shorten it.
     pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
