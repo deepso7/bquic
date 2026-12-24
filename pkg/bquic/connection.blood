@@ -288,6 +288,8 @@ priv fn new_connection(
     keys.push_linear(.Some(initial_keys(role, original_id)))
     keys.push_linear(.None)
     keys.push_linear(.None)
+    let ids: Vec<PeerId> = Vec.with_capacity(ACTIVE_ID_LIMIT)
+    ids.push(PeerId { sequence: 0, id: original_id })
     // Initial and Handshake packets are acknowledged at once (RFC 9000 section 13.2.1).
     let at_once = std.time.Duration { ns: 0 }
     Connection {
@@ -297,7 +299,7 @@ priv fn new_connection(
         handshake,
         local_id,
         original_id,
-        peer_ids: PeerIds { active: [PeerId { sequence: 0, id: original_id }] },
+        peer_ids: PeerIds { active: ids },
         keys,
         updates: no_updates(),
         seen: [
