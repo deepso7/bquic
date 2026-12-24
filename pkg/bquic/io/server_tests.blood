@@ -155,6 +155,9 @@ priv fn stay(address: std.sys.SocketAddr) -> Option<bquic.CloseCause>
 /// The next event, which must come soon.
 priv fn soon(mut server: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { server.next_within(std.time.seconds(10)) ?? .None }
 
+/// The connection that an event says is there, or one that is no good.
+priv fn connected_id(e: Option<ServerEvent>) -> bquic.ConnId { if e is .Some(.Connected(id)) { id } else { bquic.no_connection() } }
+
 priv fn next_is_none(mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { (try server.next()) is .Ok(.None) }
 
 /// A new stream, or one that is no good.
@@ -169,7 +172,7 @@ test "what a server knows of a client, and how it closes a connection" {
             let client = fork { stay(at)? }
             let first = soon(mut server)
             assert first is .Some(.Connected(_))
-            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            let id = connected_id(first)
             assert server.alpn(id) == .Some("echo") && server.connection_count() == 1
             let name: Option<str> = if server.peer(id) is .Some(p) { p.server_name.clone() } else { .None }
             assert name == .Some("example.test")
@@ -178,7 +181,15 @@ test "what a server knows of a client, and how it closes a connection" {
             assert server.stats(id) is .Some(stats) && stats.confirmed && stats.datagrams_sent > 0 && stats.datagrams_received > 0
 
             let s = opened(mut server, id)
-            assert s.connection() == id && s.initiator() is .Server && (server.write(s, b"news") ?? 0) == 4
+            assert s.connection() == .Some(id) && s.initiator() is .Server && (server.write(s, b"news") ?? 0) == 4
+            // The same stream, if a client had named it.
+            let foreign = on_client(s.stream)
+            let buf = std.bytes.Bytes.new()
+            assert failure(try server.write(foreign, b"x")) == .Some(.Gone) && failure(try server.writable(foreign)) == .Some(.Gone)
+            assert failure(try server.read(foreign, mut buf, 9)) == .Some(.Gone)
+            server.finish(foreign)
+            server.abandon(foreign, 1)
+            assert (server.write(s, b"more") ?? 0) == 4
             for _ in 0..99 { opened(mut server, id) }
             assert failure(try server.open(id, .Uni)) == .Some(.StreamLimit)
             server.disconnect(id, 7, "that's all")
@@ -246,7 +257,7 @@ test "cancelling a server's task ends its waits, and shutdown closes all the sam
         scope {
             let client = fork { freeze(at, 400)? }
             let first = soon(mut server)
-            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            let id = connected_id(first)
             let s = opened(mut server, id)
             assert (server.write(s, b"never acknowledged") ?? 0) > 0
             let start = now_ms()
@@ -265,7 +276,7 @@ test "shutdown delivers what was written, refuses new clients, and ends the even
         scope {
             let client = fork { stay(at)? }
             let first = soon(mut server)
-            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            let id = connected_id(first)
             let s = opened(mut server, id)
             // Longer than the first window, so it takes a while.
             assert (server.write(s, bquic.remote_bytes(3, 0, 500_000)) ?? 0) == 500_000
@@ -301,7 +312,7 @@ test "shutdown gives up on a client that doesn't answer, and lets nobody in mean
         scope {
             let client = fork { freeze(at, 600)? }
             let first = soon(mut server)
-            let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+            let id = connected_id(first)
             let s = opened(mut server, id)
             assert (server.write(s, b"never acknowledged") ?? 0) > 0
             let start = now_ms()
@@ -410,7 +421,7 @@ test "a server with a limit for each address refuses one client too many, and co
             scope {
                 let first = fork { stay(at)? }
                 let event = soon(mut server)
-                let id = if event is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+                let id = connected_id(event)
                 assert server.turned_away_count() == 0
                 let second = fork { stay(at)? }
                 let give_up = now_ms() + 10_000

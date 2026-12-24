@@ -45,12 +45,15 @@ pub linear struct Client {
     priv refused: [bool; 2] = [false, false]
 }
 
-priv fn on_client(stream: bquic.Stream) -> Stream { Stream { connection: bquic.ONLY_CONNECTION, stream } }
+priv fn on_client(stream: bquic.Stream) -> Stream { Stream { connection: .None, stream } }
 
 priv fn dir_index(dir: bquic.Dir) -> u64 { if dir is .Bidi { 0 } else { 1 } }
 
 /// Fails if the connection has ended.
 priv fn check_open(c: Client) fails { Error } { check_not_closed(c.driver.engine)? }
+
+/// The engine's name for a stream of a client's. Fails if it is a server's.
+priv fn own_stream(s: Stream) -> bquic.Stream fails { Error } { if s.connection is .None { s.stream } else { fail .Gone } }
 
 /// Waits for the next event. `.None` means that the connection has ended and `Closed` was handed out.
 pub fn Client.next(mut c: Client) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
@@ -111,13 +114,13 @@ pub fn Client.open(mut c: Client, dir: bquic.Dir) -> Stream fails { Error } {
 ///
 /// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the server sends on.
 pub fn Client.write(mut c: Client, s: Stream, data: [u8]) -> u64 fails { Error } {
-    write_to(mut c.driver.engine, s.stream, data)?
+    write_to(mut c.driver.engine, own_stream(s)?, data)?
 }
 
 /// How many bytes `write` would take now. If that is 0, `Writable` says when it is more, except after
 /// `finish` or `reset`, or on a stream that is gone or only the server sends on.
 pub fn Client.writable(mut c: Client, s: Stream) -> u64 fails { Error } {
-    room_on(mut c.driver.engine, s.stream)?
+    room_on(mut c.driver.engine, own_stream(s)?)?
 }
 
 /// Adds up to `max` bytes, in order, to the end of `out`. With `max` 0 it only says whether the stream
@@ -127,23 +130,23 @@ pub fn Client.writable(mut c: Client, s: Stream) -> u64 fails { Error } {
 /// What arrived before the connection ended can still be read. After that it fails with `Closed`, unless
 /// it was all.
 pub fn Client.read(mut c: Client, s: Stream, mut out: std.bytes.Bytes, max: u64) -> bquic.Read fails { Error } {
-    read_from(mut c.driver.engine, s.stream, mut out, max)?
+    read_from(mut c.driver.engine, own_stream(s)?, mut out, max)?
 }
 
 /// Says that nothing more will be written. What was written is still sent. Calling it again does
 /// nothing.
-pub fn Client.finish(mut c: Client, s: Stream) { c.driver.engine.finish(s.stream) }
+pub fn Client.finish(mut c: Client, s: Stream) { if s.connection is .None { c.driver.engine.finish(s.stream) } }
 
 /// Gives up sending, and tells the server so with a code of the application's. What it doesn't have yet
 /// may never arrive. It does nothing if there is nothing to give up.
-pub fn Client.reset(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { c.driver.engine.reset(s.stream, code) }
+pub fn Client.reset(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.reset(s.stream, code) } }
 
 /// Throws away what wasn't read, and asks the server to stop sending, with a code of the application's.
 /// It does nothing if there is nothing to stop.
-pub fn Client.stop(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { c.driver.engine.stop(s.stream, code) }
+pub fn Client.stop(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.stop(s.stream, code) } }
 
 /// Gives up both directions: `reset` and `stop`.
-pub fn Client.abandon(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { c.driver.engine.abandon(s.stream, code) }
+pub fn Client.abandon(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.abandon(s.stream, code) } }
 
 /// The protocol that was agreed, one of `ClientConfig.alpn`.
 pub fn Client.alpn(c: Client) -> str { if c.driver.engine.peer() is .Some(p) { p.alpn.clone() } else { "" } }

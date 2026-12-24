@@ -1,15 +1,17 @@
 /// Streams and events, as `bquic` has them but for what a driver adds.
 namespace bquic.io
 
-/// A stream's name. Holding one doesn't keep the stream open.
+/// A stream's name. Holding one doesn't keep the stream open. It is only good for the client or server that it came
+/// from.
 @derive(Copy, Eq, Hash, Show)
 pub struct Stream {
-    priv connection: bquic.ConnId
+    /// `.None` on a client, which has only one.
+    priv connection: Option<bquic.ConnId>
     priv stream: bquic.Stream
 }
 
-/// The connection it is on. A client has only one, `bquic.ONLY_CONNECTION`.
-pub fn Stream.connection(s: Stream) -> bquic.ConnId { s.connection }
+/// Which of a server's connections it is on. `.None` for a stream of a client's, which has only one.
+pub fn Stream.connection(s: Stream) -> Option<bquic.ConnId> { s.connection }
 
 /// The ID as it appears on the wire.
 pub fn Stream.id(s: Stream) -> u64 { s.stream.id() }

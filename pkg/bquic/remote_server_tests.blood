@@ -148,4 +148,6 @@ pub fn RemoteServer.stream(r: RemoteServer, index: u64) -> Option<(u64, bool, Op
 pub fn remote_bytes(id: u64, offset: u64, len: u64) -> std.bytes.Bytes { flow_bytes(Stream { id }, offset, len) }
 
 /// The stream with this ID.
+pub fn no_connection() -> ConnId { ConnId { slot: 0, serial: 0 } }
+
 pub fn remote_stream(id: u64) -> Stream { Stream { id } }

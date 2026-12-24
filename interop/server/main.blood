@@ -72,7 +72,7 @@ priv fn serve(address: str, chain: str, key: str, updates: bool, retry: bquic.Re
                 if !done { jobs.insert(s, move job) }
             }
             .Closed { connection, cause } => {
-                jobs.retain { s, _ => s.connection() != connection }
+                jobs.retain { s, _ => s.connection() != .Some(connection) }
                 let updates = if server.stats(connection) is .Some(stats) { stats.key_updates } else { 0 }
                 match cause {
                     .Application { code, reason } => std.sys.Stdio.write_out("closed: code $code, $reason, $updates key updates, ${server.retry_count()} Retries so far\n")?

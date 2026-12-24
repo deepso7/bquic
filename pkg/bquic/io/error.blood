@@ -19,7 +19,8 @@ pub enum Error {
     Cancelled
     /// The connection has ended.
     Closed { cause: bquic.CloseCause }
-    /// The connection ended some time ago, and the server has forgotten why.
+    /// The connection ended some time ago, and the server has forgotten why. Or the stream isn't one of this client
+    /// or server: a client was given a stream of a server's, or a server one of a client's.
     Gone
     /// `connect` or `connect_addr` refused the server's side of the TLS handshake, such as its certificate. If TLS
     /// fails later, calls fail with `Closed`, whose cause says so.
