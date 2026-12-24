@@ -1,0 +1,49 @@
+/// What the driver tells an engine, and when.
+namespace bquic.io
+
+/// An engine that has `left` datagrams to send, one for each batch, and notes how many it is told were sent.
+priv struct Recorder {
+    pub left: u64
+    pub to: std.sys.SocketAddr
+    pub told: Vec<u64> = []
+}
+
+impl Engine for Recorder {
+    fn take_in(mut _x: Self, mut batch: bquic.Batch, _now: std.time.Instant) { batch.clear() }
+    fn fill(mut x: Self, mut batch: bquic.Batch, _now: std.time.Instant) -> bool {
+        if batch.items.is_empty() && x.left > 0 {
+            x.left -= 1
+            batch.push(b"datagram", x.to)
+        }
+        !batch.items.is_empty()
+    }
+    fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, _now: std.time.Instant) {
+        x.told.push(count)
+        batch.items.drop_front(count)
+        if batch.items.is_empty() { batch.bytes.clear() }
+    }
+    fn wakes_at(_x: Self) -> Option<std.time.Instant> { .None }
+    fn run_timers(mut _x: Self, _now: std.time.Instant) {}
+}
+
+/// A system whose sockets take nothing more.
+priv layer Full: std.sys.Net needs { std.sys.Net } {
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "") }
+    ..
+}
+
+test "an engine looks through what waits before it goes out, and has nothing to do before it answers if nothing does" {
+    provide { std.sys.Host } {
+        let d = Driver { socket: bind_socket(to_port(0))?, engine: Recorder { left: 2, to: to_port(9) } }
+        defer {
+            let Driver { socket, .. } = d
+            close_socket(move socket)
+        }
+        assert !send_batches(mut d)? && d.engine.told == [1, 1]
+        assert !send_batches(mut d)? && d.engine.told == [1, 1]
+        d.engine = Recorder { left: 1, to: to_port(9) }
+        provide { Full } { assert !send_batches(mut d)? && d.engine.told == [0] && d.socket.blocked == .Some(0) }
+        // The engine may have learned something meanwhile.
+        assert !send_batches(mut d)? && d.engine.told == [0, 0, 1] && d.socket.blocked is .None
+    }
+}

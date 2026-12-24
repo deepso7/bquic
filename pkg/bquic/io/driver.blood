@@ -76,8 +76,9 @@ priv fn time_to_wait(wake_at: Option<std.time.Instant>, is_urgent: bool, now: st
 
 /// Sends what the engine has to say. Returns whether there may be more.
 priv fn send_batches<E: Engine + ?Discard>(mut d: Driver<E>) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    // Drops what may no longer go out.
-    d.engine.count_sent(mut d.socket.unsent, 0, instant())
+    // Drops what may no longer go out. If nothing waits, this would only have the engine derive its next keys before it
+    // answers, and that takes time which the peer can measure (RFC 9001 section 9.5).
+    if !d.socket.unsent.items.is_empty() { d.engine.count_sent(mut d.socket.unsent, 0, instant()) }
     d.socket.blocked = .None
     for _ in 0..BATCHES_PER_TURN {
         if !d.engine.fill(mut d.socket.unsent, instant()) { return false }
