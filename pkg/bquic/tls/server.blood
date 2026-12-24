@@ -357,3 +357,16 @@ priv fn on_client_finished(mut st: ServerState, msg: [u8]) fails { HandshakeErro
     st.finished.zeroize()
     st.phase = .Complete
 }
+
+/// Zeroes every secret and frees the handshake, but for what `client` returns.
+priv fn into_client(move h: ServerHandshake) -> Option<ClientInfo> {
+    let client = std.mem.replace(mut h.slot[0].client, .None)
+    h.wipe()
+    client
+}
+
+// For `Connection`: see `keys`.
+namespace bquic
+
+/// Ends a handshake that is complete, and keeps what it agreed.
+priv fn end_server_handshake(move h: bquic.tls.ServerHandshake) -> Option<bquic.tls.ClientInfo> { bquic.tls.into_client(move h) }
