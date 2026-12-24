@@ -98,14 +98,17 @@ priv layer Tally.Live(): Tally {
 
 priv fn release_counts(move counts: std.sync.Shared<std.sync.Mutex<Counts>>) { std.sync.Shared.release_mutex(move counts) }
 
-/// Counts what the program asks to have sent, whether or not the system takes it.
-priv layer CountSent: std.sys.Net needs { std.sys.Net, Tally } {
+/// Counts what the program asks to have sent, whether or not the system takes it. A short write can be a batch too,
+/// such as one of 1200 and 50 bytes, so for the longest datagram only sockets count that don't split.
+priv layer CountSent: std.sys.Net needs { std.sys.Net, Tally, SocketOptions } {
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        Tally.add(if bytes.len() > LONGEST { Counts { by_client: 1 } } else { Counts { longest: bytes.len() } })
+        let longest = if segment(fd) > 0 { 0u64 } else { bytes.len() }
+        Tally.add(if bytes.len() > LONGEST { Counts { by_client: 1 } } else { Counts { longest } })
         std.sys.Net.send(fd, bytes)?
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        Tally.add(if bytes.len() > LONGEST { Counts { by_server: 1 } } else { Counts { longest: bytes.len() } })
+        let longest = if segment(fd) > 0 { 0u64 } else { bytes.len() }
+        Tally.add(if bytes.len() > LONGEST { Counts { by_server: 1 } } else { Counts { longest } })
         std.sys.Net.send_to(fd, addr, bytes)?
     }
     ..
