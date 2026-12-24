@@ -1,7 +1,8 @@
 /// Variable-length integers (RFC 9000 section 16).
 namespace bquic
 
-/// The largest value a varint can hold, 2^62 - 1 (RFC 9000 section 16).
+/// The largest value a varint can hold, 2^62 - 1 (RFC 9000 section 16), and so the largest code of an
+/// application (section 20.2).
 pub const MAX_VARINT: u64 = 0x3fff_ffff_ffff_ffff
 
 /// A value over `MAX_VARINT`, which has no encoding.

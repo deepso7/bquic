@@ -136,15 +136,15 @@ pub fn Client.read(mut c: Client, s: Stream, mut out: std.bytes.Bytes, max: u64)
 /// nothing.
 pub fn Client.finish(mut c: Client, s: Stream) { if s.connection is .None { c.driver.engine.finish(s.stream) } }
 
-/// Gives up sending, and tells the server so with a code of the application's. What it doesn't have yet
-/// may never arrive. It does nothing if there is nothing to give up.
+/// Gives up sending, and tells the server so with a code of the application's. A code over `bquic.MAX_VARINT`
+/// traps. What the server doesn't have yet may never arrive. It does nothing if there is nothing to give up.
 pub fn Client.reset(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.reset(s.stream, code) } }
 
 /// Throws away what wasn't read, and asks the server to stop sending, with a code of the application's.
-/// It does nothing if there is nothing to stop.
+/// A code over `bquic.MAX_VARINT` traps. It does nothing if there is nothing to stop.
 pub fn Client.stop(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.stop(s.stream, code) } }
 
-/// Gives up both directions: `reset` and `stop`.
+/// Gives up both directions: `reset` and `stop`. A code over `bquic.MAX_VARINT` traps.
 pub fn Client.abandon(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.abandon(s.stream, code) } }
 
 /// The protocol that was agreed, one of `ClientConfig.alpn`.
@@ -176,8 +176,9 @@ pub fn Client.waker(mut c: Client) -> std.sys.Waker fails { Error } {
     new_waker(mut c.driver)?
 }
 
-/// Closes the connection with a code and a reason of the application's. `next` then returns `Closed`.
-/// What wasn't delivered may be lost.
+/// Closes the connection with a code and a reason of the application's. Of the reason only the first 256 bytes
+/// are sent, and a code over `bquic.MAX_VARINT` traps. `next` then returns `Closed`. What wasn't delivered may be
+/// lost.
 pub fn Client.disconnect(mut c: Client, code: u64, reason: str) needs { std.sys.Net, std.sys.Clock } requires code <= bquic.MAX_VARINT {
     c.driver.engine.disconnect(code, reason, instant())
     let _ = send_batches(mut c.driver) ?? false

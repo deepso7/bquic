@@ -103,7 +103,7 @@ grants: [
 ]
 ```
 
-Then run `blood pkg lock`. The first `caps` are your own package's: the four that `bquic.io` needs, and what you use yourself, here `.Stdio` to print. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. `allow_ffi` is for the two C functions behind `bquic.io.Native`. To name `tls.TrustStore`, for `Config.roots`, or `tls.ServerIdentity`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and leave out the grant for it. Workspaces keep `grants` in `workspace.blood`.
+Then run `blood pkg lock`. The first `caps` are your own package's: the four that `bquic.io` needs, and what you use yourself, here `.Stdio` to print. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. `allow_ffi` is for the two C functions behind `bquic.io.Native`. To name `tls.TrustStore`, for `ClientConfig.roots`, or `tls.ServerIdentity`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and leave out the grant for it. Workspaces keep `grants` in `workspace.blood`.
 
 The engine alone needs no network and no `allow_ffi`. Its `path` is `pkg/bquic`, and `.Fs` is there only because `tls` declares it:
 

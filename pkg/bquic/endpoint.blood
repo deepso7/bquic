@@ -214,6 +214,9 @@ pub fn Endpoint.event(mut e: Endpoint) -> Option<(ConnId, Event)> {
 }
 
 /// Has `f` do something with a connection. `.None` if it is gone.
+///
+/// `f` is for streams, `disconnect`, `ping` and what else an application does. It must leave `receive`, `transmit`,
+/// `sent`, `expire` and `event` alone, which the endpoint calls itself: it would lose count of datagrams and events.
 pub fn Endpoint.with<R>(mut e: Endpoint, id: ConnId, f: (mut Connection) -> R fails E) -> Option<R> fails E {
     let i = find_connection(e, id)?
     defer note_touch(mut e, i)

@@ -27,7 +27,7 @@ pub struct StreamReset { pub code: u64 }
 @derive(Copy, Eq, Show)
 pub struct StreamStopped { pub code: u64 }
 
-/// The peer allows no more streams of this kind for now. `StreamsAvailable` says when it does.
+/// The peer allows no more streams of this kind for now (RFC 9000 section 4.6). `StreamsAvailable` says when it does.
 @derive(Copy, Eq, Show)
 pub struct StreamLimit {}
 
@@ -54,7 +54,7 @@ priv struct StreamTail {
     priv range: ByteRange
 }
 
-/// Opens a stream. The peer learns of it with the first data, or its end.
+/// Opens a stream (RFC 9000 section 2.1). The peer learns of it with the first data, or its end.
 pub fn Connection.open(mut c: Connection, dir: Dir) -> Stream fails { StreamLimit, Closed } {
     if !(c.phase is .Open) { fail Closed {} }
     let first = nth_stream(c.streams.role, dir, 0) ?? fail StreamLimit {}
@@ -181,8 +181,8 @@ priv fn end_reading(mut c: Connection, i: u64) {
     settle_stream(mut c.streams, mut c.events, i)
 }
 
-/// Says that nothing more will be written. What was written is still sent. Calling it again does
-/// nothing.
+/// Says that nothing more will be written (RFC 9000 section 3.1). What was written is still sent. Calling it
+/// again does nothing.
 pub fn Connection.finish(mut c: Connection, s: Stream) {
     let .Some(i) = find_slot(c.streams, s) else { return }
     if is_writing(c.streams.slots[i].send) {
@@ -196,9 +196,9 @@ pub fn Connection.finish(mut c: Connection, s: Stream) {
     }
 }
 
-/// Gives up sending, and tells the peer so with a code of the application's, up to 2^62 - 1. What the
-/// peer doesn't have yet may never arrive. It does nothing if everything did, or if the stream was
-/// reset already or is gone.
+/// Gives up sending, and tells the peer so with a code of the application's: RESET_STREAM (RFC 9000
+/// section 19.4). A code over `MAX_VARINT` traps. What the peer doesn't have yet may never arrive. It does
+/// nothing if everything did, or if the stream was reset already or is gone.
 pub fn Connection.reset(mut c: Connection, s: Stream, code: u64) requires code <= MAX_VARINT {
     let .Some(i) = find_slot(c.streams, s) else { return }
     if c.streams.slots[i].send.over { return }
@@ -208,9 +208,9 @@ pub fn Connection.reset(mut c: Connection, s: Stream, code: u64) requires code <
     accept_stop(mut c, i)
 }
 
-/// Throws away what wasn't read, and asks the peer to stop sending, with a code of the application's,
-/// up to 2^62 - 1. It does nothing if everything was read, or if the stream was stopped already or is
-/// gone.
+/// Throws away what wasn't read, and asks the peer to stop sending, with a code of the application's:
+/// STOP_SENDING (RFC 9000 section 19.5). A code over `MAX_VARINT` traps. It does nothing if everything was
+/// read, or if the stream was stopped already or is gone.
 pub fn Connection.stop(mut c: Connection, s: Stream, code: u64) requires code <= MAX_VARINT {
     let .Some(i) = find_slot(c.streams, s) else { return }
     if c.streams.slots[i].receive.over || c.streams.slots[i].receive.stopped is .Some(_) { return }
@@ -224,7 +224,7 @@ pub fn Connection.stop(mut c: Connection, s: Stream, code: u64) requires code <=
     settle_line(mut c.streams, i)
 }
 
-/// Gives up both directions: `reset` and `stop`.
+/// Gives up both directions: `reset` and `stop`. A code over `MAX_VARINT` traps.
 pub fn Connection.abandon(mut c: Connection, s: Stream, code: u64) requires code <= MAX_VARINT {
     c.reset(s, code)
     c.stop(s, code)

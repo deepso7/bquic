@@ -21,6 +21,8 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
 | `bquic.io` | `Client` and `Server` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` to open a socket |
 
+`bquic` and `bquic.tls` are namespaces of one package. In Blood `priv` hides an item from other namespaces, also of the same package, but not from its own file. So the few functions that one keeps from everybody but the other are passed on by a file with a part in both, such as `keys.blood`.
+
 `bquic` and `bquic.io` are separate packages, like `tls` and `tls.io`, so using only the engine never means granting network access or `allow_ffi`. Both manifests must allow `.Fs`, because `pkg/tls` declares it and a `caps: []` package can't depend on it. Engine functions still need nothing.
 
 ## Using it
@@ -33,11 +35,11 @@ defer c.close()
 let reply = c.request("hello", 65536)?
 ```
 
-`connect` resolves the host, checks the certificate against the same name, and returns once the handshake is complete. If the name has several addresses, it tries them in turn, taking IPv6 and IPv4 alternately. One that refuses is dropped at once. One that doesn't answer gets a second, then two in the next round, and so on. Racing them would save that second, but takes several connections at once. The first server to answer decides, even if its certificate is wrong.
+`connect` resolves the host, checks the certificate against the same name, and returns once the handshake is complete. If the name has several addresses, it tries them in turn, taking IPv6 and IPv4 alternately. One that refuses is dropped at once. One that doesn't answer gets a second, then two in the next round, and so on. Racing them would save that second, but takes several connections at once. The first server to answer decides, even if its certificate is wrong. If nobody does, the error is `Timeout`. A config that can't work is refused before any of this.
 
 `request` opens a stream, sends everything, finishes, and reads the reply up to a limit. It reads while it writes: sending it all first can deadlock against a peer that is waiting for us to read. The rules:
 
-- One deadline, `Config.timeout`, covers everything, including waiting for the peer to allow another stream.
+- One deadline, `ClientConfig.timeout`, covers everything, including waiting for the peer to allow another stream. `request_within` takes another one.
 - It never takes events out of the queue, so other streams' events keep their place whether it succeeds or fails. Its own stream's events are removed.
 - If the reply ends before everything has gone out, it returns the reply and resets our half.
 - If the peer asks us to stop sending, it stops and keeps reading, since a full reply may still be coming.
@@ -89,10 +91,10 @@ With one identity, the server uses it whatever name the client asks for. With se
 | `writable(s) -> u64` | How much `write` accepts now. 0 after `finish` |
 | `read(s, mut out, max) -> Read` | Appends up to `max` bytes. `Read { len, fin }`. With `max` 0 it still reports `fin`, and keeps reporting it |
 | `finish(s)` | No more data from us. Never fails, and calling it again does nothing |
-| `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone |
+| `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone. As in `disconnect`, a code over 2^62 - 1 traps |
 | `abandon(s, code)` | Both of those |
 
-A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, for `connect` also `BadAddress`, `BadConfig`, `Dns` and `Roots`, for `listen` also `BadServerConfig`, and on a server `Gone` for a connection that ended so long ago that nobody remembers why. A stream error never means the connection failed.
+A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, for `connect` also `BadAddress`, `BadClientConfig`, `Dns` and `Roots`, for `listen` also `BadServerConfig`, and on a server `Gone` for a connection that ended so long ago that nobody remembers why. `Gone` is also what a client says of a server's stream, and a server of a client's. A stream error never means the connection failed.
 
 Once the connection has ended, `open`, `write` and `writable` fail with `Closed`, so that a loop that ignores events ends too. So does `read`, once what had arrived is read.
 
@@ -109,13 +111,13 @@ There are no separate reset or stop events, so a handler that only knows how to 
 
 So handlers loop until they make no progress, as `echo` does. Nothing fires repeatedly while nothing changes, and idle streams aren't woken. At most one of each is queued per stream, so the queue is bounded.
 
-A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` it also carries its `bquic.ConnId`. On a server, whatever is about one connection and not one stream takes that, such as `open` and `disconnect`.
+A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` a server's also carries its `bquic.ConnId`. There, whatever is about one connection and not one stream takes that, such as `open` and `disconnect`.
 
 ### Time, cancellation, closing
 
-- `next()` waits. A connection ending is a `Closed` event with its cause, on client and server alike: `Application { code, reason }`, `Transport { error, reason, by_peer }`, `Tls { error }`, `VersionNegotiation`, `IdleTimeout`, `StatelessReset` or `Local`. Application and transport codes are separate number spaces, so they're never mixed. After that a client returns `.None`; a server does so only when it's shut down itself.
+- `next()` waits. A connection ending is a `Closed` event with its cause, on client and server alike: `Application { code, reason }`, `Transport { error, reason, by_peer }`, `Tls { error }`, `VersionNegotiation`, `IdleTimeout`, `StatelessReset` or `Local`. Its text goes after "the connection ended: ". Application and transport codes are separate number spaces, so they're never mixed. After that a client returns `.None`; a server does so only when it's shut down itself.
 - `next_within(std.time.millis(50))` fails with `Timeout`. Every public wait takes a `std.time.Duration`, so units can't be mixed up. Time and cancellation are checked even while events keep coming.
-- `request` and `connect` use `Config.timeout`. One exception: the system DNS lookup can't be interrupted, so a slow resolver can make `connect` overrun. `connect_addr(addr, name, config)` skips DNS.
+- `request` and `connect` use `ClientConfig.timeout`. One exception: the system DNS lookup can't be interrupted, so a slow resolver can make `connect` overrun. Then it fails as soon as the resolver is done. `connect_addr(addr, name, config)` skips DNS.
 - A `Client` or `Server` belongs to the task that creates it: Blood won't move a linear value into a `fork`. Other tasks send work over a bounded `Channel` and call `wake()` on a waker, which arrives as a `Wake` event:
 
 ```blood
@@ -141,7 +143,7 @@ scope {
 
 | Call | Purpose |
 |---|---|
-| `receive(mut batch, now)` | Datagrams in. Header protection is removed in place |
+| `receive(mut batch, now)` | Datagrams in. Header protection is removed in place, and the batch is empty afterwards |
 | `transmit(mut batch, now) -> bool` | Datagrams out |
 | `sent(mut batch, n, now)` | The first `n` went out, or failed for good |
 | `deadline() -> Option<Instant>` | Next wake-up, including pacing |
@@ -151,12 +153,13 @@ On an `Endpoint`, `event()` also says which connection it is about, and `with(id
 
 ```blood
 pub struct Batch { pub bytes: Bytes, pub items: Vec<Datagram> }
-pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: Option<Ecn> = .None }
+pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 ```
 
-- **Honest metadata.** `ecn` is `.None` when the driver can't know, which is always the case with `std.sys.Net` today.
+- **`Batch.push`** adds a datagram, and copies it. `bquic.io` reads from the socket right into `bytes` instead, and adds to `items` itself.
+- **No ECN.** `std.sys.Net` can't tell the marks on what arrives, so there is nowhere to say them.
 - **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation, Retry and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total: clients past it are refused. There are [limits for each address](#limits-for-each-address) too.
-- **Storage.** Connections sit in a linear `Vec` of slots, found through `SecureMap<ConnectionId, u64>`, since maps can't hold linear values. Slots are reused, and a `ConnId` also has a serial number, so that an old one never means a new connection.
+- **Storage.** Connections sit in a linear `Vec` of slots, found through `SecureMap<bquic.tls.ConnectionId, u64>`, since maps can't hold linear values. Slots are reused, and a `ConnId` also has a serial number, so that an old one never means a new connection.
 - **Cost.** Work follows what happens, not how many connections there are. Their deadlines are in a heap, and those with something to send or with events stand in two lines, where they take turns: up to 16 datagrams or one event each. The buffers for reading and building packets are lent to one connection at a time.
 - **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. From half of it on, only clients that come back after a [Retry](#retry) get a place. So a flood of forged addresses costs at most half of `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory, and leaves the other half to real clients. Of all places one address can have no more than 64 by default: see [Limits for each address](#limits-for-each-address). Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent, of which no more than 32 are Stateless Resets, since those cost a stranger the least.
 - **Two clocks, two types.** `now` is a monotonic `std.time.Instant`. Certificate checks take a wall-clock `std.time.Timestamp`, passed once at creation.
