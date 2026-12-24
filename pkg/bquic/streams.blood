@@ -11,8 +11,9 @@ namespace bquic
 /// How much a connection takes in at once, and holds (RFC 9000 section 4).
 ///
 /// Whatever the peer does, what comes in takes at most about twice `connection_window`, or three times
-/// `max_window` if that is more, and 128 KiB for each open stream. What goes out takes up to twice
-/// `send_buffer`, or 128 KiB, for each stream written to, and twice `max_window` for all of them.
+/// `max_window` if that is more, and 4 KiB for each open stream. What goes out takes up to twice `send_buffer`,
+/// or 4 KiB, for each stream written to, and twice `max_window` for all of them. Another 2 MiB may be kept for
+/// what comes next.
 @derive(Copy, Eq, Show)
 pub struct Limits {
     /// How many bytes the peer may send on a stream before the application has read them. At most
@@ -35,8 +36,14 @@ pub struct Limits {
 /// The most streams of a kind that `Limits` may allow. A single frame can open them all.
 priv const MAX_OPEN_STREAMS: u64 = 65_536
 
-/// The largest empty buffer that a stream keeps.
+/// The largest buffer that a stream keeps for what comes next. To make a new one for each burst costs more than
+/// taking the burst in.
 priv const KEPT_RING: u64 = 131_072
+
+/// The largest that every stream may keep. Of those over that only the last `MAX_ROOMY` to be used are kept, or
+/// streams that do nothing would hold a lot of memory.
+priv const SMALL_RING: u64 = 4096
+priv const MAX_ROOMY: u64 = 16
 
 priv struct StreamState {
     pub stream: Stream
@@ -103,6 +110,9 @@ priv struct Streams {
     priv free: Vec<u64> = []
     /// The streams with something to send, by `URGENT` and `FRESH`.
     priv lines: [Line; 2] = [Line {}, Line {}]
+    /// Those that may keep a buffer over `SMALL_RING` with little in it: twice the slot, and one more if it is the
+    /// buffer for sending.
+    priv roomy: Vec<u64> = []
 
     /// The peer's MAX_DATA, and how much of it is used.
     pub send_limit: u64 = 0
@@ -311,6 +321,25 @@ priv fn leave_line(mut st: Streams, i: u64) {
     st.slots[i].behind = .None
 }
 
+/// Call this when data has left a buffer of stream `i`: the one for sending, or the other. Gives back memory that
+/// it, or another stream, no longer needs.
+priv fn trim_stream(mut st: Streams, i: u64, sends: bool) {
+    if sends { trim_ring(mut st.slots[i].send.data.ring, KEPT_RING) } else { trim_ring(mut st.slots[i].receive.data.ring, KEPT_RING) }
+    let size = if sends { st.slots[i].send.data.ring.bytes.len() } else { st.slots[i].receive.data.ring.bytes.len() }
+    let place = 2 * i + (if sends { 1 } else { 0 })
+    if size <= SMALL_RING || st.roomy.contains(place) { return }
+    st.roomy.push(place)
+    if st.roomy.len() <= MAX_ROOMY { return }
+    // The slot may have another stream by now. That does no harm.
+    let old = st.roomy[0]
+    st.roomy.drop_front(1)
+    let j = old / 2
+    if old % 2 == 1 { fit_kept(mut st.slots[j].send.data.ring) } else { fit_kept(mut st.slots[j].receive.data.ring) }
+}
+
+/// `fit_ring`, but for a buffer that is large because much is in it. A peer could make us copy that often.
+priv fn fit_kept(mut r: ByteRing) { if r.bytes.len() <= KEPT_RING { fit_ring(mut r) } }
+
 /// How much new data the peer's MAX_DATA still allows.
 priv fn send_credit(st: Streams) -> u64 { st.send_limit - st.sent }
 
@@ -479,7 +508,7 @@ priv fn stream_frame_acked(mut st: Streams, mut events: EventQueue, f: SentFrame
                 st.slots[i].send.fin_due = false
             }
             if st.slots[i].send.data.ring.start > start {
-                trim_ring(mut st.slots[i].send.data.ring, KEPT_RING)
+                trim_stream(mut st, i, true)
                 if st.slots[i].send.wants_room { queue_writable(mut st.slots[i], mut events) }
             }
             // The next write makes it grow again if there is a reason to.

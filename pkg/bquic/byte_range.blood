@@ -216,6 +216,17 @@ priv fn trim_ring(mut r: ByteRing, kept: u64) {
     if r.start == r.end { r.bytes = std.bytes.Bytes.new() } else if r.end - r.start <= kept { resize_ring(mut r, kept) }
 }
 
+/// Gives back all of the buffer that isn't needed for what is in it.
+priv fn fit_ring(mut r: ByteRing) {
+    if r.start == r.end {
+        r.bytes = std.bytes.Bytes.new()
+        return
+    }
+    let size = MIN_RING
+    while size < r.end - r.start { size *= 2 }
+    if size < r.bytes.len() { resize_ring(mut r, size) }
+}
+
 /// Stores bytes that lie between `start` and `end`.
 priv fn write_ring(mut r: ByteRing, offset: u64, data: [u8]) {
     let done: u64 = 0

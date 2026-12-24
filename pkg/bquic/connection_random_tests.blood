@@ -188,9 +188,16 @@ priv fn check_streams(mut w: Watch, c: Connection) {
         if one.receive.data.limit > std.num.max<u64>(st.limits.stream_window, st.limits.max_window) { blame(mut w, "too large a window") }
         if one.receive.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * one.receive.data.limit) { blame(mut w, "too large a buffer to read from") }
         if one.send.data.ring.bytes.len() > std.num.max<u64>(kept, 2 * one.send.size) { blame(mut w, "too large a buffer to write to") }
+        for sends in [false, true] {
+            let ring = if sends { one.send.data.ring } else { one.receive.data.ring }
+            let size = ring.bytes.len()
+            let needed = std.num.max<u64>(SMALL_RING, 2 * (ring.end - ring.start))
+            if size > needed && size <= KEPT_RING && !st.roomy.contains(2 * i + (if sends { 1 } else { 0 })) { blame(mut w, "a buffer that isn't needed") }
+        }
         if one.line != wanted_line(one) { blame(mut w, "a stream in the wrong line") }
         if one.line is .Some(_) { in_line += 1 }
     }
+    if st.roomy.len() > MAX_ROOMY { blame(mut w, "too many roomy buffers") }
     if st.send_growth != grown || grown > st.limits.max_window || st.window > most_unread(st.limits) { blame(mut w, "grew too much") }
     for line in [URGENT, FRESH] {
         let ahead: Option<u64> = .None
