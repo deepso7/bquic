@@ -1,6 +1,51 @@
 /// The end of a `Connection` (RFC 9000 section 10).
 namespace bquic
 
+/// Why a connection ended (RFC 9000 section 10). Its text goes after "the connection ended: ".
+@derive(Eq)
+pub enum CloseCause {
+    /// We closed it, with `disconnect`, or in `bquic.io` also with `shutdown` or `close`.
+    Local
+    /// The peer's application closed it, with a code of its own (RFC 9000 section 10.2). Of the reason, here and
+    /// below, the first 256 bytes are kept.
+    Application { code: u64, reason: str }
+    /// QUIC closed it, with a code of RFC 9000 section 20.1. `by_peer` is false if we did, mostly because the peer
+    /// broke a rule.
+    Transport { error: TransportError, reason: str, by_peer: bool }
+    /// We refused the peer's side of the TLS handshake, such as a server's certificate (RFC 9001
+    /// section 4.8).
+    Tls { error: bquic.tls.HandshakeError }
+    /// The server doesn't speak QUIC version 1 (RFC 9000 section 6.2).
+    VersionNegotiation
+    /// Nothing arrived for too long (RFC 9000 section 10.1).
+    IdleTimeout
+    /// The peer has lost the connection's state (RFC 9000 section 10.3).
+    StatelessReset
+}
+
+impl std.Show for CloseCause {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Local => s.push("we closed it")
+            .Application { code, reason } => {
+                s.push("the peer's application closed it with code $code")
+                s.push(quoted_reason(reason))
+            }
+            .Transport { error, reason, by_peer } => {
+                s.push(if by_peer { "the peer closed it: $error" } else { "we closed it: $error" })
+                s.push(quoted_reason(reason))
+            }
+            .Tls(error) => s.push("the TLS handshake failed: $error")
+            .VersionNegotiation => s.push("the server doesn't speak QUIC version 1")
+            .IdleTimeout => s.push("nothing arrived for too long")
+            .StatelessReset => s.push("the peer no longer knows of it")
+        }
+    }
+}
+
+/// The peer's own words, if there are any. They are quoted, or they could pass for a line of a log.
+priv fn quoted_reason(reason: str) -> str { if reason.is_empty() { "" } else { ", ${std.text.fmt_quoted(reason)}" } }
+
 /// The longest reason sent, and the most that is kept of the peer's, in bytes.
 priv const MAX_REASON_LEN: u64 = 256
 

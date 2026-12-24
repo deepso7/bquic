@@ -18,6 +18,7 @@ namespace bquic.tls
 /// What the client asked for and got. It's here before the handshake is complete, since a server
 /// may send data that early. Until `is_complete`, nothing proves that the client is really there
 /// or that this is all it said (RFC 9001 section 8.2).
+@derive(Show)
 pub struct ClientInfo {
     pub suite: tls.CipherSuite
     pub group: tls.Group

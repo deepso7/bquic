@@ -36,12 +36,14 @@
 namespace bquic
 
 /// The name of a connection of an `Endpoint`. It is never used for another.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash)
 pub struct ConnId {
     priv slot: u64
     /// Which of the connections of the endpoint it is, counting from 1.
     priv serial: u64
 }
+
+impl std.Show for ConnId { fn show(x: Self, mut s: str) { s.push("connection ${x.serial}") } }
 
 /// A place for a connection.
 priv linear struct Slot {

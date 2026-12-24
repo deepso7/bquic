@@ -15,8 +15,11 @@ pub struct ServerConfig {
     pub alpn: Vec<str>
 }
 
+/// Without the private keys.
+impl std.Show for ServerConfig { fn show(x: Self, mut s: str) { s.push("ServerConfig { alpn: ${x.alpn}, .. }") } }
+
 /// A `ServerConfig` no handshake could use.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum BadServerConfig {
     NoIdentity
     /// The identity at `index` has a bad chain, a key that isn't its certificate's, or a name that
@@ -26,6 +29,28 @@ pub enum BadServerConfig {
     NoAlpn
     /// A protocol name isn't 1 to 255 bytes, or the list takes over 4096.
     BadAlpn
+}
+
+impl std.Show for BadServerConfig {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoIdentity => s.push("identities must have at least one")
+            .BadIdentity { index, fault } => {
+                s.push("identities[$index] can't be used: ")
+                match fault {
+                    .KeyMismatch => s.push("the key isn't the certificate's")
+                    .BadChain { fault, depth } => {
+                        s.push(if depth == 0 { "a fault in its certificate: " } else { "a fault in the certificate $depth above its own: " })
+                        push_certificate_fault(mut s, fault)
+                    }
+                    .BadName => s.push("among several, each needs names, and all must be DNS names")
+                    other => push_words(mut s, "$other")
+                }
+            }
+            .NoAlpn => s.push("alpn must have at least one protocol")
+            .BadAlpn => push_bad_alpn(mut s)
+        }
+    }
 }
 
 /// One identity, ready to send.

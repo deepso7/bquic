@@ -21,6 +21,8 @@ pub struct Batch {
     pub items: Vec<Datagram>
 }
 
+impl std.Show for Batch { fn show(x: Self, mut s: str) { s.push("${x.items.len()} datagrams, ${x.bytes.len()} bytes") } }
+
 /// An empty batch.
 pub fn Batch.new() -> Batch { Batch { bytes: std.bytes.Bytes.new(), items: [] } }
 

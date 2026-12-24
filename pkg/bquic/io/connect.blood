@@ -18,6 +18,12 @@ pub struct ClientConfig {
     pub max_datagram: u64 = 1452
 }
 
+impl std.Show for ClientConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("ClientConfig { alpn: ${x.alpn}, timeout: ${x.timeout}, idle_timeout: ${x.idle_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, .. }")
+    }
+}
+
 /// How long the first address gets before the next is tried, if there are several.
 priv const HEAD_START_NS: u64 = 1_000_000_000
 

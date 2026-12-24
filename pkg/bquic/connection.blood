@@ -51,6 +51,12 @@ pub fn ClientConfig.check(c: ClientConfig) fails { BadClientConfig } {
     check_tls_names(c.server_name, c.alpn) catch { fault => fail .Tls(fault) }
 }
 
+impl std.Show for ClientConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("ClientConfig { server_name: ${x.server_name}, alpn: ${x.alpn}, idle_timeout: ${x.idle_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, .. }")
+    }
+}
+
 /// A `ClientConfig` that no connection can be made with.
 @derive(Copy, Eq)
 pub enum BadClientConfig {
@@ -67,26 +73,6 @@ impl std.Show for BadClientConfig {
             .Limits(fault) => s.push("$fault")
         }
     }
-}
-
-/// Why a connection ended.
-@derive(Eq, Show)
-pub enum CloseCause {
-    /// We closed it, with `disconnect`, or in `bquic.io` also with `shutdown` or `close`.
-    Local
-    /// The peer's application closed it, with a code of its own. Of the reason, here and below, the first 256
-    /// bytes are kept.
-    Application { code: u64, reason: str }
-    /// QUIC closed it. `by_peer` is false if the peer broke a rule and we closed.
-    Transport { error: TransportError, reason: str, by_peer: bool }
-    /// We refused the peer's side of the TLS handshake, such as a server's certificate.
-    Tls { error: bquic.tls.HandshakeError }
-    /// The server doesn't speak QUIC version 1 (RFC 9000 section 6.2).
-    VersionNegotiation
-    /// Nothing arrived for too long.
-    IdleTimeout
-    /// The peer has lost the connection's state (RFC 9000 section 10.3).
-    StatelessReset
 }
 
 /// Something that happened.

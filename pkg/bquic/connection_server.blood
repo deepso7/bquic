@@ -69,6 +69,15 @@ pub struct ServerConfig {
     pub max_growth: u64 = 268_435_456
 }
 
+/// Without the identities, which have private keys.
+impl std.Show for ServerConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("ServerConfig { alpn: ${x.alpn}, idle_timeout: ${x.idle_timeout}, handshake_timeout: ${x.handshake_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, ")
+        s.push("max_connections: ${x.max_connections}, max_handshakes: ${x.max_handshakes}, max_handshakes_per_address: ${x.max_handshakes_per_address}, ")
+        s.push("max_connections_per_address: ${x.max_connections_per_address}, retry: ${x.retry}, max_growth: ${x.max_growth}, .. }")
+    }
+}
+
 /// The Initial that a connection starts with, as far as it can be read by anyone.
 priv struct FirstPacket {
     pub address: std.sys.SocketAddr
