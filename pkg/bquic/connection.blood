@@ -122,7 +122,7 @@ priv enum Phase {
 }
 
 /// What a connection needs only while it reads or builds packets. An `Endpoint` lends all of its
-/// connections the same one.
+/// connections the same one: see `lend_buffers`.
 priv struct Workspace {
     priv reader: PacketReader = PacketReader {}
     priv writer: PacketWriter = PacketWriter {}
@@ -130,6 +130,26 @@ priv struct Workspace {
     priv payload: std.bytes.Bytes = std.bytes.Bytes.new()
     priv frames: std.bytes.Bytes = std.bytes.Bytes.new()
     priv sent_frames: Vec<SentFrame> = []
+}
+
+/// What an `Endpoint` lends: a `Workspace`, and room for what `Recovery` finds.
+priv struct LentBuffers {
+    priv work: Workspace = Workspace {}
+    priv acked: Vec<SentFrame> = []
+    priv resend: Vec<SentFrame> = []
+    priv late: Vec<LostPacket> = []
+}
+
+/// Lends them to a connection, or takes them back if it has them.
+priv fn lend_buffers(mut c: Connection, mut lent: LentBuffers) {
+    std.mem.swap(mut c.work, mut lent.work)
+    std.mem.swap(mut c.recovery.acked, mut lent.acked)
+    std.mem.swap(mut c.recovery.resend, mut lent.resend)
+    std.mem.swap(mut c.recovery.late, mut lent.late)
+    // They may still list packets of another connection.
+    c.recovery.acked.clear()
+    c.recovery.resend.clear()
+    c.recovery.late.clear()
 }
 
 /// One QUIC connection. The compiler refuses to copy or drop one: `wipe` is the only way to be rid
