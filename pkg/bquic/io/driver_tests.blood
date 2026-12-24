@@ -47,3 +47,10 @@ test "an engine looks through what waits before it goes out, and has nothing to 
         assert !send_batches(mut d)? && d.engine.told == [0, 0, 1] && d.socket.blocked is .None
     }
 }
+
+test "answers wait for up to 64 events, or 16 if the application is slow" {
+    let since = std.time.Instant { ns: 5_000_000 }
+    let (soon, late) = (std.time.Instant { ns: 5_999_999 }, std.time.Instant { ns: 6_000_000 })
+    assert !is_turn_due(63, since, soon) && is_turn_due(64, since, soon)
+    assert !is_turn_due(15, since, late) && is_turn_due(16, since, late)
+}

@@ -2,8 +2,11 @@
 /// application waits.
 namespace bquic.io
 
-/// The most events handed out before the socket gets a turn.
-priv const EVENTS_PER_TURN: u64 = 16
+/// The most events handed out before the socket gets a turn, and how many are if the application is slow with them.
+priv const EVENTS_PER_TURN: u64 = 64
+priv const SLOW_EVENTS_PER_TURN: u64 = 16
+/// How long answers may wait for more events, in ns.
+priv const PATIENCE: u64 = 1_000_000
 
 /// `bquic.Connection` or `bquic.Endpoint`, which are driven in the same way.
 priv trait Engine {
@@ -37,6 +40,8 @@ priv linear struct Driver<E> {
     priv woken: bool = false
     /// How many events were handed out since the socket last had a turn.
     priv handed_out: u64 = 0
+    /// When that turn ended.
+    priv turn_ended: std.time.Instant = std.time.Instant { ns: 0 }
 }
 
 priv fn instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
@@ -62,6 +67,7 @@ priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time
         if woken.by_waker { d.woken = true }
         if woken.readable && read_arrived(mut d.socket)? { d.engine.take_in(mut d.socket.arrived, instant()) }
         if is_overdue(d) { d.engine.run_timers(instant()) }
+        d.turn_ended = instant()
     } catch {
         std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
     }
@@ -104,11 +110,18 @@ priv fn wait_until<E: Engine + ?Discard>(mut d: Driver<E>, until: std.time.Insta
     take_turn(mut d, .Some(until))?
 }
 
+/// Whether the socket should have a turn after so many events, which began at `since`. Answers go out together if they
+/// come fast, but don't wait long for others. Nobody can look while the application is busy with an event, so they may
+/// also wait for that.
+priv fn is_turn_due(events: u64, since: std.time.Instant, now: std.time.Instant) -> bool {
+    events >= EVENTS_PER_TURN || (events >= SLOW_EVENTS_PER_TURN && now.ns.saturating_sub(since.ns) >= PATIENCE)
+}
+
 /// For the loop that hands out events: call it before looking for one. However fast the application is
 /// given events, the peers have to be answered in time. `had_turn` is false at first.
 priv fn keep_pace<E: Engine + ?Discard>(mut d: Driver<E>, mut had_turn: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     check_cancelled()?
-    if had_turn || (d.handed_out < EVENTS_PER_TURN && !is_overdue(d)) { return }
+    if had_turn || (!is_turn_due(d.handed_out, d.turn_ended, instant()) && !is_overdue(d)) { return }
     take_turn(mut d, .Some(instant()))?
     had_turn = true
 }
