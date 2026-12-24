@@ -47,9 +47,12 @@ priv fn can_sample(p: PacketSpan, len: u64) -> bool {
 priv fn fill_masks(k: HeaderKey, mut blocks: [u8; 256], count: u64) requires count <= 16 {
     if count == 0 { return }
     if k.suite is .ChaCha20Poly1305Sha256 {
-        for i in 0..count { chacha20_mask(k.body[0].chacha, mut blocks[16 * i..16 * i + 16]) }
+        let key: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut key, k.body)
+        for i in 0..count { chacha20_mask(key, mut blocks[16 * i..16 * i + 16]) }
+        std.mem.volatile_zero(mut key)
     } else {
-        for i in 0..(count + 7) / 8 { aes_encrypt_blocks(k.body[0].round_keys, k.body[0].rounds, mut blocks, 128 * i) }
+        for i in 0..(count + 7) / 8 { aes_encrypt_blocks(k.body, mut blocks, 128 * i) }
     }
 }
 

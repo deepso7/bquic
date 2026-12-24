@@ -90,8 +90,9 @@ priv linear struct PacketKey {
 /// updates (RFC 9001 section 6.1).
 priv linear struct HeaderKey {
     priv suite: tls.CipherSuite
-    /// One, as in `PacketKey`.
-    priv body: Vec<HeaderKeyBody>
+    /// The round keys for AES, or the key itself for ChaCha20. It is made as long as that, so that it never
+    /// moves.
+    priv body: Vec<u8>
 }
 
 /// `aes` is blank for ChaCha20-Poly1305 and `chacha` is zero for AES.
@@ -99,13 +100,6 @@ priv struct PacketKeyBody {
     priv aes: std.crypto.AesGcmKey
     priv chacha: [u8; 32]
     priv iv: [u8; 12]
-}
-
-/// `round_keys` and `rounds` are for AES, `chacha` for ChaCha20.
-priv struct HeaderKeyBody {
-    priv round_keys: [u8; 240]
-    priv rounds: u64
-    priv chacha: [u8; 32]
 }
 
 /// HKDF-Expand-Label with an empty context, filling `out` (RFC 9001 section 5.1).
@@ -141,23 +135,18 @@ priv fn fill_packet_key(s: bquic.tls.TrafficSecret, mut body: PacketKeyBody) {
 /// The header protection key: label "quic hp" (RFC 9001 sections 5.1 and 5.4). Derive it once per
 /// encryption level, never from a `next` secret.
 priv fn derive_header_key(s: bquic.tls.TrafficSecret) -> HeaderKey {
-    let body: Vec<HeaderKeyBody> = Vec.with_capacity(1)
-    body.push(HeaderKeyBody { round_keys: [0; 240], rounds: 0, chacha: [0; 32] })
-    fill_header_key(s, mut body[0])
-    HeaderKey { suite: s.suite, body }
-}
-
-priv fn fill_header_key(s: bquic.tls.TrafficSecret, mut body: HeaderKeyBody) {
-    match s.suite {
-        .ChaCha20Poly1305Sha256 => expand_secret(s, "quic hp", mut body.chacha)
-        .Aes128GcmSha256 | .Aes256GcmSha384 => {
-            let key: [u8; 32] = [0; 32]
-            let len = s.suite.aead().key_len()
-            expand_secret(s, "quic hp", mut key[..len])
-            body.rounds = aes_expand_rk(key[..len], mut body.round_keys)
-            std.mem.volatile_zero(mut key)
-        }
+    let key_len = s.suite.aead().key_len()
+    if s.suite is .ChaCha20Poly1305Sha256 {
+        let body = Vec.filled(key_len, 0u8)
+        expand_secret(s, "quic hp", mut body)
+        return HeaderKey { suite: s.suite, body }
     }
+    let body = Vec.filled(aes_schedule_len(key_len), 0u8)
+    let key: [u8; 32] = [0; 32]
+    expand_secret(s, "quic hp", mut key[..key_len])
+    aes_expand_rk(key[..key_len], mut body)
+    std.mem.volatile_zero(mut key)
+    HeaderKey { suite: s.suite, body }
 }
 
 /// Zeroes the key and frees it.
@@ -175,13 +164,10 @@ priv fn zero_packet_key(mut b: PacketKeyBody) {
 /// Zeroes the key and frees it.
 priv fn end_header_key(move k: HeaderKey) {
     let HeaderKey { suite: _, body } = k
-    zero_header_key(mut body[0])
+    zero_header_key(mut body)
 }
 
-priv fn zero_header_key(mut b: HeaderKeyBody) {
-    std.mem.volatile_zero(mut b.round_keys)
-    std.mem.volatile_zero(mut b.chacha)
-}
+priv fn zero_header_key(mut body: [u8]) { std.mem.volatile_zero(mut body) }
 
 /// Both sides' Initial secrets, from the Destination Connection ID of the client's first Initial
 /// (RFC 9001 section 5.2). After a Retry, call it again with the ID the server chose. Anyone who
