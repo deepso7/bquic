@@ -35,6 +35,8 @@ pub enum Deed {
     /// It no longer reads.
     StopsReading
     Closes { code: u64 }
+    /// It ends client stream `index` with `len` bytes and closes the connection, all in one packet.
+    AnswersAndCloses { index: u64, len: u64, code: u64 }
     /// It says something that TLS doesn't allow after the handshake.
     BreaksTls
 }
@@ -115,6 +117,14 @@ pub fn RemoteServer.does(mut r: RemoteServer, deed: Deed) {
         .BreaksTls => {
             // A CRYPTO frame with a KeyUpdate (RFC 9001 section 6).
             let datagram: Option<Vec<u8>> = try forge_packet(mut r.server, .Application, b"\x06\x00\x01\x18")
+            r.server.loose.push(datagram ?? [])
+        }
+        .AnswersAndCloses { index, len, code } => {
+            let stream = Stream { id: 4 * index }
+            let out = std.bytes.Bytes.new()
+            write_frame(mut out, .Stream { stream, offset: 0, data: Chunk { at: 0, len }, fin: true }, flow_bytes(stream, 0, len)) ?? ()
+            write_frame(mut out, .ApplicationClose { code, reason: Chunk {} }, b"") ?? ()
+            let datagram: Option<Vec<u8>> = try forge_packet(mut r.server, .Application, out)
             r.server.loose.push(datagram ?? [])
         }
         .Closes(code) => {

@@ -18,8 +18,8 @@ pub fn Client.request(mut c: Client, data: [u8], limit: u64) -> std.bytes.Bytes 
     let is_writing = true
     loop {
         if is_writing {
-            written += c.driver.engine.write(s, data[written..]) catch { bquic.StreamStopped { .. } => {
-                // The reply may still come.
+            written += c.driver.engine.write(s, data[written..]) catch { bquic.StreamStopped { .. } | bquic.Closed {} => {
+                // The reply may still come, or be there already.
                 is_writing = false
                 0
             } }
@@ -32,7 +32,6 @@ pub fn Client.request(mut c: Client, data: [u8], limit: u64) -> std.bytes.Bytes 
             if is_writing || c.driver.engine.has_unsent(s) { c.driver.engine.reset(s, 0) }
             return reply
         }
-        check_open(c)?
         wait_until(mut c.driver, until)?
     }
 }
@@ -40,10 +39,10 @@ pub fn Client.request(mut c: Client, data: [u8], limit: u64) -> std.bytes.Bytes 
 /// Opens a stream as soon as the server allows it.
 priv fn open_by(mut c: Client, until: std.time.Instant) -> bquic.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
-        check_open(c)?
-        let s: Option<bquic.Stream> = try c.driver.engine.open(.Bidi)
-        if s is .Some(s) { return s }
-        wait_until(mut c.driver, until)?
+        try { return c.driver.engine.open(.Bidi)? } catch {
+            bquic.StreamLimit {} => wait_until(mut c.driver, until)?
+            bquic.Closed {} => fail closed_error(c.driver.engine)
+        }
     }
 }
 
@@ -52,7 +51,10 @@ priv fn read_reply(mut c: Client, s: bquic.Stream, mut reply: std.bytes.Bytes, l
     loop {
         // One more than is allowed, to see whether there is more.
         let max = (limit - reply.len()).saturating_add(1)
-        let r = c.driver.engine.read(s, mut reply, max) catch { bquic.StreamReset { code } => fail .StreamReset(code) }
+        let r = c.driver.engine.read(s, mut reply, max) catch {
+            bquic.StreamReset { code } => fail .StreamReset(code)
+            bquic.Closed {} => fail closed_error(c.driver.engine)
+        }
         if reply.len() > limit { fail .TooLarge }
         if r.fin { return true }
         if r.len == 0 { return false }

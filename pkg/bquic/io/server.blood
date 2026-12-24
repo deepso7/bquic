@@ -132,8 +132,10 @@ priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {
 /// Opens a stream to a client. It learns of it with the first data, or its end.
 pub fn Server.open(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir) -> Stream fails { Error } {
     let stream = v.driver.engine.with(connection) { mut c =>
-        check_not_closed(c)?
-        c.open(dir) catch { _ => fail Error.StreamLimit }
+        c.open(dir) catch {
+            bquic.StreamLimit {} => fail Error.StreamLimit
+            bquic.Closed {} => fail closed_error(c)
+        }
     }?
     Stream { connection: .Some(connection), stream: stream ?? fail .Gone }
 }

@@ -103,6 +103,21 @@ test "a server that stops reading can still reply" {
     } }
 }
 
+test "a reply that comes along with the end of the connection still counts" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        Peer.serve(bquic.RemotePlan { stream_window: 3000 })
+        let config = usual_config()?
+        // Too little for the request, so it is still being written when the reply comes.
+        config.limits = bquic.Limits { send_buffer: 8000 }
+        let c = connect("example.test:4433", move config)?
+        defer check_end(move c, [])
+        Peer.after(1, .Server(.StopsReading))
+        Peer.after(100, .Server(.AnswersAndCloses { index: 0, len: 7, code: 9 }))
+        assert c.request(bquic.remote_bytes(0, 0, 50_000), 100)?.view_of().eq(bquic.remote_bytes(0, 0, 7))
+    } }
+}
+
 test "a request that fails abandons its stream, and only that" {
     provide { Simulation } { provide { ClientSide } {
         let c = connected(bquic.RemotePlan { stream_window: 3000 })?

@@ -69,11 +69,13 @@ pub fn Connection.open(mut c: Connection, dir: Dir) -> Stream fails { StreamLimi
 /// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the
 /// stream's buffer is full: `Writable` says when it has room again.
 ///
-/// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the peer sends on.
-pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails { StreamStopped } {
+/// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the peer sends on. Once the
+/// connection has ended it fails with `Closed`, whatever the stream.
+pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails { StreamStopped, Closed } {
+    if !(c.phase is .Open) { fail Closed {} }
     let .Some(i) = find_slot(c.streams, s) else { return 0 }
     check_stopped(mut c, i)?
-    if !(c.phase is .Open) || !is_writing(c.streams.slots[i].send) { return 0 }
+    if !is_writing(c.streams.slots[i].send) { return 0 }
     let len: u64 = 0
     // A buffer that is full now has a reason to grow. By the next call it may be empty, and small again.
     loop {
@@ -91,11 +93,13 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
 }
 
 /// How many bytes `write` would take now. If that is 0, `Writable` says when it is more, except after
-/// `finish` or `reset`, or on a stream that is gone or only the peer sends on.
-pub fn Connection.writable(mut c: Connection, s: Stream) -> u64 fails { StreamStopped } {
+/// `finish` or `reset`, or on a stream that is gone or only the peer sends on. Once the connection has ended
+/// it fails with `Closed`.
+pub fn Connection.writable(mut c: Connection, s: Stream) -> u64 fails { StreamStopped, Closed } {
+    if !(c.phase is .Open) { fail Closed {} }
     let .Some(i) = find_slot(c.streams, s) else { return 0 }
     check_stopped(mut c, i)?
-    if !(c.phase is .Open) || !is_writing(c.streams.slots[i].send) { return 0 }
+    if !is_writing(c.streams.slots[i].send) { return 0 }
     make_room(mut c, i)
     let room = send_room(c.streams.slots[i].send)
     if room == 0 { await_room(mut c, i) }
@@ -146,9 +150,9 @@ pub fn Connection.is_all_delivered(c: Connection) -> bool {
 /// stream has ended, and it goes on saying so. That is also its answer after `stop`, and on a stream
 /// that is gone or only we send on.
 ///
-/// Reading is what lets the peer send more (RFC 9000 section 4.1). What has arrived can still be read
-/// after the connection has ended.
-pub fn Connection.read(mut c: Connection, s: Stream, mut out: std.bytes.Bytes, max: u64) -> Read fails { StreamReset } {
+/// Reading is what lets the peer send more (RFC 9000 section 4.1). What arrived before the connection ended can
+/// still be read. After that it fails with `Closed`, unless it was all.
+pub fn Connection.read(mut c: Connection, s: Stream, mut out: std.bytes.Bytes, max: u64) -> Read fails { StreamReset, Closed } {
     let .Some(i) = find_slot(c.streams, s) else { return Read { len: 0, fin: true } }
     if c.streams.slots[i].receive.stopped is .Some(_) { return Read { len: 0, fin: true } }
     if c.streams.slots[i].receive.reset is .Some(code) {
@@ -166,6 +170,7 @@ pub fn Connection.read(mut c: Connection, s: Stream, mut out: std.bytes.Bytes, m
     let left = readable_len(c.streams.slots[i].receive.data)
     let fin = left == 0 && has_everything(c.streams.slots[i].receive)
     if fin { end_reading(mut c, i) } else if left == 0 { drop_readable(mut c.streams.slots[i], mut c.events) }
+    if len == 0 && max > 0 && !fin && !(c.phase is .Open) { fail Closed {} }
     Read { len, fin }
 }
 
