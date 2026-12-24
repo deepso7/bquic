@@ -402,6 +402,7 @@ priv fn app_takes(mut a: App, mut c: Connection, e: Event) -> bool {
                         c.abandon(s, 1)
                         a.echoed += 1
                     }
+                    Closed {} => return true
                 }
             } else {
                 for n in 0..a.open.len() {
@@ -436,12 +437,15 @@ priv fn app_pumps(mut a: App, mut c: Connection, n: u64) -> bool {
     let id = a.open[n].id
     while a.open[n].written < a.open[n].up && !a.open[n].finished {
         let len = std.num.min<u64>(a.open[n].up - a.open[n].written, 20_000)
-        let took = c.write(id, flow_bytes(id, a.open[n].written, len)) catch { StreamStopped { code } => {
-            if code != SERVER_STOPS { a.faults.push("a write failed with $code") }
-            a.open[n].finished = true
-            a.open[n].is_cut = true
-            break
-        } }
+        let took = c.write(id, flow_bytes(id, a.open[n].written, len)) catch {
+            StreamStopped { code } => {
+                if code != SERVER_STOPS { a.faults.push("a write failed with $code") }
+                a.open[n].finished = true
+                a.open[n].is_cut = true
+                break
+            }
+            Closed {} => break
+        }
         a.open[n].written += took
         if took < len { break }
     }
@@ -451,11 +455,14 @@ priv fn app_pumps(mut a: App, mut c: Connection, n: u64) -> bool {
     }
     while !a.open[n].ended {
         a.buf.clear()
-        let r = c.read(id, mut a.buf, 50_000) catch { StreamReset { code } => {
-            if code != SERVER_RESETS { a.faults.push("a read failed with $code") }
-            a.open[n].ended = true
-            break
-        } }
+        let r = c.read(id, mut a.buf, 50_000) catch {
+            StreamReset { code } => {
+                if code != SERVER_RESETS { a.faults.push("a read failed with $code") }
+                a.open[n].ended = true
+                break
+            }
+            Closed {} => break
+        }
         if r.len != a.buf.len() || !a.buf.view_of().eq(flow_bytes(id, a.open[n].read, r.len)) { a.faults.push("wrong bytes read") }
         a.open[n].read += r.len
         if r.fin {
@@ -467,7 +474,7 @@ priv fn app_pumps(mut a: App, mut c: Connection, n: u64) -> bool {
     a.open[n].ended && a.open[n].finished
 }
 
-priv fn echo_or_read(mut a: App, mut c: Connection, s: Stream) fails { StreamReset, StreamStopped } {
+priv fn echo_or_read(mut a: App, mut c: Connection, s: Stream) fails { StreamReset, StreamStopped, Closed } {
     if s.dir() is .Bidi {
         if echo(mut c, s, mut a.buf)? { a.echoed += 1 }
         return
@@ -484,7 +491,7 @@ priv fn echo_or_read(mut a: App, mut c: Connection, s: Stream) fails { StreamRes
 }
 
 /// The handler in PLAN.md, but for saying whether it finished.
-priv fn echo(mut c: Connection, s: Stream, mut buf: std.bytes.Bytes) -> bool fails { StreamReset, StreamStopped } {
+priv fn echo(mut c: Connection, s: Stream, mut buf: std.bytes.Bytes) -> bool fails { StreamReset, StreamStopped, Closed } {
     loop {
         buf.clear()
         let room = c.writable(s)?
@@ -512,11 +519,14 @@ priv fn app_acts(mut t: std.Tape, mut a: App, mut c: Connection) {
     match action {
         1 | 2 => if !a.open[n].finished {
             let len = t.pick(a.open[n].up - a.open[n].written + 1)
-            a.open[n].written += c.write(id, flow_bytes(id, a.open[n].written, len)) catch { StreamStopped { .. } => {
-                a.open[n].finished = true
-                a.open[n].is_cut = true
-                0
-            } }
+            a.open[n].written += c.write(id, flow_bytes(id, a.open[n].written, len)) catch {
+                StreamStopped { .. } => {
+                    a.open[n].finished = true
+                    a.open[n].is_cut = true
+                    0
+                }
+                Closed {} => 0
+            }
         }
         3 | 4 => {
             // As `app_pumps` reads, but only some.

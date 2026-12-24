@@ -294,6 +294,65 @@ test "streams that run out are announced once there are more" {
 @derive(Copy, Eq, Show)
 priv enum Stage { New, Unread, HasGap, SizeKnown, Whole, ReadAll, ResetUnread, ResetRead }
 
+/// Why a call about a stream failed.
+@derive(Copy, Eq, Show)
+priv enum StreamFailure {
+    Reset { code: u64 }
+    Stopped { code: u64 }
+    Closed
+}
+
+priv fn read_failure(mut c: Connection, s: Stream) -> Option<StreamFailure> {
+    c.read(s, mut std.bytes.Bytes.new(), 100) catch {
+        StreamReset { code } => return .Some(.Reset(code))
+        Closed {} => return .Some(.Closed)
+    }
+    .None
+}
+
+priv fn write_failure(mut c: Connection, s: Stream) -> Option<StreamFailure> {
+    c.write(s, b"data") catch {
+        StreamStopped { code } => return .Some(.Stopped(code))
+        Closed {} => return .Some(.Closed)
+    }
+    .None
+}
+
+priv fn room_failure(mut c: Connection, s: Stream) -> Option<StreamFailure> {
+    c.writable(s) catch {
+        StreamStopped { code } => return .Some(.Stopped(code))
+        Closed {} => return .Some(.Closed)
+    }
+    .None
+}
+
+test "once a connection has ended, what came can still be read and all else says so" {
+    for by_peer in [false, true] {
+        let p = stream_pair(Limits {}, 100, 100, 3)?
+        defer wipe_pair(move p)
+        let full = p.client.open(.Uni)?
+        let stopped = p.client.open(.Uni)?
+        let whole = Stream { id: 7 }
+        tell_frames(mut p, [
+            data_frame(THEIRS, 0, 10, false), data_frame(THEIR_UNI, 5, 5, true), data_frame(whole, 0, 3, true), .StopSending { stream: stopped, code: 8 },
+        ])?
+        if by_peer { tell_frames(mut p, [.ApplicationClose { code: 9, reason: Chunk {} }])? } else { p.client.disconnect(1, "", at_ms(1000)) }
+        // Whatever is wrong with the stream, or if there never was one.
+        for s in [full, stopped, THEIRS, THEIR_UNI, Stream { id: 40 }] {
+            assert write_failure(mut p.client, s) == .Some(.Closed) && room_failure(mut p.client, s) == .Some(.Closed)
+        }
+        let buf = std.bytes.Bytes.new()
+        assert p.client.read(THEIRS, mut buf, 4)? == Read { len: 4, fin: false } && p.client.read(THEIRS, mut buf, 100)? == Read { len: 6, fin: false }
+        assert buf.view_of().eq(flow_bytes(THEIRS, 0, 10)) && read_failure(mut p.client, THEIRS) == .Some(.Closed)
+        // With nothing asked for, nothing is missing.
+        assert p.client.read(THEIRS, mut buf, 0)? == Read { len: 0, fin: false }
+        // What is missing before this will never come.
+        assert read_failure(mut p.client, THEIR_UNI) == .Some(.Closed)
+        for len in [3u64, 0] { assert p.client.read(whole, mut buf, 100)? == Read { len, fin: true } }
+        assert p.client.read(Stream { id: 40 }, mut buf, 100)?.fin
+    }
+}
+
 test "stop at every stage of receiving" {
     // With what the client then says, and whether the stream is forgotten at once.
     let table: [(Stage, bool, bool); 8] = [
@@ -314,7 +373,7 @@ test "stop at every stage of receiving" {
         tell_frames(mut p, frames)?
         let buf = std.bytes.Bytes.new()
         if stage is .ReadAll { p.client.read(THEIR_UNI, mut buf, 100)? }
-        if stage is .ResetRead { assert (try p.client.read(THEIR_UNI, mut buf, 100)) == .Err(StreamReset { code: 7 }) }
+        if stage is .ResetRead { assert read_failure(mut p.client, THEIR_UNI) == .Some(.Reset(7)) }
         p.client.stop(THEIR_UNI, 9)
         p.client.stop(THEIR_UNI, 10)
         assert !all_events(mut p.client).contains(.Readable(THEIR_UNI))
@@ -411,7 +470,7 @@ test "the server stops a stream at every stage of sending" {
         // Otherwise it stays until the application has heard.
         assert p.client.streams.kinds[2].open.is_empty() == finished
         if finished { continue }
-        assert (try p.client.writable(s)) == .Err(StreamStopped { code: 8 })
+        assert room_failure(mut p.client, s) == .Some(.Stopped(8))
         assert p.client.streams.kinds[2].open.is_empty() && p.client.write(s, b"more")? == 0
         assert all_events(mut p.client) == [] && p.server.faults == []
     }
@@ -424,7 +483,7 @@ test "the application hears of a stop however it finds out" {
         let s = p.client.open(.Uni)?
         tell_frames(mut p, [.StopSending { stream: s, code: 8 }])?
         match how {
-            0 => assert (try p.client.write(s, b"data")) == .Err(StreamStopped { code: 8 })
+            0 => assert write_failure(mut p.client, s) == .Some(.Stopped(8))
             1 => p.client.finish(s)
             2 => p.client.reset(s, 1)
             _ => p.client.abandon(s, 1)
@@ -450,8 +509,7 @@ test "a reset from the server interrupts reading, unless everything came" {
         let events: Vec<Event> = if matters { [.Readable(THEIR_UNI)] } else { [] }
         assert all_events(mut p.client) == events
         let buf = std.bytes.Bytes.new()
-        let r = try p.client.read(THEIR_UNI, mut buf, 100)
-        if matters { assert r == .Err(StreamReset { code: 7 }) } else { assert r == .Ok(Read { len: 40, fin: true }) }
+        if matters { assert read_failure(mut p.client, THEIR_UNI) == .Some(.Reset(7)) } else { assert p.client.read(THEIR_UNI, mut buf, 100)? == Read { len: 40, fin: true } }
         assert p.client.streams.kinds[3].open.is_empty() && p.client.streams.consumed == 40
     }
 }
@@ -572,7 +630,6 @@ test "a server that opens, resets and blocks streams for ever takes no more memo
     let limits = Limits { stream_window: 1000, connection_window: 5000, bidi_streams: 8, uni_streams: 8 }
     let p = stream_pair(limits, 100, 100, 1)?
     defer wipe_pair(move p)
-    let buf = std.bytes.Bytes.new()
     for n in 0..2000 {
         // Two rounds of eight before anything is read, and nothing is ever acknowledged.
         let id = Stream { id: 4 * n + 3 }
@@ -580,7 +637,7 @@ test "a server that opens, resets and blocks streams for ever takes no more memo
             tell_frames(mut p, [.StreamDataBlocked { stream: id, limit: 1 }, data_frame(id, 1, 200, false), reset_frame(id, 201)])?
         }
         if n % 8 == 7 {
-            while p.client.event() is .Some(e) { if e is .Readable(s) { assert (try p.client.read(s, mut buf, 100)).is_err() } }
+            while p.client.event() is .Some(e) { if e is .Readable(s) { assert read_failure(mut p.client, s) is .Some(.Reset(_)) } }
             pass_on(mut p.client, mut p.server, 1000)?
         }
     }
@@ -852,7 +909,7 @@ test "what came before the connection ended can still be read" {
     let buf = std.bytes.Bytes.new()
     assert p.client.read(THEIRS, mut buf, 100)? == Read { len: 5, fin: true }
     assert p.client.close_cause() == .Some(.Application { code: 0, reason: "" })
-    assert p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0 && !is_refused(mut p.client, .Uni)
+    assert !is_refused(mut p.client, .Uni)
     p.client.abandon(s, 1)
     assert p.client.event() is .None && !p.client.transmit(mut Batch.new(), at_ms(1000))
 }

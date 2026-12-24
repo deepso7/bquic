@@ -49,9 +49,6 @@ priv fn on_client(stream: bquic.Stream) -> Stream { Stream { connection: .None, 
 
 priv fn dir_index(dir: bquic.Dir) -> u64 { if dir is .Bidi { 0 } else { 1 } }
 
-/// Fails if the connection has ended.
-priv fn check_open(c: Client) fails { Error } { check_not_closed(c.driver.engine)? }
-
 /// The engine's name for a stream of a client's. Fails if it is a server's.
 priv fn own_stream(s: Stream) -> bquic.Stream fails { Error } { if s.connection is .None { s.stream } else { fail .Gone } }
 
@@ -101,11 +98,13 @@ priv fn passed_on(mut c: Client, move e: bquic.Event) -> Option<Event> {
 
 /// Opens a stream. The peer learns of it with the first data, or its end.
 pub fn Client.open(mut c: Client, dir: bquic.Dir) -> Stream fails { Error } {
-    check_open(c)?
-    let s = c.driver.engine.open(dir) catch { _ => {
-        c.refused[dir_index(dir)] = true
-        fail .StreamLimit
-    } }
+    let s = c.driver.engine.open(dir) catch {
+        bquic.StreamLimit {} => {
+            c.refused[dir_index(dir)] = true
+            fail .StreamLimit
+        }
+        bquic.Closed {} => fail closed_error(c.driver.engine)
+    }
     on_client(s)
 }
 
@@ -190,7 +189,7 @@ pub fn Client.shutdown(mut c: Client, limit: std.time.Duration) needs { std.sys.
     let until = time_limit(limit)
     defer c.disconnect(0, "")
     while !c.driver.engine.is_all_delivered() {
-        check_open(c)?
+        if c.driver.engine.close_cause() is .Some(cause) { fail .Closed(cause.clone()) }
         wait_until(mut c.driver, until)?
     }
 }

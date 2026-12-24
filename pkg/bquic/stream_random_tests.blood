@@ -266,17 +266,26 @@ priv fn seen_now(c: Connection, id: Stream) -> Option<Seen> {
     .Some(Seen { at: in_order_end(r), ended: has_everything(r) })
 }
 
+/// Only an end can be the reason.
+priv fn odd_closed(mut w: Watch, c: Connection) { if c.close_cause() is .None { blame(mut w, "closed out of nowhere") } }
+
 priv fn odd_reads(mut w: Watch, mut a: OddApp, mut c: Connection, f: Foe, n: u64, max: u64) -> u64 {
     let id = a.streams[n].id
     a.buf.clear()
     let before = a.streams[n]
     if seen_now(c, id) is .Some(now) { a.streams[n].seen = now }
-    let r = c.read(id, mut a.buf, max) catch { StreamReset { code } => {
-        let is_cut = f.streams.any({ one => one.id == id && one.cut })
-        if code != FOE_RESETS || !is_cut || before.stopped { blame(mut w, "a reset out of nowhere") }
-        a.streams[n].read_over = true
-        return 0
-    } }
+    let r = c.read(id, mut a.buf, max) catch {
+        StreamReset { code } => {
+            let is_cut = f.streams.any({ one => one.id == id && one.cut })
+            if code != FOE_RESETS || !is_cut || before.stopped { blame(mut w, "a reset out of nowhere") }
+            a.streams[n].read_over = true
+            return 0
+        }
+        Closed {} => {
+            odd_closed(mut w, c)
+            return 0
+        }
+    }
     if r.len != a.buf.len() || r.len > max { blame(mut w, "read miscounted") }
     if !a.buf.view_of().eq(flow_bytes(id, before.read, r.len)) { blame(mut w, "wrong bytes read") }
     if (before.read_over || before.stopped) && (r.len > 0 || !r.fin) { blame(mut w, "read on after the end") }
@@ -299,10 +308,16 @@ priv fn odd_stopped(mut w: Watch, mut a: OddApp, n: u64, code: u64) {
 
 priv fn odd_writes(mut w: Watch, mut a: OddApp, mut c: Connection, n: u64, len: u64) -> u64 {
     let one = a.streams[n]
-    let took = c.write(one.id, flow_bytes(one.id, one.written, len)) catch { StreamStopped { code } => {
-        odd_stopped(mut w, mut a, n, code)
-        return 0
-    } }
+    let took = c.write(one.id, flow_bytes(one.id, one.written, len)) catch {
+        StreamStopped { code } => {
+            odd_stopped(mut w, mut a, n, code)
+            return 0
+        }
+        Closed {} => {
+            odd_closed(mut w, c)
+            return 0
+        }
+    }
     if took > len || ((one.finished || one.cut) && took > 0) { blame(mut w, "took more than it should") }
     a.streams[n].written += took
     if took < len && !one.finished && !one.cut && writes(one.id) { a.streams[n].wants = true }
@@ -379,6 +394,10 @@ priv fn odd_echo(mut w: Watch, mut a: OddApp, mut c: Connection, n: u64) {
             a.streams[n].cut = true
             true
         }
+        Closed {} => {
+            odd_closed(mut w, c)
+            false
+        }
     }
     if over {
         a.streams[n].finished = true
@@ -409,7 +428,9 @@ priv fn odd_acts(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connection
         let room: Option<u64> = try c.writable(id)
         c.finish(id)
         c.abandon(id, 3)
-        if r != .Some(Read { len: 0, fin: true }) || took != .Some(0) || room != .Some(0) { blame(mut w, "a ghost answered") }
+        // Once the connection has ended, that is what writing says.
+        let none: Option<u64> = if c.close_cause() is .None { .Some(0) } else { .None }
+        if r != .Some(Read { len: 0, fin: true }) || took != none || room != none { blame(mut w, "a ghost answered") }
         return
     }
     if a.streams.is_empty() { return }
@@ -419,10 +440,13 @@ priv fn odd_acts(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connection
     match action {
         4 | 5 => { let _ = odd_writes(mut w, mut a, mut c, n, [1u64, 0, 10, 3000][t.pick(4)]) }
         6 => {
-            let room = c.writable(id) catch { StreamStopped { code } => {
-                odd_stopped(mut w, mut a, n, code)
-                return
-            } }
+            let room = c.writable(id) catch {
+                StreamStopped { code } => {
+                    odd_stopped(mut w, mut a, n, code)
+                    return
+                }
+                Closed {} => return odd_closed(mut w, c)
+            }
             if room == 0 && writes(id) && !a.streams[n].finished && !a.streams[n].cut { a.streams[n].wants = true }
         }
         7 | 8 => { let _ = odd_reads(mut w, mut a, mut c, f, n, [1u64, 0, 100, 1 << 40][t.pick(4)]) }

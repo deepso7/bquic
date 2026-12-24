@@ -59,21 +59,26 @@ pub enum ServerEvent {
     Closed { connection: bquic.ConnId, cause: bquic.CloseCause }
 }
 
-/// Fails if the connection has ended.
-priv fn check_not_closed(c: bquic.Connection) fails { Error } { if c.close_cause() is .Some(cause) { fail .Closed(cause.clone()) } }
+/// What calls fail with once the connection has ended.
+priv fn closed_error(c: bquic.Connection) -> Error { if c.close_cause() is .Some(cause) { .Closed(cause.clone()) } else { .Gone } }
 
 priv fn write_to(mut c: bquic.Connection, s: bquic.Stream, data: [u8]) -> u64 fails { Error } {
-    check_not_closed(c)?
-    c.write(s, data) catch { bquic.StreamStopped { code } => fail .StreamStopped(code) }
+    c.write(s, data) catch {
+        bquic.StreamStopped { code } => fail .StreamStopped(code)
+        bquic.Closed {} => fail closed_error(c)
+    }
 }
 
 priv fn room_on(mut c: bquic.Connection, s: bquic.Stream) -> u64 fails { Error } {
-    check_not_closed(c)?
-    c.writable(s) catch { bquic.StreamStopped { code } => fail .StreamStopped(code) }
+    c.writable(s) catch {
+        bquic.StreamStopped { code } => fail .StreamStopped(code)
+        bquic.Closed {} => fail closed_error(c)
+    }
 }
 
 priv fn read_from(mut c: bquic.Connection, s: bquic.Stream, mut out: std.bytes.Bytes, max: u64) -> bquic.Read fails { Error } {
-    let r = c.read(s, mut out, max) catch { bquic.StreamReset { code } => fail .StreamReset(code) }
-    if r.len == 0 && !r.fin && max > 0 { check_not_closed(c)? }
-    r
+    c.read(s, mut out, max) catch {
+        bquic.StreamReset { code } => fail .StreamReset(code)
+        bquic.Closed {} => fail closed_error(c)
+    }
 }

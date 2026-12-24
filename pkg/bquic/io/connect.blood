@@ -173,7 +173,7 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
 /// Fails if the connection has ended before anyone could use it.
 priv fn check_connecting(c: Client) fails { Error } {
     if c.driver.engine.close_cause() is .Some(.Tls(error)) { fail .Tls(error) }
-    check_open(c)?
+    if c.driver.engine.close_cause() is .Some(cause) { fail .Closed(cause.clone()) }
 }
 
 priv fn new_connection(address: std.sys.SocketAddr, plan: Plan, max_datagram: u64) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
