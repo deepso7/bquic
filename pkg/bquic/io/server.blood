@@ -2,7 +2,7 @@
 ///
 /// ```blood
 /// let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-/// let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
+/// let server = provide { bquic.io.Native } { bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })? }
 /// defer server.close()
 /// while server.next()? is .Some(e) {
 ///     match e {

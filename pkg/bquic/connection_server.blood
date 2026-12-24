@@ -31,7 +31,8 @@ pub struct ServerConfig {
     pub handshake_timeout: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
     /// What each client may send and open.
     pub limits: Limits = Limits {}
-    /// The largest datagram to send. See `ClientConfig.max_datagram`.
+    /// The largest datagram to send. See `ClientConfig.max_datagram`. On a `bquic.io.Server` it is 1200 if the system
+    /// may split datagrams, whatever this says.
     pub max_datagram: u64 = 1452
     /// The most connections at once, counting those that have ended until late packets are dealt with.
     /// More clients are refused.

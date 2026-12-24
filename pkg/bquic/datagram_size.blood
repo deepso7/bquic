@@ -6,10 +6,10 @@
 ///
 /// Each size is tried once, unless packets sent around the probe were lost too: then it says nothing about the
 /// size, and up to three probes are sent, as in RFC 8899. After a loss that counts comes a size that fits nearly
-/// everywhere. That is because `std` can't forbid IP to split datagrams. Linux does forbid it at first, and a
-/// probe that is too large is lost. But if a router says why, Linux knows the limit from then on and splits
-/// what is larger. The next probe that is too large would arrive in pieces, and prove nothing. `bquic.io.tune` does
-/// forbid it, so with that a size could be tried again. But the engine isn't told, and one try is right for both.
+/// everywhere, so that few paths take more than two probes.
+///
+/// All of this needs a driver that has IP drop what is too large, or a probe would arrive in pieces and prove
+/// nothing. One that can't has to set `max_datagram` to 1200, as `bquic.io` does.
 ///
 /// Later the path may carry less than it did. Then the large packets are lost and small ones still arrive.
 /// `LargeLosses` notices, and we go back to `BASE_DATAGRAM` and search again.
@@ -26,8 +26,7 @@ priv const TUNNEL_DATAGRAM: u64 = 1232
 /// The longest UDP payload there can be (RFC 9000 section 18.2).
 priv const MAX_UDP_PAYLOAD: u64 = 65_527
 
-/// How long until sizes that were too large are tried again: PMTU_RAISE_TIMER (RFC 8899 section 5.1.1). Linux
-/// has forgotten the limit it learned by then.
+/// How long until sizes that were too large are tried again: PMTU_RAISE_TIMER (RFC 8899 section 5.1.1).
 priv const SEARCH_AGAIN: std.time.Duration = std.time.Duration { ns: 600_000_000_000 }
 
 /// How long to stay at `BASE_DATAGRAM` on a path that carries probes but then no data of that size.

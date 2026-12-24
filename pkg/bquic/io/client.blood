@@ -1,7 +1,7 @@
 /// A QUIC client.
 ///
 /// ```blood
-/// let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
+/// let c = provide { bquic.io.Native } { bquic.io.connect("example.com:443", .{ alpn: ["echo"] })? }
 /// defer c.close()
 /// let reply = c.request("hello", 65536)?
 /// ```
