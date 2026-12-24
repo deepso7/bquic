@@ -40,7 +40,14 @@ priv fn splitting_options() -> Vec<i32> {
     if std.os.target() is .Linux { [LINUX_IP_MTU_DISCOVER, LINUX_IPV6_MTU_DISCOVER] } else { [MACOS_IP_DONTFRAG, MACOS_IPV6_DONTFRAG] }
 }
 
-/// Whether this system splits what is written to a socket into datagrams. Not every Linux does.
+/// Whether this system lets a socket ask for batches. It may still refuse to send any.
+priv fn takes_batches() -> bool needs { std.sys.Net, SocketOptions } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(v4())?
+    defer std.sys.Net.close_quiet(move fd)
+    std.os.UDP_SEGMENT != 0 && SocketOptions.set(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 1200)
+}
+
+/// Whether it really splits what is written to such a socket. Not every Linux does, on every device.
 priv fn can_batch() -> bool needs { std.sys.Net, std.sys.Clock, SocketOptions } fails { std.sys.IoError } {
     if std.os.UDP_SEGMENT == 0 { return false }
     let to = std.sys.bind_udp(v4())?
@@ -226,7 +233,7 @@ test "every socket gets what this system has" {
             assert t.receive_buffer == largest_buffer(std.os.SO_RCVBUF) && t.send_buffer == largest_buffer(std.os.SO_SNDBUF)
             // macOS always allows more than it gives by itself. Whether Linux does is up to its settings.
             if std.os.target() is .MacOs { assert t.receive_buffer > receive && t.send_buffer > send }
-            assert t.batches == can_batch()? && server.driver.socket.outlets.len_linear() == (if t.batches { 3 } else { 0 })
+            assert t.batches == takes_batches()? && server.driver.socket.outlets.len_linear() == (if t.batches { 3 } else { 0 })
             // Nobody else gets onto the port, even by the same means.
             let other = std.sys.Net.socket(address.family(), .Datagram)?
             defer std.sys.Net.close_quiet(move other)
@@ -280,7 +287,7 @@ test "all arrives, over IPv4 and IPv6, in datagrams that grow" {
 
 test "no datagram is over 1200 bytes where IP may split it, whatever the other side does" {
     provide { Real } { provide { SocketOptions.System, CertificateClock } {
-        let batches = can_batch()?
+        let batches = takes_batches()?
         for at in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
             // Neither side.
             provide { Tally.Live() } { provide { Refuses(splitting_options()), CountSent } {
@@ -330,6 +337,28 @@ test "on Linux an IPv6 socket is only as good as what it does with IPv4 peers" {
     } }
 }
 
+/// A system that has no more large buffers when it comes to the sockets for batches, as if there were no file
+/// descriptor left to find out how large they can be.
+priv layer SmallBatches: SocketOptions needs { SocketOptions } {
+    fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool { !(name == std.os.SO_RCVBUF && segment(fd) > 0) && SocketOptions.set(fd, level, name, value) }
+    ..
+}
+
+test "a socket for batches with less room for what arrives isn't used" {
+    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+        let plain = std.sys.bind_udp(v4())?
+        defer std.sys.Net.close_quiet(move plain)
+        provide { SmallBatches } {
+            let server = listen_at(v4())?
+            defer server.close()
+            let t = server.tuning()
+            // If it couldn't be enlarged at all, there is nothing to lose.
+            assert t.batches == (takes_batches()? && t.receive_buffer == buffer_size(plain, std.os.SO_RCVBUF))
+            assert exchange(mut server, v4()).0.is_right
+        }
+    } }
+}
+
 test "a system that refuses everything has no say in whether it works" {
     provide { Real } { provide { SocketOptions.System, CertificateClock } {
         let all: Vec<i32> = [std.os.SO_RCVBUF, std.os.SO_SNDBUF, std.os.SO_REUSEPORT, std.os.UDP_SEGMENT]
@@ -353,7 +382,8 @@ test "both sides send batches where the system can" {
         assert client.size == LONGEST && size == LONGEST
         // 3 MB are over 2000 datagrams each way.
         let sent = Tally.total()
-        assert if can_batch()? { sent.by_client > 50 && sent.by_server > 50 } else { sent.by_client + sent.by_server == 0 }
+        if can_batch()? { assert sent.by_client > 50 && sent.by_server > 50 }
+        if !takes_batches()? { assert sent.by_client + sent.by_server == 0 }
     } } }
 }
 

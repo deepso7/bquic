@@ -166,6 +166,7 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
     // soon.
     send_waiting(mut c.driver)?
     check_open(c)?
+    add_batch_sockets(mut c.driver.socket, address, c.driver.engine.datagram_sizes())
     c
 }
 

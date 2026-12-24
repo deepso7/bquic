@@ -65,6 +65,7 @@ priv fn listen_with(address: std.sys.SocketAddr, move config: bquic.ServerConfig
     is_seeded?
     let socket = bind_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
     engine.limit_datagrams(tune_socket(mut socket, address, wanted))
+    add_batch_sockets(mut socket, address, engine.datagram_sizes())
     let port = std.sys.Net.local_port(socket.fd) ?? address.port()
     Server { driver: Driver { socket, engine }, address: address.with_port(port) }
 }
