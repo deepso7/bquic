@@ -80,8 +80,8 @@ priv fn read_packet(mut c: Connection, mut reader: PacketReader, mut batch: Batc
     let .Some(space) = received_space(p.kind) else { return false }
     let s = space_index(space)
     if is_server(c) {
-        // A client uses the ID it made up until it knows ours (RFC 9000 section 7.2). A token can only be
-        // from a server before this one, and then it means nothing (section 8.1.3).
+        // A client uses the ID it made up, or the one from a Retry, until it knows ours (RFC 9000 section 7.2).
+        // The endpoint has dealt with any token.
         if p.dcid != c.local_id && !(s == 0 && p.dcid == c.original_id) { return false }
         // RFC 9000 section 14.1.
         if s == 0 && batch.items[d].len < MIN_INITIAL_DATAGRAM { return false }
@@ -97,8 +97,8 @@ priv fn read_packet(mut c: Connection, mut reader: PacketReader, mut batch: Batc
     let .Some(number) = open_received(mut c, mut reader, mut batch, i, s, at) else { return false }
 
     // It has read our Initial, so it is where it says, and needs no more of those (RFC 9000 section 8.1,
-    // RFC 9001 section 4.9.1).
-    if is_server(c) && s == 1 && !c.path.validated {
+    // RFC 9001 section 4.9.1). After a Retry only the second is news.
+    if is_server(c) && s == 1 && c.keys[0] is .Some(_) {
         c.path.validated = true
         heed_limit(mut c)
         discard_keys(mut c, .Initial, at)

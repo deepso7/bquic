@@ -1,0 +1,94 @@
+/// The token in a Retry, which holds all that a server has to know of a client that it sent away (RFC 9000
+/// section 8.1.4).
+///
+/// Sealed in it are the time, the client's address and the connection ID that its first Initial went to:
+///
+/// | Bytes | What |
+/// |---|---|
+/// | 8 | When it was made, in nanoseconds of the endpoint's clock |
+/// | 16, 2, 4 | IP address, with IPv4 as `::ffff:a.b.c.d`, port and IPv6 scope |
+/// | 1, 20 | Length of the connection ID, and the ID followed by zeros |
+/// | 16 | The tag of ChaCha20-Poly1305 |
+///
+/// Each has a key of its own, made from the endpoint's and the connection ID that the Retry chose. So it says
+/// nothing to other endpoints or with another ID, and there is no nonce to keep count of: two tokens only
+/// share a key if they share an ID, which is 16 random bytes.
+namespace bquic
+
+/// The length of the connection ID that a Retry chooses. Our others have `LOCAL_ID_LEN`.
+priv const RETRY_ID_LEN: u64 = 16
+
+/// Where the parts of an open token start.
+priv const TOKEN_ADDRESS_AT: u64 = 8
+priv const TOKEN_ID_AT: u64 = 30
+priv const TOKEN_BODY_LEN: u64 = 51
+
+/// The length of every token of ours.
+priv const TOKEN_LEN: u64 = TOKEN_BODY_LEN + TAG_LEN
+
+/// How long a token is good for. A client that gets no answer repeats its Initial after about 1, 3 and 7
+/// seconds, always with the same token.
+priv const TOKEN_LIFETIME: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+
+/// Each key seals one token (RFC 8439 section 2.8).
+priv const TOKEN_NONCE: [u8; 12] = [0; 12]
+
+/// What a token of ours says.
+@derive(Copy, Eq)
+priv struct TokenClaim {
+    /// Where the client's first Initial went.
+    pub original: ConnectionId
+    /// Whether the client is at the address the token was sent to, and in time.
+    pub is_good: bool
+}
+
+/// An address in as many bytes as any other.
+priv fn address_bytes(a: std.sys.SocketAddr) -> [u8; 22] {
+    let out: [u8; 22] = [0; 22]
+    match a.ip() {
+        .V4(ip) => {
+            out[10] = 0xff
+            out[11] = 0xff
+            let _ = std.slice.copy_bytes(mut out[12..16], ip.octets())
+        }
+        .V6(ip) => { let _ = std.slice.copy_bytes(mut out[..16], ip.octets()) }
+    }
+    std.bytes.store_u16_be_slice(mut out, 16, a.port())
+    std.bytes.store_u32_be_slice(mut out, 18, a.scope_id())
+    out
+}
+
+/// The token for a client at `from` whose first Initial went to `original`. It has to come back with the
+/// connection ID `retry_id`, which must be new. `.None` can't happen.
+priv fn seal_token(secret: [u8; 32], retry_id: ConnectionId, original: ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<std.bytes.Bytes> {
+    let body: [u8; 51] = [0; 51]
+    std.bytes.store_u64_be_slice(mut body, 0, now.ns)
+    let _ = std.slice.copy_bytes(mut body[TOKEN_ADDRESS_AT..TOKEN_ID_AT], address_bytes(from))
+    body[TOKEN_ID_AT] = original.len
+    let _ = std.slice.copy_bytes(mut body[TOKEN_ID_AT + 1..], original.bytes)
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    std.crypto.hmac_sha256_into(secret, retry_id.view_of(), mut key)
+    let out = std.bytes.Bytes.with_capacity(TOKEN_LEN)
+    let sealed = try std.crypto.chacha20_poly1305_seal(key, TOKEN_NONCE, b"", body, mut out)
+    if sealed.is_ok() { .Some(out) } else { .None }
+}
+
+/// Reads the token of an Initial that went to `dcid`. `.None` if it isn't one that this endpoint made for that
+/// ID, whatever else it may be.
+priv fn open_token(secret: [u8; 32], token: [u8], dcid: ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<TokenClaim> {
+    // Those of other servers seldom get further.
+    if token.len() != TOKEN_LEN || dcid.len() != RETRY_ID_LEN { return .None }
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    std.crypto.hmac_sha256_into(secret, dcid.view_of(), mut key)
+    let body: [u8; 51] = [0; 51]
+    let opened = try std.crypto.chacha20_poly1305_open_into(key, TOKEN_NONCE, b"", token, mut body)
+    if opened.is_err() { return .None }
+    let len = body[TOKEN_ID_AT].to_u64()
+    if len > MAX_CONNECTION_ID_LEN { return .None }
+    let original = (try ConnectionId.from_bytes(body[TOKEN_ID_AT + 1..TOKEN_ID_AT + 1 + len])).ok()?
+    let is_here = std.crypto.ct_eq_fixed(body[TOKEN_ADDRESS_AT..TOKEN_ID_AT], address_bytes(from))
+    let made = std.time.Instant { ns: std.bytes.load_u64_be(body, 0) }
+    .Some(TokenClaim { original, is_good: is_here && now <= later(made, TOKEN_LIFETIME) })
+}

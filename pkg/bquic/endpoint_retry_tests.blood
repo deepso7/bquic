@@ -1,0 +1,380 @@
+/// A server that has clients show where they are, with a Retry.
+namespace bquic
+
+/// The first packet of a client that never says more: a PING to `dcid`, with this token, in 1200 bytes.
+priv fn first_packet(dcid: [u8], token: [u8]) -> Vec<u8> {
+    let keys = initial_keys(.Client, id_of(dcid))
+    let h = PacketHeader { kind: .Initial, dcid: id_of(dcid), scid: id_of(b"client-1"), number: 0, number_len: 1 }
+    let bytes: Option<Vec<u8>> = try seal_alone(h, token, keys.seal, keys.seal_header, b"\x01")
+    wipe_keys(.Some(move keys))
+    bytes ?? []
+}
+
+/// An ID that a client could make up, different for each `n`.
+priv fn made_up(n: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0x5a; 8]
+    std.bytes.store_u32_be_slice(mut out, 4, n.to_u32())
+    out
+}
+
+/// The only answer, if it is a Retry: the ID it chose and its token.
+priv fn retry_of(said: Vec<Vec<u8>>) -> Option<(ConnectionId, Vec<u8>)> {
+    if said.len() != 1 { return .None }
+    let .Some(.Retry { scid, token, .. }) = next_packet(said[0], mut PacketWalk { short_id_len: LOCAL_ID_LEN }) else { return .None }
+    .Some((scid, chunk_bytes(said[0], token).to_vec()))
+}
+
+/// The error in the only answer, if that is a CONNECTION_CLOSE for a client whose first packet went to `dcid`.
+priv fn refusal_of(said: Vec<Vec<u8>>, dcid: ConnectionId) -> Option<TransportError> {
+    if said.len() != 1 { return .None }
+    let batch = one_datagram(said[0])
+    let reader = PacketReader {}
+    find_packets(mut reader, batch, 0, LOCAL_ID_LEN)
+    let out = std.bytes.Bytes.new()
+    let keys = initial_keys(.Client, dcid)
+    let is_open = read_one_with(keys, mut reader, mut batch, mut out)
+    wipe_keys(.Some(move keys))
+    if !is_open { return .None }
+    let frame: Option<Option<Frame>> = try next_frame(out, mut 0, .Initial)
+    if frame is .Some(.Some(.Close { error, .. })) { .Some(error) } else { .None }
+}
+
+priv fn read_one_with(keys: SpaceKeys, mut reader: PacketReader, mut batch: Batch, mut out: std.bytes.Bytes) -> bool {
+    let .Some(open) = keys.open else { return false }
+    let .Some(open_header) = keys.open_header else { return false }
+    if reader.packets.len() != 1 { return false }
+    let .Some(h) = uncover_packet(mut reader, mut batch, 0, open_header, .None) else { return false }
+    let opened: Option<()> = try open_packet(reader, batch, 0, h, open, mut out)
+    opened is .Some(_)
+}
+
+priv fn retry_config(retry: RetryPolicy, max_handshakes: u64) -> ServerConfig fails { bquic.tls.PlanFailed } {
+    ServerConfig { retry, max_handshakes, handshake_timeout: std.time.seconds(10), ..test_server_config()? }
+}
+
+test "a Retry is what RFC 9000 says, keeps nothing, and is short" {
+    let n = new_net(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    let earlier: Vec<Vec<u8>> = []
+    let dcids: Vec<Vec<u8>> = [b"12345678", b"12345678", b"12345678901234567890"]
+    for dcid in dcids {
+        let said = answer_to(mut n, first_packet(dcid, b""), client_address(0))
+        let .Some((id, token)) = retry_of(said) else { assert false; return }
+        assert verify_retry(dcid, said[0]) && said[0].len() < 150
+        let .Some(.Retry { dcid: to, .. }) = next_packet(said[0], mut PacketWalk { short_id_len: 8 }) else { assert false; return }
+        assert to == id_of(b"client-1") && id.len() == 16 && !id.view_of().eq(dcid)
+        assert !earlier.contains(id.view_of().to_vec()) && !earlier.contains(token)
+        earlier.push(id.view_of().to_vec())
+        earlier.push(token)
+    }
+    assert n.server.retry_count() == 3 && n.server.connection_count() == 0 && n.server.routes.is_empty() && n.server.deadline() is .None
+
+    // Not for what is too short, by a byte, or no first Initial. A version that we don't speak comes first.
+    let short = first_packet(b"12345678", b"")
+    short.truncate(1199)
+    assert answer_to(mut n, short, client_address(0)) == [] && answer_to(mut n, first_packet(b"1234567", b""), client_address(0)) == []
+    for first in [0xd0u8, 0xe0, 0xf0] { assert answer_to(mut n, long_header(1, first, b"12345678", b"abc", 1200)?, client_address(0)) == [] }
+    let said = answer_to(mut n, long_header(9, 0xc0, b"12345678", b"abc", 1200)?, client_address(0))
+    assert next_packet(said[0], mut PacketWalk { short_id_len: 8 }) is .Some(.VersionNegotiation { .. }) && n.server.retry_count() == 3
+}
+
+/// A server and a token of its for a client at address 0, whose first packet went to `12345678`.
+priv fn with_token(move config: ServerConfig) -> (TestNet, ConnectionId, Vec<u8>) fails { BadServerConfig, bquic.tls.PlanFailed } {
+    let n = new_net(move config)?
+    let retry = retry_of(answer_to(mut n, first_packet(b"12345678", b""), client_address(0)))
+    if retry is .Some((id, token)) { return (move n, id, token.clone()) }
+    wipe_net(move n)
+    fail bquic.tls.PlanFailed {}
+}
+
+test "a token gets a client in once, and is only good where it was sent" {
+    let (n, id, token) = with_token(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    let back = first_packet(id.view_of(), token)
+    // From another port, and too late, it is of no use, and another Retry would be of none either.
+    assert refusal_of(answer_to(mut n, back, client_address(1)), id) == .Some(.InvalidToken)
+    n.ms = 15_001
+    assert refusal_of(answer_to(mut n, back, client_address(0)), id) == .Some(.InvalidToken)
+    assert n.server.connection_count() == 0 && n.server.retry_count() == 1
+    n.ms = 15_000
+    for _ in 0..50 { assert retry_of(answer_to(mut n, back, client_address(0))) is .None }
+    assert n.server.connection_count() == 1 && n.server.handshakes == 1 && n.server.retry_count() == 1
+    let c = connection_at(n.server, 0)
+    assert c.path.validated && c.original_id == id && c.local_id != id && c.datagrams_received == 50
+    // Someone else with a copy gets nothing, and doesn't disturb the connection.
+    assert answer_to(mut n, back, client_address(1)) == [] && n.server.connection_count() == 1
+    // Nor is it good for another that starts at the same time.
+    assert retry_of(answer_to(mut n, first_packet(b"another1", token), client_address(0))) is .Some(_)
+}
+
+test "a token is worth nothing at another endpoint" {
+    let (n, id, token) = with_token(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    let other = Endpoint.new(retry_config(.Always, 10)?, [6; 32])?
+    std.mem.replace(mut n.server, move other).wipe()
+    assert retry_of(answer_to(mut n, first_packet(id.view_of(), token), client_address(0))) is .Some((new, _)) && new != id
+    assert n.server.connection_count() == 0
+}
+
+test "a damaged token is as good as none" {
+    let (n, id, token) = with_token(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    for at in 0..token.len() {
+        let copy = token.clone()
+        copy[at] ^= 0x10
+        assert retry_of(answer_to(mut n, first_packet(id.view_of(), copy), client_address(0))) is .Some(_)
+        assert retry_of(answer_to(mut n, first_packet(id.view_of(), token.view_of()[..at]), client_address(0))) is .Some(_)
+    }
+    token.push(0u8)
+    assert retry_of(answer_to(mut n, first_packet(id.view_of(), token), client_address(0))) is .Some(_)
+    assert n.server.connection_count() == 0
+}
+
+test "whatever is in the token field, an idle server takes the client and a busy one sends a Retry" {
+    for retry in [RetryPolicy.WhenBusy, .Always, .Never] {
+        let n = new_net(retry_config(retry, 10_000)?)?
+        defer wipe_net(move n)
+        let t = std.tape.fresh(4)
+        let taken: u64 = 0
+        // As long as fits beside a PING, and around the length of our own.
+        for i in 0..160 {
+            let token = t.bytes(if i < 80 { i } else { 80 + 13 * (i - 80) })
+            let dcid = if t.bool() { made_up(i).to_vec() } else { t.bytes(16) }
+            if dcid.len() < 8 { continue }
+            let said = answer_to(mut n, first_packet(dcid, token), client_address(i))
+            if n.server.connection_count() > taken {
+                taken += 1
+                let c = connection_at(n.server, taken - 1)
+                assert !(retry is .Always) && !c.path.validated && c.original_id == id_of(dcid)
+            } else {
+                assert retry is .Always && retry_of(said) is .Some(_)
+            }
+        }
+        assert (taken > 100) == !(retry is .Always)
+    }
+}
+
+/// Lets `ms` pass for a server alone.
+priv fn server_waits(mut n: TestNet, ms: u64) {
+    n.ms += ms
+    if n.server.deadline() is .Some(at) && at <= at_ms(n.ms) { n.server.expire(at_ms(n.ms)) }
+    let _ = server_says_now(mut n)
+}
+
+test "Retry starts when half of the places are taken, and ends when they are free" {
+    let n = new_net(retry_config(.WhenBusy, 4)?)?
+    defer wipe_net(move n)
+    let wants: Vec<bool> = [n.server.wants_retry()]
+    for i in 0..2 {
+        answer_to(mut n, first_packet(made_up(i), b""), client_address(i))
+        wants.push(n.server.wants_retry())
+    }
+    assert wants == [false, false, true] && n.server.connection_count() == 2
+    // From here on nobody gets in without a token.
+    let tokens: Vec<(ConnectionId, Vec<u8>)> = []
+    for i in 2..8 { if retry_of(answer_to(mut n, first_packet(made_up(i), b""), client_address(i))) is .Some((id, token)) { tokens.push((id, token.clone())) } }
+    assert tokens.len() == 6 && n.server.connection_count() == 2
+    // Two do with one, and then all places are taken. The others are not told anything, since they try again.
+    for i in 0..4 {
+        let (id, token) = tokens[i].clone()
+        let said = answer_to(mut n, first_packet(id.view_of(), token), client_address(2 + i))
+        assert n.server.connection_count() == std.num.min<u64>(3 + i, 4) && (i < 2 || said == [])
+    }
+    // Time goes by, and the load goes away.
+    server_waits(mut n, 10_000)
+    assert n.server.connection_count() == 0 && !n.server.wants_retry() && n.server.retry_count() == 6
+    // One comes late to a server that no longer asks, from the right place and from another. Its address only
+    // counts as proven in the first case, but the server knows both its IDs.
+    for (i, from) in [(2u64, 4u64), (3, 9)] {
+        let (id, token) = tokens[i].clone()
+        answer_to(mut n, first_packet(id.view_of(), token), client_address(from))
+        let c = connection_at(n.server, find_original(n.server, id))
+        assert c.path.validated == (i == 2) && c.path.address == client_address(from)
+    }
+    assert n.server.wants_retry()
+}
+
+/// The slot of the connection whose first packet here went to `id`.
+priv fn find_original(e: Endpoint, id: ConnectionId) -> u64 { e.routes.get_cloned(id) ?? 0 }
+
+test "connections past the handshake leave fewer places, half of which are kept too" {
+    let config = retry_config(.WhenBusy, 1000)?
+    config.max_connections = 6
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    for _ in 0..2 { join(mut n, App {}, Limits {}, 0)? }
+    assert run_net(mut no_chance(), mut n, 100) == [] && !n.server.wants_retry()
+    // Four are left.
+    for i in 0..20 { answer_to(mut n, first_packet(made_up(i), b""), client_address(100 + i)) }
+    assert n.server.connection_count() == 4 && n.server.retry_count() == 18
+    let later = join(mut n, App {}, Limits {}, 0)?
+    pass_time(mut n, 200)
+    assert n.guests[later].events == [.Connected]
+}
+
+/// How many of ten clients, one a second, are connected within the 14 seconds after, while someone sends 400
+/// first packets a second with forged addresses. Also the most places that those had.
+priv fn served_in_flood(retry: RetryPolicy) -> (u64, u64) fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let n = new_net(retry_config(retry, 20)?)?
+    defer wipe_net(move n)
+    let t = no_chance()
+    let forged: u64 = 0
+    let most: u64 = 0
+    while n.ms < 25_000 {
+        for _ in 0..20 {
+            let first = first_packet(made_up(forged), b"")
+            arrive(mut n, [Flying { at: 0, client: std.u64.MAX, to_server: true, address: client_address(1000 + forged), bytes: first }])
+            forged += 1
+        }
+        // Places become free when a second is full, and are taken again long before the half.
+        if n.ms % 1000 == 500 && n.guests.len() < 10 { join(mut n, App { count: 1, up: 3000, down: 3000 }, Limits {}, 10)? }
+        let until = n.ms + 50
+        while n.ms < until {
+            act(mut t, mut n)
+            let next = next_time(n)
+            n.ms = std.num.min<u64>(until, std.num.max<u64>(n.ms, next))
+            deliver_due(mut n)
+        }
+        let strangers: u64 = 0
+        for i in 0..n.server.slots.len_linear() {
+            if !n.server.slots[i].connection.is_empty_linear() && n.server.slots[i].is_new && !connection_at(n.server, i).path.validated { strangers += 1 }
+        }
+        most = std.num.max<u64>(most, strangers)
+        if !n.faults.is_empty() { return (0, 0) }
+    }
+    let served: u64 = 0
+    for k in 0..n.guests.len() { if n.guests[k].events == [.Connected] && n.guests[k].app.faults == [] && app_is_done(n.guests[k].app) { served += 1 } }
+    (served, most)
+}
+
+test "a flood of forged addresses keeps everyone out, but not with Retry" {
+    let (served, most) = served_in_flood(.Never)?
+    assert served <= 1 && most == 20
+    assert served_in_flood(.WhenBusy)? == (10, 10)
+    assert served_in_flood(.Always)? == (10, 0)
+}
+
+test "with a token a client is sent all of a long answer at once, and without one three times what it sent" {
+    for retry in [RetryPolicy.Never, .Always] {
+        let config = long_server_config()?
+        config.retry = retry
+        let n = new_net(move config)?
+        defer wipe_net(move n)
+        n.has_long_chain = true
+        join(mut n, App {}, Limits {}, 0)?
+        let t = no_chance()
+        if retry is .Always { for _ in 0..2 { step(mut t, mut n) } }
+        guest_turn(mut t, mut n, 0)
+        n.ms += 20
+        let came = n.air[0].bytes.len()
+        deliver_due(mut n)
+        let went = total_len(server_says_now(mut n))
+        assert came == 1200 && (went > 3600) == (retry is .Always)
+    }
+}
+
+test "after a Retry too, a client that has read the first of an answer needs no more Initials" {
+    let config = long_server_config()?
+    config.retry = .Always
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    n.has_long_chain = true
+    join(mut n, App {}, Limits {}, 0)?
+    let t = no_chance()
+    // The Retry, the Initial with its token, and the answer, of which all but the first datagram are lost.
+    for _ in 0..3 { step(mut t, mut n) }
+    act(mut t, mut n)
+    assert n.air.len() > 3 && n.server.slots[0].connection[0].keys[0] is .Some(_)
+    n.air.truncate(1)
+    n.ms += 20
+    deliver_due(mut n)
+    let ping: Option<Vec<u8>> = try handshake_ping(n)
+    answer_to(mut n, ping ?? [], client_address(0))
+    let c = connection_at(n.server, 0)
+    assert !c.connected && c.keys[0] is .None && c.keys[1] is .Some(_)
+}
+
+/// A Handshake packet of the first client's with a PING.
+priv fn handshake_ping(n: TestNet) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
+    let h = next_header(n.guests[0].c, .Handshake)?
+    let .Some(keys) = n.guests[0].c.keys[1] else { fail ServerBroken {} }
+    seal_alone(h, b"", keys.seal, keys.seal_header, b"\x01")?
+}
+
+test "a client that was sent several Retries follows the first, and late copies start nothing" {
+    let n = new_net(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    // Three datagrams for the ClientHello, each with an answer of its own, twice.
+    n.weather = Weather { duplicate: 100 }
+    join(mut n, App { count: 1, up: 3000, down: 3000 }, Limits {}, 30)?
+    guest_turn(mut std.tape.fresh(1), mut n, 0)
+    let hello: Vec<Vec<u8>> = []
+    for d in n.air { hello.push(d.bytes.clone()) }
+    assert run_net(mut std.tape.fresh(1), mut n, 1000) == [] && n.server.connection_count() == 1 && n.server.retry_count() >= 3
+    let before = n.server.retry_count()
+    for d in hello { assert retry_of(answer_to(mut n, d, client_address(0))) is .Some(_) }
+    pass_time(mut n, 200)
+    assert n.server.connection_count() == 1 && n.server.retry_count() == before + hello.len() && n.guests[0].events == [.Connected]
+}
+
+test "a client whose token is no longer good learns so at once" {
+    let n = new_net(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    let t = no_chance()
+    step(mut t, mut n)
+    step(mut t, mut n)
+    assert n.server.retry_count() == 1
+    guest_turn(mut t, mut n, 0)
+    // Its NAT gives it another port before the Initial with the token leaves.
+    n.guests[0].address = client_address(7)
+    for d in mut n.air { d.address = client_address(7) }
+    pass_time(mut n, 100)
+    assert n.guests[0].events == [.Closed(.Transport { error: .InvalidToken, reason: "", by_peer: true })]
+}
+
+test "a client gets in whose Retry was for another address, once the server has time" {
+    let n = new_net(retry_config(.WhenBusy, 2)?)?
+    defer wipe_net(move n)
+    answer_to(mut n, first_packet(b"stranger", b""), client_address(500))
+    join(mut n, App {}, Limits {}, 0)?
+    let t = no_chance()
+    step(mut t, mut n)
+    step(mut t, mut n)
+    assert n.server.retry_count() == 1
+    guest_turn(mut t, mut n, 0)
+    n.guests[0].address = client_address(7)
+    for d in mut n.air { d.address = client_address(7) }
+    // The stranger is gone.
+    remove_connection(mut n.server, 0)
+    n.server.sending = Queue {}
+    n.server.slots[0].is_sending = false
+    pass_time(mut n, 200)
+    assert n.guests[0].events == [.Connected] && n.faults == []
+}
+
+test "Retries for strangers don't pile up" {
+    let n = new_net(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    let (id, token) = retry_of(answer_to(mut n, first_packet(b"12345678", b""), client_address(0))) ?? fail bquic.tls.PlanFailed {}
+    // New clients, and tokens that aren't good there.
+    for bytes in [first_packet(b"12345678", b""), first_packet(id.view_of(), token)] {
+        let batch = Batch.new()
+        for i in 0..200 {
+            batch.items.push(Datagram { at: batch.bytes.len(), len: bytes.len(), peer: client_address(1 + i) })
+            batch.bytes.push_bytes(bytes)
+        }
+        n.server.receive(mut batch, at_ms(0))
+        assert n.server.loose.items.len() == MAX_LOOSE && n.server.loose.bytes.len() < 150 * MAX_LOOSE
+        assert server_says_now(mut n).len() == MAX_LOOSE
+    }
+    assert n.server.connection_count() == 0
+}
+
+test "a server that takes no more clients says so, and sends no Retry" {
+    let n = new_net(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    n.server.stop_accepting(at_ms(0))
+    assert refusal_of(answer_to(mut n, first_packet(b"12345678", b""), client_address(0)), id_of(b"12345678")) == .Some(.ConnectionRefused)
+    assert n.server.retry_count() == 0
+}

@@ -1,6 +1,21 @@
 /// What a server is made from, and how one of its connections starts.
 namespace bquic
 
+/// When a server answers a client's first packet with a Retry (RFC 9000 section 8.1.2), which costs an honest
+/// client a round trip. It has to come back with a token, and so be where it says. Until then the server keeps
+/// nothing of it.
+@derive(Copy, Eq, Show)
+pub enum RetryPolicy {
+    /// While half of the places for handshakes are taken: `ServerConfig.max_handshakes`, or what
+    /// `max_connections` leaves. The other half is then only for clients that came back, so that a flood of
+    /// packets with forged addresses can't have it.
+    WhenBusy
+    /// Every time. No key exchange or signature is ever computed for a forged address.
+    Always
+    /// Not at all. Whoever forges `max_handshakes` addresses in every `handshake_timeout` keeps others out.
+    Never
+}
+
 /// What a server needs to know to answer clients.
 pub struct ServerConfig {
     /// Certificates and their keys, from `tls.ServerIdentity.from_pem`. One alone is used whatever name a
@@ -24,17 +39,21 @@ pub struct ServerConfig {
     /// The most of them that may still be in the handshake. While there are as many, first packets of new
     /// clients are ignored, and they try again.
     pub max_handshakes: u64 = 1000
+    /// When clients have to show that they are at the address they give. It is no protection from those who
+    /// have many addresses, or use one a lot: there is no limit for each.
+    pub retry: RetryPolicy = .WhenBusy
     /// How much all connections together may hold beyond what `limits` start them with, as their windows and
     /// send buffers grow. When it is used up, the others keep the size they have.
     pub max_growth: u64 = 268_435_456
 }
 
-/// The first Initial of a client, as far as it can be read by anyone.
-@derive(Copy)
+/// The Initial that a connection starts with, as far as it can be read by anyone.
 priv struct FirstPacket {
     pub address: std.sys.SocketAddr
-    /// The ID that the client made up for us.
+    /// The ID that the client made up for us, or the one that our Retry chose.
     pub dcid: ConnectionId
+    /// What its token says, if it came back after a Retry.
+    pub claim: Option<TokenClaim> = .None
 }
 
 /// The parts of a connection that its server makes up.
@@ -58,8 +77,18 @@ priv fn server_connection(
     secrets: ServerSecrets,
     now: std.time.Instant,
 ) -> Connection fails { bquic.tls.ParameterError } {
+    let original = first.dcid
+    let retry_id: Option<ConnectionId> = .None
+    let is_proven = false
+    if first.claim is .Some(claim) {
+        original = claim.original
+        retry_id = .Some(first.dcid)
+        is_proven = claim.is_good
+    }
     let own = bquic.tls.TransportParameters {
-        original_destination_connection_id: .Some(first.dcid),
+        // RFC 9000 section 7.3.
+        original_destination_connection_id: .Some(original),
+        retry_source_connection_id: retry_id,
         stateless_reset_token: .Some(secrets.reset_token),
         // One connection ID is all a client gets, and it must not use that on two paths (RFC 9000 section
         // 9.5).
@@ -72,7 +101,7 @@ priv fn server_connection(
     tls.hkdf_expand(.Sha256, secrets.seed, "tls", mut tls_seed)
     let handshake = bquic.tls.ServerHandshake.new(config, own, tls_seed)?
     let idle_timeout = std.time.millis(parameters.max_idle_timeout_ms.to_i64())
-    let c = new_connection(.Server, Path { address: first.address }, server_handshake(move handshake), secrets.id, first.dcid, limits, idle_timeout, max_datagram, now)
+    let c = new_connection(.Server, Path { address: first.address, validated: is_proven }, server_handshake(move handshake), secrets.id, first.dcid, limits, idle_timeout, max_datagram, now)
     c.connect_by = .Some(connect_by)
     tls.hkdf_expand(.Sha256, secrets.seed, "path", mut c.challenge_secret)
     heed_limit(mut c)

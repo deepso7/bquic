@@ -4,9 +4,10 @@ namespace bquic
 
 /// A run of one client that opens a stream, and one stream back. Returns what went wrong, and how many
 /// datagrams it took.
-priv fn usual_run(mut t: std.Tape, weather: Weather, extra: u64, is_long: bool) -> (Vec<str>, u64)
+priv fn usual_run(mut t: std.Tape, weather: Weather, extra: u64, is_long: bool, retry: RetryPolicy) -> (Vec<str>, u64)
     fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
     let config = if is_long { long_server_config()? } else { test_server_config()? }
+    config.retry = retry
     let n = new_net(move config)?
     defer wipe_net(move n)
     n.has_long_chain = is_long
@@ -21,12 +22,12 @@ priv fn usual_run(mut t: std.Tape, weather: Weather, extra: u64, is_long: bool) 
 
 test "a server's handshake and streams survive the loss of any one datagram, in either direction" {
     // A short flight, one that needs several datagrams for the ClientHello, and one that is longer than the
-    // amplification limit allows at once.
-    for (extra, is_long) in [(0u64, false), (30, false), (0, true)] {
-        let (faults, count) = usual_run(mut no_chance(), Weather {}, extra, is_long)?
+    // amplification limit allows at once. After a Retry there is no such limit.
+    for (extra, is_long, retry) in [(0u64, false, RetryPolicy.Never), (30, false, .Never), (0, true, .Never), (0, false, .Always), (30, false, .Always), (0, true, .Always)] {
+        let (faults, count) = usual_run(mut no_chance(), Weather {}, extra, is_long, retry)?
         assert faults == [] && count > 8
         for nth in 0..count {
-            let (faults, _) = usual_run(mut no_chance(), Weather { drop_nth: .Some(nth) }, extra, is_long)?
+            let (faults, _) = usual_run(mut no_chance(), Weather { drop_nth: .Some(nth) }, extra, is_long, retry)?
             assert faults == []
         }
     }
@@ -37,7 +38,7 @@ test "a server gets through loss, damage, repeats, reordering and blocked socket
         let weather = Weather {
             drop: t.pick(25), duplicate: t.pick(20), damage: t.pick(10), block: t.pick(15), jitter_ms: [0u64, 10, 200][t.pick(3)], batched: t.bool(),
         }
-        let run: Option<(Vec<str>, u64)> = try usual_run(mut t, weather, t.pick(3) * 10, t.bool())
+        let run: Option<(Vec<str>, u64)> = try usual_run(mut t, weather, t.pick(3) * 10, t.bool(), draw_policy(mut t))
         run is .Some((faults, _)) && faults == []
     }
 }
@@ -527,6 +528,7 @@ test "clients over the limits are refused or ignored" {
     let config = test_server_config()?
     config.max_connections = 3
     config.max_handshakes = 2
+    config.retry = .Never
     config.handshake_timeout = std.time.seconds(10)
     let n = new_net(move config)?
     defer wipe_net(move n)
@@ -833,10 +835,10 @@ test "a connection that can't build a packet leaves the datagrams of the next al
 
 /// How many datagrams follow when a server gets `first`, which claims to come from another server or from itself.
 /// Those take no clients if `is_full`.
-priv fn echoes(first: [u8], from_itself: bool, is_full: bool) -> u64 fails { bquic.tls.PlanFailed, BadServerConfig } {
-    let a = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, ..test_server_config()? })?
+priv fn echoes(first: [u8], from_itself: bool, is_full: bool, retry: RetryPolicy) -> u64 fails { bquic.tls.PlanFailed, BadServerConfig } {
+    let a = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, retry, ..test_server_config()? })?
     defer wipe_net(move a)
-    let b = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, ..test_server_config()? })?
+    let b = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, retry, ..test_server_config()? })?
     defer wipe_net(move b)
     // Whom a datagram is to, and what is in it.
     let air: Vec<(u64, Vec<u8>)> = [(0, first.to_vec())]
@@ -860,7 +862,7 @@ test "two servers don't go on answering each other, nor one itself" {
     for first in firsts {
         for (from_itself, is_full) in [(false, false), (false, true), (true, false), (true, true)] {
             // Each Stateless Reset is a byte shorter than the one before.
-            assert echoes(first, from_itself, is_full)? <= 25
+            for retry in [RetryPolicy.Never, .Always] { assert echoes(first, from_itself, is_full, retry)? <= 25 }
         }
     }
 }

@@ -44,8 +44,16 @@ priv struct Ledger {
     priv address: std.sys.SocketAddr
     pub to_server: u64 = 0
     pub to_client: u64 = 0
-    /// Whether a Handshake packet came from there, or a test vouches for it.
+    /// Whether a Handshake packet or a Retry's token came from there, or a test vouches for it.
     pub proven: bool = false
+}
+
+/// A Retry that the server sent.
+priv struct SentRetry {
+    priv to: std.sys.SocketAddr
+    priv id: ConnectionId
+    priv token: Vec<u8>
+    priv ms: u64
 }
 
 /// A client, its application and its socket.
@@ -86,6 +94,7 @@ priv linear struct TestNet {
     pub unsent: Batch
     pub air: Vec<Flying> = []
     pub ledgers: Vec<Ledger> = []
+    pub retries: Vec<SentRetry> = []
     pub ms: u64 = 0
     pub weather: Weather = Weather {}
     /// How many datagrams were sent, by anyone.
@@ -166,6 +175,9 @@ priv fn fly(mut t: std.Tape, mut n: TestNet, client: u64, to_server: bool, addre
     let nth = n.sent
     n.sent += 1
     if !to_server {
+        if next_packet(bytes, mut PacketWalk { short_id_len: LOCAL_ID_LEN }) is .Some(.Retry { scid, token, .. }) {
+            n.retries.push(SentRetry { to: address, id: scid, token: chunk_bytes(bytes, token).to_vec(), ms: n.ms })
+        }
         let l = ledger(mut n, address)
         n.ledgers[l].to_client += bytes.len()
         if !n.ledgers[l].proven && n.ledgers[l].to_client > 3 * n.ledgers[l].to_server { n.faults.push("more than three times what came") }
@@ -193,6 +205,14 @@ priv fn has_handshake_packet(bytes: [u8]) -> bool {
     false
 }
 
+/// Whether a datagram has the token of a Retry that went to this address lately, and its connection ID.
+priv fn bears_token(n: TestNet, from: std.sys.SocketAddr, bytes: [u8]) -> bool {
+    let .Some(.Protected(p)) = next_packet(bytes, mut PacketWalk { short_id_len: LOCAL_ID_LEN }) else { return false }
+    if p.token.len == 0 || bytes.len() < 1200 { return false }
+    for r in n.retries { if r.to == from && r.id == p.dcid && r.token.view_of().eq(chunk_bytes(bytes, p.token)) && n.ms - r.ms <= 15_000 { return true } }
+    false
+}
+
 /// Takes datagrams to the server.
 priv fn arrive(mut n: TestNet, datagrams: Vec<Flying>) {
     if datagrams.is_empty() { return }
@@ -200,7 +220,7 @@ priv fn arrive(mut n: TestNet, datagrams: Vec<Flying>) {
     for d in datagrams {
         let l = ledger(mut n, d.address)
         n.ledgers[l].to_server += d.bytes.len()
-        if has_handshake_packet(d.bytes) { n.ledgers[l].proven = true }
+        if has_handshake_packet(d.bytes) || bears_token(n, d.address, d.bytes) { n.ledgers[l].proven = true }
         batch.items.push(Datagram { at: batch.bytes.len(), len: d.bytes.len(), peer: d.address })
         batch.bytes.push_bytes(d.bytes)
     }

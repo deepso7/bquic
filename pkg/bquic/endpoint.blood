@@ -16,9 +16,13 @@
 ///
 /// **Strangers.** What someone can do who never completes a handshake:
 ///
-/// - Take up `ServerConfig.max_handshakes` connections. Past that their packets are dropped, unread but
-///   for the header. So no more than that many handshakes are begun in each `handshake_timeout`, and
-///   those are all the keys and signatures there are to compute.
+/// - Take up half of the connections that may be in the handshake, `ServerConfig.max_handshakes`. From then
+///   on first packets are answered with a Retry, and only a client that comes back with its token gets one of
+///   the others. So whoever forges addresses has no more than half of that many handshakes begun in each
+///   `handshake_timeout`, and those are all the keys and signatures there are to compute.
+/// - With addresses of their own, take up all of them. Past that first packets are dropped, unread but for the
+///   header and token.
+/// - Have a token opened, or made, for each datagram of 1200 bytes. That leaves nothing either.
 /// - Have us try an Initial that turns out not to be one. That takes the keys to try it with, and leaves
 ///   nothing.
 /// - Have each of those send three times what it received, and then nothing.
@@ -54,12 +58,13 @@ priv linear struct Slot {
 }
 
 /// What an endpoint derives from its seed.
-@derive(Copy)
 priv struct EndpointKeys {
     /// For connection IDs, the seeds of connections and the noise in a Stateless Reset.
     priv making: [u8; 32] = [0; 32]
     /// For Stateless Reset tokens (RFC 9000 section 10.3.2).
     priv resets: [u8; 32] = [0; 32]
+    /// For the tokens in Retry packets (RFC 9000 section 8.1.4).
+    priv retries: [u8; 32] = [0; 32]
 }
 
 /// A run of datagrams in a batch.
@@ -81,6 +86,9 @@ pub linear struct Endpoint {
     priv handshake_timeout: std.time.Duration
     priv max_connections: u64
     priv max_handshakes: u64
+    priv retry: RetryPolicy
+    /// How many Retry packets were made.
+    priv retries: u64 = 0
     /// How much the windows and send buffers of all connections may still grow.
     priv growth_left: u64
     priv keys: EndpointKeys
@@ -116,7 +124,7 @@ pub linear struct Endpoint {
 ///
 /// `seed` must be 32 bytes from a cryptographic random source, never used again.
 pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } {
-    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, max_growth } = config
+    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, retry, max_growth } = config
     let checked: Result<bquic.tls.TransportParameters, bquic.tls.ParameterError> = try own_parameters(limits, idle_timeout)
     // This also wipes the private keys if it fails.
     let shared = bquic.tls.ServerConfig { identities, alpn }.share() catch { fault => fail .Tls(fault) }
@@ -130,6 +138,7 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
     let keys = EndpointKeys {}
     tls.hkdf_expand(.Sha256, seed, "making", mut keys.making)
     tls.hkdf_expand(.Sha256, seed, "resets", mut keys.resets)
+    tls.hkdf_expand(.Sha256, seed, "retries", mut keys.retries)
     let route_key: [u8; 16] = [0; 16]
     tls.hkdf_expand(.Sha256, seed, "routes", mut route_key)
     Endpoint {
@@ -140,6 +149,7 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
         handshake_timeout,
         max_connections,
         max_handshakes,
+        retry,
         growth_left: max_growth,
         keys,
         slots: Vec.new_linear(),
@@ -203,6 +213,24 @@ pub fn Endpoint.open_connections(e: Endpoint) -> Vec<ConnId> {
 /// packets are dealt with.
 pub fn Endpoint.connection_count(e: Endpoint) -> u64 { e.slots.len() - e.free.len() }
 
+/// Whether a new client would now be sent a Retry, to show that it is where it says. See
+/// `ServerConfig.retry`.
+pub fn Endpoint.wants_retry(e: Endpoint) -> bool {
+    match e.retry {
+        .Always => true
+        .Never => false
+        .WhenBusy => {
+            // Connections past the handshake can leave less room than `max_handshakes`.
+            let settled = e.connection_count() - e.handshakes
+            let places = std.num.min<u64>(e.max_handshakes, e.max_connections.saturating_sub(settled))
+            e.handshakes >= places / 2
+        }
+    }
+}
+
+/// How many Retry packets were sent. If that grows, clients are being asked to show where they are.
+pub fn Endpoint.retry_count(e: Endpoint) -> u64 { e.retries }
+
 /// Refuses new clients from now on, and gives up on those in the handshake.
 pub fn Endpoint.stop_accepting(mut e: Endpoint, now: std.time.Instant) {
     e.is_accepting = false
@@ -241,6 +269,7 @@ pub fn Endpoint.expire(mut e: Endpoint, now: std.time.Instant) {
 pub fn Endpoint.wipe(move e: Endpoint) {
     std.mem.volatile_zero(mut e.keys.making)
     std.mem.volatile_zero(mut e.keys.resets)
+    std.mem.volatile_zero(mut e.keys.retries)
     let Endpoint { tls: shared, slots, .. } = e
     shared.release()
     slots.drain_with { move slot =>

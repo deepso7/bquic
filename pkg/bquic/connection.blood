@@ -139,7 +139,8 @@ pub linear struct Connection {
     priv connect_by: Option<std.time.Instant> = .None
     /// The connection ID we chose for ourselves.
     priv local_id: ConnectionId
-    /// The one the client made up for the server.
+    /// The one the client made up for the server. On a server, the one its first Initial here went to, which
+    /// is from our Retry if there was one.
     priv original_id: ConnectionId
     /// The one from a Retry, whose token every Initial then carries.
     priv retry_id: Option<ConnectionId> = .None
