@@ -426,6 +426,76 @@ priv fn forge_from_guest(mut n: TestNet, k: u64, payload: [u8], gap: u64) -> Vec
     bytes
 }
 
+/// A packet of the first client's in any space with this payload, in a datagram of its own.
+priv fn forge_at(mut n: TestNet, space: Space, payload: [u8]) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
+    let s = space_index(space)
+    let h = next_header(n.guests[0].c, space)?
+    let whole = payload.to_vec()
+    // PADDING, which an Initial needs.
+    while s == 0 && whole.len() < 1180 { whole.push(0u8) }
+    n.guests[0].c.recovery.spaces[s].next_number += 1
+    let .Some(keys) = n.guests[0].c.keys[s] else { fail ServerBroken {} }
+    seal_alone(h, b"", keys.seal, keys.seal_header, whole)?
+}
+
+/// Why the server's only connection ended, if it did.
+priv fn end_of_first(n: TestNet) -> Option<CloseCause> { connection_at(n.server, 0).close_cause() }
+
+test "a server takes no more CRYPTO data at a level that TLS is through with" {
+    // What comes before or after the ClientHello, whose bytes are read once.
+    for (offset, len, is_first, is_fine) in [(0u64, 30u64, false, true), (1u64 << 14, 9, true, false), (1 << 14, 9, false, false), (0, 0, false, true)] {
+        let n = new_net(test_server_config()?)?
+        defer wipe_net(move n)
+        join(mut n, App {}, Limits {}, 0)?
+        guest_turn(mut no_chance(), mut n, 0)
+        let hello = n.air[0].bytes.clone()
+        let more = forge_at(mut n, .Initial, crypto_noise(offset, len)?)?
+        for bytes in if is_first { [more.clone(), hello.clone()] } else { [hello.clone(), more.clone()] } { answer_to(mut n, bytes, client_address(0)) }
+        assert end_of_first(n) == (if is_fine { .None } else { .Some(violation()) })
+        let read = connection_at(n.server, 0).input[0].ring.start
+        if is_first || !is_fine || len == 0 { continue }
+        // Up to the last byte of the hello is fine, and one more isn't.
+        for (len, want) in [(5u64, Option.None<CloseCause>), (6, .Some(violation()))] {
+            let bytes = forge_at(mut n, .Initial, crypto_noise(read - 5, len)?)?
+            answer_to(mut n, bytes, client_address(0))
+            assert end_of_first(n) == want
+        }
+    }
+}
+
+test "what a client's last handshake packet may hold besides its Finished" {
+    // Frames before the Finished and after it, as offset and length, in the same packet or in one before.
+    let cases: [(Option<(u64, u64)>, Option<(u64, u64)>, bool); 6] = [
+        (.None, .None, true), (.None, .Some((0, 36)), true), (.None, .Some((10, 5)), true),
+        (.None, .Some((30, 7)), false), (.None, .Some((500, 1)), false), (.Some((500, 1)), .None, false),
+    ]
+    for (before, after, is_fine) in cases {
+        for is_apart in [false, true] {
+            if is_apart && before is .None { continue }
+            let n = new_net(test_server_config()?)?
+            defer wipe_net(move n)
+            join(mut n, App {}, Limits {}, 0)?
+            for _ in 0..10 { if !n.guests[0].c.connected { step(mut no_chance(), mut n) } }
+            let finished = range_bytes(n.guests[0].c.output[1], ByteRange { start: 0, end: 36 }).view_of().to_vec()
+            let payload: Vec<u8> = []
+            if before is .Some((offset, len)) { payload.push_bytes(crypto_noise(offset, len)?) }
+            if is_apart {
+                let alone = forge_at(mut n, .Handshake, payload)?
+                answer_to(mut n, alone, client_address(0))
+                assert end_of_first(n) is .None
+                payload.clear()
+            }
+            payload.push_bytes(crypto_frame(0, finished)?)
+            if after is .Some((offset, len)) { payload.push_bytes(crypto_noise(offset, len)?) }
+            let bytes = forge_at(mut n, .Handshake, payload)?
+            answer_to(mut n, bytes, client_address(0))
+            assert end_of_first(n) == (if is_fine { .None } else { .Some(violation()) })
+            // One that is refused before the end of the handshake is never spoken of.
+            assert connection_at(n.server, 0).connected == (is_fine || before is .None)
+        }
+    }
+}
+
 /// What someone can tell of a long header.
 priv fn long_header(version: u32, first: u8, dcid: [u8], scid: [u8], len: u64) -> Vec<u8> fails { Unencodable } {
     let out = std.bytes.Bytes.new()
