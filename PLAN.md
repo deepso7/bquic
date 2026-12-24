@@ -161,7 +161,7 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 - **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation, Retry and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total: clients past it are refused. There are [limits for each address](#limits-for-each-address) too.
 - **Storage.** Connections sit in a linear `Vec` of slots, found through `SecureMap<bquic.tls.ConnectionId, u64>`, since maps can't hold linear values. Slots are reused, and a `ConnId` also has a serial number, so that an old one never means a new connection.
 - **Cost.** Work follows what happens, not how many connections there are. Their deadlines are in a heap, and those with something to send or with events stand in two lines, where they take turns: up to 16 datagrams or one event each. The buffers for reading and building packets are lent to one connection at a time.
-- **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. From half of it on, only clients that come back after a [Retry](#retry) get a place. So a flood of forged addresses costs at most half of `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory, and leaves the other half to real clients. Of all places one address can have no more than 64 by default: see [Limits for each address](#limits-for-each-address). Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent, of which no more than 32 are Stateless Resets, since those cost a stranger the least.
+- **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. From half of it on, only clients that come back after a [Retry](#retry) get a place. So a flood of forged addresses costs at most half of `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory, and leaves the other half to real clients. Of all places one address can have no more than 64 by default: see [Limits for each address](#limits-for-each-address). Whoever gets none of these places costs little: a packet is only looked into if there is room, and only gets a connection if it can be opened. Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent, of which no more than 32 are Stateless Resets, since those cost a stranger the least.
 - **Two clocks, two types.** `now` is a monotonic `std.time.Instant`. Certificate checks take a wall-clock `std.time.Timestamp`, passed once at creation.
 - **Packets count as sent when they are.** `transmit` uses up packet numbers and reserves congestion and amplification budget. `sent` starts their recovery clocks and removes them from the batch. A packet number is never reused.
 - **Stale packets.** `sent` also drops anything no longer allowed out: packets whose keys are gone, everything if draining, and everything but the close packet if closing. Their data is requeued without counting as loss.
@@ -217,7 +217,7 @@ In the second row the server still learns both connection IDs from the token, wh
 
 - Attackers with addresses of their own, each of which gets tokens. The limits below are for them.
 - Someone on the path, who sees the tokens of others. While no Retry is asked for, they can also send a copy of a client's first packet from another address, before the client's own arrives. The connection then belongs to that address, and the client's attempt fails. `Always` prevents that.
-- More packets than the socket or the CPU takes. A Retry costs about 1 us, and as much again for the system calls or more.
+- More packets than the socket or the CPU takes. A Retry costs about 0.7 us, and as much again for the system calls or more.
 - A restart: tokens from before mean nothing afterwards. A client that was just sent one fails or times out, and has to connect again. The same goes for several servers behind one address, unless each client always reaches the same one.
 
 ## Limits for each address
@@ -250,7 +250,7 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 
 **Why there is no limit for connections by default.** Behind a proxy, a load balancer or a translator from IPv4 to IPv6, all clients can come from one address, or one /64. There `max_handshakes_per_address` should be raised to `max_handshakes` too.
 
-**What it costs.** A map from addresses to three counts, with a key from the seed since clients choose the addresses. It has an entry for each address with a connection, and none for one that was sent a Retry. It is only looked at for first packets, and when a handshake completes or a connection is gone. A first packet takes as long as before, 74 us to answer in full, also with 10,000 addresses in the map. `Endpoint.turned_away_count`, also on `bquic.io.Server`, says how often a client was ignored or refused for these limits.
+**What it costs.** A map from addresses to three counts, with a key from the seed since clients choose the addresses. It has an entry for each address with a connection, and none for one that was sent a Retry. It is only looked at for first packets, unless everyone is sent a Retry, and when a handshake completes or a connection is gone. A first packet takes as long as before, 74 us to answer in full, also with 10,000 addresses in the map. `Endpoint.turned_away_count`, also on `bquic.io.Server`, says how often a client was ignored or refused for these limits.
 
 **What it doesn't protect from:**
 
@@ -270,7 +270,8 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 | The same with ChaCha20: build a packet | 1025 ns |
 | 1 MB from one engine to another, both ends | 0.89 ms |
 | A handshake, both ends | 276 us |
-| A client's first packet, on the server: answered in full / with a Retry / with a Retry, after a wrong token / ignored | 74 / 0.93 / 1.3 / 0.05 us |
+| A client's first packet, on the server: answered in full / with a Retry / with a Retry, after a wrong token / with a refusal / ignored | 73 / 0.66 / 1.0 / 1.9 / 0.06 us |
+| A packet that only looks like a client's first | 2.0 us |
 | A request of 100 bytes and its answer, both ends: alone / each of 100 at once | 4.3 / 1.0 us |
 | A PING and its ACK, with 1 or 10,000 streams that wait to send | 3.3 us |
 
