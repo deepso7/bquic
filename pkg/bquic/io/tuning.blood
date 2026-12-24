@@ -96,7 +96,7 @@ priv const MACOS_IPV6_DONTFRAG: i32 = 62
 
 /// Tunes a socket that was just opened for `address`: the peer's, or that to listen at. Returns the largest datagram
 /// that may be sent with it, which is `most` or less. Until that is known, nothing may be sent.
-priv fn tune_socket(mut s: Socket, address: std.sys.SocketAddr, most: u64) -> u64 needs { std.sys.Net, std.sys.Poll, SocketOptions } {
+priv fn tune_socket(mut s: Socket, address: std.sys.SocketAddr, most: u64) -> u64 needs { std.sys.Net, SocketOptions } {
     if std.sys.Net.native_fd(s.fd) is .None {
         s.tuning = Tuning { is_unsplit: true }
         return most
