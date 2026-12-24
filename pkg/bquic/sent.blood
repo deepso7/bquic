@@ -11,7 +11,7 @@ priv struct Patience {
     pub eighths: u64 = 1
 }
 
-/// The most that `Patience.packets` grows to. For each ACK we look at as many packets.
+/// The most that `Patience.packets` grows to. An ACK may have to move as many packets.
 priv const MAX_PACKET_THRESHOLD: u64 = 1000
 
 /// The most that `Patience.eighths` grows to: two RTTs in all.
@@ -82,8 +82,6 @@ priv struct SentPacket {
     priv frame_count: u32
     priv bytes: u32
     priv kind: SentKind
-    /// Set only while an ACK frame is processed.
-    priv acked: bool = false
 }
 
 /// A packet in flight that was taken for lost. It may only be late.
@@ -212,27 +210,36 @@ priv fn take_ack(mut s: SentPackets, payload: [u8], largest: u64, ranges: AckRan
     }
     let eliciting = false
     let largest_at: Option<std.time.Instant> = .None
-    // Both the ranges and this walk go down. It is short: `detect_lost` leaves no more below the largest
-    // acknowledged number than `Patience.packets`.
-    let i = packets_through(s, largest)
+    // Every packet here in a range is new, since they are taken out. So this takes no longer than there are
+    // ranges and new packets, but for moving those that stay, of which `detect_lost` leaves no more below the
+    // largest acknowledged number than `Patience.packets`.
+    let gone: u64 = 0
+    // Those from here on have moved up by `gone`, or needn't.
+    let settled = s.sent
     let walk = ranges
-    let range = next_ack_range(payload, mut walk)
-    while i > 0 {
-        i -= 1
-        let p = s.packets.items[s.packets.head + i]
-        while range is .Some(r) && r.smallest > p.number { range = next_ack_range(payload, mut walk) }
-        let .Some(r) = range else { break }
-        if p.number > r.largest { continue }
-        s.packets.items[s.packets.head + i].acked = true
-        leave_flight(mut s, p)
-        copy_frames(s, p, mut acked)
+    while settled > 0 && next_ack_range(payload, mut walk) is .Some(r) {
+        let end = packets_below(s, r.largest + 1, settled)
+        let from = packets_below(s, r.smallest, end)
+        if from == end { continue }
+        let i = end
+        while i > from {
+            i -= 1
+            let p = s.packets.items[s.packets.head + i]
+            leave_flight(mut s, p)
+            copy_frames(s, p, mut acked)
+            if is_eliciting(p.kind) { eliciting = true }
+            large_acked(mut s.large, p.number, p.bytes.to_u64())
+            if p.kind is .Eliciting { s.large.carried = std.num.max<u64>(s.large.carried, p.bytes.to_u64()) }
+            if !(p.kind is .Passive) && !(since is .Some(at) && p.sent_at <= at) { result.bytes += p.bytes.to_u64() }
+            if p.number == largest { largest_at = .Some(p.sent_at) }
+        }
         result.any = true
-        if is_eliciting(p.kind) { eliciting = true }
-        large_acked(mut s.large, p.number, p.bytes.to_u64())
-        if p.kind is .Eliciting { s.large.carried = std.num.max<u64>(s.large.carried, p.bytes.to_u64()) }
-        if !(p.kind is .Passive) && !(since is .Some(from) && p.sent_at <= from) { result.bytes += p.bytes.to_u64() }
-        if p.number == largest { largest_at = .Some(p.sent_at) }
+        move_up(mut s, end, settled, gone)
+        gone += end - from
+        settled = from
     }
+    move_up(mut s, 0, settled, gone)
+    drop_packets(mut s, gone)
     if eliciting { result.rtt_from = largest_at }
     result
 }
@@ -276,11 +283,26 @@ priv fn take_late(mut s: SentPackets, payload: [u8], ranges: AckRanges, mut late
     }
 }
 
-/// How many of the packets sent have a number up to `number`.
-priv fn packets_through(s: SentPackets, number: u64) -> u64 {
-    let i: u64 = 0
-    while i < s.sent && s.packets.items[s.packets.head + i].number <= number { i += 1 }
-    i
+/// Moves the packets in `from..to` up by `gone` places.
+priv fn move_up(mut s: SentPackets, from: u64, to: u64, gone: u64) {
+    if gone == 0 || from == to { return }
+    s.packets.items.copy_within(s.packets.head + from + gone, s.packets.head + from, to - from)
+}
+
+/// How many of the first `count` packets have a number below `number`.
+priv fn packets_below(s: SentPackets, number: u64, count: u64) -> u64 {
+    // Most ACKs are for the oldest packets.
+    let from: u64 = 0
+    let to = std.num.min<u64>(count, 4)
+    while to < count && s.packets.items[s.packets.head + to - 1].number < number {
+        from = to
+        to = std.num.min<u64>(2 * to, count)
+    }
+    while from < to {
+        let middle = (from + to) / 2
+        if s.packets.items[s.packets.head + middle].number < number { from = middle + 1 } else { to = middle }
+    }
+    from
 }
 
 /// What the loss of packets says about the path.
@@ -307,45 +329,41 @@ priv fn detect_lost(mut s: SentPackets, threshold: u64, delay: std.time.Duration
     // ack-eliciting packet was sent.
     let run_from: Option<u64> = .None
     let run_end: Option<std.time.Instant> = .None
-    let i = packets_through(s, top)
-    // Those that stay are moved up against the later ones, so that the rest can be dropped.
-    let gone = i
+    // They are sent in order of number, so those that are lost come first.
+    let gone: u64 = 0
+    while gone < s.sent {
+        let p = s.packets.items[s.packets.head + gone]
+        if p.number > top || (top - p.number < threshold && later(p.sent_at, delay) > now) { break }
+        gone += 1
+    }
     // One that is later still would have been too late for any `Patience`.
     let old: u64 = 0
     while old < s.lost.len() && later(later(s.lost[old].lost_at, delay), delay) <= now { old += 1 }
     s.lost.drop_front(old)
     let known = s.lost.len()
+    let i = gone
     while i > 0 {
         i -= 1
         let p = s.packets.items[s.packets.head + i]
-        if p.acked { continue }
-        let due = later(p.sent_at, delay)
-        if top - p.number >= threshold || due <= now {
-            leave_flight(mut s, p)
-            // A missing number may have been acknowledged before.
-            if run_from != .Some(p.number + 1) { run_end = .None }
-            run_from = .Some(p.number)
-            if p.kind is .SizeProbe {
-                copy_frames(s, p, mut lost)
-                continue
-            }
-            if p.kind is .Eliciting && sampled_at is .Some(from) && p.sent_at > from {
-                if run_end is .None { run_end = .Some(p.sent_at) }
-                if run_end is .Some(end) { result.span = std.num.max<std.time.Duration>(result.span, std.time.since(p.sent_at, end)) }
-            }
-            // Only packets in flight can be lost. The others are just forgotten.
-            if p.kind is .Passive { continue }
+        leave_flight(mut s, p)
+        // A missing number may have been acknowledged before.
+        if run_from != .Some(p.number + 1) { run_end = .None }
+        run_from = .Some(p.number)
+        if p.kind is .SizeProbe {
             copy_frames(s, p, mut lost)
-            large_lost(mut s.large, p.number, p.bytes.to_u64())
-            result.count += 1
-            s.lost.push(LostPacket { number: p.number, bytes: p.bytes.to_u64(), sent_at: p.sent_at, lost_at: now })
-            if result.latest is .None { result.latest = .Some(p.sent_at) }
             continue
         }
-        // The last one set is the earliest, since packets are sent in order.
-        if !(p.kind is .Passive) { s.loss_at = .Some(due) }
-        gone -= 1
-        s.packets.items[s.packets.head + gone] = p
+        if p.kind is .Eliciting && sampled_at is .Some(from) && p.sent_at > from {
+            if run_end is .None { run_end = .Some(p.sent_at) }
+            if run_end is .Some(end) { result.span = std.num.max<std.time.Duration>(result.span, std.time.since(p.sent_at, end)) }
+        }
+        // Only packets in flight can be lost. The others are just forgotten.
+        if p.kind is .Passive { continue }
+        copy_frames(s, p, mut lost)
+        large_lost(mut s.large, p.number, p.bytes.to_u64())
+        result.count += 1
+        s.lost.push(LostPacket { number: p.number, bytes: p.bytes.to_u64(), sent_at: p.sent_at, lost_at: now })
+        if result.latest is .None { result.latest = .Some(p.sent_at) }
     }
     // Packets are lost in order of number, but for the way this walk goes.
     let end = s.lost.len()
@@ -356,6 +374,14 @@ priv fn detect_lost(mut s: SentPackets, threshold: u64, delay: std.time.Duration
     }
     s.lost.drop_front(s.lost.len().saturating_sub(MAX_LOST_PACKETS))
     drop_packets(mut s, gone)
+    // The next to be lost, if any packet after it was acknowledged. Few are passive.
+    for i in 0..s.sent {
+        let p = s.packets.items[s.packets.head + i]
+        if p.number > top { break }
+        if p.kind is .Passive { continue }
+        s.loss_at = .Some(later(p.sent_at, delay))
+        break
+    }
     result
 }
 
