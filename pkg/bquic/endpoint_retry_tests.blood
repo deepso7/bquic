@@ -132,7 +132,7 @@ test "a damaged token is as good as none" {
 
 test "whatever is in the token field, an idle server takes the client and a busy one sends a Retry" {
     for retry in [RetryPolicy.WhenBusy, .Always, .Never] {
-        let n = new_net(retry_config(retry, 10_000)?)?
+        let n = new_net(ServerConfig { max_handshakes_per_address: 10_000, ..retry_config(retry, 10_000)? })?
         defer wipe_net(move n)
         let t = std.tape.fresh(4)
         let taken: u64 = 0

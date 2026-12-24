@@ -13,6 +13,7 @@ priv fn check_endpoint(mut n: TestNet) {
     let routes: u64 = 0
     let grown: u64 = 0
     let w = Watch {}
+    let crowds: Map<Vec<u8>, Crowd> = Map.new()
     for i in 0..e.slots.len_linear() {
         let timer: Option<u64> = if i < e.timers.places.len() { e.timers.places[i] } else { .None }
         if e.slots[i].connection.is_empty_linear() {
@@ -21,6 +22,11 @@ priv fn check_endpoint(mut n: TestNet) {
         }
         let c = connection_at(e, i)
         if e.slots[i].is_new { handshakes += 1 }
+        let there = crowds.lookup(e.slots[i].origin.bytes.to_vec()) ?? Crowd {}
+        if e.slots[i].is_proven { there.proven += 1 } else { there.unproven += 1 }
+        if e.slots[i].is_proven && e.slots[i].is_new { there.proven_handshakes += 1 }
+        crowds.insert(e.slots[i].origin.bytes.to_vec(), there)
+        if !e.slots[i].is_proven && !e.slots[i].is_new { n.faults.push("a connection without proof") }
         if e.routes.get_cloned(c.local_id) != .Some(i) || e.routes.get_cloned(c.original_id) is .None { n.faults.push("a connection that can't be found") }
         routes += 2
         if timer is .Some(place) {
@@ -37,6 +43,14 @@ priv fn check_endpoint(mut n: TestNet) {
     for i in 1..e.timers.heap.len() { if e.timers.heap[i].at < e.timers.heap[(i - 1) / 2].at { n.faults.push("timers out of order") } }
     if e.growth_left + grown != n.max_growth { n.faults.push("growth miscounted") }
     if handshakes != e.handshakes { n.faults.push("handshakes miscounted") }
+    if e.crowds.len() != crowds.len() { n.faults.push("an address without connections") }
+    for k in 0..e.crowds.len() {
+        let there = e.crowds.values_view()[k]
+        if crowds.lookup(e.crowds.keys_view()[k].bytes.to_vec()) != .Some(there) { n.faults.push("an address miscounted") }
+        let most = e.max_handshakes_per_address
+        if there.proven_handshakes > most || (there.unproven > most && !(e.retry is .Never)) { n.faults.push("too many handshakes for an address") }
+        if e.max_connections_per_address is .Some(most) && there.proven > most { n.faults.push("too many connections for an address") }
+    }
     // Two clients can make up the same ID, but only on purpose.
     if e.routes.len() > routes { n.faults.push("a route to nowhere") }
     for f in w.faults { n.faults.push(f.clone()) }
@@ -54,6 +68,27 @@ priv fn settle_ledgers(mut n: TestNet) {
         }
         if n.ledgers[i].proven { n.ledgers[first].proven = true }
         let _ = n.ledgers.swap_remove(i) ?? return
+    }
+}
+
+/// Limits for each address that matter often.
+priv fn draw_address_limits(mut t: std.Tape, mut config: ServerConfig) {
+    config.max_handshakes_per_address = [1u64, 2, 3, 32][t.pick(4)]
+    config.max_connections_per_address = [Option.None<u64>, .Some(1), .Some(2), .Some(4)][t.pick(4)]
+}
+
+/// `client_address`, but of one of a few hosts.
+priv fn some_address(n: u64) -> std.sys.SocketAddr {
+    let port = client_address(n).port()
+    match n % 5 {
+        0 | 1 => client_address(n)
+        2 => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), port)
+        k => {
+            // Two in one /64.
+            let ip: [u8; 16] = [0x20; 16]
+            ip[15] = k.to_u8()
+            std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), port)
+        }
     }
 }
 
@@ -80,6 +115,9 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bq
     config.retry = draw_policy(mut t)
     // Few enough that some clients are sent a Retry and some aren't.
     config.max_handshakes = [2u64, 4, 1000][t.pick(3)]
+    draw_address_limits(mut t, mut config)
+    // All of them have to get in.
+    if config.max_connections_per_address is .Some(_) { config.max_connections_per_address = .Some(4) }
     // The clients want this much at once.
     config.limits.bidi_streams = 100
     let n = new_net(move config)?
@@ -177,12 +215,14 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
     config.max_connections = 2 + t.pick(6)
     config.max_handshakes = 1 + t.pick(5)
     config.retry = draw_policy(mut t)
+    draw_address_limits(mut t, mut config)
     config.handshake_timeout = std.time.seconds(10)
     config.idle_timeout = std.time.seconds(30)
     let n = new_net(move config)?
     defer wipe_net(move n)
     let clients = 1 + t.pick(4)
     for _ in 0..clients { join(mut n, App { count: t.pick(3), up: 5000, down: 5000 }, draw_limits(mut t), t.pick(2) * 20)? }
+    if t.bool() { for k in 0..clients { n.guests[k].address = some_address(k) } }
     let hellos: Vec<Vec<u8>> = []
     for k in 0..12 { hellos.push(first_datagrams(20 + k, 0)?[0].clone()) }
     // Leaving out some kinds of action altogether makes the others go further.
@@ -198,24 +238,24 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
             5 => rebind(mut n, k, i)
             6 | 7 | 8 | 9 => if hostile_datagram(mut t, mut n, k) is .Some(bytes) {
                 // Often enough to matter, and from anywhere.
-                let from = if t.pick(4) == 3 { client_address(t.pick(9)) } else { n.guests[k].address }
+                let from = if t.pick(4) == 3 { some_address(t.pick(9)) } else { n.guests[k].address }
                 for _ in 0..1 + t.pick(2) * 30 { arrive(mut n, [Flying { at: 0, client: k, to_server: true, address: from, bytes: bytes.clone() }]) }
             }
             10 => {
                 // A new client's hello, from anywhere, and again and again.
                 let hello = hellos[t.pick(hellos.len())].clone()
-                for _ in 0..1 + t.pick(3) { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(100 + t.pick(50)), bytes: hello.clone() }]) }
+                for _ in 0..1 + t.pick(3) { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: some_address(100 + t.pick(50)), bytes: hello.clone() }]) }
             }
             11 => if !n.air.is_empty() {
                 // Part of something real, or something else after it, from somewhere else.
                 let a = n.air[t.pick(n.air.len())].bytes.clone()
                 a.truncate(1 + t.pick(a.len()))
                 if t.bool() { a.push_bytes(n.air[t.pick(n.air.len())].bytes.clone()) }
-                arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(t.pick(9)), bytes: a }])
+                arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: some_address(t.pick(9)), bytes: a }])
             }
             12 => {
                 let noise = t.bytes(1500)
-                if !noise.is_empty() { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(t.pick(9)), bytes: noise }]) }
+                if !noise.is_empty() { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: some_address(t.pick(9)), bytes: noise }]) }
             }
             13 => n.ms += t.pick(20_000)
             14 => n.guests[k].c.close(t.pick(9), "", at_ms(n.ms))
@@ -236,14 +276,14 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
                 if !n.retries.is_empty() {
                     let (id, token, to) = draw_retry(mut t, n)
                     let bytes = first_packet(id.view_of(), token)
-                    let from = if t.pick(4) == 3 { client_address(t.pick(9)) } else { to }
+                    let from = if t.pick(4) == 3 { some_address(t.pick(9)) } else { to }
                     for _ in 0..1 + t.pick(3) { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: from, bytes: bytes.clone() }]) }
                 }
             }
             21 => {
                 // More that have no token of ours.
                 let bytes = first_packet(t.bytes(20), t.bytes(t.pick(200)))
-                arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: client_address(t.pick(9)), bytes }])
+                arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: some_address(t.pick(9)), bytes }])
             }
             _ => {
                 let count = t.pick(n.unsent.items.len() + 1)
@@ -272,7 +312,7 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
         if !n.faults.is_empty() { break }
     }
     server_turn_at(mut t, mut n)
-    if n.server.connection_count() > 0 || !n.server.routes.is_empty() || n.server.handshakes > 0 { n.faults.push("a connection is never forgotten") }
+    if n.server.connection_count() > 0 || !n.server.routes.is_empty() || !n.server.crowds.is_empty() || n.server.handshakes > 0 { n.faults.push("a connection is never forgotten") }
     // Probe timeouts double, so an RTT that seems long takes a while.
     if n.ms - from_ms > 400_000 { n.faults.push("it took ${n.ms - from_ms} ms to forget them") }
     n.faults.clone()

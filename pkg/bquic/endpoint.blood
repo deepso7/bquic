@@ -20,15 +20,19 @@
 ///   on first packets are answered with a Retry, and only a client that comes back with its token gets one of
 ///   the others. So whoever forges addresses has no more than half of that many handshakes begun in each
 ///   `handshake_timeout`, and those are all the keys and signatures there are to compute.
-/// - With addresses of their own, take up all of them. Past that first packets are dropped, unread but for the
-///   header and token.
+/// - Do so in the name of someone else, whose first packets are then answered with a Retry even while there is
+///   room. That is all: nobody is turned away for what comes from an address they share with a forger.
+/// - With an address of their own, take up `ServerConfig.max_handshakes_per_address` of those others. So with
+///   the defaults it takes 16 addresses to have them all. Past the limit first packets are dropped, unread but
+///   for the header and token.
 /// - Have a token opened, or made, for each datagram of 1200 bytes. That leaves nothing either.
 /// - Have us try an Initial that turns out not to be one. That takes the keys to try it with, and leaves
 ///   nothing.
 /// - Have each of those send three times what it received, and then nothing.
 /// - Have up to `MAX_LOOSE` short answers wait to be sent, none longer than what it answers.
 ///
-/// The work is split up by file: `endpoint_receive` and `endpoint_send`.
+/// The work is split up by file: `endpoint_receive`, `endpoint_send` and `endpoint_address`, which counts what
+/// each address has.
 namespace bquic
 
 /// The name of a connection of an `Endpoint`. It is never used for another.
@@ -51,6 +55,11 @@ priv linear struct Slot {
     priv growth: u64 = 0
     /// Its handshake isn't complete, so it counts towards `max_handshakes` and isn't spoken of.
     priv is_new: bool = false
+    /// Where its client was at first, and whether it has shown that it was there.
+    priv origin: Origin = Origin { bytes: [0; 16] }
+    priv is_proven: bool = false
+    /// It got through the handshake, but its address had no connection left.
+    priv is_refused: bool = false
     /// Whether the slot is in these lines, which may outlast the connection.
     priv is_sending: bool = false
     priv is_speaking: bool = false
@@ -86,9 +95,13 @@ pub linear struct Endpoint {
     priv handshake_timeout: std.time.Duration
     priv max_connections: u64
     priv max_handshakes: u64
+    priv max_handshakes_per_address: u64
+    priv max_connections_per_address: Option<u64>
     priv retry: RetryPolicy
     /// How many Retry packets were made.
     priv retries: u64 = 0
+    /// How often a client was turned away for what its address has already.
+    priv turned_away: u64 = 0
     /// How much the windows and send buffers of all connections may still grow.
     priv growth_left: u64
     priv keys: EndpointKeys
@@ -104,6 +117,8 @@ pub linear struct Endpoint {
     /// Slots by the connection ID we gave, and by the one the client made up, which it uses at first.
     /// Both stay until late packets can no longer be mistaken for new ones.
     priv routes: std.SecureMap<ConnectionId, u64>
+    /// Every address that a connection started from. When those are gone, so is its entry.
+    priv crowds: std.SecureMap<Origin, Crowd>
     priv timers: Timers = Timers {}
     /// Slots with something to send, with events, and with a connection that is over.
     priv sending: Queue<u64> = Queue {}
@@ -124,7 +139,7 @@ pub linear struct Endpoint {
 ///
 /// `seed` must be 32 bytes from a cryptographic random source, never used again.
 pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } {
-    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, retry, max_growth } = config
+    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, max_growth } = config
     let checked: Result<bquic.tls.TransportParameters, bquic.tls.ParameterError> = try own_parameters(limits, idle_timeout)
     // This also wipes the private keys if it fails.
     let shared = bquic.tls.ServerConfig { identities, alpn }.share() catch { fault => fail .Tls(fault) }
@@ -141,6 +156,8 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
     tls.hkdf_expand(.Sha256, seed, "retries", mut keys.retries)
     let route_key: [u8; 16] = [0; 16]
     tls.hkdf_expand(.Sha256, seed, "routes", mut route_key)
+    let crowd_key: [u8; 16] = [0; 16]
+    tls.hkdf_expand(.Sha256, seed, "crowds", mut crowd_key)
     Endpoint {
         tls: move shared,
         parameters,
@@ -149,11 +166,14 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
         handshake_timeout,
         max_connections,
         max_handshakes,
+        max_handshakes_per_address,
+        max_connections_per_address,
         retry,
         growth_left: max_growth,
         keys,
         slots: Vec.new_linear(),
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(route_key)),
+        crowds: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(crowd_key)),
         loose: Batch.new(),
         group: Batch.new(),
     }
@@ -213,8 +233,8 @@ pub fn Endpoint.open_connections(e: Endpoint) -> Vec<ConnId> {
 /// packets are dealt with.
 pub fn Endpoint.connection_count(e: Endpoint) -> u64 { e.slots.len() - e.free.len() }
 
-/// Whether a new client would now be sent a Retry, to show that it is where it says. See
-/// `ServerConfig.retry`.
+/// Whether any new client would now be sent a Retry, to show that it is where it says. See
+/// `ServerConfig.retry`. If this is false, clients still are whose address has a lot of connections already.
 pub fn Endpoint.wants_retry(e: Endpoint) -> bool {
     match e.retry {
         .Always => true
@@ -230,6 +250,11 @@ pub fn Endpoint.wants_retry(e: Endpoint) -> bool {
 
 /// How many Retry packets were sent. If that grows, clients are being asked to show where they are.
 pub fn Endpoint.retry_count(e: Endpoint) -> u64 { e.retries }
+
+/// How often a client was turned away because its address had all that it may have: see
+/// `ServerConfig.max_handshakes_per_address` and `max_connections_per_address`. One that is ignored tries
+/// again, and counts each time.
+pub fn Endpoint.turned_away_count(e: Endpoint) -> u64 { e.turned_away }
 
 /// Refuses new clients from now on, and gives up on those in the handshake.
 pub fn Endpoint.stop_accepting(mut e: Endpoint, now: std.time.Instant) {
@@ -310,6 +335,7 @@ priv fn note_touch(mut e: Endpoint, i: u64) {
 
 /// Takes note of what changed about a connection. Call this after anything was done to it.
 priv fn heed(mut e: Endpoint, i: u64) {
+    if e.slots[i].is_new && !e.slots[i].is_refused && e.slots[i].connection[0].connected { settle_connection(mut e, i) }
     set_timer(mut e.timers, i, e.slots[i].connection[0].deadline())
     note_events(mut e, i)
 }
@@ -319,10 +345,6 @@ priv fn note_events(mut e: Endpoint, i: u64) {
     let taken = growth(e.slots[i].connection[0].streams)
     e.growth_left = e.growth_left + e.slots[i].growth - taken
     e.slots[i].growth = taken
-    if e.slots[i].is_new && e.slots[i].connection[0].connected {
-        e.slots[i].is_new = false
-        e.handshakes -= 1
-    }
     // Nobody heard of one that didn't get through the handshake, so nobody hears how it ended.
     let has_events = !e.slots[i].is_new && event_count(e.slots[i].connection[0].events) > 0
     if has_events && !e.slots[i].is_speaking {
@@ -343,7 +365,7 @@ priv fn sweep(mut e: Endpoint) {
     }
 }
 
-priv fn add_connection(mut e: Endpoint, move c: Connection) -> u64 {
+priv fn add_connection(mut e: Endpoint, move c: Connection, origin: Origin, is_proven: bool) -> u64 {
     let i = e.slots.len()
     if e.free.try_pop() is .Some(old) { i = old } else { e.slots.push_linear(Slot { connection: Vec.with_capacity(1) }) }
     e.begun += 1
@@ -352,6 +374,9 @@ priv fn add_connection(mut e: Endpoint, move c: Connection) -> u64 {
     e.routes.insert(c.original_id, i)
     e.slots[i].serial = e.begun
     e.slots[i].is_new = true
+    e.slots[i].origin = origin
+    e.slots[i].is_proven = is_proven
+    count_in(mut e, i)
     e.slots[i].connection.push_linear(move c)
     i
 }
@@ -365,8 +390,10 @@ priv fn remove_connection(mut e: Endpoint, i: u64) {
         }
         .Err(_) => return
     }
+    count_out(mut e, i)
     if e.slots[i].is_new { e.handshakes -= 1 }
     e.slots[i].is_new = false
+    e.slots[i].is_refused = false
     e.growth_left += e.slots[i].growth
     e.slots[i].growth = 0
     set_timer(mut e.timers, i, .None)
