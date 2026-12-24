@@ -81,7 +81,6 @@ priv linear struct InitialSecrets {
 /// The key and IV that seal and open packet payloads (RFC 9001 section 5.3). A key update
 /// replaces it.
 priv linear struct PacketKey {
-    priv suite: tls.CipherSuite
     /// One, as in `bquic.tls.TrafficSecret`.
     priv body: Vec<PacketKeyBody>
 }
@@ -89,14 +88,14 @@ priv linear struct PacketKey {
 /// The key that hides packet numbers and header bits (RFC 9001 section 5.4). It outlives key
 /// updates (RFC 9001 section 6.1).
 priv linear struct HeaderKey {
-    priv suite: tls.CipherSuite
-    /// The round keys for AES, or the key itself for ChaCha20. It is made as long as that, so that it never
-    /// moves.
+    /// The round keys for AES, or the key itself for ChaCha20, which only that is as short as. It is made as
+    /// long as it has to be, so that it never moves.
     priv body: Vec<u8>
 }
 
 /// `aes` is blank for ChaCha20-Poly1305 and `chacha` is zero for AES.
 priv struct PacketKeyBody {
+    priv suite: tls.CipherSuite
     priv aes: std.crypto.AesGcmKey
     priv chacha: [u8; 32]
     priv iv: [u8; 12]
@@ -111,10 +110,10 @@ priv fn expand_secret(s: bquic.tls.TrafficSecret, label: str, mut out: [u8]) req
 /// The payload key and IV: labels "quic key" and "quic iv" (RFC 9001 section 5.1).
 priv fn derive_packet_key(s: bquic.tls.TrafficSecret) -> PacketKey {
     let body: Vec<PacketKeyBody> = Vec.with_capacity(1)
-    body.push(PacketKeyBody { aes: std.crypto.Wipe.wipe_blank(), chacha: [0; 32], iv: [0; 12] })
+    body.push(PacketKeyBody { suite: s.suite, aes: std.crypto.Wipe.wipe_blank(), chacha: [0; 32], iv: [0; 12] })
     // On the heap, so that no copy stays on the stack.
     fill_packet_key(s, mut body[0])
-    PacketKey { suite: s.suite, body }
+    PacketKey { body }
 }
 
 priv fn fill_packet_key(s: bquic.tls.TrafficSecret, mut body: PacketKeyBody) {
@@ -139,19 +138,19 @@ priv fn derive_header_key(s: bquic.tls.TrafficSecret) -> HeaderKey {
     if s.suite is .ChaCha20Poly1305Sha256 {
         let body = Vec.filled(key_len, 0u8)
         expand_secret(s, "quic hp", mut body)
-        return HeaderKey { suite: s.suite, body }
+        return HeaderKey { body }
     }
     let body = Vec.filled(aes_schedule_len(key_len), 0u8)
     let key: [u8; 32] = [0; 32]
     expand_secret(s, "quic hp", mut key[..key_len])
     aes_expand_rk(key[..key_len], mut body)
     std.mem.volatile_zero(mut key)
-    HeaderKey { suite: s.suite, body }
+    HeaderKey { body }
 }
 
 /// Zeroes the key and frees it.
 priv fn end_packet_key(move k: PacketKey) {
-    let PacketKey { suite: _, body } = k
+    let PacketKey { body } = k
     zero_packet_key(mut body[0])
 }
 
@@ -163,7 +162,7 @@ priv fn zero_packet_key(mut b: PacketKeyBody) {
 
 /// Zeroes the key and frees it.
 priv fn end_header_key(move k: HeaderKey) {
-    let HeaderKey { suite: _, body } = k
+    let HeaderKey { body } = k
     zero_header_key(mut body)
 }
 
