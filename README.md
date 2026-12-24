@@ -49,7 +49,14 @@ This serves any number of clients from one task. `chain` and `key` are the conte
 
 While half of the places for handshakes are taken, new clients are sent a Retry, and only those that come back with its token get one of the others. So a flood of packets with forged addresses doesn't keep real clients out. `ServerConfig.retry` can make that the rule or turn it off, and `Server.wants_retry` and `Server.retry_count` show whether it is in use.
 
-What a public server would still need is a limit for each address: whoever has real ones can take every place. Put something in front that does that, such as a firewall. [PLAN.md](PLAN.md#retry) has the details.
+One machine can't take every place either. An address, which is an IPv4 address or an IPv6 /64, has at most 64 of the 1000 handshakes: `ServerConfig.max_handshakes_per_address`, 32, without having shown that it is where it says, and as many after that. So nobody is shut out because someone forges their address. Handshakes that are complete no longer count there, so on a public server also set `max_connections_per_address`. It is off by default, because behind a proxy or load balancer all clients can have the same address. In that case raise the first limit too. `Server.turned_away_count` says how often a client was turned away for either.
+
+What is left needs something in front, such as a firewall:
+
+- **Many addresses.** With the defaults 16 of them can take every place for a handshake. A botnet has more than that, and so does anyone with an IPv6 /48, which is 65,536 times a /64.
+- **Plain volume.** More packets than the link, the socket or the CPU takes keep real clients out, whatever the server does with them.
+
+[PLAN.md](PLAN.md#limits-for-each-address) has the details.
 
 ### The socket
 

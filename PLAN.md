@@ -155,10 +155,10 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 ```
 
 - **Honest metadata.** `ecn` is `.None` when the driver can't know, which is always the case with `std.sys.Net` today.
-- **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation, Retry and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total: clients past it are refused.
+- **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation, Retry and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total: clients past it are refused. There are [limits for each address](#limits-for-each-address) too.
 - **Storage.** Connections sit in a linear `Vec` of slots, found through `SecureMap<ConnectionId, u64>`, since maps can't hold linear values. Slots are reused, and a `ConnId` also has a serial number, so that an old one never means a new connection.
 - **Cost.** Work follows what happens, not how many connections there are. Their deadlines are in a heap, and those with something to send or with events stand in two lines, where they take turns: up to 16 datagrams or one event each. The buffers for reading and building packets are lent to one connection at a time.
-- **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. From half of it on, only clients that come back after a [Retry](#retry) get a place. So a flood of forged addresses costs at most half of `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory, and leaves the other half to real clients. Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent, of which no more than 32 are Stateless Resets, since those cost a stranger the least.
+- **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. From half of it on, only clients that come back after a [Retry](#retry) get a place. So a flood of forged addresses costs at most half of `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory, and leaves the other half to real clients. Of all places one address can have no more than 64 by default: see [Limits for each address](#limits-for-each-address). Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent, of which no more than 32 are Stateless Resets, since those cost a stranger the least.
 - **Two clocks, two types.** `now` is a monotonic `std.time.Instant`. Certificate checks take a wall-clock `std.time.Timestamp`, passed once at creation.
 - **Packets count as sent when they are.** `transmit` uses up packet numbers and reserves congestion and amplification budget. `sent` starts their recovery clocks and removes them from the batch. A packet number is never reused.
 - **Stale packets.** `sent` also drops anything no longer allowed out: packets whose keys are gone, everything if draining, and everything but the close packet if closing. Their data is requeued without counting as loss.
@@ -219,10 +219,48 @@ In the second row the server still learns both connection IDs from the token, wh
 
 **What it doesn't protect from:**
 
-- Attackers with addresses of their own. Each token gets a place, and there is no limit per address, so one machine can fill them all. That needs a firewall, or a limit in front of the server.
+- Attackers with addresses of their own, each of which gets tokens. The limits below are for them.
 - Someone on the path, who sees the tokens of others. While no Retry is asked for, they can also send a copy of a client's first packet from another address, before the client's own arrives. The connection then belongs to that address, and the client's attempt fails. `Always` prevents that.
 - More packets than the socket or the CPU takes. A Retry costs about 1 us, and as much again for the system calls or more.
 - A restart: tokens from before mean nothing afterwards. A client that was just sent one fails or times out, and has to connect again. The same goes for several servers behind one address, unless each client always reaches the same one.
+
+## Limits for each address
+
+A Retry only stops those who forge addresses. A machine with one of its own gets a token for each connection it starts, so `ServerConfig` also has limits for that:
+
+| Setting | Default | Past it |
+|---|---|---|
+| `max_handshakes_per_address` | 32 | A Retry, also when the server is idle. With as many that came back with a token, first packets are ignored, as at `max_handshakes` |
+| `max_connections_per_address` | none | A Retry, and then CONNECTION_REFUSED, as at `max_connections` |
+
+**Nobody is shut out because someone else forges their address.** That is why there are two counts. A connection is proven if its client came back with a token or completed the handshake, either of which takes receiving what we send to the address. Only proven ones turn clients away. The others, which anyone can start in anyone's name, just bring about the Retry. So a forger costs a victim a round trip, and nothing more.
+
+**One address** is an IPv4 address, also if it is written as `::ffff:a.b.c.d`, or the /64 of an IPv6 one, since one machine usually has all of that. Ports don't matter. A connection counts for the address it started from until it is gone, late packets included. If it moves, that changes nothing, and nobody is refused for moving.
+
+**What one address can have,** with a limit of `h` handshakes and `c` connections:
+
+| `retry` | Handshakes | Connections past the handshake |
+|---|---|---|
+| `WhenBusy` | `2h`: `h` without a token and `h` with one. By default 64 of 1000 | `c` |
+| `Always` | `h` | `c` |
+| `Never` | `max_handshakes` | `c` |
+
+- **`c` is exact.** Clients without a token could start together while there is room, and then all complete the handshake. So it is looked at again at that moment, and those that are too many are refused then. The application never hears of them.
+- **With `Never`** the server never learns who forges, so `h` does nothing: to count all would let a few packets a second keep a chosen victim out. `c` still holds, by those that completed the handshake, and the others are refused without a Retry.
+- **All together.** Without tokens nobody gets more than half of `max_handshakes`, by default 500, whether they forge or not. With tokens it takes 16 addresses to have the other half, 32 each.
+
+**Why 32.** Thousands of people can share an IPv4 address behind a carrier's NAT, but each has a place only until the handshake is complete, a round trip or two. With 100 ms for that, 320 a second get in, and those that find no room try again after about 1, 3, 7 and 15 seconds, with a token that is good for 30. In simulation, with round trips of 40 to 160 ms, all of 400 clients behind one address got in within two seconds if they came spread over one. If they come in the same instant it takes longer: all of 200 got in within 20 seconds, but of 400 a quarter failed with INVALID_TOKEN, because their token ran out first, and had to connect again. A smaller number would make crowds wait more, and a larger one lets fewer machines fill the server.
+
+**Why there is no limit for connections by default.** Behind a proxy, a load balancer or a translator from IPv4 to IPv6, all clients can come from one address, or one /64. There `max_handshakes_per_address` should be raised to `max_handshakes` too.
+
+**What it costs.** A map from addresses to three counts, with a key from the seed since clients choose the addresses. It has an entry for each address with a connection, and none for one that was sent a Retry. It is only looked at for first packets, and when a handshake completes or a connection is gone. A first packet takes as long as before, 74 us to answer in full, also with 10,000 addresses in the map. `Endpoint.turned_away_count`, also on `bquic.io.Server`, says how often a client was ignored or refused for these limits.
+
+**What it doesn't protect from:**
+
+- Many addresses. 16 are enough to take all places for handshakes. A botnet has more, and so does one IPv6 /48, with 65,536 times a /64. That needs something in front that judges by network or by behaviour.
+- One machine that completes handshakes, if `max_connections_per_address` isn't set: it can take all of `max_connections`.
+- Neighbours. Whoever shares an address with an attacker, behind the same NAT or in the same /64, shares its limits.
+- Volume, which fills the link or the CPU whatever the answer is.
 
 ## Performance
 
