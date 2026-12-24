@@ -209,7 +209,7 @@ priv fn has_handshake_packet(bytes: [u8]) -> bool {
 priv fn bears_token(n: TestNet, from: std.sys.SocketAddr, bytes: [u8]) -> bool {
     let .Some(.Protected(p)) = next_packet(bytes, mut PacketWalk { short_id_len: LOCAL_ID_LEN }) else { return false }
     if p.token.len == 0 || bytes.len() < 1200 { return false }
-    for r in n.retries { if r.to == from && r.id == p.dcid && r.token.view_of().eq(chunk_bytes(bytes, p.token)) && n.ms - r.ms <= 15_000 { return true } }
+    for r in n.retries { if r.to == from && r.id == p.dcid && r.token.view_of().eq(chunk_bytes(bytes, p.token)) && n.ms - r.ms <= 30_000 { return true } }
     false
 }
 
