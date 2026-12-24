@@ -400,6 +400,32 @@ test "Retries for strangers don't pile up" {
     assert n.server.connection_count() == 0
 }
 
+test "short packets that cost a stranger little don't take the place of a client's Retry" {
+    let n = new_net(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    // They come while the socket is blocked.
+    for i in 0..200 { n.server.receive(mut one_datagram(Vec.filled(22, 0x41u8)), at_ms(i)) }
+    assert n.server.loose.items.len() == MAX_LOOSE / 2
+    let said = answer_to(mut n, first_packet(b"12345678", b""), client_address(0))
+    assert said.len() == MAX_LOOSE / 2 + 1 && retry_of([said[MAX_LOOSE / 2].clone()]) is .Some(_)
+}
+
+test "forged addresses get less than half of an odd number of places, and never the only one" {
+    for places in [1u64, 3, 5] {
+        let n = new_net(retry_config(.WhenBusy, places)?)?
+        defer wipe_net(move n)
+        for i in 0..20 { answer_to(mut n, first_packet(made_up(i), b""), client_address(i)) }
+        assert n.server.connection_count() == places / 2 && n.server.wants_retry()
+    }
+}
+
+test "a server sends a Retry when it is busy unless told otherwise, and has a key just for those" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let keys = n.server.keys
+    assert n.server.retry == .WhenBusy && keys.retries != keys.resets && keys.retries != keys.making
+}
+
 test "a server that takes no more clients says so, and sends no Retry" {
     let n = new_net(retry_config(.Always, 10)?)?
     defer wipe_net(move n)
