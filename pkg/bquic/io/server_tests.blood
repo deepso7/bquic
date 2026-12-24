@@ -397,3 +397,26 @@ test "a server that wants every client to come back with a token serves them, an
         }
     } }
 }
+
+test "a server with a limit for each address refuses one client too many, and counts it" {
+    provide { Real } { provide { CertificateClock } {
+        for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            let server = listen(address, bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"], max_connections_per_address: .Some(1) })?
+            defer server.close()
+            let at = server.address()
+            scope {
+                let first = fork { stay(at)? }
+                let event = soon(mut server)
+                let id = if event is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
+                assert server.turned_away_count() == 0
+                let second = fork { stay(at)? }
+                let give_up = now_ms() + 10_000
+                while server.turned_away_count() == 0 && now_ms() < give_up { assert (server.next_within(std.time.millis(20)) ?? .None) is .None }
+                let _ = server.next_within(std.time.millis(20)) ?? .None
+                assert second.join().ok() is .None && server.turned_away_count() == 1 && server.connection_count() == 1
+                server.disconnect(id, 7, "")
+                assert first.join().ok() == .Some(.Some(.Application { code: 7, reason: "" }))
+            }
+        }
+    } }
+}
