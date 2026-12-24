@@ -124,7 +124,7 @@ priv fn offered_hello(mut client: ClientHandshake, offer: Offer) -> Vec<u8> need
 priv fn secret_bytes(move secret: Option<TrafficSecret>) -> Vec<u8> {
     match move secret {
         .Some(s) => {
-            let out = std.slice.to_vec(s.bytes.expose_bytes()[..s.suite().hash().len()])
+            let out = std.slice.to_vec(s.bytes[0][..s.suite().hash().len()])
             s.wipe()
             out
         }
