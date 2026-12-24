@@ -476,7 +476,7 @@ priv fn odd_wraps_up(mut w: Watch, mut a: OddApp, mut c: Connection, f: Foe, n: 
 }
 
 priv fn odd_run(mut t: std.Tape, steps: u64) -> Vec<str>
-    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, NotFound } {
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, ServerBroken, Unencodable, Unsampleable, NotFound } {
     let limits = draw_limits(mut t)
     // A few that let hardly anything through.
     if t.pick(5) == 4 { limits.stream_window = 1 }

@@ -108,7 +108,7 @@ test "honest clients come through accidents, moves and key changes" {
     }
 }
 
-priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let config = test_server_config()?
     config.limits = draw_limits(mut t)
     config.max_growth = [1u64 << 40, 5000, 0][t.pick(3)]
@@ -208,7 +208,7 @@ priv fn hostile_datagram(mut t: std.Tape, mut n: TestNet, k: u64) -> Option<Vec<
     bytes
 }
 
-priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let config = test_server_config()?
     config.limits = draw_limits(mut t)
     config.max_growth = [1u64 << 40, 5000, 0][t.pick(3)]

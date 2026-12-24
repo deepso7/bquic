@@ -33,7 +33,7 @@ priv fn no_clients(max: u64, max_growth: u64) -> TestNet fails { bquic.tls.PlanF
 /// How long it takes a server to echo 1 MB, and how large the windows became: the largest of a stream, and
 /// that of the connection.
 priv fn echo_ms(max: u64, max_growth: u64) -> (u64, u64, u64)
-    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = no_clients(max, max_growth)?
     defer wipe_net(move n)
     join(mut n, App { count: 1, up: 1_000_000, down: 1_000_000 }, Limits { max_window: 4_000_000 }, 0)?

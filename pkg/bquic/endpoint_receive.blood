@@ -113,9 +113,9 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64
 
     let id = make_id(mut e)
     let secrets = ServerSecrets { id, reset_token: reset_token(e, id), seed: make_secret(mut e) }
-    let connect_by = later(now, std.num.max<std.time.Duration>(e.handshake_timeout, std.time.nanos(0)))
+    let connect_by = later(now, e.handshake_timeout)
     let first = FirstPacket { address: from, dcid: p.dcid, claim }
-    // `new` has seen the parameters, so this doesn't fail.
+    // `Endpoint.new` has checked all that this could refuse.
     let made: Option<Connection> = try server_connection(e.tls, e.parameters, e.limits, e.max_datagram, connect_by, first, secrets, now)
     let .Some(c) = made else { return .None }
     .Some(add_connection(mut e, move c, origin, is_proven))

@@ -3,7 +3,7 @@ namespace bquic
 
 /// Runs an application to its end on a fresh connection.
 priv fn check_app(mut t: std.Tape, script: ServerScript, limits: Limits, mut app: App, weather: Weather, rounds: u64) -> Outcome
-    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig } {
     let c = limited_client(600_000, limits)?
     defer c.wipe()
     let s = new_server(script)
@@ -26,7 +26,7 @@ priv const TINY: Limits = Limits { stream_window: 700, connection_window: 1000, 
 
 /// A client and a server that allows it as much as this, with the handshake confirmed.
 priv fn stream_pair(limits: Limits, stream_window: u64, connection_window: u64, streams: u64) -> Pair
-    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig } {
     let client = limited_client(1_000_000, limits)?
     errdefer client.wipe()
     let server = new_server(stream_server(stream_window, connection_window, streams))
@@ -459,7 +459,7 @@ test "a reset from the server interrupts reading, unless everything came" {
 /// The error that these frames close the connection with. The client allows 100 bytes on a stream,
 /// 150 on the connection, and two streams of each kind. It has opened one of each itself.
 priv fn stream_error(packets: Vec<Vec<Frame>>) -> Option<TransportError>
-    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, StreamLimit, Closed } {
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig, ServerBroken, Unencodable, Unsampleable, StreamLimit, Closed } {
     let p = stream_pair(Limits { stream_window: 100, connection_window: 150, bidi_streams: 2, uni_streams: 2 }, 100, 100, 5)?
     defer wipe_pair(move p)
     p.client.open(.Bidi)?

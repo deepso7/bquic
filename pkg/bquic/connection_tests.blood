@@ -3,7 +3,7 @@ namespace bquic
 
 /// Shakes hands and expects it to work.
 priv fn check_handshake(mut t: std.Tape, script: ServerScript, weather: Weather) -> Outcome
-    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig } {
     let c = test_client(30_000)?
     defer c.wipe()
     let s = new_server(script)
@@ -60,7 +60,7 @@ test "the handshake survives loss, damage, repeats, reordering and a blocked soc
 }
 
 /// How many ms the handshake took. `.None` if it failed, or took longer than bad luck explains.
-priv fn survives(mut t: std.Tape, script: ServerScript, weather: Weather) -> Option<u64> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn survives(mut t: std.Tape, script: ServerScript, weather: Weather) -> Option<u64> fails { bquic.tls.PlanFailed, BadClientConfig } {
     // A century. Each probe that is lost doubles the wait for the next (RFC 9002 section 6.2.1), so bad luck
     // outlasts any usual idle timeout. Only a side that waits for nothing gets to this one.
     let c = test_client(100 * 365 * 86_400_000)?
@@ -135,7 +135,7 @@ test "early packets can't fill memory" {
 
 /// A handshake that the client must refuse. Returns the cause, and the CONNECTION_CLOSE frames the
 /// server got.
-priv fn refusal(script: ServerScript) -> (CloseCause, Vec<SeenFrame>) needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn refusal(script: ServerScript) -> (CloseCause, Vec<SeenFrame>) needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig } {
     let c = test_client(30_000)?
     defer c.wipe()
     let s = new_server(script)
@@ -438,7 +438,7 @@ priv fn wipe_pair(move p: Pair) {
 }
 
 /// At 1000 ms, with all quiet.
-priv fn confirmed_pair() -> Pair needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn confirmed_pair() -> Pair needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig } {
     let client = test_client(30_000)?
     errdefer client.wipe()
     let server = new_server(usual_server())
@@ -455,7 +455,7 @@ priv fn tell(mut p: Pair, ms: u64, payload: [u8]) fails { ServerBroken, Unencoda
 
 /// How the client reacts to an authentic 1-RTT packet: the error it closes with, if it does.
 priv fn reaction(payload: [u8]) -> Option<TransportError>
-    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, FrameError, TransportError } {
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig, ServerBroken, Unencodable, Unsampleable, FrameError, TransportError } {
     let p = confirmed_pair()?
     defer wipe_pair(move p)
     tell(mut p, 1000, payload)?
@@ -959,7 +959,7 @@ priv fn is_late(c: Connection, now: std.time.Instant) -> bool { c.deadline() is 
 
 /// Runs a handshake during which the server sends random frames at every level it can.
 priv fn bears_nonsense(mut t: std.Tape) -> bool
-    fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed, bquic.tls.BadConfig, Unencodable, Unsampleable } {
+    fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed, BadClientConfig, Unencodable, Unsampleable } {
     let c = test_client(30_000)?
     defer c.wipe()
     let s = new_server(usual_server())

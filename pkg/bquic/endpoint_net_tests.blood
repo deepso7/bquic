@@ -140,7 +140,7 @@ priv fn wipe_net(move n: TestNet) {
 priv fn client_address(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((10_000 + n % 50_000).to_u16()) }
 
 /// Adds a client that starts connecting. `extra` more protocol names make its ClientHello longer.
-priv fn join(mut n: TestNet, app: App, limits: Limits, extra: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn join(mut n: TestNet, app: App, limits: Limits, extra: u64) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig } {
     let k = n.guests.len()
     let c = guest_connection(n, k, limits, extra)?
     n.guests.push_linear(Guest { c, app: app.clone(), address: client_address(k), unsent: Batch.new() })
@@ -148,7 +148,7 @@ priv fn join(mut n: TestNet, app: App, limits: Limits, extra: u64) -> u64 fails 
 }
 
 /// The connection of client `k`, whose IDs and keys follow from that number.
-priv fn guest_connection(n: TestNet, k: u64, limits: Limits, extra: u64) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn guest_connection(n: TestNet, k: u64, limits: Limits, extra: u64) -> Connection fails { bquic.tls.PlanFailed, BadClientConfig } {
     let alpn: Vec<str> = [if n.has_long_chain { LONG_PROTOCOL } else { "echo" }]
     for i in 0..extra { alpn.push("filler protocol number ${i + 10} that is long enough to take room in a hello, so that it does not fit") }
     let config = ClientConfig {

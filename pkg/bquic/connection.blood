@@ -44,6 +44,24 @@ pub struct ClientConfig {
     pub max_datagram: u64 = 1452
 }
 
+/// A `ClientConfig` that no connection can be made with.
+@derive(Copy, Eq)
+pub enum BadClientConfig {
+    /// Something about the server's name or the protocols.
+    Tls { fault: bquic.tls.BadConfig }
+    /// A limit or timeout.
+    Limits { fault: BadLimit }
+}
+
+impl std.Show for BadClientConfig {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Tls(fault) => s.push("$fault")
+            .Limits(fault) => s.push("$fault")
+        }
+    }
+}
+
 /// Why a connection ended.
 @derive(Eq, Show)
 pub enum CloseCause {
@@ -205,9 +223,9 @@ pub fn Connection.client(
     seed: [u8; 32],
     now: std.time.Instant,
     wall: std.time.Timestamp,
-) -> Connection fails { bquic.tls.BadConfig } {
+) -> Connection fails { BadClientConfig } {
     let ClientConfig { server_name, roots, alpn, idle_timeout, limits, max_datagram } = config
-    let parameters = own_parameters(limits, idle_timeout) catch { fault => fail .BadTransportParameters(fault) }
+    let parameters = own_parameters(limits, idle_timeout) catch { fault => fail .Limits(fault) }
     let local_id = made_up_id(seed, "local connection id", LOCAL_ID_LEN)
     let original_id = made_up_id(seed, "first destination id", FIRST_ID_LEN)
     let tls_seed: [u8; 32] = [0; 32]
@@ -218,32 +236,10 @@ pub fn Connection.client(
         roots,
         alpn,
         transport_parameters: bquic.tls.TransportParameters { initial_source_connection_id: local_id, ..parameters },
-    }, tls_seed, wall)?
+    }, tls_seed, wall) catch { fault => fail .Tls(fault) }
     let c = new_connection(.Client, Path { address, validated: true }, client_handshake(move handshake), local_id, original_id, limits, idle_timeout, max_datagram, now)
     queue_crypto(mut c, .Initial)
     c
-}
-
-/// The transport parameters of either side, but for the connection IDs. Fails if a peer would refuse them
-/// or they allow too much.
-priv fn own_parameters(limits: Limits, idle_timeout: std.time.Duration) -> bquic.tls.TransportParameters fails { bquic.tls.ParameterError } {
-    let idle_ms = idle_timeout.ns / 1_000_000
-    // Zero would mean that there is no timeout, and an unanswered connection would never end. This is
-    // the ID of max_idle_timeout.
-    if idle_ms <= 0 { fail .Invalid { id: 0x01 } }
-    // The IDs of initial_max_streams_bidi and initial_max_streams_uni.
-    if limits.bidi_streams > MAX_OPEN_STREAMS { fail .Invalid { id: 0x08 } }
-    if limits.uni_streams > MAX_OPEN_STREAMS { fail .Invalid { id: 0x09 } }
-    bquic.tls.TransportParameters {
-        max_idle_timeout_ms: idle_ms.to_u64(),
-        initial_max_data: limits.connection_window,
-        initial_max_stream_data_bidi_local: limits.stream_window,
-        initial_max_stream_data_bidi_remote: limits.stream_window,
-        initial_max_stream_data_uni: limits.stream_window,
-        initial_max_streams_bidi: limits.bidi_streams,
-        initial_max_streams_uni: limits.uni_streams,
-        initial_source_connection_id: ConnectionId { bytes: [0; 20], len: 0 },
-    }
 }
 
 /// A connection with nothing but Initial keys. `original_id` is what the client's first Initial goes to.
