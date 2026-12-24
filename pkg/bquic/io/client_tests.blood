@@ -179,6 +179,20 @@ test "a stream of a server's isn't taken for the client's own" {
     } }
 }
 
+test "a request can have a time of its own" {
+    provide { Simulation } { provide { ClientSide } {
+        // `usual_config` allows five seconds.
+        let c = connected(bquic.RemotePlan { stream_window: 3000 })?
+        defer check_end(move c, [(0, "")])
+        Peer.after(1, .Server(.StopsReading))
+        let data = bquic.remote_bytes(0, 0, 50_000)
+        let start = now_ms()
+        assert failure(try c.request_within(data, 9, std.time.millis(300))) == .Some(.Timeout) && now_ms() == start + 300
+        Peer.after(8000, .Server(.Answers { index: 1, len: 7 }))
+        assert c.request_within(data, 9, std.time.seconds(10))?.len() == 7 && now_ms() > start + 8000
+    } }
+}
+
 test "the loop in the docs sends and receives everything" {
     provide { Simulation } { provide { ClientSide } {
         begin_simulation()
