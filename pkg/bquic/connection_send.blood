@@ -216,7 +216,7 @@ priv fn pacing_deadline(c: Connection) -> Option<std.time.Instant> {
     if !c.recovery.unsent.is_empty() { return .None }
     let at: Option<std.time.Instant> = .None
     for s in 0..3 {
-        if has_eliciting_to_send(c, s) && pacer_opens(c.recovery, SPACES[s]) is .Some(due) { at = .Some(earliest(at, due)) }
+        if pacer_opens(c.recovery, SPACES[s]) is .Some(due) && has_eliciting_to_send(c, s) { at = .Some(earliest(at, due)) }
     }
     at
 }
