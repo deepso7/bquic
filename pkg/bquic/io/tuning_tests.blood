@@ -205,7 +205,8 @@ priv fn is_well_set(s: Socket, is_v4: bool) -> bool needs { std.sys.Net, SocketO
         && buffer_size(s.fd, std.os.SO_RCVBUF) == s.tuning.receive_buffer && buffer_size(s.fd, std.os.SO_SNDBUF) == s.tuning.send_buffer
     is_first_right && s.outlets.view_linear().all({ o =>
         is_unsplit(o.fd, is_v4) && segment(o.fd) == o.size && SocketOptions.get(o.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT) == 0
-            && buffer_size(o.fd, std.os.SO_RCVBUF) == s.tuning.receive_buffer && (std.sys.Net.local_port(o.fd) ?? 0) == port
+            && buffer_size(o.fd, std.os.SO_RCVBUF) == s.tuning.receive_buffer && buffer_size(o.fd, std.os.SO_SNDBUF) == s.tuning.send_buffer
+            && (std.sys.Net.local_port(o.fd) ?? 0) == port
     })
 }
 
@@ -230,7 +231,8 @@ test "every socket gets what this system has" {
             assert is_well_set(server.driver.socket, at.is_v4())
             let t = server.tuning()
             assert t.is_unsplit && t.receive_buffer >= receive && t.send_buffer >= send
-            assert t.receive_buffer == largest_buffer(std.os.SO_RCVBUF) && t.send_buffer == largest_buffer(std.os.SO_SNDBUF)
+            let largest = largest_buffers()
+            assert t.receive_buffer == std.num.max<u64>(largest.receive_buffer, receive) && t.send_buffer == std.num.max<u64>(largest.send_buffer, send)
             // macOS always allows more than it gives by itself. Whether Linux does is up to its settings.
             if std.os.target() is .MacOs { assert t.receive_buffer > receive && t.send_buffer > send }
             assert t.batches == takes_batches()? && server.driver.socket.outlets.len_linear() == (if t.batches { 3 } else { 0 })
@@ -245,6 +247,51 @@ test "every socket gets what this system has" {
                 serve_echo(mut server, 1) ?? []
                 assert client.join().ok() == .Some(.Some(t))
             }
+        }
+    } }
+}
+
+/// Counts the sockets that are opened, in `Counts.by_client`.
+priv layer CountSockets: std.sys.Net needs { std.sys.Net, Tally } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        Tally.add(Counts { by_client: 1 })
+        std.sys.Net.socket(family, kind)?
+    }
+    ..
+}
+
+test "one socket is enough to find out what all of them can have" {
+    provide { Real } { provide { Tally.Live(), SystemOptions } { provide { CountSockets } {
+        let s = bind_socket(v4())?
+        defer close_socket(move s)
+        let before = Tally.total().by_client
+        assert tune_socket(mut s, v4(), LONGEST) == LONGEST
+        add_batch_sockets(mut s, v4(), [1200, 1232, LONGEST])
+        // Those for batches, and one that only looks at what the system allows.
+        assert Tally.total().by_client - before == s.outlets.len_linear() + 1
+        assert s.tuning.batches == takes_batches()? && is_well_set(s, true)
+    } } }
+}
+
+/// A system that allows less than it gives by itself, as Linux can. Who asks gets no more than that.
+priv layer LowLimit(limit: i32): SocketOptions needs { SocketOptions } {
+    fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool {
+        SocketOptions.set(fd, level, name, if name == std.os.SO_RCVBUF || name == std.os.SO_SNDBUF { limit } else { value })
+    }
+    ..
+}
+
+test "no buffer gets smaller where the system allows less than it gives by itself" {
+    provide { Real } { provide { SystemOptions } {
+        let plain = std.sys.bind_udp(v4())?
+        defer std.sys.Net.close_quiet(move plain)
+        let (receive, send) = (buffer_size(plain, std.os.SO_RCVBUF), buffer_size(plain, std.os.SO_SNDBUF))
+        provide { LowLimit(4096) } {
+            let server = listen_at(v4())?
+            defer server.close()
+            let t = server.tuning()
+            assert t.receive_buffer == receive && t.send_buffer == send && t.batches == takes_batches()?
+            assert is_well_set(server.driver.socket, true)
         }
     } }
 }
@@ -337,8 +384,7 @@ test "on Linux an IPv6 socket is only as good as what it does with IPv4 peers" {
     } }
 }
 
-/// A system that has no more large buffers when it comes to the sockets for batches, as if there were no file
-/// descriptor left to find out how large they can be.
+/// A system that has no more large buffers when it comes to the sockets for batches.
 priv layer SmallBatches: SocketOptions needs { SocketOptions } {
     fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool { !(name == std.os.SO_RCVBUF && segment(fd) > 0) && SocketOptions.set(fd, level, name, value) }
     ..
