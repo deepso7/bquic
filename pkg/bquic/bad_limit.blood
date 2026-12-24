@@ -46,7 +46,7 @@ priv fn own_parameters(limits: Limits, idle_timeout: std.time.Duration) -> bquic
     if limits.connection_window > MAX_VARINT { fail .ConnectionWindow }
     if limits.bidi_streams > MAX_OPEN_STREAMS { fail .BidiStreams }
     if limits.uni_streams > MAX_OPEN_STREAMS { fail .UniStreams }
-    // Nothing could ever be written.
+    // It could still grow, but not once a server has no `max_growth` left. Then nothing could be written.
     if limits.send_buffer == 0 { fail .SendBuffer }
     bquic.tls.TransportParameters {
         max_idle_timeout_ms: idle_ms.to_u64(),
