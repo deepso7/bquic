@@ -478,6 +478,24 @@ test "the application is held to the pacer, but ACKs, probes and closes aren't" 
     assert p.client.transmit(mut batch, opens) && batch.items.len() == 1
 }
 
+test "a large window goes out in batches, and the pacer counts them as one" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    // Room for 150 datagrams, and more than that to send.
+    p.client.recovery.window.size = 1000 * 1200
+    p.client.recovery.rtt.smoothed = std.time.millis(10)
+    p.client.recovery.pacer = Pacer { budget: 150 * 1200, filled_at: at_ms(1000) }
+    queue_data(mut p.client.output[2], stream_bytes(0, 250_000))
+    let counts: Vec<u64> = []
+    while p.client.transmit(mut batch, at_ms(1000)) {
+        counts.push(batch.items.len())
+        p.client.sent(mut batch, batch.items.len(), at_ms(1000))
+    }
+    assert counts == [64, 64, 22]
+    assert p.client.deadline() is .Some(at) && at > at_ms(1000) && at < at_ms(1100)
+}
+
 test "what came due while the socket was busy still wakes the driver" {
     let p = confirmed_pair()?
     defer wipe_pair(move p)
