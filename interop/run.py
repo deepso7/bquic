@@ -169,10 +169,10 @@ async def check_example(name, example, root, port):
     return good
 
 
-async def check_own_server(name, client, folder, port, server, mode=(), updates=False, both="echo"):
+async def check_own_server(name, client, folder, port, server, mode=(), updates=False, retry=False, both="echo"):
     """Runs a client against the interop server, or the example client against the example server."""
     with open(folder / f"server-{port}.log", "w+") as log:
-        command = [*server, f"127.0.0.1:{port}", folder / "cert.pem", folder / "key.pem", *(["update"] if updates else [])]
+        command = [*server, f"127.0.0.1:{port}", folder / "cert.pem", folder / "key.pem", *(["update"] if updates else []), *(["retry"] if retry else [])]
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         said = lambda: pathlib.Path(log.name).read_text()
         try:
@@ -180,7 +180,7 @@ async def check_own_server(name, client, folder, port, server, mode=(), updates=
                 if "listening" in said():
                     break
                 await asyncio.sleep(0.1)
-            name = f"{name} to our server{describe(mode)}"
+            name = f"{name} to our server{' with Retry' if retry else ''}{describe(mode)}"
             if "example" in mode:
                 return await check_example(name, client[0], folder / "root.pem", port)
             if "transfer" in mode:
@@ -192,6 +192,10 @@ async def check_own_server(name, client, folder, port, server, mode=(), updates=
                 print(f"  {changed} of them after a key update", flush=True)
                 # If it takes a resent datagram to allow our update, the client can be done before that.
                 good = good and changed > closes() // 2
+            if retry:
+                sent = max(map(int, re.findall(r"(\d+) Retries", said())), default=0)
+                print(f"  it sent {sent} Retries", flush=True)
+                good = good and sent >= closes()
             return good
         finally:
             process.kill()
@@ -343,6 +347,7 @@ async def main():
             for key, (name, client, both) in clients.items():
                 checks |= {
                     f"to-us-{key}": own_with(name, client),
+                    f"to-us-{key}-retry": own_with(name, client, mode=["echo", "20000"], retry=True),
                     f"to-us-{key}-update": own_with(name, client, mode=["update"]),
                     f"to-us-{key}-follow": own_with(name, client, mode=["follow"], updates=True),
                     f"to-us-{key}-echo": own_with(name, client, mode=["echo", "20000"]),

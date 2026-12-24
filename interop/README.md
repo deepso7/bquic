@@ -13,7 +13,7 @@ It shakes hands, waits for HANDSHAKE_DONE, has a PING acknowledged and closes. T
 
 ## Our server
 
-The checks whose names start with `to-us-` run a client against our server, and need `--server`. After `to-us-` comes the client: `bquic`, which is ours, `aioquic`, `quinn` or `ngtcp2`. Each connects, has something echoed and closes, and then again without each of the datagrams. `-update`, `-follow`, `-echo` and `-transfer` are as above, but in `-follow` it is our server that starts the key update. `to-us-example` runs [examples/client](../examples/client/main.blood) against [examples/server](../examples/server/main.blood).
+The checks whose names start with `to-us-` run a client against our server, and need `--server`. After `to-us-` comes the client: `bquic`, which is ours, `aioquic`, `quinn` or `ngtcp2`. Each connects, has something echoed and closes, and then again without each of the datagrams. `-update`, `-follow`, `-echo` and `-transfer` are as above, but in `-follow` it is our server that starts the key update. In `-retry` our server sends every client a Retry first, and the client then has 20 kB echoed. The check fails if there were fewer Retries than connections. `to-us-example` runs [examples/client](../examples/client/main.blood) against [examples/server](../examples/server/main.blood).
 
 ## Running it
 
