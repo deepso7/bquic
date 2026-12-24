@@ -1,0 +1,155 @@
+/// Benchmarks of what grows with the number of gaps or of packets in flight: run `blood bench -k bench_ranges`.
+/// Tiny pieces, and pieces and ACKs that repeat, are what a hostile peer would send. The others are what paths do.
+namespace bquic
+
+/// Single bytes with gaps between them, as many as are taken, the last one first.
+priv fn tiny_pieces_bench(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let taken: u64 = 0
+    while b.step() {
+        let r = Reassembly { limit: 8_388_608 }
+        taken = 0
+        for i in 0..count { if (try add_received_data(mut r, 2 * (count - i), b"x")).is_ok() { taken += 1 } }
+    }
+    taken
+}
+
+/// A piece that repeats what came before, behind which lie as many gaps as are taken.
+priv fn repeated_piece_bench(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let r = Reassembly { limit: 8_388_608 }
+    for i in 1..=count { add_received_data(mut r, 2 * i, b"x") ?? return 0 }
+    while b.step() { for _ in 0..100 { add_received_data(mut r, 2, b"x") ?? return 0 } }
+    100
+}
+
+/// `count` packets of which every other one is lost, and comes later.
+priv fn half_lost_bench(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let data: [u8; 1160] = [3; 1160]
+    let out = std.bytes.Bytes.new()
+    while b.step() {
+        let r = Reassembly { limit: 8_388_608 }
+        for i in 0..count / 2 { add_received_data(mut r, (2 * i + 1) * 1160, data) ?? return 0 }
+        for i in 0..count / 2 { add_received_data(mut r, 2 * i * 1160, data) ?? return 0 }
+        out.clear()
+        read_in_order(mut r, mut out, std.u64.MAX)
+    }
+    out.len()
+}
+
+/// Packets that arrive in order, and are read 16 at a time.
+priv fn in_order_bench(mut b: std.perf.Bencher) -> u64 {
+    let data: [u8; 1160] = [3; 1160]
+    let r = Reassembly { limit: 8_388_608 }
+    let out = std.bytes.Bytes.new()
+    while b.step() {
+        let from = r.ring.start
+        for i in 0..16 { add_received_data(mut r, from + i * 1160, data) ?? return 0 }
+        out.clear()
+        read_in_order(mut r, mut out, std.u64.MAX)
+    }
+    out.len()
+}
+
+/// Data for `count` packets that is sent. Of every two packets one is acknowledged, and the other lost and sent again.
+priv fn resend_bench(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let data = Vec.filled(count * 1160, 3u8)
+    let resent: u64 = 0
+    while b.step() {
+        let s = SendBuffer {}
+        queue_data(mut s, data)
+        for _ in 0..count { take_to_send(mut s, 1160) }
+        for i in 0..count / 2 { data_acked(mut s, ByteRange { start: (2 * i + 1) * 1160, end: (2 * i + 2) * 1160 }) }
+        for i in 0..count / 2 { send_again(mut s, ByteRange { start: 2 * i * 1160, end: (2 * i + 1) * 1160 }) }
+        resent = 0
+        while take_to_send(mut s, 1160) is .Some(r) {
+            data_acked(mut s, r)
+            resent += 1
+        }
+    }
+    resent
+}
+
+/// Sixteen packets' worth that is written, sent and acknowledged in order.
+priv fn in_order_acks_bench(mut b: std.perf.Bencher) -> u64 {
+    let data: [u8; 1160] = [3; 1160]
+    let s = SendBuffer {}
+    while b.step() {
+        let from = s.ring.end
+        for _ in 0..16 { queue_data(mut s, data) }
+        for _ in 0..16 { take_to_send(mut s, 1160) }
+        for i in 0..16 { data_acked(mut s, ByteRange { start: from + i * 1160, end: from + i * 1160 + 1160 }) }
+    }
+    s.ring.end - s.ring.start
+}
+
+/// Sends `count` packets with one frame each.
+priv fn bench_packets(mut s: SentPackets, count: u64, now: std.time.Instant) {
+    for _ in 0..count { add_built(mut s, .Eliciting, 1200, [SentFrame.MaxData { max: s.next_number }]) }
+    mark_sent(mut s, s.next_number - 1, now)
+}
+
+/// Acknowledges packet `top` and the `below` before it, up to 63, as an ACK frame would.
+priv fn bench_ack(mut s: SentPackets, top: u64, below: u64, threshold: u64, now: std.time.Instant, mut acked: Vec<SentFrame>, mut lost: Vec<SentFrame>) {
+    acked.clear()
+    lost.clear()
+    let payload = [below.to_u8()]
+    let found = take_ack(mut s, payload, top, AckRanges { at: 0, left: 1, edge: top }, .None, mut acked) ?? NewlyAcked {}
+    if found.any { let _ = detect_lost(mut s, threshold, std.time.seconds(1000), .None, now, mut lost) }
+}
+
+/// Sixteen packets are sent, and 16 acknowledged two at a time, while `flight` are on the way. If `gaps`, only
+/// every other one is acknowledged, and the path has taught us to wait for 1000 later ones.
+priv fn acks_bench(mut b: std.perf.Bencher, flight: u64, gaps: bool) -> u64 {
+    let s = SentPackets {}
+    let acked: Vec<SentFrame> = []
+    let lost: Vec<SentFrame> = []
+    let threshold: u64 = if gaps { MAX_PACKET_THRESHOLD } else { 3 }
+    let below: u64 = if gaps { 0 } else { 1 }
+    bench_packets(mut s, flight + 2000, at_ms(0))
+    let top: u64 = 1
+    while top < 2000 {
+        bench_ack(mut s, top, below, threshold, at_ms(0), mut acked, mut lost)
+        top += 2
+    }
+    while b.step() {
+        bench_packets(mut s, 16, at_ms(0))
+        for _ in 0..8 {
+            bench_ack(mut s, top, below, threshold, at_ms(0), mut acked, mut lost)
+            top += 2
+        }
+    }
+    acked.len() + lost.len()
+}
+
+/// The same ACK a hundred times, though it says nothing new, with 1000 packets before it that are missing.
+priv fn repeated_ack_bench(mut b: std.perf.Bencher) -> u64 {
+    let s = SentPackets {}
+    let acked: Vec<SentFrame> = []
+    let lost: Vec<SentFrame> = []
+    bench_packets(mut s, 1000, at_ms(0))
+    while b.step() { for _ in 0..100 { bench_ack(mut s, 999, 0, MAX_PACKET_THRESHOLD, at_ms(0), mut acked, mut lost) } }
+    s.eliciting
+}
+
+pub fn bench_ranges_8000_tiny_pieces(mut b: std.perf.Bencher) -> u64 { tiny_pieces_bench(mut b, 8000) }
+pub fn bench_ranges_repeated_piece_x100(mut b: std.perf.Bencher) -> u64 { repeated_piece_bench(mut b, 8000) }
+pub fn bench_ranges_half_of_7000_lost(mut b: std.perf.Bencher) -> u64 { half_lost_bench(mut b, 7000) }
+pub fn bench_ranges_in_order_x16(mut b: std.perf.Bencher) -> u64 { in_order_bench(mut b) }
+pub fn bench_ranges_half_of_7000_resent(mut b: std.perf.Bencher) -> u64 { resend_bench(mut b, 7000) }
+pub fn bench_ranges_data_acked_in_order_x16(mut b: std.perf.Bencher) -> u64 { in_order_acks_bench(mut b) }
+pub fn bench_ranges_8_acks_100_in_flight(mut b: std.perf.Bencher) -> u64 { acks_bench(mut b, 100, false) }
+pub fn bench_ranges_8_acks_7000_in_flight(mut b: std.perf.Bencher) -> u64 { acks_bench(mut b, 7000, false) }
+pub fn bench_ranges_8_acks_500_missing(mut b: std.perf.Bencher) -> u64 { acks_bench(mut b, 7000, true) }
+pub fn bench_ranges_repeated_ack_x100(mut b: std.perf.Bencher) -> u64 { repeated_ack_bench(mut b) }
+
+test "the benchmarks of ranges do what they say" {
+    assert tries({ mut b => tiny_pieces_bench(mut b, 100) }) == 100
+    assert tries({ mut b => repeated_piece_bench(mut b, 100) }) == 100
+    assert tries({ mut b => half_lost_bench(mut b, 100) }) == 116_000
+    assert tries({ mut b => in_order_bench(mut b) }) == 18_560
+    assert tries({ mut b => resend_bench(mut b, 100) }) == 50
+    assert tries({ mut b => in_order_acks_bench(mut b) }) == 0
+    assert tries({ mut b => acks_bench(mut b, 100, false) }) == 2
+    // The one acknowledged, and one that is lost.
+    assert tries({ mut b => acks_bench(mut b, 100, true) }) == 2
+    assert tries({ mut b => repeated_ack_bench(mut b) }) == 999
+}
