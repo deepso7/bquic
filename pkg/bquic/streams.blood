@@ -205,6 +205,8 @@ priv fn open_next(mut st: Streams, kind: u64) -> Stream {
         slot = old
         st.slots[slot] = move state
     } else {
+        // Many connections never have two at once, and a push alone makes room for four.
+        if slot == 0 { st.slots = Vec.with_capacity(1) }
         st.slots.push(state)
     }
     st.kinds[kind].open.push(OpenStream { index, slot: .Some(slot) })
