@@ -35,7 +35,8 @@ pub enum Error {
     Dns { error: std.sys.DnsError }
     /// The system's root certificates can't be used.
     Roots { error: tls.Error }
-    /// The system refused something, or the server can't be reached. `path` says what it was about.
+    /// The system refused something, on a client or a server, or the server can't be reached. `error.path` says what
+    /// it was about, such as an address, and may be empty.
     Io { error: std.sys.IoError }
 }
 
@@ -56,7 +57,7 @@ impl std.Show for Error {
             .BadServerConfig(error) => s.push("the configuration can't be used: $error")
             .Dns(error) => s.push("the name wasn't resolved: $error")
             .Roots(error) => s.push("the system's root certificates can't be used: $error")
-            .Io(error) => s.push("$error")
+            .Io(error) => s.push(if error.path.is_empty() { "${error.kind}" } else { "${error.path}: ${error.kind}" })
         }
     }
 }
