@@ -94,10 +94,10 @@ priv fn refuse_handshake(mut c: Connection, error: bquic.tls.HandshakeError) {
     start_closing(mut c, CloseMessage { error: error.transport_error(), frame_type: 0x06 }, .Tls(error))
 }
 
-/// Tells the application that the connection ended.
+/// Tells the application that the connection ended. There is one cause, since that happens once.
 priv fn announce_end(mut c: Connection, move cause: CloseCause) {
-    c.cause = .Some(cause.clone())
-    let _ = push_event(mut c.events, .Closed(cause))
+    c.cause = .Some(cause)
+    let _ = push_event(mut c.events, .Closed)
 }
 
 /// Enters the closing state (RFC 9000 section 10.2.1).

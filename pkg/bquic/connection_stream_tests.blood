@@ -54,14 +54,14 @@ priv fn tell_frames(mut p: Pair, frames: Vec<Frame>) fails { ServerBroken, Unenc
 priv fn data_frame(stream: Stream, offset: u64, len: u64, fin: bool) -> Frame { .Stream { stream, offset, data: Chunk { at: 0, len }, fin } }
 
 /// What `event` would return, oldest first. Every link must agree.
-priv fn queued_events(c: Connection) -> Vec<Event> {
-    let out: Vec<Event> = []
+priv fn queued_events(c: Connection) -> Vec<QueuedEvent> {
+    let out: Vec<QueuedEvent> = []
     let q = c.events
     let before: Option<u64> = .None
     let next = q.first
     while next is .Some(place) {
         assert q.nodes[place].before == before && out.len() < q.nodes.len()
-        if q.nodes[place].event is .Some(e) { out.push(e.clone()) }
+        out.push(q.nodes[place].event)
         before = next
         next = q.nodes[place].after
     }

@@ -313,11 +313,23 @@ priv fn made_up_id(seed: [u8; 32], label: str, len: u64) -> bquic.tls.Connection
 ///
 /// `Readable` and `Writable` come once for each change, and not at all if they are no longer true.
 pub fn Connection.event(mut c: Connection) -> Option<Event> {
-    let e = take_event(mut c.events)
-    if e is .Some(.Readable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].readable_at = .None }
-    if e is .Some(.Writable(s)) && find_slot(c.streams, s) is .Some(i) { c.streams.slots[i].writable_at = .None }
-    if e is .Some(.StreamsAvailable(dir)) { c.streams.kinds[kind_of(c.streams.role, dir)].is_announced = false }
-    e
+    match take_event(mut c.events)? {
+        .Connected => .Some(.Connected)
+        .Opened(stream) => .Some(.Opened(stream))
+        .Readable(stream) => {
+            if find_slot(c.streams, stream) is .Some(i) { c.streams.slots[i].readable_at = .None }
+            .Some(.Readable(stream))
+        }
+        .Writable(stream) => {
+            if find_slot(c.streams, stream) is .Some(i) { c.streams.slots[i].writable_at = .None }
+            .Some(.Writable(stream))
+        }
+        .StreamsAvailable(dir) => {
+            c.streams.kinds[kind_of(c.streams.role, dir)].is_announced = false
+            .Some(.StreamsAvailable(dir))
+        }
+        .Closed => .Some(.Closed(c.cause.clone() ?? .Local))
+    }
 }
 
 /// Why the connection ended, or `.None` if it hasn't. The `Closed` event says the same once.
