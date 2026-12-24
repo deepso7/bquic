@@ -1,0 +1,144 @@
+namespace bquic
+
+/// A packet of the model below, which forgets nothing.
+@derive(Copy)
+priv struct ModelPacket {
+    priv kind: SentKind
+    priv sent_at: std.time.Instant
+    priv is_gone: bool = false
+}
+
+/// What became of each packet, worked out by going through all of them each time.
+priv struct SentModel {
+    priv packets: Vec<ModelPacket> = []
+    priv top: Option<u64> = .None
+}
+
+priv fn model_ack(mut m: SentModel, marks: Vec<bool>, since: std.time.Instant, mut acked: Vec<SentFrame>) -> NewlyAcked {
+    let result = NewlyAcked {}
+    let eliciting = false
+    let largest_at: Option<std.time.Instant> = .None
+    let largest: u64 = 0
+    for n in 0..marks.len() { if marks[n] { largest = n } }
+    if !(m.top is .Some(top) && largest <= top) {
+        m.top = .Some(largest)
+        result.any = true
+    }
+    let n = marks.len()
+    while n > 0 {
+        n -= 1
+        let p = m.packets[n]
+        if !marks[n] || p.is_gone { continue }
+        m.packets[n].is_gone = true
+        for f in model_frames(n) { acked.push(f) }
+        result.any = true
+        if is_eliciting(p.kind) { eliciting = true }
+        if !(p.kind is .Passive) && p.sent_at > since { result.bytes += 100 + n }
+        if n == largest { largest_at = .Some(p.sent_at) }
+    }
+    if eliciting { result.rtt_from = largest_at }
+    result
+}
+
+/// Which are lost, last first, and when the next one is.
+priv fn model_losses(mut m: SentModel, threshold: u64, delay: std.time.Duration, now: std.time.Instant, mut lost: Vec<SentFrame>) -> Option<std.time.Instant> {
+    let top = m.top ?? return .None
+    let next: Option<std.time.Instant> = .None
+    let n = top
+    while n > 0 {
+        n -= 1
+        let p = m.packets[n]
+        if p.is_gone { continue }
+        let due = later(p.sent_at, delay)
+        if top - n >= threshold || due <= now {
+            m.packets[n].is_gone = true
+            if !(p.kind is .Passive) { for f in model_frames(n) { lost.push(f) } }
+        } else if !(p.kind is .Passive) {
+            next = .Some(due)
+        }
+    }
+    next
+}
+
+/// Packet `n` has up to two frames.
+priv fn model_frames(n: u64) -> Vec<SentFrame> {
+    let frames: Vec<SentFrame> = []
+    for k in 0..n % 3 { frames.push(.DataBlocked { limit: 10 * n + k }) }
+    frames
+}
+
+/// Builds, sends, acknowledges and loses packets, and compares all that is said about them.
+priv fn sent_matches_model(mut t: std.Tape) -> bool {
+    let s = SentPackets {}
+    let m = SentModel {}
+    let threshold = [3u64, 20, 1000][t.pick(3)]
+    let delay = std.time.nanos([5_000_000u64, 100_000_000, 10_000_000_000][t.pick(3)])
+    let ms: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let passive: u64 = 0
+    for _ in 0..t.uint_span(1, 40) {
+        ms += t.pick(10)
+        let now = at_ms(ms)
+        for _ in 0..t.pick(30) {
+            let kind = [SentKind.Eliciting, .Eliciting, .Eliciting, .SizeProbe, .Padded, .Passive][t.pick(6)]
+            // Over a limit those aren't remembered.
+            if !is_eliciting(kind) {
+                if passive == MAX_PASSIVE_PACKETS { continue }
+                passive += 1
+            }
+            let n = s.next_number
+            add_built(mut s, kind, 100 + n, model_frames(n))
+            m.packets.push(ModelPacket { kind, sent_at: now })
+        }
+        if m.packets.is_empty() { continue }
+        mark_sent(mut s, m.packets.len() - 1, now)
+        if t.pick(4) == 0 { continue }
+
+        // Ranges near the oldest that are in flight, or anywhere.
+        let marks: Vec<bool> = Vec.filled(m.packets.len(), false)
+        let first = m.packets.find_index({ p => !p.is_gone }) ?? 0
+        for _ in 0..t.uint_span(1, 6) {
+            let from = if t.bool() { std.num.min<u64>(first + t.pick(20), marks.len() - 1) } else { t.pick(marks.len()) }
+            for i in from..std.num.min<u64>(from + t.uint_span(1, 12), marks.len()) { marks[i] = true }
+        }
+        let ranges: Vec<AckRange> = []
+        for r in runs_of(marks, 0) { ranges.push(AckRange { smallest: r.start, largest: r.end - 1 }) }
+        out.clear()
+        write_ack(mut out, ranges, 0, .None) ?? return false
+        let at: u64 = 0
+        let frame = next_frame(out, mut at, .OneRtt) ?? return false
+        let .Some(.Ack { largest, ranges: walk, .. }) = frame else { return false }
+        let since = at_ms(ms.saturating_sub(t.pick(40)))
+        let acked: Vec<SentFrame> = []
+        let expected: Vec<SentFrame> = []
+        let found = take_ack(mut s, out, largest, walk, .Some(since), mut acked) ?? return false
+        if found != model_ack(mut m, marks, since, mut expected) || acked != expected { return false }
+        if found.any || t.bool() {
+            let lost: Vec<SentFrame> = []
+            let missed: Vec<SentFrame> = []
+            let result = detect_lost(mut s, threshold, delay, .Some(at_ms(0)), now, mut lost)
+            let next = model_losses(mut m, threshold, delay, now, mut missed)
+            if lost != missed || s.loss_at != next { return false }
+            if missed.is_empty() && result.span.ns != 0 { return false }
+        }
+
+        let bytes: u64 = 0
+        let eliciting: u64 = 0
+        let left: u64 = 0
+        passive = 0
+        for n in 0..m.packets.len() {
+            let p = m.packets[n]
+            if p.is_gone { continue }
+            left += 1
+            if !(p.kind is .Passive) { bytes += 100 + n }
+            if is_eliciting(p.kind) { eliciting += 1 } else { passive += 1 }
+        }
+        if s.bytes_in_flight != bytes || s.eliciting != eliciting || s.passive != passive || queue_len(s.packets) != left { return false }
+        if s.sent != left || has_eliciting(s) != (eliciting > 0) { return false }
+    }
+    true
+}
+
+test "packets sent match a list that nothing is taken out of" {
+    verify.property(seed: 260, trials: 400) { mut t => sent_matches_model(mut t) }
+}
