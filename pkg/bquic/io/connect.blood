@@ -158,16 +158,22 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
     let c = Client { driver: Driver { socket, engine: move connection }, timeout: plan.timeout }
     errdefer c.close()
     while c.driver.engine.peer() is .None {
-        check_open(c)?
+        check_connecting(c)?
         if c.driver.socket.unreachable is .Some(kind) { fail .Io(std.sys.IoError { kind, path: address.text() }) }
         wait_until(mut c.driver, if c.driver.socket.was_reached { until } else { limit })?
     }
     // The server waits for the end of our side of the handshake, and the application may not come back
     // soon.
     send_waiting(mut c.driver)?
-    check_open(c)?
+    check_connecting(c)?
     add_batch_sockets(mut c.driver.socket, address, c.driver.engine.datagram_sizes())
     c
+}
+
+/// Fails if the connection has ended before anyone could use it.
+priv fn check_connecting(c: Client) fails { Error } {
+    if c.driver.engine.close_cause() is .Some(.Tls(error)) { fail .Tls(error) }
+    check_open(c)?
 }
 
 priv fn new_connection(address: std.sys.SocketAddr, plan: Plan, max_datagram: u64) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
