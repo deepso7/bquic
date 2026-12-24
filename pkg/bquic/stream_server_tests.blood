@@ -257,7 +257,7 @@ priv fn server_can_send(one: ServerStream, credit: u64) -> bool {
     if one.stop is .Some(_) { return false }
     let written = one.output.ring.end + one.to_send
     let is_new = one.output.next < std.num.min<u64>(written, one.output.limit) && credit > 0
-    !one.output.again.is_empty() || is_new || (one.fin_due && one.output.next == written)
+    one.output.again.count > 0 || is_new || (one.fin_due && one.output.next == written)
 }
 
 /// The next stream with something to send, while 64 KiB may be in flight.
@@ -283,7 +283,7 @@ priv fn server_fills(mut s: TestServer, mut frames: std.bytes.Bytes, mut carried
         let at = s.streams.all[n].output.ring.end
         queue_data(mut s.streams.all[n].output, flow_bytes(id, at, more))
         s.streams.all[n].to_send -= more
-        let is_new = s.streams.all[n].output.again.is_empty()
+        let is_new = s.streams.all[n].output.again.count == 0
         let max = room - frames.len() - 30
         if is_new { max = std.num.min<u64>(max, s.streams.limit - s.streams.sent) }
         let start = next_to_send(s.streams.all[n].output)

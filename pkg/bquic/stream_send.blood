@@ -43,7 +43,7 @@ priv fn has_new_data(s: SendPart) -> bool { s.data.next < std.num.min<u64>(s.dat
 /// that is sent again, and the end alone, take none (RFC 9000 section 4.1).
 priv fn has_stream_frame(s: SendPart, credit: u64) -> bool {
     if s.over || s.reset is .Some(_) { return false }
-    !s.data.again.is_empty() || (credit > 0 && has_new_data(s)) || (s.fin_due && s.data.next == s.data.ring.end)
+    s.data.again.count > 0 || (credit > 0 && has_new_data(s)) || (s.fin_due && s.data.next == s.data.ring.end)
 }
 
 /// Whether to say that the peer's limit for the stream holds back data, once for each limit (RFC 9000

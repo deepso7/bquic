@@ -369,7 +369,7 @@ test "what is on its way to another host is sent again, and leaves the new path'
     n.ms += 1
     say(mut n, response((asked ?? Sent { to, len: 0, challenge: .None }).challenge), to)?
     let again: u64 = 0
-    for one in host_side(n, 0).streams.slots { for range in one.send.data.again { again += range.end - range.start } }
+    for one in host_side(n, 0).streams.slots { for range in ranges_of(one.send.data.again) { again += range.end - range.start } }
     assert again > 40 * 1100
     // What went there while it was in question is still on its way.
     let there = bytes_in_flight(host_side(n, 0).recovery)

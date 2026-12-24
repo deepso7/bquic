@@ -1,30 +1,84 @@
 namespace bquic
 
-test "a set of ranges matches an array of flags" {
-    verify.property(seed: 220, trials: 1500) { mut t =>
-        let base = if t.bool() { MAX_VARINT - 64 } else { 0 }
-        let set: Vec<ByteRange> = []
-        let model: [bool; 64] = [false; 64]
-        for _ in 0..t.uint_span(1, 40) {
-            let start = t.pick(64)
-            let end = t.uint_span(start, 64)
-            let add = t.pick(3) > 0
-            let r = ByteRange { start: base + start, end: base + end }
-            if add { add_range(mut set, r) } else { remove_range(mut set, r) }
-            for i in start..end { model[i] = add }
-            let expected: Vec<ByteRange> = []
-            for i in 0..64 {
-                if !model[i] { continue }
-                if i > 0 && model[i - 1] {
-                    let last = expected.len() - 1
-                    expected[last].end += 1
-                } else {
-                    expected.push(ByteRange { start: base + i, end: base + i + 1 })
-                }
-            }
-            if set != expected { return false }
+/// The ranges of a set, whose chunks must be as `RangeSet` says.
+priv fn ranges_of(set: RangeSet) -> Vec<ByteRange> {
+    let all: Vec<ByteRange> = []
+    for i in 0..set.chunks.len() {
+        let len = set.chunks[i].len()
+        assert len <= CHUNK_RANGES && (len > 0 || set.chunks.len() == 1)
+        if i > 0 { assert set.chunks[i - 1].len() + len > CHUNK_RANGES / 2 }
+        for r in set.chunks[i] { all.push(r) }
+    }
+    assert set.count == all.len()
+    all
+}
+
+/// The runs of `true` in `flags`, the first of which stands for offset `base`.
+priv fn runs_of(flags: Vec<bool>, base: u64) -> Vec<ByteRange> {
+    let runs: Vec<ByteRange> = []
+    for i in 0..flags.len() {
+        if !flags[i] { continue }
+        if i > 0 && flags[i - 1] {
+            let last = runs.len() - 1
+            runs[last].end += 1
+        } else {
+            runs.push(ByteRange { start: base + i, end: base + i + 1 })
         }
-        true
+    }
+    runs
+}
+
+/// Changes a set at random and compares it with an array of flags. If there are `many` ranges at first, every
+/// other flag is set.
+priv fn matches_flags(mut t: std.Tape, size: u64, many: bool, longest: u64, steps: u64) -> bool {
+    let base = if t.bool() { MAX_VARINT - size } else { 0 }
+    let set = RangeSet {}
+    let model: Vec<bool> = Vec.filled(size, false)
+    if many {
+        // From the top down, from the bottom up, or from the middle outwards.
+        let order = t.pick(3)
+        for k in 0..size / 2 {
+            let i = 2 * (if order == 0 { k } else if order == 1 { size / 2 - 1 - k } else { (size / 4 + if k % 2 == 0 { k / 2 } else { size / 2 - 1 - k / 2 }) % (size / 2) })
+            add_range(mut set, ByteRange { start: base + i, end: base + i + 1 })
+            model[i] = true
+        }
+    }
+    for _ in 0..t.uint_span(1, steps) {
+        let start = t.pick(size)
+        // Mostly short, or few would be left.
+        let end = std.num.min<u64>(start + t.pick(if t.pick(8) == 0 { longest } else { 4 }), size)
+        let add = t.pick(3) > 0
+        let r = ByteRange { start: base + start, end: base + end }
+        if add { add_range(mut set, r) } else { remove_range(mut set, r) }
+        for i in start..end { model[i] = add }
+        let expected = runs_of(model, base)
+        if ranges_of(set) != expected { return false }
+        let from = base + t.pick(size)
+        let next = next_range(set, from)
+        if next != (if expected.find_index({ e => e.end > from }) is .Some(i) { Option.Some(expected[i]) } else { Option<ByteRange>.None }) { return false }
+    }
+    true
+}
+
+test "a set of ranges matches an array of flags" {
+    verify.property(seed: 220, trials: 1500) { mut t => matches_flags(mut t, 64, false, 64, 40) }
+}
+
+test "so does one with thousands of ranges" {
+    verify.property(seed: 221, trials: 60) { mut t => matches_flags(mut t, 3000, true, 1500, 60) }
+}
+
+test "a full chunk takes another range at any place" {
+    for at in 0..=CHUNK_RANGES {
+        let set = RangeSet {}
+        let expected: Vec<ByteRange> = []
+        for i in 0..=CHUNK_RANGES {
+            let r = ByteRange { start: 2 * i, end: 2 * i + 1 }
+            expected.push(r)
+            if i != at { add_range(mut set, r) }
+        }
+        add_range(mut set, expected[at])
+        assert set.chunks.len() == 2 && ranges_of(set) == expected
     }
 }
 

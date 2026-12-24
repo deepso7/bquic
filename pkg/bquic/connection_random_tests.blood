@@ -215,8 +215,8 @@ priv fn check_sizes(mut w: Watch, c: Connection) {
     if c.recovery.unsent.len() > 100 { blame(mut w, "too many datagrams") }
     for s in 0..3 {
         if c.seen[s].ranges.len() > MAX_RECEIVED_RANGES { blame(mut w, "too many ranges to acknowledge") }
-        if c.input[s].ring.bytes.len() > MAX_CRYPTO_BUFFER || c.input[s].have.len() > 128 { blame(mut w, "too much CRYPTO data") }
-        if c.output[s].ring.bytes.len() > 16384 || c.output[s].again.len() + c.output[s].acked.len() > 200 { blame(mut w, "too much to send") }
+        if c.input[s].ring.bytes.len() > MAX_CRYPTO_BUFFER || c.input[s].have.count > 128 { blame(mut w, "too much CRYPTO data") }
+        if c.output[s].ring.bytes.len() > 16384 || c.output[s].again.count + c.output[s].acked.count > 200 { blame(mut w, "too much to send") }
         let sent = c.recovery.spaces[s]
         // Those with frames about streams are at least 25 bytes long.
         let most = 200 + c.recovery.window.size / 25
