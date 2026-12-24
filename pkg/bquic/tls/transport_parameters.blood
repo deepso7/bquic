@@ -27,8 +27,8 @@ priv const PREFERRED_ADDRESS_FIXED_LEN: u64 = 41
 @derive(Copy, Eq, Show)
 pub enum Side { Client, Server }
 
-/// Transport parameters that break RFC 9000 section 7.4 or 18. `id` says which one.
-@derive(Copy, Eq, Show)
+/// Transport parameters that break RFC 9000 section 7.4 or 18. `id` says which one, as in section 18.2.
+@derive(Copy, Eq)
 pub enum ParameterError {
     /// An ID, length or value runs past the end.
     Malformed
@@ -42,6 +42,42 @@ pub enum ParameterError {
     Missing { id: u64 }
 }
 
+impl std.Show for ParameterError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Malformed => s.push("transport parameters that can't be read")
+            .Invalid(id) => s.push("a bad value for the transport parameter ${parameter_name(id)}")
+            .Duplicate(id) => s.push("the transport parameter ${parameter_name(id)} came twice")
+            .ServerOnly(id) => s.push("the transport parameter ${parameter_name(id)}, which only a server may send")
+            .Missing(id) => s.push("the transport parameter ${parameter_name(id)} is missing")
+        }
+    }
+}
+
+/// What RFC 9000 section 18.2 calls it, or its ID in hex.
+priv fn parameter_name(id: u64) -> str {
+    match id {
+        ORIGINAL_DESTINATION_CONNECTION_ID => "original_destination_connection_id"
+        MAX_IDLE_TIMEOUT => "max_idle_timeout"
+        STATELESS_RESET_TOKEN => "stateless_reset_token"
+        MAX_UDP_PAYLOAD_SIZE => "max_udp_payload_size"
+        INITIAL_MAX_DATA => "initial_max_data"
+        INITIAL_MAX_STREAM_DATA_BIDI_LOCAL => "initial_max_stream_data_bidi_local"
+        INITIAL_MAX_STREAM_DATA_BIDI_REMOTE => "initial_max_stream_data_bidi_remote"
+        INITIAL_MAX_STREAM_DATA_UNI => "initial_max_stream_data_uni"
+        INITIAL_MAX_STREAMS_BIDI => "initial_max_streams_bidi"
+        INITIAL_MAX_STREAMS_UNI => "initial_max_streams_uni"
+        ACK_DELAY_EXPONENT => "ack_delay_exponent"
+        MAX_ACK_DELAY => "max_ack_delay"
+        DISABLE_ACTIVE_MIGRATION => "disable_active_migration"
+        PREFERRED_ADDRESS => "preferred_address"
+        ACTIVE_CONNECTION_ID_LIMIT => "active_connection_id_limit"
+        INITIAL_SOURCE_CONNECTION_ID => "initial_source_connection_id"
+        RETRY_SOURCE_CONNECTION_ID => "retry_source_connection_id"
+        _ => "0x${std.text.fmt_hex_u64(id, 1)}"
+    }
+}
+
 /// Where a server would like to be reached after the handshake (RFC 9000 section 18.2). An address family
 /// it doesn't offer has an all-zero address and port. If only one of the two is zero, that family can't be
 /// used either, but it isn't an error as long as the other one can.
@@ -53,6 +89,15 @@ pub struct PreferredAddress {
     pub ipv6_port: u16
     pub connection_id: ConnectionId
     pub stateless_reset_token: [u8; 16]
+}
+
+/// Without the token, which ends the connection for whoever knows it (RFC 9000 section 10.3).
+impl std.Show for PreferredAddress {
+    fn show(x: Self, mut s: str) {
+        let v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(x.ipv4), x.ipv4_port)
+        let v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(x.ipv6), x.ipv6_port)
+        s.push("PreferredAddress { ipv4: $v4, ipv6: $v6, connection_id: ${x.connection_id}, .. }")
+    }
 }
 
 /// One endpoint's transport parameters (RFC 9000 section 18.2). A field left out has the value an
@@ -82,6 +127,20 @@ pub struct TransportParameters {
     pub initial_source_connection_id: ConnectionId
     /// The Source Connection ID of the server's Retry, if it sent one. Servers only.
     pub retry_source_connection_id: Option<ConnectionId> = .None
+}
+
+/// Without the token, as for `PreferredAddress`.
+impl std.Show for TransportParameters {
+    fn show(x: Self, mut s: str) {
+        s.push("TransportParameters { original_destination_connection_id: ${x.original_destination_connection_id}, max_idle_timeout_ms: ${x.max_idle_timeout_ms}, ")
+        s.push("max_udp_payload_size: ${x.max_udp_payload_size}, initial_max_data: ${x.initial_max_data}, ")
+        s.push("initial_max_stream_data_bidi_local: ${x.initial_max_stream_data_bidi_local}, initial_max_stream_data_bidi_remote: ${x.initial_max_stream_data_bidi_remote}, ")
+        s.push("initial_max_stream_data_uni: ${x.initial_max_stream_data_uni}, initial_max_streams_bidi: ${x.initial_max_streams_bidi}, ")
+        s.push("initial_max_streams_uni: ${x.initial_max_streams_uni}, ack_delay_exponent: ${x.ack_delay_exponent}, max_ack_delay_ms: ${x.max_ack_delay_ms}, ")
+        s.push("disable_active_migration: ${x.disable_active_migration}, preferred_address: ${x.preferred_address}, ")
+        s.push("active_connection_id_limit: ${x.active_connection_id_limit}, initial_source_connection_id: ${x.initial_source_connection_id}, ")
+        s.push("retry_source_connection_id: ${x.retry_source_connection_id}, .. }")
+    }
 }
 
 /// Checks every limit in RFC 9000 section 18.2, and which side may send what.

@@ -17,10 +17,12 @@ pub enum Dir {
 
 /// A stream's ID, up to 2^62 - 1 (RFC 9000 section 2.1). It is only a name: holding one doesn't
 /// keep the stream open.
-@derive(Copy, Eq, Ord, Hash, Show)
+@derive(Copy, Eq, Ord, Hash)
 pub struct Stream {
     priv id: u64
 }
+
+impl std.Show for Stream { fn show(x: Self, mut s: str) { s.push("stream ${x.id}") } }
 
 /// The most streams of one kind a connection can ever have, 2^60 (RFC 9000 section 4.6).
 priv const MAX_STREAM_COUNT: u64 = 1 << 60

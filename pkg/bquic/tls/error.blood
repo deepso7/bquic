@@ -1,8 +1,8 @@
 /// Why a handshake failed, and the QUIC error that says so.
 namespace bquic.tls
 
-/// Why a handshake failed. `transport_error` is what goes in the CONNECTION_CLOSE frame.
-@derive(Copy, Eq, Show)
+/// Why a handshake failed (RFC 9001 section 4.8). `transport_error` is what goes in the CONNECTION_CLOSE frame.
+@derive(Copy, Eq)
 pub enum HandshakeError {
     /// The peer broke a TLS rule, or shares no suite, group, signature scheme or protocol with us.
     Protocol { rule: tls.Rule }
@@ -17,6 +17,22 @@ pub enum HandshakeError {
     BadTicket
     /// A ClientHello with a session ID, which asks for a mode QUIC forbids (RFC 9001 section 8.4).
     CompatibilityMode
+}
+
+impl std.Show for HandshakeError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Protocol(rule) => push_rule(mut s, rule)
+            .Certificate { fault, depth } => {
+                s.push(if depth == 0 { "the server's certificate was refused: " } else { "a certificate $depth above the server's was refused: " })
+                push_certificate_fault(mut s, fault)
+            }
+            .TransportParameters(fault) => s.push("$fault")
+            .WrongLevel => s.push("data at the wrong encryption level")
+            .BadTicket => s.push("a session ticket that QUIC forbids")
+            .CompatibilityMode => s.push("a session ID, which QUIC forbids")
+        }
+    }
 }
 
 /// The TLS alert, for a failure that is TLS's own.

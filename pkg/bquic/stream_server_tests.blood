@@ -134,10 +134,10 @@ priv fn server_opens(mut s: TestServer, dir: Dir, index: u64, len: u64) {
 priv fn server_counts(mut s: TestServer, n: u64, end: u64, size: Option<u64>) {
     let id = s.streams.all[n].id.id()
     if s.streams.all[n].final_size is .Some(known) {
-        if end > known || (size is .Some(new) && new != known) { s.faults.push("stream $id changed its size") }
+        if end > known || (size is .Some(new) && new != known) { s.faults.push("$id changed its size") }
     }
-    if s.streams.all[n].reset is .Some(_) && size is .None { s.faults.push("data after the reset of stream $id, or late") }
-    if end > s.streams.all[n].allowed { s.faults.push("stream $id is over its limit") }
+    if s.streams.all[n].reset is .Some(_) && size is .None { s.faults.push("data after the reset of $id, or late") }
+    if end > s.streams.all[n].allowed { s.faults.push("$id is over its limit") }
     if end > s.streams.all[n].highest {
         s.streams.received += end - s.streams.all[n].highest
         s.streams.all[n].highest = end

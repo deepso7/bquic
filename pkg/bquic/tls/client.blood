@@ -24,8 +24,12 @@ pub struct ClientConfig {
     pub transport_parameters: TransportParameters
 }
 
+impl std.Show for ClientConfig {
+    fn show(x: Self, mut s: str) { s.push("ClientConfig { server_name: ${x.server_name}, alpn: ${x.alpn}, transport_parameters: ${x.transport_parameters}, .. }") }
+}
+
 /// A `ClientConfig` no ClientHello can carry.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum BadClientConfig {
     /// `alpn` is empty.
     NoAlpn
@@ -36,7 +40,19 @@ pub enum BadClientConfig {
     BadTransportParameters { fault: ParameterError }
 }
 
+impl std.Show for BadClientConfig {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoAlpn => s.push("alpn must have at least one protocol")
+            .BadAlpn => push_bad_alpn(mut s)
+            .BadServerName => s.push("server_name must be from tls.ServerName.parse")
+            .BadTransportParameters(fault) => s.push("$fault")
+        }
+    }
+}
+
 /// What a completed handshake agreed and proved about the server.
+@derive(Show)
 pub struct Peer {
     pub suite: tls.CipherSuite
     pub group: tls.Group

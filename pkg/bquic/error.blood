@@ -2,7 +2,7 @@
 namespace bquic
 
 /// Why a connection was closed by QUIC itself rather than the application (RFC 9000 section 20.1).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum TransportError {
     /// Closed without an error.
     NoError
@@ -26,6 +26,32 @@ pub enum TransportError {
     Crypto { alert: u8 }
     /// A code this version doesn't define.
     Unknown { code: u64 }
+}
+
+impl std.Show for TransportError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoError => s.push("no error")
+            .InternalError => s.push("internal error")
+            .ConnectionRefused => s.push("connection refused")
+            .FlowControlError => s.push("more data than was allowed")
+            .StreamLimitError => s.push("more streams than were allowed")
+            .StreamStateError => s.push("a frame that doesn't fit the state of its stream")
+            .FinalSizeError => s.push("a stream whose final size changed")
+            .FrameEncodingError => s.push("a frame that can't be read")
+            .TransportParameterError => s.push("bad transport parameters")
+            .ConnectionIdLimitError => s.push("too many connection IDs")
+            .ProtocolViolation => s.push("a broken rule of the protocol")
+            .InvalidToken => s.push("an invalid token")
+            .ApplicationError => s.push("the application closed it during the handshake")
+            .CryptoBufferExceeded => s.push("too much handshake data at once")
+            .KeyUpdateError => s.push("a wrong key update")
+            .AeadLimitReached => s.push("a key was used too often")
+            .NoViablePath => s.push("no way to reach the peer")
+            .Crypto(alert) => push_alert(mut s, alert)
+            .Unknown(code) => s.push("unknown error $code")
+        }
+    }
 }
 
 /// The errors with a code of their own, each at the index equal to its code.

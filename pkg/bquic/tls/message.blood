@@ -269,6 +269,9 @@ priv fn push_alpn(names: Vec<str>, mut out: std.bytes.Bytes) {
 /// The most bytes a list of application protocols may take.
 priv const MAX_ALPN_LEN: u64 = 4096
 
+/// What `alpn_fits` wants, for the errors of both configs.
+priv fn push_bad_alpn(mut s: str) { s.push("each protocol in alpn must have 1 to 255 bytes, and all of them no more than $MAX_ALPN_LEN with one more for each") }
+
 /// Whether every protocol name has 1 to 255 bytes and the list fits its cap.
 priv fn alpn_fits(names: Vec<str>) -> bool {
     let total: u64 = 0

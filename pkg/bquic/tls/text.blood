@@ -1,0 +1,63 @@
+/// What errors of `tls`, which only have names, are called in ours.
+namespace bquic.tls
+
+/// Why a certificate is refused, as in "it was refused: it has expired".
+priv fn push_certificate_fault(mut s: str, fault: tls.CertError) {
+    match fault {
+        .NameMismatch => s.push("it isn't for the name that was asked for")
+        .UnknownIssuer => s.push("its issuer isn't trusted")
+        .Expired => s.push("it has expired")
+        .NotYetValid => s.push("it isn't valid yet")
+        .BadEncoding => s.push("it can't be read")
+        .BadSignature => s.push("its signature is wrong")
+        other => push_words(mut s, "$other")
+    }
+}
+
+/// How a peer broke a rule, or what it has in common with us.
+priv fn push_rule(mut s: str, rule: tls.Rule) {
+    match rule {
+        .NoApplicationProtocol => s.push("no application protocol in common")
+        .NoCommonSuite => s.push("no cipher suite in common")
+        .NoCommonSignature => s.push("no signature scheme in common")
+        .NoCommonGroup => s.push("no key exchange group in common")
+        .UnrecognizedName => s.push("no certificate for the name that was asked for")
+        .VersionDowngrade => s.push("a TLS version before 1.3")
+        .UnexpectedMessage => s.push("a message out of turn")
+        .Decode => s.push("a message that can't be read")
+        other => push_words(mut s, "$other")
+    }
+}
+
+/// Makes words of a variant's name: "path len exceeded" of `CertError.PathLenExceeded`.
+priv fn push_words(mut s: str, name: str) {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { from = i + 1 } }
+    let lower = std.text.ascii_lower_str(name)
+    for i in from..name.len() {
+        if i > from && name.byte(i) != lower.byte(i) { s.push(" ") }
+        s.push(lower[i..i + 1])
+    }
+}
+
+/// Every alert that `tls` knows (RFC 8446 section 6).
+priv const ALERTS: [tls.Alert; 20] = [
+    .CloseNotify, .UnexpectedMessage, .BadRecordMac, .RecordOverflow, .BadCertificate, .UnsupportedCertificate, .CertificateExpired,
+    .IllegalParameter, .UnknownCa, .DecodeError, .DecryptError, .ProtocolVersion, .InternalError, .HandshakeFailure, .InsufficientSecurity,
+    .CertificateRequired, .UnrecognizedName, .NoApplicationProtocol, .MissingExtension, .UnsupportedExtension,
+]
+
+/// "TLS alert 120, no application protocol".
+priv fn push_alert(mut s: str, code: u8) {
+    s.push("TLS alert $code")
+    for alert in ALERTS {
+        if alert.code() != code { continue }
+        s.push(", ")
+        push_words(mut s, "$alert")
+    }
+}
+
+// For `TransportError`: see `keys`.
+namespace bquic
+
+priv fn push_alert(mut s: str, code: u8) { bquic.tls.push_alert(mut s, code) }

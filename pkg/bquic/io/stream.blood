@@ -3,11 +3,18 @@ namespace bquic.io
 
 /// A stream's name. Holding one doesn't keep the stream open. It is only good for the client or server that it came
 /// from.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash)
 pub struct Stream {
     /// `.None` on a client, which has only one.
     priv connection: Option<bquic.ConnId>
     priv stream: bquic.Stream
+}
+
+impl std.Show for Stream {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.stream}")
+        if x.connection is .Some(id) { s.push(" of $id") }
+    }
 }
 
 /// Which of a server's connections it is on. `.None` for a stream of a client's, which has only one.

@@ -1,0 +1,69 @@
+/// What people read. The texts have to make sense where they are used, and hide what is secret.
+namespace bquic.io
+
+priv fn ended(cause: bquic.CloseCause) -> str { "${Error.Closed(cause.clone())}" }
+
+priv fn ended_by(error: bquic.TransportError, by_peer: bool) -> str { ended(.Transport { error, reason: "", by_peer }) }
+
+test "an error says how the connection ended, whatever the cause" {
+    assert ended(.Local) == "the connection ended: we closed it"
+    assert ended(.Application { code: 7, reason: "" }) == "the connection ended: the peer's application closed it with code 7"
+    assert ended_by(.StreamLimitError, true) == "the connection ended: the peer closed it: more streams than were allowed"
+    assert ended_by(.FrameEncodingError, false) == "the connection ended: we closed it: a frame that can't be read"
+    assert ended_by(.Crypto(120), true) == "the connection ended: the peer closed it: TLS alert 120, no application protocol"
+    assert ended_by(.Crypto(200), true) == "the connection ended: the peer closed it: TLS alert 200"
+    assert ended_by(.Unknown(777), true) == "the connection ended: the peer closed it: unknown error 777"
+    assert ended(.VersionNegotiation) == "the connection ended: the server doesn't speak QUIC version 1"
+    assert ended(.IdleTimeout) == "the connection ended: nothing arrived for too long"
+    assert ended(.StatelessReset) == "the connection ended: the peer no longer knows of it"
+    assert ended(.Tls(.WrongLevel)) == "the connection ended: the TLS handshake failed: data at the wrong encryption level"
+}
+
+test "the peer's reason can't pass for anything else" {
+    assert ended(.Application { code: 7, reason: "bye\nroot logged in \x1b[2J" }) == "the connection ended: the peer's application closed it with code 7, \"bye\\nroot logged in \\x1b[2J\""
+}
+
+test "an error says why TLS failed" {
+    for (error, text) in [
+        (bquic.tls.HandshakeError.Certificate { fault: .Expired, depth: 0 }, "the server's certificate was refused: it has expired"),
+        (.Certificate { fault: .PathLenExceeded, depth: 2 }, "a certificate 2 above the server's was refused: path len exceeded"),
+        (.Protocol(.NoApplicationProtocol), "no application protocol in common"),
+        (.Protocol(.BadKeyShare), "bad key share"),
+        (.TransportParameters(.Invalid(0x0a)), "a bad value for the transport parameter ack_delay_exponent"),
+        (.TransportParameters(.Duplicate(0x2ab2)), "the transport parameter 0x2ab2 came twice"),
+        (.TransportParameters(.Missing(0x0f)), "the transport parameter initial_source_connection_id is missing"),
+    ] {
+        assert "${Error.Tls(error)}" == "the TLS handshake failed: $text"
+    }
+}
+
+priv fn refused_for(fault: bquic.tls.BadServerConfig) -> str { "${Error.BadServerConfig(.Tls(fault))}" }
+
+test "an error says what is wrong with a config" {
+    assert "${Error.BadClientConfig(.Tls(.NoAlpn))}" == "the configuration can't be used: alpn must have at least one protocol"
+    assert refused_for(.NoIdentity) == "the configuration can't be used: identities must have at least one"
+    assert refused_for(.BadIdentity { index: 1, fault: .KeyMismatch }) == "the configuration can't be used: identities[1] can't be used: the key isn't the certificate's"
+    assert refused_for(.BadIdentity { index: 0, fault: .BadChain { fault: .Expired, depth: 0 } }) == "the configuration can't be used: identities[0] can't be used: a fault in its certificate: it has expired"
+}
+
+test "a stream says whose it is" {
+    let stream = bquic.remote_stream(4)
+    assert "$stream" == "stream 4" && "${on_client(stream)}" == "stream 4"
+    assert "${Stream { connection: .Some(bquic.no_connection()), stream }}" == "stream 4 of connection 0"
+}
+
+test "nothing that is printed has a secret in it" {
+    let id = bquic.tls.ConnectionId.from_bytes(b"\xab\xcd")?
+    // 77 is 0x4d. Neither is in any other field.
+    let token: [u8; 16] = [77; 16]
+    let preferred = bquic.tls.PreferredAddress { ipv4: [127, 0, 0, 1], ipv4_port: 443, ipv6: [0; 16], ipv6_port: 0, connection_id: id, stateless_reset_token: token }
+    let p = bquic.tls.TransportParameters { initial_source_connection_id: id, stateless_reset_token: .Some(token), preferred_address: .Some(preferred) }
+    let text = "$p"
+    assert text.contains("abcd") && text.contains("127.0.0.1:443") && !text.contains("77") && !text.contains("4d")
+
+    let config = server_config()?
+    let text = "$config"
+    wipe_identities(move config)
+    assert text.contains("echo") && text.contains("max_handshakes: 1000") && !text.contains("identities")
+    assert "${client_config()?}".contains("echo")
+}
