@@ -193,6 +193,17 @@ test "a request can have a time of its own" {
     } }
 }
 
+test "a request without any time left opens no stream" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        Peer.serve(bquic.RemotePlan {})
+        let c = connect("example.test:4433", usual_config()?)?
+        defer check_end(move c, [(0, "")])
+        assert failure(try c.request_within("late", 9, std.time.nanos(0))) == .Some(.Timeout)
+        assert c.open(.Bidi)?.stream.id == 0
+    } }
+}
+
 test "the loop in the docs sends and receives everything" {
     provide { Simulation } { provide { ClientSide } {
         begin_simulation()

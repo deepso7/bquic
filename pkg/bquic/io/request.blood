@@ -44,6 +44,8 @@ pub fn Client.request_within(mut c: Client, data: [u8], limit: u64, timeout: std
 /// Opens a stream as soon as the server allows it.
 priv fn open_by(mut c: Client, until: std.time.Instant) -> bquic.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
+        // A stream that was opened too late would still count towards what the server allows.
+        if instant() >= until { fail .Timeout }
         try { return c.driver.engine.open(.Bidi)? } catch {
             bquic.StreamLimit {} => wait_until(mut c.driver, until)?
             bquic.Closed {} => fail closed_error(c.driver.engine)
