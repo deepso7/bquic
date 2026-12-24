@@ -38,6 +38,38 @@ priv fn initial_keys(role: Role, dcid: bquic.tls.ConnectionId) -> SpaceKeys {
     keys
 }
 
+/// What a server needs to read a client's first Initial, and to make the rest of its Initial keys once it could.
+priv linear struct FirstKeys {
+    priv secrets: InitialSecrets
+    pub open: PacketKey
+    pub open_header: HeaderKey
+}
+
+priv fn first_keys(dcid: bquic.tls.ConnectionId) -> FirstKeys {
+    let secrets = initial_secrets(dcid.view_of())
+    let open = derive_packet_key(secrets.client)
+    let open_header = derive_header_key(secrets.client)
+    FirstKeys { secrets, open, open_header }
+}
+
+/// The same as `initial_keys` gives a server.
+priv fn complete_keys(move f: FirstKeys) -> SpaceKeys {
+    let FirstKeys { secrets, open, open_header } = f
+    let suite = secrets.server.suite()
+    let seal = derive_packet_key(secrets.server)
+    let seal_header = derive_header_key(secrets.server)
+    wipe_initial_secrets(move secrets)
+    SpaceKeys { suite, seal, seal_header, open: .Some(move open), open_header: .Some(move open_header) }
+}
+
+/// Zeroes the keys, for a packet that wasn't what it seemed.
+priv fn wipe_first_keys(move f: FirstKeys) {
+    let FirstKeys { secrets, open, open_header } = f
+    wipe_initial_secrets(move secrets)
+    end_packet_key(move open)
+    end_header_key(move open_header)
+}
+
 /// Zeroes the keys, if there are any.
 priv fn wipe_keys(move keys: Option<SpaceKeys>) {
     match move keys {

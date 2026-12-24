@@ -84,24 +84,23 @@ priv fn find_receiver(mut e: Endpoint, batch: Batch, d: u64, now: std.time.Insta
             send_reset(mut e, from, p.dcid, bytes.len())
             .None
         }
-        .Initial => accept_client(mut e, p, chunk_bytes(bytes, p.token), bytes.len(), from, now)
+        .Initial => accept_client(mut e, p, bytes, from, now)
         // A client can't have the keys for one, and 0-RTT isn't offered.
         .Handshake | .ZeroRtt => .None
     }
 }
 
-/// Makes a connection for what looks like a client's first Initial, with this token and in a datagram of `len`
-/// bytes.
-priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<u64> {
+/// Makes a connection for what looks like a client's first Initial, which starts this datagram.
+priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, datagram: [u8], from: std.sys.SocketAddr, now: std.time.Instant) -> Option<u64> {
     // RFC 9000 sections 14.1 and 7.2.
-    if len < MIN_INITIAL_DATAGRAM || p.dcid.len() < 8 { return .None }
+    if datagram.len() < MIN_INITIAL_DATAGRAM || p.dcid.len() < 8 { return .None }
     if !e.is_accepting || e.connection_count() >= e.max_connections {
         refuse_client(mut e, p, from, .ConnectionRefused)
         return .None
     }
     // Any other token is as good as none (RFC 9000 section 8.1.3): that of another server, or of this one
     // before it was started again.
-    let claim = open_token(e.keys.retries, token, p.dcid, from, now)
+    let claim = open_token(e.keys.retries, chunk_bytes(datagram, p.token), p.dcid, from, now)
     let is_proven = claim is .Some(c) && c.is_good
     let origin = origin_of(from)
     // In a flood of forged addresses nearly all are sent a Retry whatever their address has.
@@ -124,15 +123,42 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64
         return .None
     }
     if e.handshakes >= e.max_handshakes { return .None }
+    // Anything can look like an Initial, and a connection takes much longer to make than to see that it isn't one.
+    let keys = first_keys(p.dcid)
+    let found: Option<bool> = try holds_initial(mut e, datagram, from, keys)
+    if found != .Some(true) {
+        wipe_first_keys(move keys)
+        return .None
+    }
 
     let id = make_id(mut e)
     let secrets = ServerSecrets { id, reset_token: reset_token(e, id), seed: make_secret(mut e) }
     let connect_by = later(now, e.handshake_timeout)
     let first = FirstPacket { address: from, dcid: p.dcid, claim }
     // `Endpoint.new` has checked all that this could refuse.
-    let made: Option<Connection> = try server_connection(e.tls, e.parameters, e.limits, e.max_datagram, connect_by, first, secrets, now)
+    let made: Option<Connection> = try server_connection(e.tls, e.parameters, e.limits, e.max_datagram, connect_by, first, secrets, move keys, now)
     let .Some(c) = made else { return .None }
     .Some(add_connection(mut e, move c, origin, is_proven))
+}
+
+/// Whether any Initial in a datagram can be opened, as a connection made for it would. Such a connection still reads it
+/// all for itself, so this leaves the datagram as it is. Fails if it would close at once, whatever comes later in the
+/// datagram (RFC 9000 section 17.2).
+priv fn holds_initial(mut e: Endpoint, datagram: [u8], from: std.sys.SocketAddr, keys: FirstKeys) -> bool fails { TransportError } {
+    e.trial.clear()
+    e.trial.push(datagram, from)
+    e.lent.work.reader.packets.clear()
+    find_packets(mut e.lent.work.reader, e.trial, 0, LOCAL_ID_LEN)
+    for i in 0..e.lent.work.reader.packets.len() {
+        if !(e.lent.work.reader.packets[i].packet is .Protected(p) && p.kind is .Initial) { continue }
+        let .Some(h) = uncover_packet(mut e.lent.work.reader, mut e.trial, i, keys.open_header, .None) else { continue }
+        open_packet(e.lent.work.reader, e.trial, i, h, keys.open, mut e.lent.work.payload) catch {
+            OpenFailed {} => continue
+            error => fail error
+        }
+        return true
+    }
+    false
 }
 
 /// A connection ID that no other connection has.

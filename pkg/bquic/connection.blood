@@ -267,16 +267,17 @@ pub fn Connection.client(
         alpn,
         transport_parameters: bquic.tls.TransportParameters { initial_source_connection_id: local_id, ..parameters },
     }, tls_seed, wall) catch { fault => fail .Tls(fault) }
-    let c = new_connection(.Client, Path { address, validated: true }, client_handshake(move handshake), local_id, original_id, limits, idle_timeout, max_datagram, now)
+    let c = new_connection(.Client, Path { address, validated: true }, client_handshake(move handshake), initial_keys(.Client, original_id), local_id, original_id, limits, idle_timeout, max_datagram, now)
     queue_crypto(mut c, .Initial)
     c
 }
 
-/// A connection with nothing but Initial keys. `original_id` is what the client's first Initial goes to.
+/// A connection with nothing but its Initial keys. `original_id` is what the client's first Initial goes to.
 priv fn new_connection(
     role: Role,
     path: Path,
     move handshake: Handshake,
+    move initial: SpaceKeys,
     local_id: bquic.tls.ConnectionId,
     original_id: bquic.tls.ConnectionId,
     limits: Limits,
@@ -285,7 +286,7 @@ priv fn new_connection(
     now: std.time.Instant,
 ) -> Connection {
     let keys: Vec<Option<SpaceKeys>> = Vec.with_capacity(3)
-    keys.push_linear(.Some(initial_keys(role, original_id)))
+    keys.push_linear(.Some(move initial))
     keys.push_linear(.None)
     keys.push_linear(.None)
     let ids: Vec<PeerId> = Vec.with_capacity(ACTIVE_ID_LIMIT)
