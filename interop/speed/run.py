@@ -29,11 +29,13 @@ QUIET = 0.35
 LOCK = pathlib.Path("/tmp/bquic-bench.lock")
 OTHERS = {"quinn": ["speed-rust", "quinn"], "s2n-quic": ["speed-rust", "s2n"], "quic-go": ["speed-go"], "ngtcp2": ["speed-ngtcp2"]}
 
-# The task, its count, and the relay's options. Without a relay, runs go one after another.
+# The task, its count, and the relay's options. Without a relay, runs go one after another. In a crowd all clients
+# are quinn's, whatever the server.
 CASES = {
     "download": ("download", 200_000_000, None),
     "upload": ("upload", 200_000_000, None),
     "many": ("many", 5_000, None),
+    "crowd": ("crowd", 300_000, None),
     "clean": ("download", 20_000_000, ["-rtt", "40ms"]),
     "loss-0.1": ("download", 10_000_000, ["-rtt", "40ms", "-loss", "0.1"]),
     "loss-1": ("download", 3_000_000, ["-rtt", "40ms", "-loss", "1"]),
@@ -81,6 +83,10 @@ def copy_source(revision, to):
     workspace.write_text(re.sub(r"members: \[.*?\]", 'members: ["pkg/**", "speed"]', workspace.read_text(), flags=re.DOTALL))
 
 
+def client_of(case, program):
+    return OTHERS["quinn"] if CASES[case][0] == "crowd" else program
+
+
 def build(args, folder, inside):
     """Builds what is needed, and returns the start of each library's command."""
     programs = {}
@@ -93,7 +99,7 @@ def build(args, folder, inside):
     programs |= {name: OTHERS[name] for name in args.libraries if name != "bquic"}
     if not args.linux:
         quietly(["go", "build", "-o", folder / "speed-go", "."], cwd=HERE / "go")
-        if {"quinn", "s2n-quic"} & programs.keys():
+        if {"quinn", "s2n-quic"} & programs.keys() or "crowd" in args.cases:
             quietly(["cargo", "build", "--release", "--locked"], cwd=HERE / "rust", env=os.environ | {"CARGO_TARGET_DIR": str(folder / "rust")})
             shutil.copy(folder / "rust/release/speed-rust", folder)
     quietly([*inside, *(["speed-go"] if args.linux else [folder / "speed-go"]), "certificates", folder])
@@ -207,8 +213,13 @@ def show(case, results, dropped):
         if good:
             each = [run["us"] / count for run in good]
             speeds, unit = (each, "us each") if task == "many" else ([1 / us for us in each], "MB/s")
+            if task == "crowd":
+                speeds, unit = [1000 / us for us in each], "thousand/s"
             cpu = statistics.median(run["server_cpu"] for run in good)
             text = f"{statistics.median(speeds):8.1f} {unit}  ({min(speeds):.1f} to {max(speeds):.1f})  server CPU {cpu * 1000:.0f} ms"
+            if task == "crowd":
+                cores = [statistics.median(run[who] / run["us"] * 1e6 for run in good) for who in ("server_cpu", "client_cpu")]
+                text += f", {cpu * 1e6 / count:.1f} us each, {cores[0]:.2f} cores (clients {cores[1]:.1f})"
         failed = [run["error"] for run in runs if "us" not in run]
         say(f"  {name:20}{text}{f'  {len(failed)} FAILED: {failed[0]}' if failed else ''}")
     if dropped:
@@ -233,7 +244,7 @@ def compare(args, folder, inside):
             for i, (case, name) in enumerate(keys):
                 task, count, relay = CASES[case]
                 relay = relay and [*relay, "-seed", str(nth)]
-                runs.append({"program": programs[name], "task": task, "count": count, "port": args.port + 2 * i, "relay": relay})
+                runs.append({"program": programs[name], "client": client_of(case, programs[name]), "task": task, "count": count, "port": args.port + 2 * i, "relay": relay})
             batch, lost = meter.measure(runs, args.parallel if cases == relayed else 1, counts=nth > 0)
             if nth == 0:  # It only warms up.
                 continue
