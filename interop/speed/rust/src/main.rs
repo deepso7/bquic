@@ -1,23 +1,34 @@
 //! Usage: `speed-rust quinn|s2n server ADDRESS CERT.PEM KEY.PEM`, or `speed-rust quinn|s2n client ADDRESS
-//! ROOT.PEM TASK COUNT`. `interop/speed/README.md` has the tasks. Both libraries share the code that does them.
+//! ROOT.PEM TASK COUNT`. `interop/speed/README.md` has the tasks. Both libraries share the code that does them, but
+//! for `crowd`, which only quinn does.
 
 use std::{
     error::Error,
+    io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Barrier},
     time::Instant,
 };
 
 use quinn::rustls::{
-    RootCertStore,
+    self, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    task::JoinSet,
+};
 
 type Outcome<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 static BLOCK: [u8; 65536] = [7; 65536];
+
+/// The clients of a crowd, and how many of them each thread connects at a time: together few enough for a server that
+/// limits the handshakes of one address.
+const THREADS: usize = 6;
+const CLIENTS_PER_THREAD: usize = 50;
+const CONNECTING: usize = 5;
 
 /// The sending half of a stream. `shutdown` is no use, as in s2n-quic it waits for the peer.
 trait Sender: AsyncWrite + Unpin {
@@ -60,13 +71,9 @@ async fn main() -> Outcome {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["quinn", "server", address, cert, key] => serve_quinn(address.parse()?, cert, key).await,
         ["s2n", "server", address, cert, key] => serve_s2n(address.parse()?, cert, key).await,
+        ["quinn", "client", address, root, "crowd", count] => crowd(address.parse()?, root, count.parse()?),
         ["quinn", "client", address, root, task, count] => {
-            let mut roots = RootCertStore::empty();
-            roots.add(CertificateDer::from_pem_file(root)?)?;
-            let address = address.parse()?;
-            let mut endpoint = quinn::Endpoint::client(any_port(address))?;
-            endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(roots))?);
-            let mut connection = endpoint.connect(address, "localhost")?.await?;
+            let (endpoint, mut connection) = connect_quinn(address.parse()?, quinn_config(root)?).await?;
             run(&mut connection, task, count.parse()?).await?;
             connection.close(0u32.into(), b"done");
             endpoint.wait_idle().await;
@@ -81,8 +88,102 @@ async fn main() -> Outcome {
             connection.close(0u32.into());
             Ok(())
         }
-        _ => Err("usage: speed-rust quinn|s2n server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT".into()),
+        _ => Err("usage: speed-rust quinn|s2n server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many|crowd COUNT".into()),
     }
+}
+
+/// quinn's own choice.
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Offers the protocol of the servers here, and s2n-quic's own.
+fn quinn_config(root: &str) -> Outcome<quinn::ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(root)?)?;
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"speed".to_vec(), b"h3".to_vec()];
+    Ok(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?)))
+}
+
+/// Connects from a socket of its own.
+async fn connect_quinn(address: SocketAddr, config: quinn::ClientConfig) -> Outcome<(quinn::Endpoint, quinn::Connection)> {
+    let mut endpoint = quinn::Endpoint::client(any_port(address))?;
+    endpoint.set_default_client_config(config);
+    let connection = endpoint.connect(address, "localhost")?.await?;
+    Ok((endpoint, connection))
+}
+
+/// Clients on `THREADS` threads, which share `count` echoes. Each sends its next when it has the last. Once all are
+/// connected it says so and waits for a line. Then the clock runs until all are done, and they leave when the input ends.
+fn crowd(address: SocketAddr, root: &str, count: u64) -> Outcome {
+    let config = quinn_config(root)?;
+    // For the threads and this one, which meet here when all are connected, to start, when all are done, and to leave.
+    let step = &Barrier::new(THREADS + 1);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let config = config.clone();
+                scope.spawn(move || {
+                    // A runtime for all threads would have only one of them wait for sockets, which is too slow.
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                    let result = runtime.map_err(Into::into).and_then(|r| r.block_on(crowd_part(address, config, count, step)));
+                    // The others would wait for ever.
+                    result.unwrap_or_else(|error| {
+                        eprintln!("{error}");
+                        std::process::exit(1)
+                    });
+                })
+            })
+            .collect();
+        step.wait();
+        println!("connected");
+        std::io::stdin().read_line(&mut String::new())?;
+        let started = Instant::now();
+        step.wait();
+        step.wait();
+        println!("{}", started.elapsed().as_micros());
+        std::io::stdin().read_to_end(&mut Vec::new())?;
+        step.wait();
+        threads.into_iter().for_each(|t| t.join().expect("a client thread panicked"));
+        Ok(())
+    })
+}
+
+async fn crowd_part(address: SocketAddr, config: quinn::ClientConfig, count: u64, step: &Barrier) -> Outcome {
+    let echo: Arc<[u8]> = [b"e", &BLOCK[..100]].concat().into();
+    let mut clients = Vec::new();
+    while clients.len() < CLIENTS_PER_THREAD {
+        let connecting: Vec<_> = (0..CONNECTING).map(|_| tokio::spawn(connect_quinn(address, config.clone()))).collect();
+        for client in connecting {
+            let (endpoint, mut connection) = client.await??;
+            request(&mut connection, &echo, 0, 101, &mut [0; 256]).await?;
+            clients.push((endpoint, connection));
+        }
+    }
+    let each = count / (THREADS * CLIENTS_PER_THREAD) as u64;
+    step.wait();
+    step.wait();
+    let mut busy = JoinSet::new();
+    for (_, connection) in &clients {
+        let (mut connection, echo) = (connection.clone(), echo.clone());
+        busy.spawn(async move {
+            for _ in 0..each {
+                request(&mut connection, &echo, 0, 101, &mut [0; 256]).await?;
+            }
+            Outcome::Ok(())
+        });
+    }
+    while let Some(result) = busy.join_next().await {
+        result??;
+    }
+    step.wait();
+    step.wait();
+    Ok(())
 }
 
 /// Where a client binds that has to reach `peer`, on this machine or another.
@@ -92,8 +193,13 @@ fn any_port(peer: SocketAddr) -> SocketAddr {
 }
 
 async fn serve_quinn(address: SocketAddr, cert: &str, key: &str) -> Outcome {
-    let config = quinn::ServerConfig::with_single_cert(vec![CertificateDer::from_pem_file(cert)?], PrivateKeyDer::from_pem_file(key)?)?;
-    let endpoint = quinn::Endpoint::server(config, address)?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from_pem_file(cert)?], PrivateKeyDer::from_pem_file(key)?)?;
+    tls.alpn_protocols = vec![b"speed".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    let endpoint = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), address)?;
     println!("listening");
     while let Some(incoming) = endpoint.accept().await {
         tokio::spawn(async move {

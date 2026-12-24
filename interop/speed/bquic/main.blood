@@ -81,7 +81,7 @@ priv fn serve(address: str, chain: str, key: str)
                 } }
                 if !done { jobs.insert(s, move job) }
             }
-            // There is only one client. This also builds with commits whose `Stream.connection` is different.
+            // All clients leave together, once they are done. This also builds with commits whose `Stream.connection` is different.
             .Closed { .. } => jobs.clear()
             _ => {}
         }
