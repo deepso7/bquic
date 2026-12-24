@@ -20,7 +20,7 @@ priv const MAX_BATCH: u64 = 65_507
 /// fails now and then.
 priv const MAX_REFUSALS: u64 = 16
 
-/// Another socket on the same port, for batches of datagrams of one size. `bquic.io.tune` makes them. What arrives
+/// Another socket on the same port, for batches of datagrams of one size: see `tune_socket`. What arrives
 /// can come in on any of them: Linux gives it all to one, but which depends on its version. So all are read.
 priv linear struct Outlet {
     pub fd: std.os.Fd
@@ -35,12 +35,13 @@ priv struct Refusal {
     priv size: u64
 }
 
-/// A socket that exchanges datagrams with one server, or with any number of clients. Its buffers are as large as
-/// the system makes them, because only `std.os.Libc` can change that: see `bquic.io.tune`.
+/// A socket that exchanges datagrams with one server, or with any number of clients. Before the first goes out,
+/// `tune_socket` has to say how large they may be.
 priv linear struct Socket {
     priv fd: std.os.Fd
     /// Those for batches, if there are any. Wherever sockets are numbered, `fd` is 0 and these follow.
     pub outlets: Vec<Outlet>
+    pub tuning: Tuning = Tuning {}
     priv refused: Vec<Refusal> = []
     priv next_refused: u64 = 0
     /// The only one it exchanges datagrams with. `.None` for a server's.

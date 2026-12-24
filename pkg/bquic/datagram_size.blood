@@ -71,20 +71,20 @@ priv fn next_size(s: SizeSearch, size: u64) -> Option<u64> {
     if next > size { .Some(next) } else { .None }
 }
 
-/// The sizes that datagrams usually have when there is enough to send, on one path or another.
-priv fn usual_sizes(most: u64) -> Vec<u64> {
+/// The sizes that datagrams usually have when there is enough to send, on one path or another, if `max_datagram`
+/// is `most`. For a driver that can send many of one size at once.
+pub fn datagram_sizes(most: u64) -> Vec<u64> {
+    let largest = new_search(most).most
     let out: Vec<u64> = []
-    for size in [BASE_DATAGRAM, TUNNEL_DATAGRAM, ETHERNET_DATAGRAM, most] {
-        if size <= most && !out.contains(size) { out.push(size) }
+    for size in [BASE_DATAGRAM, TUNNEL_DATAGRAM, ETHERNET_DATAGRAM, largest] {
+        if size <= largest && !out.contains(size) { out.push(size) }
     }
     out
 }
 
-/// Those of a connection, for a driver that can send many datagrams of one size at once.
-pub fn Connection.datagram_sizes(c: Connection) -> Vec<u64> { usual_sizes(c.sizes.most) }
-
-/// Those of all connections.
-pub fn Endpoint.datagram_sizes(e: Endpoint) -> Vec<u64> { usual_sizes(new_search(e.max_datagram).most) }
+/// Has no connection that starts from now on send datagrams of more than `most` bytes, or 1200 if that is more. For a
+/// driver that learns this only once it has a socket.
+pub fn Endpoint.limit_datagrams(mut e: Endpoint, most: u64) { e.max_datagram = std.num.min<u64>(e.max_datagram, most) }
 
 /// What to try once a probe of `lost` bytes was lost.
 priv fn smaller_size(lost: u64) -> u64 {

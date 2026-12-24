@@ -47,16 +47,24 @@ pub linear struct Server {
 /// If the machine has several addresses, listen on the one that clients use. Otherwise the system chooses
 /// where replies come from, and clients ignore those from another address than they asked.
 pub fn listen(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Native }
+    fails { Error } {
+    provide { SocketOptions.System } { listen_with(address, move config)? }
+}
+
+priv fn listen_with(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions }
     fails { Error } {
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
     // `config` has to be used up in any case.
     let is_seeded = try fill_seed(mut seed)
+    let wanted = config.max_datagram
     let engine = bquic.Endpoint.new(move config, seed) catch { error => fail .BadServerConfig(error) }
     errdefer engine.wipe()
     is_seeded?
     let socket = bind_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
+    engine.limit_datagrams(tune_socket(mut socket, address, wanted))
     let port = std.sys.Net.local_port(socket.fd) ?? address.port()
     Server { driver: Driver { socket, engine }, address: address.with_port(port) }
 }
@@ -200,19 +208,8 @@ pub fn Server.retry_count(v: Server) -> u64 { v.driver.engine.retry_count() }
 /// Where the server listens.
 pub fn Server.address(v: Server) -> std.sys.SocketAddr { v.address }
 
-/// The sizes that datagrams usually have when there is much to send, on one path or another. For `bquic.io.tune`.
-pub fn Server.datagram_sizes(v: Server) -> Vec<u64> { v.driver.engine.datagram_sizes() }
-
-/// Hands over a socket that sends batches: the system splits what is written to it into datagrams of `size` bytes,
-/// and it has the same address as `socket`. For `bquic.io.tune`, which makes such sockets on Linux.
-pub fn Server.add_batch_socket(mut v: Server, move fd: std.os.Fd, size: u64) needs { std.sys.Net, std.sys.Poll } { add_outlet(mut v.driver.socket, move fd, size) }
-
-/// How many of those there are.
-pub fn Server.batch_socket_count(v: Server) -> u64 { v.driver.socket.outlets.len_linear() }
-
-/// The UDP socket, for options that `std.sys.Net` has no call for. `bquic.io.tune` sets those that matter for speed.
-/// Don't read, write or connect it. There can be more beside it, for batches, which options set here don't reach.
-pub fn Server.socket(v: Server) -> view std.os.Fd { v.driver.socket.fd }
+/// What the system granted to the socket.
+pub fn Server.tuning(v: Server) -> Tuning { v.driver.socket.tuning }
 
 /// Has a client acknowledge something, which puts off the idle timeout on both sides.
 pub fn Server.ping(mut v: Server, connection: bquic.ConnId) { let _ = v.driver.engine.with(connection) { mut c => c.ping() } }

@@ -32,7 +32,7 @@ priv const HEAD_START_NS: u64 = 1_000_000_000
 /// The system's resolver can't be interrupted, so a slow one can make this take longer than it should.
 /// `connect_addr` does without it.
 pub fn connect(address: str, move config: Config) -> Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
     let until = time_limit(config.timeout)
     let (host, port) = split_address(address) ?? fail .BadAddress(address.clone())
@@ -46,17 +46,19 @@ pub fn connect(address: str, move config: Config) -> Client
         addresses = alternate_families(std.sys.SocketAddr.from_dns(found, port) ?? fail .Dns(.NotFound(host.clone())))
         if addresses.is_empty() { fail .Dns(.NotFound(host)) }
     }
-    connect_any(move addresses, new_plan(name, move config)?, until)?
+    let plan = new_plan(name, move config)?
+    provide { SocketOptions.System } { connect_any(move addresses, plan, until)? }
 }
 
 /// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
 /// address.
 pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: Config) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
     let until = time_limit(config.timeout)
     let server_name = tls.ServerName.parse(name) ?? fail .BadAddress(name.clone())
-    connect_any([address], new_plan(server_name, move config)?, until)?
+    let plan = new_plan(server_name, move config)?
+    provide { SocketOptions.System } { connect_any([address], plan, until)? }
 }
 
 /// Splits `host:port`, and takes the brackets off an IPv6 address.
@@ -114,7 +116,7 @@ priv fn new_plan(name: tls.ServerName, move config: Config) -> Plan needs { std.
 
 /// Tries the addresses in turn.
 priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: std.time.Instant) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions }
     fails { Error } {
     let head_start = HEAD_START_NS
     let i: u64 = 0
@@ -144,10 +146,11 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
 
 /// Connects to a server that answers by `limit`, and is done by `until`.
 priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Instant, until: std.time.Instant) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions }
     fails { Error } {
     let socket = open_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
-    let connection = new_connection(address, plan) catch { error => {
+    let most = tune_socket(mut socket, address, plan.max_datagram)
+    let connection = new_connection(address, plan, most) catch { error => {
         close_socket(move socket)
         fail error
     } }
@@ -165,7 +168,7 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
     c
 }
 
-priv fn new_connection(address: std.sys.SocketAddr, plan: Plan) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn new_connection(address: std.sys.SocketAddr, plan: Plan, max_datagram: u64) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
     fill_seed(mut seed)?
@@ -175,7 +178,7 @@ priv fn new_connection(address: std.sys.SocketAddr, plan: Plan) -> bquic.Connect
         alpn: plan.alpn.clone(),
         idle_timeout: plan.idle_timeout,
         limits: plan.limits,
-        max_datagram: plan.max_datagram,
+        max_datagram,
     }
     bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadConfig(error) }
 }

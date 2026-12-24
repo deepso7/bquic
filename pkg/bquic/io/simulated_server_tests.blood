@@ -218,7 +218,7 @@ priv layer SharedPoll: std.sys.Poll needs { std.sys.Poll, std.sim.NetCtrl, std.s
 /// All of it. Call `begin_simulation` first.
 priv bundle Simulation = {
     std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv,
-    std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Peer.Simulated,
+    std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Peer.Simulated, Native,
 }
 
 /// What the client uses of it, to be provided inside.
