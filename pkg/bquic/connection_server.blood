@@ -8,7 +8,7 @@ namespace bquic
 pub enum RetryPolicy {
     /// While half of the places for handshakes are taken: `ServerConfig.max_handshakes`, or what
     /// `max_connections` leaves. The other half is then only for clients that came back, so that a flood of
-    /// packets with forged addresses can't have it.
+    /// packets with forged addresses can't have it. If there is only one place, that is always for those.
     WhenBusy
     /// Every time. No key exchange or signature is ever computed for a forged address.
     Always

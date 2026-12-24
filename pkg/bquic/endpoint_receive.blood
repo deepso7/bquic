@@ -138,8 +138,10 @@ priv fn offer_version(mut e: Endpoint, to: std.sys.SocketAddr, dcid: [u8], scid:
 
 /// Tells the sender of a 1-RTT packet that its connection is gone (RFC 9000 section 10.3). The answer is
 /// shorter, so that two endpoints can't go on answering each other (section 10.3.3).
+///
+/// What asks for one can be 22 bytes long, and other answers take 1200. So half of `MAX_LOOSE` is kept for those.
 priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: ConnectionId, received: u64) {
-    if received <= MIN_RESET_LEN || e.loose.items.len() >= MAX_LOOSE { return }
+    if received <= MIN_RESET_LEN || e.loose.items.len() >= MAX_LOOSE / 2 { return }
     let len = std.num.min<u64>(received - 1, RESET_LEN)
     let noise = make_secret(mut e)
     let at = e.loose.bytes.len()

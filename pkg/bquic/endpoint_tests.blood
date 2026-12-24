@@ -658,7 +658,7 @@ test "answers to strangers don't pile up" {
         batch.bytes.push_bytes(Vec.filled(100, 0x41u8))
     }
     n.server.receive(mut batch, at_ms(0))
-    assert server_says_now(mut n).len() == MAX_LOOSE
+    assert server_says_now(mut n).len() == MAX_LOOSE / 2
 }
 
 test "a ClientHello in two datagrams, in either order and with other clients in between" {
