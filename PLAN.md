@@ -1,8 +1,8 @@
-# bquic plan
+# bquic's design
 
 QUIC v1 in pure Blood: a sans-I/O engine, plus a small UDP driver so ordinary programs never see the engine's loop.
 
-Status: plan only. Blood 0.0.20, pre-alpha. Blood's crypto is unaudited, so bquic is experimental too.
+Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and its crypto is unaudited, so bquic is experimental too.
 
 ## Goals
 
@@ -109,7 +109,7 @@ There are no separate reset or stop events, so a handler that only knows how to 
 
 So handlers loop until they make no progress, as `echo` does. Nothing fires repeatedly while nothing changes, and idle streams aren't woken. At most one of each is queued per stream, so the queue is bounded.
 
-A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` it also carries its `bquic.ConnId`, which is what `open`, `disconnect`, `alpn` and `stats` take on a server.
+A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` it also carries its `bquic.ConnId`. On a server, whatever is about one connection and not one stream takes that, such as `open` and `disconnect`.
 
 ### Time, cancellation, closing
 
@@ -168,17 +168,10 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 - **Windows** start at 1 MiB for a stream and 4 MiB for a connection, and the buffer for sending on a stream at 1 MiB. A window doubles when all of it is read in less than two round trips, counting the shortest seen, so that a queue which the window itself causes doesn't make it grow. A send buffer grows to twice what may be in flight, and shrinks when it is empty. `Limits.max_window`, 8 MiB, ends this for a stream, and one and a half times that for a connection. A peer can bring about growth by acknowledging late, so all connections of a server share `ServerConfig.max_growth`, 256 MiB. Without any of that left, they work as at the start.
 - **The socket** is tuned before anything is sent: large buffers, Don't Fragment, and more sockets for batches on Linux. `std` can't set those options, so `bquic.io` has an `extern service` of its own, `Native`, with `setsockopt` and `getsockopt`. Only `listen`, `connect` and `connect_addr` need it. Whoever depends on `bquic.io` has to write `allow_ffi: true`, and `provide { bquic.io.Native }` in `main`. It was a package of its own once, `bquic.io.tune`, so that nobody had to. But then the call is easy to forget, and without it datagrams can't safely grow. Nothing here fails: `tuning` says what was granted.
 - **Simulated networks** make up the numbers of their sockets, which the system may have given to files. `std.sys.Net.native_fd` knows which sockets are the system's, and options are only set on those. Others count as not splitting anything, so that datagrams grow there as on a real network.
-- **Batches.** Linux splits a long write into datagrams of a size that is set for the socket (UDP_SEGMENT). So `bquic.io` opens another socket on the same port for each size in use: 1200, 1232, 1452 and `max_datagram`. Everything else goes through the first one, which has no such size, because one would harm it: longer datagrams would be split, Linux before 6.14 refuses even short ones to a peer whose link is smaller than the size, unless that was fixed later as in Debian's 6.1 and 6.12, and 6.1 and 6.8 refuse all of them on a device that can't compute checksums. If a batch is refused, its datagrams go out one by one, and the driver remembers the last 16 peers and sizes for which that was so. Linux gives what arrives to one of the sockets, so all are read. So on Linux a client takes four file descriptors, or five with a larger `max_datagram`, and a server as many however many clients it has. If the process has no more to give, the client does with fewer.
+- **Batches.** Linux splits a long write into datagrams of a size that is set for the socket (UDP_SEGMENT). So `bquic.io` opens another socket on the same port for each size in use: 1200, 1232, 1452 and `max_datagram`. Everything else goes through the first one, which has no such size, because one would harm it: longer datagrams would be split, Linux before 6.14 refuses even short ones to a peer whose link is smaller than the size, unless that was fixed later as in Debian's 6.1 and 6.12, and 6.1 and 6.8 refuse all of them on a device that can't compute checksums. If a batch is refused, its datagrams go out one by one, and the driver remembers the last 16 peers and sizes for which that was so. Linux gives what arrives to one of the sockets, so all are read. So with the default `max_datagram` a client on Linux has four sockets, and with a larger one five. The poller takes one more file descriptor, and another once there is a waker or a wait inside a `scope`. A server takes as many, however many clients it has. If the process has no more to give, the client does with fewer.
 - **Datagram size.** It starts at 1200 bytes, and grows to what the path carries, the peer takes and `max_datagram` allows, which is 1452 unless it is set. See [Datagram size](#datagram-size).
 - **Fairness.** The driver reads until the socket is empty or it hits a per-turn limit, then sends.
 - `Connection` is `linear`, because the TLS key types in `pkg/tls` are. Hash keys come from the seed through `SecureMap.with_key`.
-
-**Tested on 0.0.19, with stand-ins for the QUIC engine:**
-
-- Over real loopback UDP: the client, the echo server, `request`, `TooLarge`, `next_within` timing out, a stop through a waker from another task, and a timed-out `request` leaving other events in order.
-- Event rules: 500 random mixes of data, credit and polling, plus a finish with no room to write, a finish with `Writable` already queued, an event handled after finish, and a reset or stop arriving while blocked or idle.
-- `sent`: 200 random blocked-socket runs keep order, stay within the window and record true send times; 500 runs with failing sends reuse no number and lose no data; an unreachable peer is retried by timer. A peer close while blocked sends nothing more.
-- Linear connections in a `Vec` found through `SecureMap`, and `pkg/tls` key functions called from an outside package.
 
 ## Datagram size
 
@@ -280,7 +273,7 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 
 An idle server connection takes 13 KB. Nothing is allocated for a packet once a connection is warm.
 
-**Against `pkg/quic`** (ngtcp2 and OpenSSL), both in one Linux container on that machine, with 1200-byte datagrams, measured before CUBIC:
+**Against `pkg/quic`** (ngtcp2 and OpenSSL), both in one Linux container on that machine, with 1200-byte datagrams, and NewReno in bquic, which had no CUBIC yet:
 
 | | bquic | `pkg/quic` |
 |---|---|---|
@@ -324,11 +317,11 @@ What didn't help: pacing at twice the window per RTT in slow start instead of 5/
 
 ## TLS
 
-Depend on `pkg/tls` for its public parts: key schedule, hashes, certificate checks, identities and signing. Write our own handshake, `bquic.tls`, adapting its MIT-licensed message code and keeping the notice. `pkg/tls` can't be used directly: it only speaks TLS records, keeps traffic secrets private and rejects the transport parameters extension.
+We depend on `pkg/tls` for its public parts: key schedule, hashes, certificate checks, identities and signing. The handshake is our own, `bquic.tls`, with message code adapted from `pkg/tls` under its MIT license. `pkg/tls` can't be used directly: it only speaks TLS records, keeps traffic secrets private and rejects the transport parameters extension.
 
-While adapting: send an empty legacy session ID, no ChangeCipherSpec, treat a TLS KeyUpdate as an error, ignore session tickets, and fail if no ALPN is agreed.
+What differs in QUIC: the legacy session ID is empty, there is no ChangeCipherSpec, a TLS KeyUpdate is an error, session tickets are ignored, and the handshake fails if no ALPN is agreed.
 
-The repo doesn't take outside PRs, so we'll suggest a QUIC mode and a public AES block in an issue, and drop our copies if they land.
+If Blood gets a QUIC mode in `pkg/tls` and a public AES block, our copies can go.
 
 ## Milestones
 
@@ -341,11 +334,9 @@ The repo doesn't take outside PRs, so we'll suggest a QUIC mode and a public AES
 | 5 | Server handshake, `Endpoint`, Version Negotiation, amplification limit | bquic talks to itself, `pkg/quic` and quinn in both roles, and passes milestone 2's drop tests as a server; the echo example passes with slow readers |
 | 6 | Speed: allocations, batching, copies | Engine benchmarked against `pkg/quic`'s engine, and separately over UDP, with 1 to 16 packets per group and many connections |
 
-Milestones 1 and 2 decide whether to go on.
-
 ## Later
 
-In rough order: datagrams, HTTP/3, interop runner.
+In rough order: datagrams, HTTP/3, the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
 
 HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
 
