@@ -168,11 +168,11 @@ test "places come back, however a connection ends" {
                     assert there == Crowd { proven: 1 } && start(mut n, 9, at, true) is .Refused
                     continue
                 }
-                .ClientCloses => n.guests[0].c.close(0, "", now)
-                .ServerCloses => n.server.with(n.host.connected[0]) { mut c => c.close(0, "", now) }
+                .ClientCloses => n.guests[0].c.disconnect(0, "", now)
+                .ServerCloses => n.server.with(n.host.connected[0]) { mut c => c.disconnect(0, "", now) }
                 .Stop => {
                     n.server.stop_accepting(now)
-                    n.server.with(n.host.connected[0]) { mut c => c.close(0, "", now) }
+                    n.server.with(n.host.connected[0]) { mut c => c.disconnect(0, "", now) }
                 }
                 .StopInHandshake => n.server.stop_accepting(now)
                 .Refusal | .Timeout => {}
@@ -368,7 +368,7 @@ test "a client that moves to an address at its limit isn't turned away, and coun
     assert is_moved && is_one_each && n.server.crowds.len() == 2 && n.server.turned_away_count() == 0
     assert start(mut n, 8, host(1, 1), true) is .Refused && start(mut n, 9, host(2, 1), true) is .Refused
     // When it goes, the place it started from is free, and the other isn't.
-    n.guests[0].c.close(0, "", at_ms(n.ms))
+    n.guests[0].c.disconnect(0, "", at_ms(n.ms))
     pass_time(mut n, 5000)
     assert start(mut n, 9, host(2, 1), true) is .Refused && start(mut n, 8, host(1, 1), true) is .LetIn && is_sound(mut n)
 }

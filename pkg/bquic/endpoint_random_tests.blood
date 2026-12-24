@@ -129,7 +129,7 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, Ba
     for i in 0..400 {
         let k = t.pick(clients)
         match t.pick(20) {
-            1 => if n.guests[k].c.is_confirmed() { rebind(mut n, k, i) }
+            1 => if n.guests[k].c.stats().confirmed { rebind(mut n, k, i) }
             2 => n.guests[k].c.update_keys()
             3 => for id in n.server.open_connections() { n.server.with(id) { mut c => c.update_keys() } }
             4 => for id in n.server.open_connections() { n.server.with(id) { mut c => c.ping() } }
@@ -262,10 +262,10 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
                 if !noise.is_empty() { arrive(mut n, [Flying { at: 0, client: 0, to_server: true, address: some_address(t.pick(9)), bytes: noise }]) }
             }
             13 => n.ms += t.pick(20_000)
-            14 => n.guests[k].c.close(t.pick(9), "", at_ms(n.ms))
+            14 => n.guests[k].c.disconnect(t.pick(9), "", at_ms(n.ms))
             15 => for id in n.server.open_connections() {
                 let now = at_ms(n.ms)
-                n.server.with(id) { mut c => if t.pick(4) == 3 { c.close(1, "", now) } else { c.update_keys() } }
+                n.server.with(id) { mut c => if t.pick(4) == 3 { c.disconnect(1, "", now) } else { c.update_keys() } }
             }
             16 => for id in n.server.open_connections() {
                 n.server.with(id) { mut c => for d in [Dir.Bidi, .Uni] {

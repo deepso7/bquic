@@ -48,7 +48,7 @@ pub struct ClientConfig {
 @derive(Copy, Eq)
 pub enum BadClientConfig {
     /// Something about the server's name or the protocols.
-    Tls { fault: bquic.tls.BadConfig }
+    Tls { fault: bquic.tls.BadClientConfig }
     /// A limit or timeout.
     Limits { fault: BadLimit }
 }
@@ -65,7 +65,7 @@ impl std.Show for BadClientConfig {
 /// Why a connection ended.
 @derive(Eq, Show)
 pub enum CloseCause {
-    /// We called `close`.
+    /// We closed it, with `disconnect`, or in `bquic.io` also with `shutdown` or `close`.
     Local
     /// The peer's application closed it, with a code of its own. Of the reason, here and below, the first 256
     /// bytes are kept.
@@ -98,6 +98,23 @@ pub enum Event {
     StreamsAvailable { dir: Dir }
     /// Nothing more will be exchanged. `deadline` may still ask for time, to deal with late packets.
     Closed { cause: CloseCause }
+}
+
+/// How a connection is doing.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// How many datagrams went out, or failed to.
+    pub datagrams_sent: u64
+    /// How many came in, readable or not.
+    pub datagrams_received: u64
+    /// How many bytes were sent and are neither acknowledged nor lost.
+    pub in_flight: u64
+    /// Whether the handshake is confirmed (RFC 9001 section 4.1.2).
+    pub confirmed: bool
+    /// How often both sides have changed to new keys (RFC 9001 section 6).
+    pub key_updates: u64
+    /// The size of a full datagram, which grows once a probe has shown that the path carries more.
+    pub datagram_size: u64
 }
 
 /// Where a connection is in its life (RFC 9000 section 10.2).
@@ -326,17 +343,17 @@ pub fn Connection.client_info(c: Connection) -> Option<view bquic.tls.ClientInfo
 /// Where the peer is. A client that is behind a NAT can move (RFC 9000 section 9).
 pub fn Connection.peer_address(c: Connection) -> std.sys.SocketAddr { c.path.address }
 
-/// Whether the server has confirmed the handshake (RFC 9001 section 4.1.2).
-pub fn Connection.is_confirmed(c: Connection) -> bool { c.confirmed }
-
-/// How many bytes were sent and are neither acknowledged nor lost.
-pub fn Connection.in_flight(c: Connection) -> u64 { bytes_in_flight(c.recovery) }
-
-/// How many datagrams were sent, and how many came in, readable or not.
-pub fn Connection.datagrams(c: Connection) -> (u64, u64) { (c.datagrams_sent, c.datagrams_received) }
-
-/// The size of a full datagram, which grows once a probe has shown that the path carries more.
-pub fn Connection.datagram_size(c: Connection) -> u64 { c.recovery.window.datagram }
+/// How the connection is doing.
+pub fn Connection.stats(c: Connection) -> Stats {
+    Stats {
+        datagrams_sent: c.datagrams_sent,
+        datagrams_received: c.datagrams_received,
+        in_flight: bytes_in_flight(c.recovery),
+        confirmed: c.confirmed,
+        key_updates: c.updates.opening,
+        datagram_size: c.recovery.window.datagram,
+    }
+}
 
 /// Sends a PING once the handshake is complete, which the peer must acknowledge. It puts off the
 /// idle timeout on both sides (RFC 9000 section 10.1.2).
@@ -349,9 +366,6 @@ pub fn Connection.ping(mut c: Connection) { c.ping = true }
 /// A PING tells the peer of it, if nothing else does. There is no need to call this: keys are changed in
 /// time, and when the peer does it.
 pub fn Connection.update_keys(mut c: Connection) { c.update_asked = true }
-
-/// How often both sides have changed to new 1-RTT keys.
-pub fn Connection.key_updates(c: Connection) -> u64 { c.updates.opening }
 
 /// When to call `expire`, if nothing else happens first. `.None` means the connection is over.
 ///
@@ -454,7 +468,7 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
     check_black_hole(mut c)
 }
 
-/// Zeroes every key and secret, and frees the connection. Nothing is sent: `close` it first and
+/// Zeroes every key and secret, and frees the connection. Nothing is sent: `disconnect` it first and
 /// `transmit` once, or the peer has to wait for its idle timeout.
 pub fn Connection.wipe(move c: Connection) {
     let Connection { handshake, keys, updates, .. } = c

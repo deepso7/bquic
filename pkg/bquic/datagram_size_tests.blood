@@ -34,7 +34,7 @@ test "the search finds what a path carries, and takes no loss of its probes for 
         let n = sized_net(limit, most)?
         defer wipe_net(move n)
         assert send_much(mut no_chance(), mut n, 3_000_000)? == []
-        assert (n.guests[0].c.datagram_size(), n.too_large) == (found, lost)
+        assert (n.guests[0].c.stats().datagram_size, n.too_large) == (found, lost)
         let r = n.guests[0].c.recovery
         assert r.period == 0 && r.window.threshold == std.u64.MAX && r.patience == Patience {}
     }
@@ -50,7 +50,7 @@ test "after a loss only a size that fits nearly everywhere is tried" {
     while n.too_large == 0 { step(mut t, mut n) }
     n.weather.limit = std.u64.MAX
     pass_time(mut n, 5000)
-    assert n.guests[0].c.datagram_size() == 1232
+    assert n.guests[0].c.stats().datagram_size == 1232
 }
 
 test "sizes that were too large are tried again after ten minutes, and not before" {
@@ -58,23 +58,23 @@ test "sizes that were too large are tried again after ten minutes, and not befor
     defer wipe_net(move n)
     send_much(mut no_chance(), mut n, 3_000_000)?
     let lost = n.too_large
-    let size = n.guests[0].c.datagram_size()
+    let size = n.guests[0].c.stats().datagram_size
     assert lost == 1 && size == 1232
     // The path has become better, but nobody knows.
     n.weather.limit = 1452
     pass_time(mut n, 500_000)
     send_much(mut no_chance(), mut n, 1_000_000)?
-    assert n.guests[0].c.datagram_size() == size
+    assert n.guests[0].c.stats().datagram_size == size
     pass_time(mut n, 100_000)
     send_much(mut no_chance(), mut n, 1_000_000)?
-    assert n.guests[0].c.datagram_size() == 1452 && n.too_large == lost
+    assert n.guests[0].c.stats().datagram_size == 1452 && n.too_large == lost
 }
 
 test "a connection with little to say sends no probes" {
     let n = sized_net(1200, 1452)?
     defer wipe_net(move n)
     for _ in 0..50 { assert send_much(mut no_chance(), mut n, 1000)? == [] }
-    assert n.too_large == 0 && n.guests[0].c.sizes.asked is .None && n.guests[0].c.datagram_size() == 1200
+    assert n.too_large == 0 && n.guests[0].c.sizes.asked is .None && n.guests[0].c.stats().datagram_size == 1200
 }
 
 test "a path that shrinks midway costs little time, and its new limit is found" {
@@ -82,13 +82,13 @@ test "a path that shrinks midway costs little time, and its new limit is found" 
         let n = sized_net(first, first)?
         defer wipe_net(move n)
         assert send_much(mut no_chance(), mut n, 1_000_000)? == []
-        assert n.guests[0].c.datagram_size() == first
+        assert n.guests[0].c.stats().datagram_size == first
         n.weather.limit = second
         let start = n.ms
         assert send_much(mut no_chance(), mut n, 200_000)? == []
         // It takes two probe timeouts to notice, of 65 ms and more.
-        assert n.ms < start + 1500 && n.guests[0].c.datagram_size() <= second
-        assert send_much(mut no_chance(), mut n, 1_000_000)? == [] && n.guests[0].c.datagram_size() == found
+        assert n.ms < start + 1500 && n.guests[0].c.stats().datagram_size <= second
+        assert send_much(mut no_chance(), mut n, 1_000_000)? == [] && n.guests[0].c.stats().datagram_size == found
     }
 }
 
@@ -104,7 +104,7 @@ test "a path that carries probes but not data costs little more than one of 1200
         n.guests[0].c.write(s, Vec.filled(200_000, 1u8))?
         n.guests[0].c.finish(s)
         for _ in 0..5000 {
-            let size = n.guests[0].c.datagram_size()
+            let size = n.guests[0].c.stats().datagram_size
             if size < before { falls += 1 }
             before = size
             n.weather.limit = if size == 1200 { 1452 } else { 1200 }
@@ -116,7 +116,7 @@ test "a path that carries probes but not data costs little more than one of 1200
     // It is worth another try after a minute, but only once.
     pass_time(mut n, 60_000)
     n.weather.limit = 1452
-    assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.datagram_size() == 1452
+    assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.stats().datagram_size == 1452
 }
 
 test "a queue that overflows now and then doesn't keep datagrams small" {
@@ -124,7 +124,7 @@ test "a queue that overflows now and then doesn't keep datagrams small" {
     defer wipe_net(move n)
     let t = no_chance()
     for _ in 0..10 {
-        assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.datagram_size() == 1452
+        assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.stats().datagram_size == 1452
         // A burst of large packets is lost, and a small one after it isn't.
         let s = n.guests[0].c.open(.Uni)?
         n.guests[0].c.write(s, Vec.filled(1400 * 8, 1u8))?
@@ -149,7 +149,7 @@ test "when nothing gets through for a while, datagrams are soon as large as befo
     pass_time(mut n, 400)
     n.weather.limit = 1452
     assert run_net(mut t, mut n, 5000) == []
-    assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.datagram_size() == 1452
+    assert send_much(mut t, mut n, 200_000)? == [] && n.guests[0].c.stats().datagram_size == 1452
 }
 
 test "random loss seldom keeps datagrams small" {
@@ -170,7 +170,7 @@ priv fn size_after_loss(mut t: std.Tape, percent: u64, limit: u64) -> u64
     defer wipe_net(move n)
     n.weather.drop = percent
     if !send_much(mut t, mut n, 2_000_000)?.is_empty() { return 0 }
-    n.guests[0].c.datagram_size()
+    n.guests[0].c.stats().datagram_size
 }
 
 test "a peer's max_udp_payload_size is never exceeded" {
@@ -188,7 +188,7 @@ test "a peer's max_udp_payload_size is never exceeded" {
             for size in pass_on(mut p.client, mut p.server, 1000 + 50 * i)? { largest = std.num.max<u64>(largest, size) }
             acknowledge_all(mut p)?
         }
-        assert largest == expected && p.client.datagram_size() == expected && p.client.is_all_delivered()
+        assert largest == expected && p.client.stats().datagram_size == expected && p.client.is_all_delivered()
         // A driver has to know that size to send batches of it.
         assert p.client.datagram_sizes().contains(expected)
     }
@@ -204,7 +204,7 @@ test "a server's datagrams grow too, as far as its configuration allows" {
         n.weather.limit = 6000
         join(mut n, App { served: 1 }, Limits {}, 0)?
         assert run_net(mut no_chance(), mut n, 5000) == []
-        let size = host_side(n, 0).datagram_size()
+        let size = host_side(n, 0).stats().datagram_size
         assert size == expected
     }
 }
@@ -230,7 +230,7 @@ test "a client that moves to a smaller path is asked in 1200 bytes, and the sear
                     n.weather.limit = 1280
                     n.ledgers[1].proven = true
                     // Nothing that is known of the other host's path holds here.
-                    if other_host { assert host_side(n, 0).datagram_size() == 1200 }
+                    if other_host { assert host_side(n, 0).stats().datagram_size == 1200 }
                 } else {
                     for a in n.air { if !a.to_server && a.address == new_address(other_host) { assert a.bytes.len() <= 1200 } }
                 }
@@ -238,11 +238,11 @@ test "a client that moves to a smaller path is asked in 1200 bytes, and the sear
             if is_settled(n) || !step(mut t, mut n) { break }
         }
         assert is_valid && is_settled(n) && n.faults == [] && n.host.faults == []
-        assert host_side(n, 0).datagram_size() <= 1280 && n.guests[0].c.datagram_size() <= 1280
+        assert host_side(n, 0).stats().datagram_size <= 1280 && n.guests[0].c.stats().datagram_size <= 1280
     }
 }
 
-priv fn host_side_size(n: TestNet) -> u64 { if n.server.connection_count() == 0 { 0 } else { host_side(n, 0).datagram_size() } }
+priv fn host_side_size(n: TestNet) -> u64 { if n.server.connection_count() == 0 { 0 } else { host_side(n, 0).stats().datagram_size } }
 
 /// A lost size probe, between packets that are lost at the same time or not.
 priv fn send_probe(mut r: Recovery, ms: u64) {
@@ -440,7 +440,7 @@ test "a size isn't used if the window has become too small for it" {
         p.client.sizes = SizeSearch { asked: .Some(9000), asked_in: 50, ..new_search(9000) }
         p.client.recovery.window.size = window
         take_size(mut p.client, 50, 9000)
-        assert p.client.datagram_size() == size && p.client.sizes.asked is .None && p.client.sizes.lost is .None
+        assert p.client.stats().datagram_size == size && p.client.sizes.asked is .None && p.client.sizes.lost is .None
         // It asks again when there is room for two.
         if size == 1200 { assert size_to_try(mut p.client.sizes, 1200, 2903, at_ms(0)) is .None && size_to_try(mut p.client.sizes, 1200, 2904, at_ms(0)) == .Some(1452) }
     }
@@ -482,7 +482,7 @@ test "after a fall the search rests, unless data of the size in use got through"
         set_datagram(mut p.client.recovery, 9000)
         p.client.recovery.spaces[2].large = LargeLosses { count: 3, carried }
         check_black_hole(mut p.client)
-        assert p.client.sizes.rest_until.is_some() == rests && p.client.datagram_size() == 1200
+        assert p.client.sizes.rest_until.is_some() == rests && p.client.stats().datagram_size == 1200
         assert p.client.recovery.spaces[2].large.since == p.client.recovery.spaces[2].next_number
     }
 }

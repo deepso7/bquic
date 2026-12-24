@@ -43,7 +43,7 @@ priv struct Recording {
 
 priv fn check_recording(r: Recording, suite: tls.CipherSuite, group: tls.Group)
     needs { std.test.Asserts }
-    fails { BadConfig, HandshakeError, SetupFailed, std.Malformed } {
+    fails { BadClientConfig, HandshakeError, SetupFailed, std.Malformed } {
     let roots = trusting(std.enc.hex_decode_vec(RECORDED_ROOT)?)?
     let h = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW)?
     defer h.wipe()

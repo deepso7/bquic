@@ -66,12 +66,12 @@ test "both sides change keys during a transfer, over and over" {
         if n.host.connected.is_empty() || i % 40 != 0 { continue }
         if i % 80 == 0 { n.guests[0].c.update_keys() } else { n.server.with(n.host.connected[0]) { mut c => c.update_keys() } }
     }
-    assert is_settled(n) && n.faults == [] && n.guests[0].app.faults == [] && n.guests[0].c.key_updates() > 8
+    assert is_settled(n) && n.faults == [] && n.guests[0].app.faults == [] && n.guests[0].c.stats().key_updates > 8
 }
 
 /// Whether the first client and the server have both changed keys so many times.
 priv fn has_updated(n: TestNet, count: u64) -> bool {
-    n.guests[0].c.key_updates() == count && n.server.connection(n.host.connected[0]) is .Some(c) && c.key_updates() == count
+    n.guests[0].c.stats().key_updates == count && n.server.connection(n.host.connected[0]) is .Some(c) && c.stats().key_updates == count
 }
 
 test "keys that the application wants changed are, though there is nothing to send" {
@@ -86,7 +86,7 @@ test "keys that the application wants changed are, though there is nothing to se
             assert has_updated(n, count)
         }
         pass_time(mut n, 1000)
-        assert n.faults == [] && n.guests[0].c.in_flight() == 0 && has_updated(n, 3)
+        assert n.faults == [] && n.guests[0].c.stats().in_flight == 0 && has_updated(n, 3)
     }
 }
 
@@ -340,7 +340,7 @@ test "a server throws keys away when the client proves to have the next" {
     assert has_keys == [true, true, true, true, true, true, false, false, true]
     // HANDSHAKE_DONE goes again and again until it arrives.
     n.air.clear()
-    assert !n.guests[0].c.is_confirmed()
+    assert !n.guests[0].c.stats().confirmed
     for _ in 0..4 {
         n.ms += 1500
         server_turn_at(mut t, mut n)
@@ -637,7 +637,7 @@ test "a connection's place is used again, but its name isn't" {
             if n.guests[k].app.closed == 2 { break }
             step(mut no_chance(), mut n)
         }
-        n.guests[k].c.close(0, "", at_ms(n.ms))
+        n.guests[k].c.disconnect(0, "", at_ms(n.ms))
         pass_time(mut n, 3000)
         assert n.host.closed.len() == k + 1 && n.server.connection_count() == 0
     }
@@ -707,7 +707,7 @@ test "what a connection may no longer send leaves the batch, and the others' sta
     let last: u64 = if batch.items[28].peer == client_address(0) { 0 } else { 1 }
     for k in [last, 1 - last] {
         let data = batch.items.clone()
-        n.guests[k].c.close(0, "", at_ms(n.ms))
+        n.guests[k].c.disconnect(0, "", at_ms(n.ms))
         let bye = Batch.new()
         n.guests[k].c.transmit(mut bye, at_ms(n.ms))
         for d in mut bye.items { d.peer = client_address(k) }
@@ -751,7 +751,7 @@ test "a client's close reaches the application, and late packets find the connec
     let id = n.host.connected[0]
     let late = forge_from_guest(mut n, 0, b"\x01", 0)?
     let hello = first_datagrams(0, 0)?[0].clone()
-    n.guests[0].c.close(7, "bye", at_ms(n.ms))
+    n.guests[0].c.disconnect(7, "bye", at_ms(n.ms))
     pass_time(mut n, 25)
     assert n.host.closed == [(id, .Application { code: 7, reason: "bye" })]
     let count = n.server.connection_count()
@@ -772,7 +772,7 @@ test "a server closes with a code and a reason, and answers late packets less an
     let late: Vec<Vec<u8>> = []
     for _ in 0..9 { late.push(forge_from_guest(mut n, 0, b"\x01", 0)?) }
     let now = at_ms(n.ms)
-    n.server.with(id) { mut c => c.close(9, "enough", now) }
+    n.server.with(id) { mut c => c.disconnect(9, "enough", now) }
     assert n.server.event() == .Some((id, .Closed(.Local))) && n.server.open_connections() == []
     let said: Vec<u64> = []
     said.push(server_says_now(mut n).len())

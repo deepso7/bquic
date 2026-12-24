@@ -42,7 +42,7 @@ pub linear struct Server {
 }
 
 /// Starts serving clients at `address`, such as `std.sys.SocketAddr.unspecified(4433)` for every IPv4
-/// address of this machine. With port 0 the system picks one, which `Server.address` tells.
+/// address of this machine. With port 0 the system picks one, which `Server.local_address` tells.
 ///
 /// If the machine has several addresses, listen on the one that clients use. Otherwise the system chooses
 /// where replies come from, and clients ignore those from another address than they asked.
@@ -187,12 +187,12 @@ pub fn Server.abandon(mut v: Server, s: Stream, code: u64) requires code <= bqui
 /// wasn't delivered may be lost.
 pub fn Server.disconnect(mut v: Server, connection: bquic.ConnId, code: u64, reason: str) needs { std.sys.Net, std.sys.Clock } requires code <= bquic.MAX_VARINT {
     let now = instant()
-    let _ = v.driver.engine.with(connection) { mut c => c.close(code, reason, now) }
+    let _ = v.driver.engine.with(connection) { mut c => c.disconnect(code, reason, now) }
     let _ = send_batches(mut v.driver) ?? false
 }
 
-/// The protocol that was agreed with a client, one of `ServerConfig.alpn`. Empty if the connection is gone.
-pub fn Server.alpn(v: Server, connection: bquic.ConnId) -> str { if v.peer(connection) is .Some(p) { p.alpn.clone() } else { "" } }
+/// The protocol that was agreed with a client, one of `ServerConfig.alpn`. `.None` if the connection is gone.
+pub fn Server.alpn(v: Server, connection: bquic.ConnId) -> Option<str> { if v.peer(connection) is .Some(p) { .Some(p.alpn.clone()) } else { .None } }
 
 /// What a client asked for and got, such as the host it wanted. `.None` if the connection is gone.
 pub fn Server.peer(v: Server, connection: bquic.ConnId) -> Option<view bquic.tls.ClientInfo> {
@@ -207,9 +207,9 @@ pub fn Server.peer_address(v: Server, connection: bquic.ConnId) -> Option<std.sy
 }
 
 /// How a connection is doing. `.None` if it is gone.
-pub fn Server.stats(v: Server, connection: bquic.ConnId) -> Option<Stats> {
+pub fn Server.stats(v: Server, connection: bquic.ConnId) -> Option<bquic.Stats> {
     let c = v.driver.engine.connection(connection)?
-    .Some(stats_of(c))
+    .Some(c.stats())
 }
 
 /// How many connections there are, counting those in the handshake, and those that ended less than a few
@@ -231,7 +231,7 @@ pub fn Server.retry_count(v: Server) -> u64 { v.driver.engine.retry_count() }
 pub fn Server.turned_away_count(v: Server) -> u64 { v.driver.engine.turned_away_count() }
 
 /// Where the server listens.
-pub fn Server.address(v: Server) -> std.sys.SocketAddr { v.address }
+pub fn Server.local_address(v: Server) -> std.sys.SocketAddr { v.address }
 
 /// What the system granted to the socket.
 pub fn Server.tuning(v: Server) -> Tuning { v.driver.socket.tuning }
@@ -278,7 +278,7 @@ priv fn close_connections(mut v: Server) needs { std.sys.Net, std.sys.Clock } {
     let now = instant()
     v.is_shut = true
     v.driver.engine.stop_accepting(now)
-    for id in v.driver.engine.open_connections() { let _ = v.driver.engine.with(id) { mut c => c.close(0, "", now) } }
+    for id in v.driver.engine.open_connections() { let _ = v.driver.engine.with(id) { mut c => c.disconnect(0, "", now) } }
     send_waiting(mut v.driver) ?? ()
 }
 

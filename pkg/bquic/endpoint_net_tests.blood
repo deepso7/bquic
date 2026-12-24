@@ -404,9 +404,9 @@ priv fn deliver_due(mut n: TestNet) {
 priv fn is_settled(n: TestNet) -> bool {
     if !n.air.is_empty() || !n.unsent.items.is_empty() { return false }
     for k in 0..n.guests.len() {
-        if !n.guests[k].c.is_confirmed() || !app_is_done(n.guests[k].app) || n.guests[k].c.in_flight() > 0 || has_eliciting_to_send(n.guests[k].c, 2) { return false }
+        if !n.guests[k].c.stats().confirmed || !app_is_done(n.guests[k].app) || n.guests[k].c.stats().in_flight > 0 || has_eliciting_to_send(n.guests[k].c, 2) { return false }
     }
-    for id in n.server.open_connections() { if n.server.connection(id) is .Some(c) && (c.in_flight() > 0 || has_eliciting_to_send(c, 2)) { return false } }
+    for id in n.server.open_connections() { if n.server.connection(id) is .Some(c) && (c.stats().in_flight > 0 || has_eliciting_to_send(c, 2)) { return false } }
     n.host.connected.len() == n.guests.len() && n.host.returned == n.host.opens * n.guests.len()
 }
 
@@ -444,5 +444,5 @@ test "our client and our server agree" {
     let info = n.server.connection(id)
     let .Some(c) = info else { assert false; return }
     let .Some(client) = c.client_info() else { assert false; return }
-    assert client.alpn == "echo" && client.server_name == .Some("example.test") && c.peer_address() == client_address(0) && c.is_confirmed()
+    assert client.alpn == "echo" && client.server_name == .Some("example.test") && c.peer_address() == client_address(0) && c.stats().confirmed
 }

@@ -214,7 +214,7 @@ priv fn misuse_names(mut t: std.Tape, mut a: Attack) {
         match t.pick(8) {
             0 => c.ping()
             1 => c.update_keys()
-            2 => if !is_honest { c.close(1 << 40, "gone", now) }
+            2 => if !is_honest { c.disconnect(1 << 40, "gone", now) }
             3 => if !is_honest { c.abandon(s, 3) }
             4 | 6 | 7 => if !is_honest {
                 let s: Option<Stream> = try c.open(.Uni)
@@ -240,11 +240,11 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
     defer wipe_attack(move a)
     a.n.has_long_chain = is_long
     join(mut a.n, App { count: 2, up: 40_000, down: 40_000 }, Limits {}, 0)?
-    for _ in 0..20 { if !a.n.guests[0].c.is_confirmed() { go_on(mut no_chance(), mut a, 1000) } }
+    for _ in 0..20 { if !a.n.guests[0].c.stats().confirmed { go_on(mut no_chance(), mut a, 1000) } }
     if t.bool() {
         a.crook = join(mut a.n, App {}, Limits {}, 0)?
         a.n.guests[1].address = own_address(0)
-        for _ in 0..20 { if !a.n.guests[1].c.is_confirmed() { go_on(mut no_chance(), mut a, 1000) } }
+        for _ in 0..20 { if !a.n.guests[1].c.stats().confirmed { go_on(mut no_chance(), mut a, 1000) } }
     }
     let hellos: Vec<Vec<u8>> = []
     for k in 0..4 { hellos.push(first_datagrams(200 + k, 0)?[0].clone()) }
@@ -308,7 +308,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
                 a.n.guests[a.crook].address = if t.pick(4) == 3 { victim_address(0) } else { own_address(t.pick(3)) }
             }
             16 => misuse_names(mut t, mut a)
-            17 => if k > 0 { a.n.guests[k].c.close(t.pick(9), "", at_ms(a.n.ms)) }
+            17 => if k > 0 { a.n.guests[k].c.disconnect(t.pick(9), "", at_ms(a.n.ms)) }
             18 => a.n.ms += t.pick([20u64, 200, 5000][t.pick(3)])
             19 => {
                 // It looks like 1-RTT, sometimes even like one of a connection there is.
@@ -379,7 +379,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
     // Everyone leaves, and nothing stays.
     let now = at_ms(a.n.ms)
     a.n.server.stop_accepting(now)
-    for id in a.n.server.open_connections() { a.n.server.with(id) { mut c => c.close(0, "", now) } }
+    for id in a.n.server.open_connections() { a.n.server.with(id) { mut c => c.disconnect(0, "", now) } }
     a.n.blocked_until = 0
     for _ in 0..200 {
         server_acts(mut no_chance(), mut a)

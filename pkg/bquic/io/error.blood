@@ -27,8 +27,8 @@ pub enum Error {
     /// `connect` wants `host:port`, and brackets around an IPv6 address. `connect_addr` wants a name or
     /// an IP address.
     BadAddress { address: str }
-    /// No connection can be made with this `Config`.
-    BadConfig { error: bquic.BadClientConfig }
+    /// No connection can be made with this `ClientConfig`.
+    BadClientConfig { error: bquic.BadClientConfig }
     /// No client can be served with this `bquic.ServerConfig`.
     BadServerConfig { error: bquic.BadServerConfig }
     /// The host's name wasn't resolved.
@@ -53,7 +53,7 @@ impl std.Show for Error {
             .Gone => s.push("the connection is gone")
             .Tls(error) => s.push("the TLS handshake failed: $error")
             .BadAddress(address) => s.push("not a usable address: $address")
-            .BadConfig(error) => s.push("the configuration can't be used: $error")
+            .BadClientConfig(error) => s.push("the configuration can't be used: $error")
             .BadServerConfig(error) => s.push("the configuration can't be used: $error")
             .Dns(error) => s.push("the name wasn't resolved: $error")
             .Roots(error) => s.push("the system's root certificates can't be used: $error")

@@ -14,7 +14,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, 
         return 2
     }
     try {
-        let config: bquic.io.Config = .{ alpn: ["echo"] }
+        let config: bquic.io.ClientConfig = .{ alpn: ["echo"] }
         if args.len() == 3 {
             let pem = std.sys.Fs.read(args[2])?
             config.roots = .Some(tls.TrustStore.from_pem(pem) catch { e => return complain("${args[2]}: $e") })

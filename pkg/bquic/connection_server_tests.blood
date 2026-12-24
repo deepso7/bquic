@@ -660,9 +660,9 @@ priv fn run_with_app(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut 
         let answers: Option<Vec<Vec<u8>>> = try server_transmit(mut s, now)
         for d in answers? { launch(mut t, mut air, weather, ms, false, d, mut done) }
 
-        done.confirmed = c.is_confirmed()
+        done.confirmed = c.stats().confirmed
         if c.deadline() is .None { return .Some(done) }
-        let is_quiet = air.is_empty() && app_is_done(app) && done.confirmed && s.confirmed && c.in_flight() == 0 && !has_eliciting_to_send(c, 2)
+        let is_quiet = air.is_empty() && app_is_done(app) && done.confirmed && s.confirmed && c.stats().in_flight == 0 && !has_eliciting_to_send(c, 2)
         if is_quiet && bytes_in_flight(s.recovery) == 0 { return .Some(done) }
 
         let next = std.u64.MAX

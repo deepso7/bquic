@@ -17,11 +17,12 @@ priv struct CloseMessage {
     priv answered: u64 = 0
 }
 
-/// Closes the connection with an application's code, up to 2^62 - 1, and a reason of which up to 256
-/// bytes are sent. It does nothing if the connection has already ended.
+/// Closes the connection with a code and a reason of the application's (RFC 9000 section 10.2). Of the reason only
+/// the first 256 bytes are sent. A code over `MAX_VARINT` traps. It does nothing if the connection has already
+/// ended.
 ///
 /// One `transmit` sends the news. Drive the connection until it is over to answer late packets too.
-pub fn Connection.close(mut c: Connection, code: u64, reason: str, now: std.time.Instant) requires code <= MAX_VARINT {
+pub fn Connection.disconnect(mut c: Connection, code: u64, reason: str, now: std.time.Instant) requires code <= MAX_VARINT {
     advance_clock(mut c, now)
     let end = reason.floor_char_boundary(std.num.min<u64>(reason.len(), MAX_REASON_LEN))
     let kept: view str = reason[..end]

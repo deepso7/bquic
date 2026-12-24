@@ -474,7 +474,7 @@ test "the application is held to the pacer, but ACKs, probes and closes aren't" 
     p.client.expire(opens)
     assert p.client.transmit(mut batch, opens) && batch.items.len() > 0
     p.client.sent(mut batch, batch.items.len(), opens)
-    p.client.close(0, "", opens)
+    p.client.disconnect(0, "", opens)
     assert p.client.transmit(mut batch, opens) && batch.items.len() == 1
 }
 

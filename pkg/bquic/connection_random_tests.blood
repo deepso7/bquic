@@ -235,10 +235,10 @@ priv fn client_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air:
     c.sent(mut unsent, 0, now)
     if c.phase is .Draining(_) | .Over && !unsent.items.is_empty() { blame(mut w, "kept something to send after the end") }
     let was_empty = unsent.items.is_empty()
-    let before = c.in_flight()
+    let before = c.stats().in_flight
     let any = c.transmit(mut unsent, now)
     // A probe in each space may go beyond both limits, and a size probe beyond the pacer's.
-    let added = c.in_flight() - std.num.min<u64>(before, c.in_flight())
+    let added = c.stats().in_flight - std.num.min<u64>(before, c.stats().in_flight)
     let extra = 3 * c.recovery.window.datagram
     if added > c.recovery.window.size.saturating_sub(before) + extra { blame(mut w, "more than the window allows") }
     if added > most_paced(c.recovery.window, c.recovery.rtt.smoothed) + extra + (c.sizes.asked ?? 0) { blame(mut w, "too long a burst") }
@@ -261,7 +261,7 @@ priv fn full_turn(mut w: Watch, mut c: Connection, mut unsent: Batch, mut air: V
         if air.len() > before { continue }
         if is_late(c, at_ms(ms)) { blame(mut w, "a deadline in the past after a full turn") }
         if c.phase is .Open && c.probing { blame(mut w, "a probe that never goes out") }
-        let is_stuck = c.confirmed && has_eliciting_to_send(c, 2) && c.in_flight() == 0 && pacing_deadline(c) is .None
+        let is_stuck = c.confirmed && has_eliciting_to_send(c, 2) && c.stats().in_flight == 0 && pacing_deadline(c) is .None
         if c.phase is .Open && is_stuck { blame(mut w, "something to send, but nothing to wait for") }
         return
     }
@@ -545,7 +545,7 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                     if air.len() > 20 { air.clear() }
                 }
             }
-            24 => c.close(t.pick(100), "going away", at_ms(ms))
+            24 => c.disconnect(t.pick(100), "going away", at_ms(ms))
             25 => match t.pick(4) {
                 0 => c.receive(mut retry_for(c, id_of(b"imposter"), Vec.filled(1 + t.pick(1000), 3u8), 0)?, at_ms(ms))
                 1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))

@@ -21,7 +21,7 @@ priv fn damage(mut t: std.Tape, bytes: [u8]) -> Vec<u8> {
 }
 
 /// Runs a client against these bytes, split at random. True if it completed.
-priv fn completes(mut t: std.Tape, hello: [u8], flight: [u8]) -> bool fails { BadConfig, SetupFailed } {
+priv fn completes(mut t: std.Tape, hello: [u8], flight: [u8]) -> bool fails { BadClientConfig, SetupFailed } {
     let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
     defer h.wipe()
     let cut = t.pick(flight.len() + 1)
@@ -88,7 +88,7 @@ test "a server that signs damaged extensions or certificates never makes the cli
 }
 
 /// Whether a handshake with this server completes. Fails only if the test's own setup does.
-priv fn finishes(script: Script) -> bool fails { BadConfig, SetupFailed } {
+priv fn finishes(script: Script) -> bool fails { BadClientConfig, SetupFailed } {
     let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
     defer h.wipe()
     let served = serve(script, b"", output(mut h, .Initial))?

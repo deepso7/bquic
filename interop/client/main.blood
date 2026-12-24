@@ -105,7 +105,7 @@ priv fn run(address_text: str, root: str, mode: str, bytes: u64)
     }
     c.disconnect(0, "done")
     let stats = c.stats()
-    say(started, "closed, ${stats.sent} datagrams sent, ${stats.received} received")?
+    say(started, "closed, ${stats.datagrams_sent} datagrams sent, ${stats.datagrams_received} received")?
 }
 
 /// Lets a little time pass. No event is expected but the end.

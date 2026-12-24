@@ -114,7 +114,7 @@ test "a client whose NAT gives it another port or host goes on as before" {
         join(mut n, App { count: 3, up: 300_000, down: 300_000, served: 2 }, Limits {}, 0)?
         let t = no_chance()
         while n.ms < 200 { step(mut t, mut n) }
-        assert !is_settled(n) && n.guests[0].c.is_confirmed()
+        assert !is_settled(n) && n.guests[0].c.stats().confirmed
         n.guests[0].address = new_address(other_host)
         ledger(mut n, new_address(other_host))
         let moved_at = n.ms
@@ -398,12 +398,12 @@ test "the question for the old address doesn't measure the new path" {
     assert sent[0].to == to && sent[sent.len() - 1].to == client_address(0)
     n.ms += 30
     say(mut n, response(sent[0].challenge), to)?
-    assert host_side(n, 0).path.validated && host_side(n, 0).in_flight() > 0
+    assert host_side(n, 0).path.validated && host_side(n, 0).stats().in_flight > 0
     let top = host_side(n, 0).recovery.spaces[2].next_number - 1
     let ack = std.bytes.Bytes.new()
     write_ack(mut ack, [AckRange { smallest: 0, largest: top }], 0, .None)?
     say(mut n, ack, to)?
-    assert host_side(n, 0).in_flight() == 0 && host_side(n, 0).recovery.rtt == RttEstimator {}
+    assert host_side(n, 0).stats().in_flight == 0 && host_side(n, 0).recovery.rtt == RttEstimator {}
 }
 
 test "nobody moves during the handshake" {
@@ -426,7 +426,7 @@ test "a server that has closed says nothing to a new address" {
     let n = settled_net(test_server_config()?, App {})?
     defer wipe_net(move n)
     let now = at_ms(n.ms)
-    n.server.with(n.host.connected[0]) { mut c => c.close(1, "", now) }
+    n.server.with(n.host.connected[0]) { mut c => c.disconnect(1, "", now) }
     assert server_sends(mut n, 0).len() == 1
     say(mut n, b"\x01", new_address(false))?
     assert server_sends(mut n, 0).is_empty()
@@ -466,7 +466,7 @@ test "a close fits in the shortest datagram that the amplification limit allows"
     n.server.slots[0].connection[0].recovery.spaces[2].next_number = 1 << 24
     say(mut n, Vec.filled(20, 1u8), new_address(false))?
     let now = at_ms(n.ms)
-    n.server.with(n.host.connected[0]) { mut c => c.close(MAX_VARINT, "why", now) }
+    n.server.with(n.host.connected[0]) { mut c => c.disconnect(MAX_VARINT, "why", now) }
     let lens: Vec<u64> = []
     for left in 30..50 {
         n.server.slots[0].connection[0].path.sent = 3 * host_side(n, 0).path.received - left

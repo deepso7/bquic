@@ -154,7 +154,7 @@ priv fn check_nothing_to_take(mut h: ServerHandshake) needs { std.test.Asserts }
 /// Runs a whole handshake between our client and our server, checking what each hands out and when.
 priv fn check_exchange(signer: Signer, scheme: tls.SigScheme, offer: Offer, chunk: u64)
     needs { std.test.Asserts }
-    fails { BadConfig, HandshakeError, SetupFailed } {
+    fails { BadClientConfig, HandshakeError, SetupFailed } {
     let config = server_with(signer)?
     defer config.release()
     let server = start_server(config)?
@@ -237,7 +237,7 @@ priv struct ClientSide {
     priv finished: Vec<u8>
 }
 
-priv fn usual_client(config: SharedServerConfig) -> ClientSide fails { BadConfig, HandshakeError, SetupFailed } {
+priv fn usual_client(config: SharedServerConfig) -> ClientSide fails { BadClientConfig, HandshakeError, SetupFailed } {
     let server = start_server(config)?
     defer server.wipe()
     let roots = trusting(server_chain(.Ed25519)?)?

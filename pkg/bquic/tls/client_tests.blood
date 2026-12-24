@@ -51,7 +51,7 @@ priv fn greet(mut h: ClientHandshake, script: Script, chunk: u64) -> Served
 }
 
 /// What the usual server sends to the usual ClientHello, which is always the same.
-priv fn usual_flight() -> Served needs { std.test.Asserts } fails { BadConfig, HandshakeError, SetupFailed } {
+priv fn usual_flight() -> Served needs { std.test.Asserts } fails { BadClientConfig, HandshakeError, SetupFailed } {
     let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
     defer h.wipe()
     greet(mut h, usual_script()?, 0)?
@@ -82,7 +82,7 @@ priv fn check_no_secrets(mut h: ClientHandshake) needs { std.test.Asserts } {
 }
 
 /// Runs a whole handshake that must succeed, checking everything it hands out and when.
-priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fails { BadConfig, HandshakeError, SetupFailed } {
+priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fails { BadClientConfig, HandshakeError, SetupFailed } {
     let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
     defer h.wipe()
     let served = greet(mut h, script, chunk)?
@@ -114,7 +114,7 @@ priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fai
 /// Runs a handshake and returns how it failed. A failed handshake must hold nothing and stay failed.
 priv fn failure(move config: ClientConfig, script: Script) -> Option<HandshakeError>
     needs { std.test.Asserts }
-    fails { BadConfig, SetupFailed } {
+    fails { BadClientConfig, SetupFailed } {
     let h = ClientHandshake.new(move config, SEED, NOW)?
     defer h.wipe()
     let result = try {
@@ -201,7 +201,7 @@ test "CRYPTO bytes split at every boundary" {
 /// A script and a config for a self-signed test certificate, trusted as itself.
 priv fn check_signer(signer: Signer, certificate: str, schemes: Vec<tls.SigScheme>)
     needs { std.test.Asserts }
-    fails { BadConfig, HandshakeError, SetupFailed, std.Malformed } {
+    fails { BadClientConfig, HandshakeError, SetupFailed, std.Malformed } {
     let der = std.enc.hex_decode_vec(certificate)?
     for scheme in schemes {
         let h = ClientHandshake.new(ClientConfig { roots: trusting(der)?, ..usual_config()? }, SEED, NOW)?
@@ -323,7 +323,7 @@ test "bad transport parameters fail with their own code" {
 }
 
 /// How a fresh client takes `hello` as the server's first message.
-priv fn answer(hello: [u8]) -> Option<HandshakeError> needs { std.test.Asserts } fails { BadConfig, SetupFailed } {
+priv fn answer(hello: [u8]) -> Option<HandshakeError> needs { std.test.Asserts } fails { BadClientConfig, SetupFailed } {
     let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
     defer h.wipe()
     let error = received(mut h, .Initial, hello)
@@ -523,7 +523,7 @@ test "ClientHello is TLS 1.3 for QUIC" {
 }
 
 /// How `new` refuses `config`.
-priv fn refused(move config: ClientConfig) -> Option<BadConfig> {
+priv fn refused(move config: ClientConfig) -> Option<BadClientConfig> {
     let made = try ClientHandshake.new(move config, SEED, NOW)
     match move made {
         .Ok(h) => {
