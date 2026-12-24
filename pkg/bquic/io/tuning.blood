@@ -46,9 +46,8 @@ priv shareable service SocketOptions {
     fn get(fd: std.os.Fd, level: i32, name: i32) -> i32
 }
 
-// It is `pub` only because Blood refuses a `pub` function that provides a `priv` layer. Without the service, nobody
-// else can do anything with it.
-pub layer SocketOptions.System: SocketOptions needs { Native } {
+/// The options that the system has.
+priv layer SystemOptions: SocketOptions needs { Native } {
     fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool {
         let done: Option<i32> = try Native.setsockopt(fd.borrow().raw_fd(), level, name, std.os.SockOpt { value }, 4)
         done is .Some(_)

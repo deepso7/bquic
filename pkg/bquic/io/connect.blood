@@ -48,7 +48,7 @@ pub fn connect(address: str, move config: Config) -> Client
         if addresses.is_empty() { fail .Dns(.NotFound(host)) }
     }
     let plan = new_plan(name, move config)?
-    provide { SocketOptions.System } { connect_any(move addresses, plan, until)? }
+    provide { SystemOptions } { connect_any(move addresses, plan, until)? }
 }
 
 /// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
@@ -59,7 +59,7 @@ pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: Config)
     let until = time_limit(config.timeout)
     let server_name = tls.ServerName.parse(name) ?? fail .BadAddress(name.clone())
     let plan = new_plan(server_name, move config)?
-    provide { SocketOptions.System } { connect_any([address], plan, until)? }
+    provide { SystemOptions } { connect_any([address], plan, until)? }
 }
 
 /// Splits `host:port`, and takes the brackets off an IPv6 address.
