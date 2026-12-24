@@ -40,20 +40,33 @@ priv fn queue_crypto(mut c: Connection, space: Space) {
     queue_data(mut c.output[space_index(space)], out)
 }
 
+/// Whether TLS is through with the CRYPTO data of the space with this index, and reads that of a later one.
+priv fn is_level_over(c: Connection, s: u64) -> bool {
+    let level = if is_server(c) { c.handshake.server[0].level() } else { c.handshake.client[0].level() }
+    match level {
+        .Initial => false
+        .Handshake => s < 1
+        .OneRtt => s < 2
+    }
+}
+
 /// Hands TLS the CRYPTO data of a frame, once everything before it is there, and acts on the result.
 priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fails { FrameError, bquic.tls.HandshakeError } {
     let s = space_index(space)
+    if is_level_over(c, s) {
+        // Only what came before may come again (RFC 9001 section 4.1.3).
+        if data.len() > 0 && offset + data.len() > c.input[s].ring.start { fail FrameError { error: .ProtocolViolation, frame_type: 0x06 } }
+        return
+    }
     add_received_data(mut c.input[s], offset, data) catch {
         ReassemblyFull {} => fail FrameError { error: .CryptoBufferExceeded, frame_type: 0x06 }
     }
     let ready = std.bytes.Bytes.new()
     if read_in_order(mut c.input[s], mut ready, std.u64.MAX) == 0 { return }
-    if is_server(c) {
-        c.handshake.server[0].receive(crypto_level(space), ready)?
-        return continue_as_server(mut c)?
-    }
-    c.handshake.client[0].receive(crypto_level(space), ready)?
-    continue_as_client(mut c)?
+    if is_server(c) { c.handshake.server[0].receive(crypto_level(space), ready)? } else { c.handshake.client[0].receive(crypto_level(space), ready)? }
+    // Nor may TLS leave anything behind when it goes on, which here waits for what is missing before it.
+    if is_level_over(c, s) && c.input[s].ring.end > c.input[s].ring.start { fail FrameError { error: .ProtocolViolation, frame_type: 0x06 } }
+    if is_server(c) { continue_as_server(mut c)? } else { continue_as_client(mut c)? }
 }
 
 priv fn continue_as_client(mut c: Connection) fails { FrameError } {
@@ -196,7 +209,9 @@ priv fn discard_keys(mut c: Connection, space: Space, now: std.time.Instant) {
     if c.keys[s] is .None { return }
     wipe_keys(std.mem.replace(mut c.keys[s], .None))
     c.output[s] = SendBuffer {}
-    c.input[s] = Reassembly { limit: 0 }
+    // How far it got still counts, for the rest of the packet that ended this.
+    let read = c.input[s].ring.start
+    c.input[s] = Reassembly { limit: 0, ring: ByteRing { start: read, end: read } }
     c.seen[s].ack_at = .None
     forget_probes(mut c, space, now)
 }

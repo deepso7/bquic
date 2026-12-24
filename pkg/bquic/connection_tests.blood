@@ -589,6 +589,62 @@ test "the server's transport parameters are followed" {
     assert c.event() is .None && current_id(c.peer_ids) == id_of(b"elsewhere")
 }
 
+/// A CRYPTO frame with `len` bytes that mean nothing to TLS.
+priv fn crypto_noise(offset: u64, len: u64) -> Vec<u8> fails { Unencodable } { crypto_frame(offset, Vec.filled(len, 0xeeu8))? }
+
+priv fn crypto_frame(offset: u64, data: [u8]) -> Vec<u8> fails { Unencodable } {
+    let out = std.bytes.Bytes.new()
+    write_crypto_header(mut out, offset, data.len())?
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn violation() -> CloseCause { .Transport { error: .ProtocolViolation, reason: "", by_peer: false } }
+
+test "a client takes no more CRYPTO data at a level that TLS is through with" {
+    // Where the data starts, before or after the end of what TLS had, how long it is, and whether it may come.
+    let cases: [(u64, u64, u64, bool); 6] = [(0, 0, 0, true), (30, 0, 30, true), (30, 0, 9, true), (0, 0, 1, false), (30, 0, 31, false), (0, 5000, 9, false)]
+    for space in [Space.Initial, .Handshake] {
+        let s = space_index(space)
+        for (before, gap, len, is_fine) in cases {
+            for is_first in [false, true] {
+                // It only waits for TLS to go on if there is a gap before it.
+                if is_first && gap == 0 { continue }
+                let c = test_client(30_000)?
+                defer c.wipe()
+                let server = new_server(usual_server())
+                defer wipe_server(move server)
+                let flight = first_flight(mut c, mut server)?
+                let count: u64 = if s == 0 { 1 } else { flight.len() }
+                // Those before the last leave TLS at this level.
+                for n in 0..count - 1 { c.receive(mut one_datagram(flight[n]), at_ms(40)) }
+                if is_first {
+                    c.receive(mut one_datagram(forge_packet(mut server, space, crypto_noise(20_000, 9)?)?), at_ms(40))
+                    assert c.event() is .None
+                }
+                c.receive(mut one_datagram(flight[count - 1]), at_ms(40))
+                if !is_first {
+                    assert (c.event() == .Some(.Connected)) == (s == 1)
+                    let start = c.input[s].ring.start - before + gap
+                    c.receive(mut one_datagram(forge_packet(mut server, space, crypto_noise(start, len)?)?), at_ms(41))
+                }
+                if is_fine { assert c.event() is .None } else { assert c.event() == .Some(.Closed(violation())) }
+            }
+        }
+    }
+}
+
+test "a ticket in two parts is read, whichever comes first" {
+    let ticket = bquic.tls.ticket_message()
+    for is_reversed in [false, true] {
+        let p = confirmed_pair()?
+        defer wipe_pair(move p)
+        let parts = [crypto_frame(0, ticket.view_of()[..9])?, crypto_frame(9, ticket.view_of()[9..])?]
+        for i in 0..2 { tell(mut p, 1000, parts[if is_reversed { 1 - i } else { i }])? }
+        assert p.client.event() is .None && p.client.input[2].ring.start == ticket.len()
+    }
+}
+
 test "connection IDs over the limit, or that contradict each other, close the connection" {
     let cases: [(Vec<Vec<u8>>, TransportError); 4] = [
         ([new_id_frame(1, 0, 1), new_id_frame(2, 0, 2)], .ConnectionIdLimitError),
