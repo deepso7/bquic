@@ -519,6 +519,44 @@ test "a client has nothing to say to TLS after the handshake, and what it said b
     }
 }
 
+test "a client that misses HANDSHAKE_DONE says its Finished again, to a server that is through with it" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    let t = no_chance()
+    for _ in 0..10 { if n.server.slots.is_empty_linear() || !n.server.slots[0].connection[0].confirmed { step(mut t, mut n) } }
+    assert connection_at(n.server, 0).confirmed && !n.guests[0].c.confirmed
+    let heard = connection_at(n.server, 0).stats().datagrams_received
+    // All that the server says is lost, and the client goes on with its Handshake keys.
+    for _ in 0..8 {
+        act(mut t, mut n)
+        n.air.retain { f => f.to_server }
+        let next = next_time(n)
+        n.ms = std.num.max<u64>(n.ms, next)
+        deliver_due(mut n)
+    }
+    assert !n.guests[0].c.confirmed && n.guests[0].c.keys[1] is .Some(_)
+    let c = connection_at(n.server, 0)
+    assert c.stats().datagrams_received > heard && c.phase is .Open && c.forged == 0 && c.client_info() is .Some(_)
+    assert run_net(mut t, mut n, 100) == [] && n.guests[0].c.confirmed
+}
+
+test "keys can change right after the handshake, whoever starts" {
+    for (client, server) in [(true, false), (false, true), (true, true)] {
+        let n = new_net(test_server_config()?)?
+        defer wipe_net(move n)
+        join(mut n, App { count: 1, up: 5000, down: 5000 }, Limits {}, 0)?
+        if client { n.guests[0].c.update_keys() }
+        let t = no_chance()
+        for _ in 0..10 { if n.server.slots.is_empty_linear() || !n.server.slots[0].connection[0].connected { step(mut t, mut n) } }
+        if server { n.server.slots[0].connection[0].update_keys() }
+        assert run_net(mut t, mut n, 2000) == []
+        pass_time(mut n, 2000)
+        assert connection_at(n.server, 0).stats().key_updates >= 1 && n.guests[0].c.stats().key_updates == connection_at(n.server, 0).stats().key_updates
+        assert connection_at(n.server, 0).phase is .Open && n.guests[0].c.phase is .Open
+    }
+}
+
 test "packets from the handshake change nothing when they come again after it" {
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)
@@ -535,10 +573,14 @@ test "packets from the handshake change nothing when they come again after it" {
     n.guests[0].events.clear()
     let theirs = connection_at(n.server, 0).stats().datagrams_received
     let ours = n.guests[0].c.stats().datagrams_received
+    let seen = [connection_at(n.server, 0).seen[2].ranges.clone(), n.guests[0].c.seen[2].ranges.clone()]
     for f in old {
         if f.to_server { assert answer_to(mut n, f.bytes, client_address(0)).is_empty() } else { n.guests[0].c.receive(mut one_datagram(f.bytes), at_ms(n.ms)) }
     }
     let c = connection_at(n.server, 0)
+    // What came in 1-RTT packets before the handshake was confirmed isn't new again.
+    assert c.seen[2].ranges == seen[0] && n.guests[0].c.seen[2].ranges == seen[1] && !seen[0].is_empty() && !seen[1].is_empty()
+    assert c.seen[0].ranges.is_empty() && c.seen[1].ranges.is_empty() && n.guests[0].c.seen[0].ranges.is_empty() && n.guests[0].c.seen[1].ranges.is_empty()
     let known = n.guests[0].c.stats()
     assert c.phase is .Open && c.forged == 0 && c.client_info() is .Some(_)
     assert n.guests[0].c.phase is .Open && n.guests[0].c.forged == 0 && n.guests[0].c.peer() is .Some(_)

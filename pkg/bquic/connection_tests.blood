@@ -633,6 +633,18 @@ test "a client takes no more CRYPTO data at a level that TLS is through with" {
     }
 }
 
+test "what is known of the server stays when TLS fails after the handshake" {
+    let p = confirmed_pair()?
+    defer wipe_pair(move p)
+    let ticket = bquic.tls.ticket_message()
+    tell(mut p, 1000, crypto_frame(0, ticket)?)?
+    assert p.client.event() is .None
+    // A KeyUpdate, which QUIC doesn't have.
+    tell(mut p, 1001, crypto_frame(ticket.len(), b"\x18\x00\x00\x01\x00")?)?
+    assert p.client.event() == .Some(.Closed(.Tls(.Protocol(.UnexpectedMessage))))
+    assert p.client.peer() is .Some(server) && server.alpn == "echo" && p.client.client_info() is .None
+}
+
 test "a ticket in two parts is read, whichever comes first" {
     let ticket = bquic.tls.ticket_message()
     for is_reversed in [false, true] {
