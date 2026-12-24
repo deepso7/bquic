@@ -105,7 +105,7 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64
         return .None
     }
     // Those without a token don't count here, since anyone can start them in this address's name.
-    if is_proven && there.proven_handshakes >= e.max_handshakes_per_address {
+    if is_proven && is_busy(e, there) {
         e.turned_away += 1
         return .None
     }
