@@ -820,6 +820,36 @@ test "a stream whose data was read doesn't keep a large buffer" {
     assert buf.view_of().eq(flow_bytes(THEIRS, 0, 201_000))
 }
 
+test "streams that do nothing hold little memory, however much went through them" {
+    let limits = Limits { bidi_streams: 100, stream_window: 200_000, connection_window: 50_000_000, max_window: 0 }
+    let p = stream_pair(limits, 1_000_000, 50_000_000, 1)?
+    defer wipe_pair(move p)
+    let buf = std.bytes.Bytes.new()
+    for n in 0..100 {
+        let s = nth_stream(.Server, .Bidi, n) ?? fail NotFound {}
+        for k in 0..60 { tell_frames(mut p, [data_frame(s, k * 1000, 1000, false)])? }
+        // Behind a gap, so that it stays.
+        tell_frames(mut p, [data_frame(s, 61_000, 1000, false)])?
+        buf.clear()
+        assert p.client.read(s, mut buf, 100_000)?.len == 60_000
+        // As if all of that had been sent back and acknowledged.
+        let i = find_slot(p.client.streams, s) ?? fail NotFound {}
+        queue_data(mut p.client.streams.slots[i].send.data, buf)
+        let range = take_to_send(mut p.client.streams.slots[i].send.data, 60_000) ?? fail NotFound {}
+        stream_frame_acked(mut p.client.streams, mut p.client.events, .Stream { stream: s, range, fin: false })
+    }
+    let held: u64 = 0
+    for one in p.client.streams.slots { held += one.send.data.ring.bytes.len() + one.receive.data.ring.bytes.len() }
+    assert held <= MAX_ROOMY * KEPT_RING + 200 * SMALL_RING
+    // What waits in them is still there.
+    for n in 0..100 {
+        let s = nth_stream(.Server, .Bidi, n) ?? fail NotFound {}
+        tell_frames(mut p, [data_frame(s, 60_000, 1000, false)])?
+        buf.clear()
+        assert p.client.read(s, mut buf, 100_000)?.len == 2000 && buf.view_of().eq(flow_bytes(s, 60_000, 2000))
+    }
+}
+
 test "a stream forgotten while in line to send leaves the line" {
     let p = stream_pair(Limits {}, 100, 100, 1)?
     defer wipe_pair(move p)

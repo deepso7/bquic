@@ -164,7 +164,7 @@ pub fn Connection.read(mut c: Connection, s: Stream, mut out: std.bytes.Bytes, m
     c.streams.consumed += len
     c.streams.read += len
     if len > 0 {
-        trim_ring(mut c.streams.slots[i].receive.data.ring, KEPT_RING)
+        trim_stream(mut c.streams, i, false)
         settle_line(mut c.streams, i)
     }
     let left = readable_len(c.streams.slots[i].receive.data)
