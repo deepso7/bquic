@@ -308,6 +308,9 @@ test "what may follow a ClientHello" {
         h.receive(.Initial, said.hello)?
         h.receive(.Handshake, said.finished)?
         assert server_received(mut h, .OneRtt, [ty]) == .Some(.Protocol(.UnexpectedMessage))
+        // Nothing secret is left, but the client is who it was.
+        check_nothing_to_take(mut h)
+        assert !h.is_complete() && h.client() is .Some(client) && client.alpn == "echo"
     }
 }
 

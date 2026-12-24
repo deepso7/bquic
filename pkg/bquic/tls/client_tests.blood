@@ -447,7 +447,10 @@ test "after the handshake only well-formed tickets are welcome" {
         for byte in good { h.receive(.OneRtt, [byte])? }
         assert h.is_complete()
         assert received(mut h, .OneRtt, bytes) == .Some(error)
-        end_secrets(h.take_secrets(.OneRtt))
+        // Its secrets are gone, even those that nobody took. But the server is who it was.
+        check_no_secrets(mut h)
+        check_wiped(h)
+        assert !h.is_complete() && h.peer() is .Some(peer) && peer.alpn == "echo"
     }
 }
 
