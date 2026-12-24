@@ -150,7 +150,7 @@ priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: ConnectionId, re
 }
 
 /// Has a client come back with a token, to show that it is where it says (RFC 9000 section 8.1.2). Nothing is
-/// kept of it. The answer has about 130 bytes, and what it answers at least 1200.
+/// kept of it. The answer has at most 126 bytes, and what it answers at least 1200.
 priv fn send_retry(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, now: std.time.Instant) {
     if e.loose.items.len() >= MAX_LOOSE { return }
     // Nobody can guess it, so it isn't the one that the client made up (RFC 9000 section 17.2.5.1).
