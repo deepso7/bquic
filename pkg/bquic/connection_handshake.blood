@@ -244,6 +244,8 @@ priv fn discard_keys(mut c: Connection, space: Space, now: std.time.Instant) {
     let read = c.input[s].ring.start
     c.input[s] = Reassembly { limit: 0, ring: ByteRing { start: read, end: read } }
     c.seen[s].ack_at = .None
+    // Nothing is read here any more, so nothing has to be told from what came before.
+    c.seen[s].ranges = []
     forget_probes(mut c, space, now)
 }
 
