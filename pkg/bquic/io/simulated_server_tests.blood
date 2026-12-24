@@ -27,22 +27,22 @@ priv struct Seen {
 /// An error that comes a number of times.
 @derive(Copy)
 priv struct Repeated {
-    code: i32 = 0
-    times: u64 = 0
+    pub code: i32 = 0
+    pub times: u64 = 0
 }
 
 priv linear struct World {
-    server: bquic.RemoteServer
-    client: Option<std.sys.SocketAddr> = .None
-    orders: Vec<(u64, Order)> = []
-    blocked_until: u64 = 0
+    pub server: bquic.RemoteServer
+    pub client: Option<std.sys.SocketAddr> = .None
+    pub orders: Vec<(u64, Order)> = []
+    pub blocked_until: u64 = 0
     /// Whether the client asked to hear when it can send.
-    asks_for_room: bool = false
-    send_error: Repeated = Repeated {}
-    receive_error: Repeated = Repeated {}
-    longest: u64 = std.u64.MAX
-    waits: u64 = 0
-    arrived: u64 = 0
+    pub asks_for_room: bool = false
+    pub send_error: Repeated = Repeated {}
+    pub receive_error: Repeated = Repeated {}
+    pub longest: u64 = std.u64.MAX
+    pub waits: u64 = 0
+    pub arrived: u64 = 0
 }
 
 priv shareable service Peer {
