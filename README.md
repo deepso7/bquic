@@ -40,6 +40,12 @@ while server.next()? is .Some(e) {
 
 This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write. It has no answer for a stream that only the client can write to, so the server allows none: [examples/server](examples/server/main.blood) has them. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be.
 
+### On the open internet
+
+While half of the places for handshakes are taken, new clients are sent a Retry, and only those that come back with its token get one of the others. So a flood of packets with forged addresses doesn't keep real clients out. `ServerConfig.retry` can make that the rule or turn it off, and `Server.wants_retry` and `Server.retry_count` show whether it is in use.
+
+What a public server would still need is a limit for each address: whoever has real ones can take every place. Put something in front that does that, such as a firewall. [PLAN.md](PLAN.md#retry) has the details.
+
 ### Speed
 
 `bquic.io.tune` gets more out of the socket: larger buffers, no splitting of datagrams by IP and, on Linux, many datagrams in one system call. There a download over loopback is twice as fast with it. It is one call, right after `listen` or `connect`:

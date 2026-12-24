@@ -11,7 +11,7 @@ Status: plan only. Blood 0.0.20, pre-alpha. Blood's crypto is unaudited, so bqui
 3. **Fast.** Batched packets, no heap allocation per packet once warm, and stream data encrypted straight from its buffer.
 4. **Small.** One way to do each thing. No C.
 
-**Not in v1:** 0-RTT, resumption, client certificates, active migration, server-issued Retry, datagrams, HTTP/3, QUIC v2, Windows. See [Later](#later).
+**Not in v1:** 0-RTT, resumption, client certificates, active migration, NEW_TOKEN, datagrams, HTTP/3, QUIC v2, Windows. See [Later](#later).
 
 ## Layers
 
@@ -156,10 +156,10 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr, pub ecn: 
 ```
 
 - **Honest metadata.** `ecn` is `.None` when the driver can't know, which is always the case with `std.sys.Net` today.
-- **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total: clients past it are refused.
+- **`Endpoint` owns** the connections and server identities. It routes by connection ID and sends the packets that belong to no connection: Version Negotiation, Retry and Stateless Reset. Our connection IDs have a fixed length, because short headers don't carry one. It also routes a client's repeated Initials by the ID the client chose, which can be any length from 8 to 20. Routes last until draining ends, and `max_connections` caps the total: clients past it are refused.
 - **Storage.** Connections sit in a linear `Vec` of slots, found through `SecureMap<ConnectionId, u64>`, since maps can't hold linear values. Slots are reused, and a `ConnId` also has a serial number, so that an old one never means a new connection.
 - **Cost.** Work follows what happens, not how many connections there are. Their deadlines are in a heap, and those with something to send or with events stand in two lines, where they take turns: up to 16 datagrams or one event each. The buffers for reading and building packets are lent to one connection at a time.
-- **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. So a flood of spoofed Initials costs at most `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory. That is where a Retry belongs. Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent.
+- **Strangers.** Until its handshake is complete, a connection also counts towards `max_handshakes`, and has `handshake_timeout` to get there. At that limit first packets are dropped unanswered, since the client tries again. From half of it on, only clients that come back after a [Retry](#retry) get a place. So a flood of forged addresses costs at most half of `max_handshakes` key exchanges and signatures per `handshake_timeout`, and as many connections' worth of memory, and leaves the other half to real clients. Other answers to strangers are no longer than what they answer, and at most 64 wait to be sent.
 - **Two clocks, two types.** `now` is a monotonic `std.time.Instant`. Certificate checks take a wall-clock `std.time.Timestamp`, passed once at creation.
 - **Packets count as sent when they are.** `transmit` uses up packet numbers and reserves congestion and amplification budget. `sent` starts their recovery clocks and removes them from the batch. A packet number is never reused.
 - **Stale packets.** `sent` also drops anything no longer allowed out: packets whose keys are gone, everything if draining, and everything but the close packet if closing. Their data is requeued without counting as loss.
@@ -190,6 +190,36 @@ Once the handshake is confirmed and there is enough to send to fill datagrams, a
 - **Don't Fragment.** `bquic.io.tune` sets it, and then none of the following can happen. `std` can't. macOS doesn't set it, and splits what is larger than the interface's MTU, as routers may do later. Linux sets it at first. When a router then says that a datagram was too large, Linux remembers the limit for ten minutes and splits all that is larger. The next probe that is too large then arrives in pieces and proves nothing. That is why each size is tried once, and why 1232 comes after a loss, not something in between: with 1392, every datagram on a path of 1400 went out as two packets. The exception is a probe that was lost along with packets near it, as when a socket's buffer overflows: that says nothing about the size, so it is sent again, twice at most.
 - **What can still go wrong:** datagrams of 1452 bytes may go out as two packets, which works but costs more and doubles the loss. That happens on both systems if this machine's own interface takes less than 1480 bytes (1500 for IPv6), as those of VPNs do. It also happens on macOS if any link on the way does, unless the pieces get lost, and on Linux if the path shrinks later. Setting `max_datagram` to 1200 avoids it. With more than 1452 it can happen on every ordinary path, so that is only for loopback and networks known to carry jumbo frames. macOS sends no more than 9216 bytes, and Linux 65,507 over IPv4.
 
+## Retry
+
+A server can answer a client's first packet with a Retry: a token to come back with, which only someone who receives at that address can do (RFC 9000 section 8.1.2). It keeps nothing until then. `ServerConfig.retry` says when:
+
+- **`WhenBusy`**, the default: while the handshakes that aren't complete take half of the places there are for them, or more. There are `max_handshakes`, or fewer if `max_connections` leaves less room. Without load nobody pays the extra round trip, and under a flood the other half is only for clients with a token.
+- **`Always`**, so that no key is ever computed for a forged address, or **`Never`**.
+
+There is one threshold, not one to start and one to stop, since going back and forth does no harm: a token counts whether or not the server still asks for one, and a client whose Retry was lost gets in without it once the load is gone. `Endpoint.wants_retry` and `retry_count`, also on `bquic.io.Server`, show what is going on.
+
+**The token** has 67 bytes: the time, the client's address and port, and the connection ID its first Initial went to, sealed with ChaCha20-Poly1305. The key is HMAC-SHA256 of the 16 random bytes that the Retry chose as the new connection ID, under a secret from the endpoint's seed. So each token has a key of its own, and there are no nonces to keep apart. Only the same endpoint can open it, and only along with that connection ID. It is good for 15 seconds, in which a client without an answer tries about four times.
+
+**When it comes back:**
+
+| Token | Server asks for one | It doesn't |
+|---|---|---|
+| Good | Connection, without amplification limit | The same |
+| Ours, but too old or from another address | INVALID_TOKEN, since a client takes only one Retry | Connection, with the limit |
+| Anything else, such as another server's | As if there was none: a Retry | As if there was none: connection, with the limit |
+
+In the second row the server still learns both connection IDs from the token, which it has to repeat in its transport parameters (RFC 9000 section 7.3).
+
+**Replays.** The connection ID in a token is also the route to the connection that it started. So copies go there, and a token stands for one connection at a time. When that is over, it can start another from the same address until the 15 seconds are up, which is no more than asking for a new one gives.
+
+**What it doesn't protect from:**
+
+- Attackers with addresses of their own. Each token gets a place, and there is no limit per address, so one machine can fill them all. That needs a firewall, or a limit in front of the server.
+- Someone on the path, who sees the tokens of others.
+- More packets than the socket or the CPU takes. A Retry costs about 1 us, and as much again for the system calls or more.
+- A restart: tokens from before mean nothing afterwards. A client that was just sent one fails or times out, and has to connect again. The same goes for several servers behind one address, unless each client always reaches the same one.
+
 ## Performance
 
 `blood bench` measures all of this in memory. On an M2 Pro, with AES-128-GCM and 1200-byte datagrams (1452 bytes take a tenth longer each, and 1 MB takes 5 to 8% less):
@@ -201,6 +231,7 @@ Once the handshake is confirmed and there is enough to send to fill datagrams, a
 | The same with ChaCha20: build a packet | 1025 ns |
 | 1 MB from one engine to another, both ends | 0.89 ms |
 | A handshake, both ends | 276 us |
+| A client's first packet, on the server: answered in full / with a Retry / with a Retry, after a wrong token / ignored | 74 / 0.93 / 1.3 / 0.05 us |
 | A request of 100 bytes and its answer, both ends: alone / each of 100 at once | 4.3 / 1.0 us |
 | A PING and its ACK, with 1 or 10,000 streams that wait to send | 3.3 us |
 
@@ -240,7 +271,7 @@ What didn't help: pacing at twice the window per RTT in slow start instead of 5/
 - Client Initials padded to 1200 bytes; servers drop smaller ones before anything else, including Version Negotiation.
 - Handshake complete and handshake confirmed are different. Keys are discarded at the points RFC 9001 §4.9 gives, which differ by role: a client drops Initial keys when it first sends a Handshake packet, a server only when it first processes one. Any earlier and a server can't resend a lost first flight.
 - Connection IDs in transport parameters must match the ones used on the wire (RFC 9000 §7.3).
-- 3x amplification limit until the address is validated, again after every move to a new one, and for CONNECTION_CLOSE too. A server that it stops has no probe timer either.
+- 3x amplification limit until the address is validated, by a Handshake packet or a token, again after every move to a new one, and for CONNECTION_CLOSE too. A server that it stops has no probe timer either.
 - Peer key updates, and AEAD usage limits, from the first 1-RTT packet.
 - Answer PATH_CHALLENGE and survive a NAT rebinding, even without active migration. The server follows the newest packet that isn't a probe, asks the new address and the old, and goes back if there's no answer. While the limit leaves less than a datagram, only ACK and path frames go out: otherwise stream data would use it up, and a lost PATH_CHALLENGE could never be sent again.
 - Closing and draining last three PTOs, and nothing is sent while draining. Detect Stateless Resets; only send one in reply to a short header, and shorter than what triggered it.
@@ -271,7 +302,7 @@ Milestones 1 and 2 decide whether to go on.
 
 ## Later
 
-In rough order: server-issued Retry, datagrams, HTTP/3, interop runner.
+In rough order: datagrams, HTTP/3, interop runner.
 
 HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
 
