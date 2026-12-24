@@ -26,9 +26,10 @@ priv const TOKEN_BODY_LEN: u64 = 51
 /// The length of every token of ours.
 priv const TOKEN_LEN: u64 = TOKEN_BODY_LEN + TAG_LEN
 
-/// How long a token is good for. A client that gets no answer repeats its Initial after about 1, 3 and 7
-/// seconds, always with the same token.
-priv const TOKEN_LIFETIME: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+/// How long a token is good for. A client that gets no answer repeats its Initial after about 1, 3, 7 and 15
+/// seconds, always with the same token. It may only find room with the last, since a server's places are taken
+/// for `ServerConfig.handshake_timeout`. After 30 seconds most have given up.
+priv const TOKEN_LIFETIME: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
 
 /// Each key seals one token (RFC 8439 section 2.8).
 priv const TOKEN_NONCE: [u8; 12] = [0; 12]

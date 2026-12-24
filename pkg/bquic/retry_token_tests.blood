@@ -55,10 +55,10 @@ test "a token means nothing with another key or connection ID" {
     for id in ids { assert verdict(token, id, client_address(0), MADE_NS) is .None }
 }
 
-test "a token is good for 15 seconds, and at one address and port" {
+test "a token is good for 30 seconds, and at one address and port" {
     let token = some_token(id_of(b"original"))
     let here = client_address(0)
-    let end = MADE_NS + 15_000_000_000
+    let end = MADE_NS + 30_000_000_000
     assert verdict(token, SOME_RETRY_ID, here, end) == .Some(true) && verdict(token, SOME_RETRY_ID, here, end + 1) == .Some(false)
     assert verdict(token, SOME_RETRY_ID, here, std.u64.MAX) == .Some(false)
     // A clock that went back is no reason to turn anyone away.

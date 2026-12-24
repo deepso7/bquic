@@ -199,7 +199,7 @@ A server can answer a client's first packet with a Retry: a token to come back w
 
 There is one threshold, not one to start and one to stop, since going back and forth does no harm: a token counts whether or not the server still asks for one, and a client whose Retry was lost gets in without it once the load is gone. `Endpoint.wants_retry` and `retry_count`, also on `bquic.io.Server`, show what is going on.
 
-**The token** has 67 bytes: the time, the client's address and port, and the connection ID its first Initial went to, sealed with ChaCha20-Poly1305. The key is HMAC-SHA256 of the 16 random bytes that the Retry chose as the new connection ID, under a secret from the endpoint's seed. So each token has a key of its own, and there are no nonces to keep apart. Only the same endpoint can open it, and only along with that connection ID. It is good for 15 seconds, in which a client without an answer tries about four times.
+**The token** has 67 bytes: the time, the client's address and port, and the connection ID its first Initial went to, sealed with ChaCha20-Poly1305. The key is HMAC-SHA256 of the 16 random bytes that the Retry chose as the new connection ID, under a secret from the endpoint's seed. So each token has a key of its own, and there are no nonces to keep apart. Only the same endpoint can open it, and only along with that connection ID. It is good for 30 seconds. A client without an answer tries again after about 1, 3, 7 and 15 seconds, and the last may be the first to find room, since a client that never finishes its handshake has its place for ten.
 
 **When it comes back:**
 
@@ -211,7 +211,7 @@ There is one threshold, not one to start and one to stop, since going back and f
 
 In the second row the server still learns both connection IDs from the token, which it has to repeat in its transport parameters (RFC 9000 section 7.3).
 
-**Replays.** The connection ID in a token is also the route to the connection that it started. So copies go there, and a token stands for one connection at a time. When that is over, it can start another from the same address until the 15 seconds are up, which is no more than asking for a new one gives.
+**Replays.** The connection ID in a token is also the route to the connection that it started. So copies go there, and a token stands for one connection at a time. When that is over, it can start another from the same address until the 30 seconds are up, which is no more than asking for a new one gives.
 
 **What it doesn't protect from:**
 
