@@ -8,7 +8,7 @@ pub enum HandshakeError {
     Protocol { rule: tls.Rule }
     /// The server's certificate was refused, `depth` certificates above its own.
     Certificate { fault: tls.CertError, depth: u8 }
-    /// The peer's transport parameters were refused.
+    /// The peer's transport parameters were refused (RFC 9000 section 7.4).
     TransportParameters { fault: ParameterError }
     /// CRYPTO bytes at a level the handshake isn't reading, or left over when a level ended
     /// (RFC 9001 section 4.1.3).

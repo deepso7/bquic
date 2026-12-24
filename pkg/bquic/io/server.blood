@@ -129,7 +129,8 @@ priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {
     }
 }
 
-/// Opens a stream to a client. It learns of it with the first data, or its end.
+/// Opens a stream to a client. It learns of it with the first data, or its end. This and all that can fail below
+/// does so with `Gone` if the connection is gone, which it is soon after `Closed`.
 pub fn Server.open(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir) -> Stream fails { Error } {
     let stream = v.driver.engine.with(connection) { mut c =>
         c.open(dir) catch {
@@ -167,35 +168,37 @@ pub fn Server.read(mut v: Server, s: Stream, mut out: std.bytes.Bytes, max: u64)
     r ?? fail .Gone
 }
 
-/// Says that nothing more will be written. What was written is still sent. Calling it again does
-/// nothing.
+/// Says that nothing more will be written. What was written is still sent. It does nothing if it was said already,
+/// or if the connection is gone.
 pub fn Server.finish(mut v: Server, s: Stream) {
     let .Some(id) = s.connection else { return }
     let _ = v.driver.engine.with(id) { mut c => c.finish(s.stream) }
 }
 
-/// Gives up sending, and tells the client so with a code of the application's. What it doesn't have yet
-/// may never arrive. It does nothing if there is nothing to give up.
+/// Gives up sending, and tells the client so with a code of the application's. A code over `bquic.MAX_VARINT`
+/// traps. What the client doesn't have yet may never arrive. It does nothing if there is nothing to give up, or if
+/// the connection is gone.
 pub fn Server.reset(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
     let .Some(id) = s.connection else { return }
     let _ = v.driver.engine.with(id) { mut c => c.reset(s.stream, code) }
 }
 
 /// Throws away what wasn't read, and asks the client to stop sending, with a code of the application's.
-/// It does nothing if there is nothing to stop.
+/// A code over `bquic.MAX_VARINT` traps. It does nothing if there is nothing to stop, or if the connection is gone.
 pub fn Server.stop(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
     let .Some(id) = s.connection else { return }
     let _ = v.driver.engine.with(id) { mut c => c.stop(s.stream, code) }
 }
 
-/// Gives up both directions: `reset` and `stop`.
+/// Gives up both directions: `reset` and `stop`. A code over `bquic.MAX_VARINT` traps.
 pub fn Server.abandon(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
     let .Some(id) = s.connection else { return }
     let _ = v.driver.engine.with(id) { mut c => c.abandon(s.stream, code) }
 }
 
-/// Closes a client's connection with a code and a reason of the application's. `Closed` follows. What
-/// wasn't delivered may be lost.
+/// Closes a client's connection with a code and a reason of the application's. Of the reason only the first 256
+/// bytes are sent, and a code over `bquic.MAX_VARINT` traps. `Closed` follows. What wasn't delivered may be lost. It
+/// does nothing if the connection is gone.
 pub fn Server.disconnect(mut v: Server, connection: bquic.ConnId, code: u64, reason: str) needs { std.sys.Net, std.sys.Clock } requires code <= bquic.MAX_VARINT {
     let now = instant()
     let _ = v.driver.engine.with(connection) { mut c => c.disconnect(code, reason, now) }
@@ -247,11 +250,12 @@ pub fn Server.local_address(v: Server) -> std.sys.SocketAddr { v.address }
 /// What the system granted to the socket.
 pub fn Server.tuning(v: Server) -> Tuning { v.driver.socket.tuning }
 
-/// Has a client acknowledge something, which puts off the idle timeout on both sides.
+/// Has a client acknowledge something, which puts off the idle timeout on both sides. It does nothing if the
+/// connection is gone.
 pub fn Server.ping(mut v: Server, connection: bquic.ConnId) { let _ = v.driver.engine.with(connection) { mut c => c.ping() } }
 
 /// Changes a connection to new keys as soon as that is allowed. There is no need to: it happens in time by
-/// itself.
+/// itself. It does nothing if the connection is gone.
 pub fn Server.update_keys(mut v: Server, connection: bquic.ConnId) { let _ = v.driver.engine.with(connection) { mut c => c.update_keys() } }
 
 /// A handle that other tasks use to interrupt `next`, which then returns `Wake`. Give each task its own

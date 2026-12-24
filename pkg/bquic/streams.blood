@@ -8,7 +8,7 @@
 /// `settle_line` must follow whatever may have changed that.
 namespace bquic
 
-/// How much a connection takes in at once, and holds.
+/// How much a connection takes in at once, and holds (RFC 9000 section 4).
 ///
 /// Whatever the peer does, what comes in takes at most about twice `connection_window`, or three times
 /// `max_window` if that is more, and 128 KiB for each open stream. What goes out takes up to twice
