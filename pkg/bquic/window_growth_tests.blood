@@ -11,13 +11,35 @@ test "a window is too small if it is read in less than two round trips" {
     assert judge(100_000, 39, 40) && !judge(100_000, 40, 40) && !judge(100_000, 4000, 40)
     let p = WindowPace {}
     let rtt: Option<std.time.Duration> = .Some(std.time.millis(40))
-    // Nobody knows when the first half began.
+    // Nothing says when the first half began.
     assert !is_too_small(mut p, 1000, 500, rtt, std.time.Instant { ns: 5_000_000 })
     // Less than half says nothing yet, and what follows counts from the same point.
     assert !is_too_small(mut p, 1000, 999, rtt, std.time.Instant { ns: 6_000_000 }) && is_too_small(mut p, 1000, 1000, rtt, std.time.Instant { ns: 7_000_000 })
     assert !is_too_small(mut p, 1000, 1500, .None, at_ms(8))
     // Numbers too large to multiply.
     assert !is_too_small(mut p, 1 << 60, 1 << 61, rtt, at_ms(9)) || p.from == 1 << 61
+}
+
+test "the first half of a window counts from when its data came, not from when it was read" {
+    // Half a window in 10 ms, with a round trip of 40, and in 50 ms.
+    for (came_ms, is_small) in [(10u64, true), (50, false)] {
+        let p = stream_pair(Limits { stream_window: 4000, connection_window: 4000, max_window: 1_000_000 }, 1000, 1000, 5)?
+        defer wipe_pair(move p)
+        p.client.recovery.rtt = RttEstimator {}
+        add_rtt_sample(mut p.client.recovery.rtt, std.time.millis(40), std.time.millis(0))
+        let s = Stream { id: 3 }
+        let payload = std.bytes.Bytes.new()
+        for (ms, offset) in [(2000u64, 0u64), (2000 + came_ms, 1000)] {
+            payload.clear()
+            write_frame(mut payload, .Stream { stream: s, offset, data: Chunk { at: 0, len: 1000 }, fin: false }, Vec.filled(1000, 1u8))?
+            tell(mut p, ms, payload)?
+        }
+        // All of it at once.
+        assert p.client.read(s, mut std.bytes.Bytes.new(), 4000)?.len == 2000
+        p.client.transmit(mut Batch.new(), at_ms(2000 + came_ms))
+        let i = find_slot(p.client.streams, s) ?? 0
+        assert (p.client.streams.slots[i].receive.data.limit > 4000) == is_small && (p.client.streams.window > 4000) == is_small
+    }
 }
 
 /// Limits that are tight for a round trip of 40 ms, and may grow up to `max`.

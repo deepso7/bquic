@@ -12,8 +12,16 @@ namespace bquic
 @derive(Copy)
 priv struct WindowPace {
     priv from: u64 = 0
-    /// `.None` until half a window was read for the first time: nobody knows when that began.
+    /// When the first data came, until the window is judged. `.None` before that.
     priv since: Option<std.time.Instant> = .None
+}
+
+/// Call this after data came on a stream: the first starts the clock for its window and the connection's. That
+/// is when it came, not when it was read, or a slow application would look like a fast path.
+priv fn note_first_data(mut st: Streams, stream: Stream, now: std.time.Instant) {
+    if st.pace.since is .None { st.pace.since = .Some(now) }
+    let .Some(i) = find_slot(st, stream) else { return }
+    if st.slots[i].receive.pace.since is .None { st.slots[i].receive.pace.since = .Some(now) }
 }
 
 /// Judges a window each time that half of it was read. It is too small if a whole one is read in less than
