@@ -42,17 +42,18 @@ pub struct ServerConfig {
     /// The most of them that may still be in the handshake. While there are as many, first packets of new
     /// clients are ignored, and they try again.
     pub max_handshakes: u64 = 1000
-    /// The most handshakes at once from one address, which is an IPv4 address or the /64 of an IPv6 one. Once it
-    /// has as many, its next clients are sent a Retry, and only those that come back with the token count for
-    /// themselves: if there are as many of them, more are ignored, and they try again. So one machine never has
-    /// more than twice as many places, and nobody is shut out because someone else forges their address.
+    /// The most handshakes at once from one address, which is an IPv4 address or the /64 of an IPv6 one. An
+    /// eighth of them can be begun just so. After that its clients are sent a Retry, and those that come back with
+    /// the token can have the rest. More are ignored, and try again. So nobody is shut out because someone else
+    /// forges their address: that takes away the eighth at most.
     ///
     /// Thousands of people can share an IPv4 address, but each needs a place for only a round trip or two. With
-    /// 32, and 100 ms for each, 300 can connect every second. A machine that never finishes has them for
-    /// `handshake_timeout`. Raise it to `max_handshakes` behind a proxy that makes all clients look like one.
+    /// 64, and 100 ms for each, over 500 can connect every second. A machine that never finishes has them for
+    /// `handshake_timeout`. Raise it to `max_handshakes` behind a proxy that makes all clients look like one, and
+    /// lower it along with `max_handshakes` or `max_connections`, or one machine can have all of a small server.
     ///
     /// With `retry` set to `.Never` this does nothing, since nobody can tell which handshakes are forged.
-    pub max_handshakes_per_address: u64 = 32
+    pub max_handshakes_per_address: u64 = 64
     /// The most connections at once from one address, or `.None` for no such limit. More clients are refused, once
     /// they have shown that they are there. A connection counts until late packets are dealt with, and
     /// for the address it started from even if it moves. Handshakes whose client hasn't shown that yet don't count.

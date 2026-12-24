@@ -21,9 +21,9 @@
 ///   the others. So whoever forges addresses has no more than half of that many handshakes begun in each
 ///   `handshake_timeout`, and those are all the keys and signatures there are to compute.
 /// - Do so in the name of someone else, whose first packets are then answered with a Retry even while there is
-///   room. That is all: nobody is turned away for what comes from an address they share with a forger.
-/// - With an address of their own, take up `ServerConfig.max_handshakes_per_address` of those others. So with
-///   the defaults it takes 16 addresses to have them all. Past the limit first packets are dropped, unread but
+///   room. That is all: nobody is turned away for what a forger sends.
+/// - With an address of their own, take up most of `ServerConfig.max_handshakes_per_address` of those others. So
+///   with the defaults it takes 9 addresses to have them all. Past the limit first packets are dropped, unread but
 ///   for the header and token.
 /// - Have a token opened, or made, for each datagram of 1200 bytes. That leaves nothing either.
 /// - Have us try an Initial that turns out not to be one. That takes the keys to try it with, and leaves

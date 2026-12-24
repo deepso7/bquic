@@ -215,7 +215,8 @@ test "connections past the handshake leave fewer places, half of which are kept 
 /// How many of ten clients, one a second, are connected within the 14 seconds after, while someone sends 400
 /// first packets a second with forged addresses. Also the most places that those had.
 priv fn served_in_flood(retry: RetryPolicy) -> (u64, u64) fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
-    let n = new_net(retry_config(retry, 20)?)?
+    // All of them seem to come from one machine, and this isn't about that.
+    let n = new_net(ServerConfig { max_handshakes_per_address: 1000, ..retry_config(retry, 20)? })?
     defer wipe_net(move n)
     let t = no_chance()
     let forged: u64 = 0

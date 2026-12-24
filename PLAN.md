@@ -230,26 +230,27 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 
 | Setting | Default | Past it |
 |---|---|---|
-| `max_handshakes_per_address` | 32 | A Retry, also when the server is idle. With as many that came back with a token, first packets are ignored, as at `max_handshakes` |
+| `max_handshakes_per_address` | 64 | After an eighth of them a Retry, also when the server is idle. When those with a token have the rest, first packets are ignored, as at `max_handshakes` |
 | `max_connections_per_address` | none | A Retry, and then CONNECTION_REFUSED, as at `max_connections` |
 
-**Nobody is shut out because someone else forges their address.** That is why there are two counts. A connection is proven if its client came back with a token or completed the handshake, either of which takes receiving what we send to the address. Only proven ones turn clients away. The others, which anyone can start in anyone's name, just bring about the Retry. So a forger costs a victim a round trip, and nothing more.
+**Nobody is shut out because someone else forges their address.** That is why there are two counts. A connection is proven if its client came back with a token or completed the handshake, either of which takes receiving what we send to the address. Only proven ones turn clients away. The others, which anyone can start in anyone's name, just bring about the Retry. So a forger costs a victim a round trip. A crowd behind one address also loses the eighth that is for clients without a token, so of 64 that start at once 56 get in at once instead of all. That is why it is only an eighth: any place given without proof can be taken by a forger.
 
-**One address** is an IPv4 address, also if it is written as `::ffff:a.b.c.d`, or the /64 of an IPv6 one, since one machine usually has all of that. Ports don't matter. A connection counts for the address it started from until it is gone, late packets included. If it moves, that changes nothing, and nobody is refused for moving.
+**One address** is an IPv4 address, also if it is written as `::ffff:a.b.c.d`, or the /64 of an IPv6 one, since one machine usually has all of that. Link-local ones count for each link. Ports don't matter. A connection counts for the address it started from until it is gone, late packets included. If it moves, that changes nothing, and nobody is refused for moving.
 
 **What one address can have,** with a limit of `h` handshakes and `c` connections:
 
 | `retry` | Handshakes | Connections past the handshake |
 |---|---|---|
-| `WhenBusy` | `2h`: `h` without a token and `h` with one. By default 64 of 1000 | `c` |
-| `Always` | `h` | `c` |
+| `WhenBusy` | `h`, of which an eighth without a token. By default 64 of 1000 | `c` |
+| `Always` | seven eighths of `h` | `c` |
 | `Never` | `max_handshakes` | `c` |
 
 - **`c` is exact.** Clients without a token could start together while there is room, and then all complete the handshake. So it is looked at again at that moment, and those that are too many are refused then. The application never hears of them.
 - **With `Never`** the server never learns who forges, so `h` does nothing: to count all would let a few packets a second keep a chosen victim out. `c` still holds, by those that completed the handshake, and the others are refused without a Retry.
-- **All together.** Without tokens nobody gets more than half of `max_handshakes`, by default 500, whether they forge or not. With tokens it takes 16 addresses to have the other half, 32 each.
+- **All together.** Without tokens nobody gets more than half of `max_handshakes`, by default 500, whether they forge or not. With tokens it takes 9 addresses to have the other half, 56 each.
+- **On a small server** `h` has to be lowered along with the totals. With 64 places in all, one address could have them all. That isn't done by itself, because behind a proxy one address should have them all.
 
-**Why 32.** Thousands of people can share an IPv4 address behind a carrier's NAT, but each has a place only until the handshake is complete, a round trip or two. With 100 ms for that, 320 a second get in, and those that find no room try again after about 1, 3, 7 and 15 seconds, with a token that is good for 30. In simulation, with round trips of 40 to 160 ms, all of 400 clients behind one address got in within two seconds if they came spread over one. If they come in the same instant it takes longer: all of 200 got in within 20 seconds, but of 400 a quarter failed with INVALID_TOKEN, because their token ran out first, and had to connect again. A smaller number would make crowds wait more, and a larger one lets fewer machines fill the server.
+**Why 64.** Thousands of people can share an IPv4 address behind a carrier's NAT, but each has a place only until the handshake is complete, a round trip or two. With 100 ms for that, over 500 a second get in, and those that find no room try again after about 1, 3, 7 and 15 seconds, with a token that is good for 30. In simulation, with round trips of 40 to 160 ms, all of 400 clients behind one address got in within 1.3 seconds if they came spread over one. If they come in the same instant it takes longer: all of 200 got in within four seconds, and of 400 all but two, which found no room before their token ran out, and had to connect again. A smaller number would make crowds wait more, and a larger one lets fewer machines fill the server.
 
 **Why there is no limit for connections by default.** Behind a proxy, a load balancer or a translator from IPv4 to IPv6, all clients can come from one address, or one /64. There `max_handshakes_per_address` should be raised to `max_handshakes` too.
 
@@ -257,7 +258,7 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 
 **What it doesn't protect from:**
 
-- Many addresses. 16 are enough to take all places for handshakes. A botnet has more, and so does one IPv6 /48, with 65,536 times a /64. That needs something in front that judges by network or by behaviour.
+- Many addresses. 9 are enough to take the half of the places that is for clients with a token. A botnet has more, and so does one IPv6 /48, with 65,536 times a /64. That needs something in front that judges by network or by behaviour.
 - One machine that completes handshakes, if `max_connections_per_address` isn't set: it can take all of `max_connections`.
 - Neighbours. Whoever shares an address with an attacker, behind the same NAT or in the same /64, shares its limits.
 - Volume, which fills the link or the CPU whatever the answer is.

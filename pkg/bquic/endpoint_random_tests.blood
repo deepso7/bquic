@@ -47,8 +47,8 @@ priv fn check_endpoint(mut n: TestNet) {
     for k in 0..e.crowds.len() {
         let there = e.crowds.values_view()[k]
         if crowds.lookup(e.crowds.keys_view()[k].bytes.to_vec()) != .Some(there) { n.faults.push("an address miscounted") }
-        let most = e.max_handshakes_per_address
-        if there.proven_handshakes > most || (there.unproven > most && !(e.retry is .Never)) { n.faults.push("too many handshakes for an address") }
+        // Without Retry nobody comes back with a token, and those without can have every place.
+        if there.proven_handshakes + (if e.retry is .Never { 0 } else { there.unproven }) > e.max_handshakes_per_address { n.faults.push("too many handshakes for an address") }
         if e.max_connections_per_address is .Some(most) && there.proven > most { n.faults.push("too many connections for an address") }
     }
     // Two clients can make up the same ID, but only on purpose.
@@ -73,7 +73,7 @@ priv fn settle_ledgers(mut n: TestNet) {
 
 /// Limits for each address that matter often.
 priv fn draw_address_limits(mut t: std.Tape, mut config: ServerConfig) {
-    config.max_handshakes_per_address = [1u64, 2, 3, 32][t.pick(4)]
+    config.max_handshakes_per_address = [1u64, 2, 3, 64][t.pick(4)]
     config.max_connections_per_address = [Option.None<u64>, .Some(1), .Some(2), .Some(4)][t.pick(4)]
 }
 
