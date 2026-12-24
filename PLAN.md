@@ -274,7 +274,12 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 | A request of 100 bytes and its answer, both ends: alone / each of 100 at once | 4.3 / 1.0 us |
 | A PING and its ACK, with 1 or 10,000 streams that wait to send | 3.3 us |
 
-An idle server connection takes 13 KB. Nothing is allocated for a packet once a connection is warm.
+An idle server connection takes 10 KB, and 10.7 after a small request. Nothing is allocated for a packet once a connection is warm.
+
+- **What is left:** 5.1 KB for `Connection` itself, 1.8 for four packet keys, and 0.4 each for the header keys, the table of keys, and what the client is. The rest is a handful of small buffers. A fifth of it all is rounding: Blood's allocator rounds up to sizes such as 384, 512 and 768 bytes, and that of macOS again.
+- **What goes with the handshake:** Initial and Handshake keys and all that was sent, received or still to be said at those levels, as soon as RFC 9001 section 4.9 allows, and TLS once it is complete. A client keeps its TLS, for the tickets it has to read.
+- **What stays, though it could go:** the arrays for the Initial and Handshake spaces, 1.1 KB of `Connection`. They are empty, but everything finds its space by index, and an index that a late packet could make wrong would trap. And the next key to seal with, 0.4 KB. Making it only when a key update needs it takes 0.6 us, as long as reading a packet, so anyone could see when keys change (RFC 9001 section 9.5).
+- **How to measure it:** ask the allocator what is in use before and after wiping an endpoint with 1000 connections. `malloc_zone_statistics` tells on macOS.
 
 **Against `pkg/quic`** (ngtcp2 and OpenSSL), both in one Linux container on that machine, with 1200-byte datagrams, and NewReno in bquic, which had no CUBIC yet:
 
