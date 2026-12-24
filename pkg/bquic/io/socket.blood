@@ -274,9 +274,9 @@ priv fn read_arrived(mut s: Socket) -> bool needs { std.sys.Net } fails { std.sy
 priv fn read_one(mut s: Socket, number: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let at = s.arrived.bytes.len()
     try {
-        let info = recv_with(s.fd, s.outlets, number, mut s.arrived.bytes)?
+        let peer = recv_with(s.fd, s.outlets, number, s.peer, mut s.arrived.bytes)?
         s.was_reached = true
-        s.arrived.items.push(bquic.Datagram { at, len: info.len, peer: s.peer ?? info.addr })
+        s.arrived.items.push(bquic.Datagram { at, len: s.arrived.bytes.len() - at, peer })
     } catch {
         e => {
             if e.kind is .WouldBlock { return false }
@@ -287,8 +287,16 @@ priv fn read_one(mut s: Socket, number: u64) -> bool needs { std.sys.Net } fails
     true
 }
 
-priv fn recv_with(first: std.os.Fd, others: Vec<Outlet>, number: u64, mut out: std.bytes.Bytes) -> std.sys.DatagramInfo needs { std.sys.Net } fails { std.sys.IoError } {
+/// Adds a datagram to `out`, and returns who sent it. A connected socket only takes those of its `peer`, so the system
+/// needn't say, which makes this cheaper.
+priv fn recv_with(first: std.os.Fd, others: Vec<Outlet>, number: u64, peer: Option<std.sys.SocketAddr>, mut out: std.bytes.Bytes) -> std.sys.SocketAddr
+    needs { std.sys.Net } fails { std.sys.IoError } {
     let outlets = others.view_linear()
     let fd: view std.os.Fd = if number == 0 { first } else { outlets[number - 1].fd }
-    std.sys.Net.recv_from(fd, mut out, MAX_RECEIVED)?
+    if peer is .Some(known) {
+        // An empty datagram gives 0, which would be the end of a stream.
+        let _ = std.sys.Net.recv_upto(fd, mut out, MAX_RECEIVED)?
+        return known
+    }
+    std.sys.Net.recv_from(fd, mut out, MAX_RECEIVED)?.addr
 }

@@ -182,3 +182,38 @@ test "what arrives is read, whichever socket it comes in on" {
         }
     }
 }
+
+/// A system that isn't asked who sent a datagram.
+priv layer NoSenders: std.sys.Net needs { std.sys.Net } {
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        assert false
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    ..
+}
+
+test "a client's socket keeps datagrams apart without asking who sent them" {
+    provide { std.sys.Host } {
+        for at in [to_port(0), std.sys.SocketAddr.localhost_v6(0)] {
+            let server = std.sys.bind_udp(at)?
+            defer std.sys.Net.close_quiet(move server)
+            let peer = at.with_port(std.sys.Net.local_port(server)?)
+            let s = open_socket(peer)?
+            defer close_socket(move s)
+            let to = at.with_port(std.sys.Net.local_port(s.fd)?)
+            // An empty one is neither an error nor the end.
+            let lengths = [3u64, 0, 1452, 5]
+            for len in lengths { let _ = std.sys.Net.send_to(server, to, Vec.filled(len, (len % 256).to_u8()))? }
+            let seen: Vec<u64> = []
+            provide { NoSenders } {
+                while seen.len() < lengths.len() && wait_for_socket(mut s, .Some(5_000_000_000))?.readable && read_arrived(mut s)? {
+                    for d in s.arrived.items {
+                        assert d.peer == peer && s.arrived.bytes.view_of()[d.at..d.at + d.len].all({ b => b == (d.len % 256).to_u8() })
+                        seen.push(d.len)
+                    }
+                }
+                assert seen == lengths && !read_arrived(mut s)?
+            }
+        }
+    }
+}
