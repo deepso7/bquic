@@ -44,6 +44,13 @@ pub struct ClientConfig {
     pub max_datagram: u64 = 1452
 }
 
+/// Fails if `Connection.client` would refuse this. For a driver that has to do something else first, such as to look
+/// up the server's address.
+pub fn ClientConfig.check(c: ClientConfig) fails { BadClientConfig } {
+    let _ = own_parameters(c.limits, c.idle_timeout) catch { fault => fail .Limits(fault) }
+    check_tls_names(c.server_name, c.alpn) catch { fault => fail .Tls(fault) }
+}
+
 /// A `ClientConfig` that no connection can be made with.
 @derive(Copy, Eq)
 pub enum BadClientConfig {

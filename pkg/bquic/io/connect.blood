@@ -25,10 +25,13 @@ priv const HEAD_START_NS: u64 = 1_000_000_000
 /// once the server has proved that it has a certificate for that name or IP address, from an issuer that
 /// `ClientConfig.roots` trusts.
 ///
+/// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
+/// `provide { bquic.io.Native } { bquic.io.connect(..)? }`.
+///
 /// If the name has several addresses, they are tried in turn, taking IPv6 and IPv4 alternately. One that
 /// refuses is dropped at once. One that doesn't answer gets a second, and once all had a turn, two, and
-/// so on until `ClientConfig.timeout`. The first server to answer decides: if its certificate is wrong, no
-/// other is asked.
+/// so on. Once `ClientConfig.timeout` is over, this fails with `Timeout`. The first server to answer decides:
+/// if its certificate is wrong, no other is asked.
 ///
 /// The system's resolver can't be interrupted, so a slow one can make this take longer than it should.
 /// `connect_addr` does without it.
@@ -38,6 +41,7 @@ pub fn connect(address: str, move config: ClientConfig) -> Client
     let until = time_limit(config.timeout)
     let (host, port) = split_address(address) ?? fail .BadAddress(address.clone())
     let name = tls.ServerName.parse(host) ?? fail .BadAddress(address.clone())
+    let plan = new_plan(move name, move config)?
     let addresses: Vec<std.sys.SocketAddr> = []
     let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
     if literal is .Some(ip) {
@@ -47,19 +51,18 @@ pub fn connect(address: str, move config: ClientConfig) -> Client
         addresses = alternate_families(std.sys.SocketAddr.from_dns(found, port) ?? fail .Dns(.NotFound(host.clone())))
         if addresses.is_empty() { fail .Dns(.NotFound(host)) }
     }
-    let plan = new_plan(name, move config)?
-    provide { SystemOptions } { connect_any(move addresses, plan, until)? }
+    connect_first(move addresses, move plan, until)?
 }
 
 /// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
-/// address.
+/// address. `main` has to provide `bquic.io.Native`, as for `connect`.
 pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: ClientConfig) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
     let until = time_limit(config.timeout)
     let server_name = tls.ServerName.parse(name) ?? fail .BadAddress(name.clone())
-    let plan = new_plan(server_name, move config)?
-    provide { SystemOptions } { connect_any([address], plan, until)? }
+    let plan = new_plan(move server_name, move config)?
+    connect_first([address], move plan, until)?
 }
 
 /// Splits `host:port`, and takes the brackets off an IPv6 address.
@@ -97,22 +100,29 @@ priv fn alternate_families(addresses: Vec<std.sys.SocketAddr>) -> Vec<std.sys.So
 
 /// What every attempt needs.
 priv struct Plan {
-    priv name: tls.ServerName
-    priv roots: tls.TrustStore
-    priv alpn: Vec<str>
+    priv config: bquic.ClientConfig
+    /// Whether `config.roots` is still empty, and to be those of the system.
+    priv wants_roots: bool
     priv timeout: std.time.Duration
-    priv idle_timeout: std.time.Duration
-    priv limits: bquic.Limits
-    priv max_datagram: u64
 }
 
-priv fn new_plan(name: tls.ServerName, move config: ClientConfig) -> Plan needs { std.sys.TlsRoots } fails { Error } {
+/// Checks the configuration, before anything that takes time or leaves a trace.
+priv fn new_plan(move server_name: tls.ServerName, move config: ClientConfig) -> Plan fails { Error } {
     let ClientConfig { alpn, roots, timeout, idle_timeout, limits, max_datagram } = config
-    let roots = match move roots {
-        .Some(roots) => roots
-        .None => tls.TrustStore.system() catch { error => fail .Roots(error) }
-    }
-    Plan { name: name.clone(), roots, alpn, timeout, idle_timeout, limits, max_datagram }
+    let wants_roots = roots is .None
+    let plan = bquic.ClientConfig { server_name, roots: move roots ?? tls.TrustStore.new(), alpn, idle_timeout, limits, max_datagram }
+    plan.check() catch { error => fail .BadClientConfig(error) }
+    Plan { config: plan, wants_roots, timeout }
+}
+
+/// What is left to do once the addresses are known.
+priv fn connect_first(move addresses: Vec<std.sys.SocketAddr>, move plan: Plan, until: std.time.Instant) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
+    fails { Error } {
+    // Nobody can stop the resolver when time is up.
+    if instant() >= until { fail .Timeout }
+    if plan.wants_roots { plan.config.roots = tls.TrustStore.system() catch { error => fail .Roots(error) } }
+    provide { SystemOptions } { connect_any(move addresses, plan, until)? }
 }
 
 /// Tries the addresses in turn.
@@ -134,8 +144,6 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
                 if instant() >= until { fail .Timeout }
                 i += 1
             }
-            // The idle timeout can be shorter than a later round.
-            Error.Closed(cause) if cause is .IdleTimeout && addresses.len() > 1 => i += 1
             _ => ?
         }
         if i >= addresses.len() {
@@ -150,7 +158,7 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions }
     fails { Error } {
     let socket = open_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
-    let most = tune_socket(mut socket, address, plan.max_datagram)
+    let most = tune_socket(mut socket, address, plan.config.max_datagram)
     let connection = new_connection(address, plan, most) catch { error => {
         close_socket(move socket)
         fail error
@@ -172,22 +180,20 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
 
 /// Fails if the connection has ended before anyone could use it.
 priv fn check_connecting(c: Client) fails { Error } {
-    if c.driver.engine.close_cause() is .Some(.Tls(error)) { fail .Tls(error) }
-    if c.driver.engine.close_cause() is .Some(cause) { fail .Closed(cause.clone()) }
+    match c.driver.engine.close_cause() {
+        .None => {}
+        .Some(.Tls(error)) => fail .Tls(error)
+        // The idle timeout can be shorter than the time there is. If nobody was there to go silent, that is no news.
+        .Some(.IdleTimeout) if !c.driver.socket.was_reached => fail .Timeout
+        .Some(cause) => fail .Closed(cause)
+    }
 }
 
 priv fn new_connection(address: std.sys.SocketAddr, plan: Plan, max_datagram: u64) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
     fill_seed(mut seed)?
-    let config = bquic.ClientConfig {
-        server_name: plan.name.clone(),
-        roots: plan.roots.clone(),
-        alpn: plan.alpn.clone(),
-        idle_timeout: plan.idle_timeout,
-        limits: plan.limits,
-        max_datagram,
-    }
+    let config = bquic.ClientConfig { max_datagram, ..plan.config.clone() }
     bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadClientConfig(error) }
 }
 

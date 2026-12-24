@@ -120,7 +120,7 @@ pub linear struct ClientHandshake {
 /// to judge certificates at. A QUIC Retry changes nothing here: the connection sends the same
 /// ClientHello again (RFC 9000 section 17.2.5.3).
 pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> ClientHandshake fails { BadClientConfig } {
-    check_config(config)?
+    check_names(config.server_name, config.alpn)?
     let ClientConfig { server_name, roots, alpn, transport_parameters } = config
     let encoded = std.bytes.Bytes.new()
     try {
@@ -164,13 +164,14 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     ClientHandshake { slot }
 }
 
-priv fn check_config(config: ClientConfig) fails { BadClientConfig } {
-    if config.alpn.is_empty() { fail .NoAlpn }
-    if !alpn_fits(config.alpn) { fail .BadAlpn }
-    if config.server_name is .Dns(name) {
+/// Checks the parts of a `ClientConfig` that an application chooses by itself.
+priv fn check_names(server_name: tls.ServerName, alpn: Vec<str>) fails { BadClientConfig } {
+    if alpn.is_empty() { fail .NoAlpn }
+    if !alpn_fits(alpn) { fail .BadAlpn }
+    if server_name is .Dns(name) {
         // A name built by hand might not be lowercase, or a name at all.
         let parsed = try { tls.ServerName.parse(name)? } catch { tls.BadServerName { .. } => fail .BadServerName }
-        if parsed != config.server_name { fail .BadServerName }
+        if parsed != server_name { fail .BadServerName }
     }
 }
 
@@ -469,3 +470,8 @@ priv fn finish_peer(mut st: State, suite: tls.CipherSuite) fails { HandshakeErro
         not_after: leaf.not_after,
     })
 }
+
+// For `ClientConfig.check`: see `keys`.
+namespace bquic
+
+priv fn check_tls_names(server_name: tls.ServerName, alpn: Vec<str>) fails { bquic.tls.BadClientConfig } { bquic.tls.check_names(server_name, alpn)? }
