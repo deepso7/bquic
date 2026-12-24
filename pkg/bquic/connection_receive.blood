@@ -50,7 +50,7 @@ priv fn read_batch(mut c: Connection, mut batch: Batch, at: std.time.Instant, is
         if !is_here && !may_move { continue }
         if is_here && is_new {
             // Whatever is in it (RFC 9000 section 8.1).
-            c.path.received += batch.items[d].len
+            note_arrival(mut c.path, batch.items[d].len)
             heed_limit(mut c)
         }
         if is_new { c.datagrams_received += 1 }
