@@ -1,7 +1,13 @@
 //! Usage: `speed-rust quinn|s2n server ADDRESS CERT.PEM KEY.PEM`, or `speed-rust quinn|s2n client ADDRESS
 //! ROOT.PEM TASK COUNT`. `interop/speed/README.md` has the tasks. Both libraries share the code that does them.
 
-use std::{error::Error, net::SocketAddr, path::Path, sync::Arc, time::Instant};
+use std::{
+    error::Error,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use quinn::rustls::{
     RootCertStore,
@@ -57,17 +63,19 @@ async fn main() -> Outcome {
         ["quinn", "client", address, root, task, count] => {
             let mut roots = RootCertStore::empty();
             roots.add(CertificateDer::from_pem_file(root)?)?;
-            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+            let address = address.parse()?;
+            let mut endpoint = quinn::Endpoint::client(any_port(address))?;
             endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(roots))?);
-            let mut connection = endpoint.connect(address.parse()?, "localhost")?.await?;
+            let mut connection = endpoint.connect(address, "localhost")?.await?;
             run(&mut connection, task, count.parse()?).await?;
             connection.close(0u32.into(), b"done");
             endpoint.wait_idle().await;
             Ok(())
         }
         ["s2n", "client", address, root, task, count] => {
-            let client = s2n_quic::Client::builder().with_tls(Path::new(root))?.with_io("127.0.0.1:0")?.start()?;
-            let to = s2n_quic::client::Connect::new(address.parse::<SocketAddr>()?).with_server_name("localhost");
+            let address = address.parse()?;
+            let client = s2n_quic::Client::builder().with_tls(Path::new(root))?.with_io(any_port(address))?.start()?;
+            let to = s2n_quic::client::Connect::new(address).with_server_name("localhost");
             let mut connection = client.connect(to).await?;
             run(&mut connection, task, count.parse()?).await?;
             connection.close(0u32.into());
@@ -75,6 +83,12 @@ async fn main() -> Outcome {
         }
         _ => Err("usage: speed-rust quinn|s2n server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT".into()),
     }
+}
+
+/// Where a client binds that has to reach `peer`, on this machine or another.
+fn any_port(peer: SocketAddr) -> SocketAddr {
+    let ip: IpAddr = if peer.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    (ip, 0).into()
 }
 
 async fn serve_quinn(address: SocketAddr, cert: &str, key: &str) -> Outcome {
