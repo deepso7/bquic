@@ -18,7 +18,7 @@ priv const BENCH_LIMITS: Limits = Limits { stream_window: 4_194_304, connection_
 
 /// Connects `clients` clients.
 priv fn bench_link(clients: u64, limits: Limits) -> BenchLink fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
-    let n = new_net(ServerConfig { limits, max_connections: 100_000, max_handshakes: 100_000, ..test_server_config()? })?
+    let n = new_net(ServerConfig { limits, max_connections: 100_000, max_handshakes: 100_000, max_handshakes_per_address: 100_000, ..test_server_config()? })?
     for _ in 0..clients {
         join(mut n, App {}, limits, 0) catch { error => {
             wipe_net(move n)
@@ -376,15 +376,17 @@ priv enum FirstFate {
     Mistaken
 }
 
-/// First packets of as many clients, each from an address of its own, and what a server does with them.
-priv fn first_packet_bench(mut b: std.perf.Bencher, fate: FirstFate, count: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+/// First packets of as many clients, each from an address of its own, and what a server does with them that has
+/// connections from `others` more.
+priv fn first_packet_bench(mut b: std.perf.Bencher, fate: FirstFate, count: u64, others: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
     let retry: RetryPolicy = if fate is .Accepted | .Ignored { .Never } else { .Always }
     let n = new_net(ServerConfig { retry, max_handshakes: if fate is .Ignored { 0 } else { 100_000 }, ..test_server_config()? })?
     defer wipe_net(move n)
+    for k in 0..others { n.server.crowds.insert(origin_of(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(k.to_u32()), 1)), Crowd { proven: 1 }) }
     let sealed = Batch.new()
     for k in 0..count {
         let hello = if fate is .Mistaken { first_packet(Vec.filled(RETRY_ID_LEN, k.to_u8()), Vec.filled(TOKEN_LEN, 7u8)) } else { first_datagrams(k, 0)?[0].clone() }
-        sealed.items.push(Datagram { at: sealed.bytes.len(), len: hello.len(), peer: client_address(k) })
+        sealed.items.push(Datagram { at: sealed.bytes.len(), len: hello.len(), peer: host(k, 1000) })
         sealed.bytes.push_bytes(hello)
     }
     let wire = Batch.new()
@@ -415,10 +417,11 @@ pub fn bench_engine_download_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mu
 pub fn bench_engine_upload_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mut b, true, 1_000_000) ?? 0 }
 pub fn bench_engine_handshake(mut b: std.perf.Bencher) -> u64 { handshake_bench(mut b) ?? 0 }
 /// Sixteen first packets, each of which costs a server what it says.
-pub fn bench_engine_first_accepted_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Accepted, 16) ?? 0 }
-pub fn bench_engine_first_ignored_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Ignored, 16) ?? 0 }
-pub fn bench_engine_first_retried_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Retried, 16) ?? 0 }
-pub fn bench_engine_first_bad_token_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Mistaken, 16) ?? 0 }
+pub fn bench_engine_first_accepted_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Accepted, 16, 0) ?? 0 }
+pub fn bench_engine_first_accepted_among_10000_addresses_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Accepted, 16, 10_000) ?? 0 }
+pub fn bench_engine_first_ignored_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Ignored, 16, 0) ?? 0 }
+pub fn bench_engine_first_retried_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Retried, 16, 0) ?? 0 }
+pub fn bench_engine_first_bad_token_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Mistaken, 16, 0) ?? 0 }
 pub fn bench_engine_request_x1(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 1) ?? 0 }
 pub fn bench_engine_request_x100(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 100) ?? 0 }
 pub fn bench_engine_request_1000_clients(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1000, 0, 1) ?? 0 }
@@ -440,6 +443,7 @@ test "the engine's benchmarks do what they say" {
     assert tries({ mut b => bench_engine_upload_1mb(mut b) }) == 1_000_000
     assert tries({ mut b => bench_engine_handshake(mut b) }) > 1
     assert tries({ mut b => bench_engine_first_accepted_x16(mut b) }) >= 16
+    assert tries({ mut b => bench_engine_first_accepted_among_10000_addresses_x16(mut b) }) >= 16
     assert tries({ mut b => bench_engine_first_ignored_x16(mut b) }) == 16
     assert tries({ mut b => bench_engine_first_retried_x16(mut b) }) == 16
     assert tries({ mut b => bench_engine_first_bad_token_x16(mut b) }) == 16
