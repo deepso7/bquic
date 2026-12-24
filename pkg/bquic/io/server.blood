@@ -198,13 +198,19 @@ pub fn Server.stats(v: Server, connection: bquic.ConnId) -> Option<Stats> {
 /// seconds ago.
 pub fn Server.connection_count(v: Server) -> u64 { v.driver.engine.connection_count() }
 
-/// Whether new clients are now sent a Retry, to show that they are where they say. That is as
-/// `bquic.ServerConfig.retry` wants it: usually only while the server is busy.
+/// Whether all new clients are now sent a Retry, to show that they are where they say. That is as
+/// `bquic.ServerConfig.retry` wants it: usually only while the server is busy. Those whose address has a lot of
+/// connections already are in any case.
 pub fn Server.wants_retry(v: Server) -> bool { v.driver.engine.wants_retry() }
 
 /// How many Retry packets were sent. If this grows by more than there are new connections, someone may be
 /// flooding the server with forged addresses.
 pub fn Server.retry_count(v: Server) -> u64 { v.driver.engine.retry_count() }
+
+/// How often a client was turned away because its address had all that it may have, as
+/// `bquic.ServerConfig.max_handshakes_per_address` and `max_connections_per_address` say. If this grows, one
+/// machine may be trying to take every place, or the limits are too low for a crowd behind one address.
+pub fn Server.turned_away_count(v: Server) -> u64 { v.driver.engine.turned_away_count() }
 
 /// Where the server listens.
 pub fn Server.address(v: Server) -> std.sys.SocketAddr { v.address }
