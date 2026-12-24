@@ -127,7 +127,7 @@ grants: [Grant { via: ["bquic", "tls"], caps: [.Fs] }]
 
 ## Running the checks
 
-You need Blood and Clang 16 or later, on macOS 15+ (Apple Silicon) or Linux. On Linux also install LLD: with GNU ld, Blood 0.0.19 fails to link some debug tests. `workspace.blood` pins the Blood version, and `blood` downloads it if you have another one.
+You need Blood and Clang 16 or later, on macOS 15+ (Apple Silicon) or Linux. `workspace.blood` pins the Blood version, and `blood` downloads it if you have another one.
 
 ```sh
 blood pkg fetch       # once, to download dependencies
