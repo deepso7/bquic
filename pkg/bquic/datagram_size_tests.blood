@@ -189,6 +189,8 @@ test "a peer's max_udp_payload_size is never exceeded" {
             acknowledge_all(mut p)?
         }
         assert largest == expected && p.client.datagram_size() == expected && p.client.is_all_delivered()
+        // A driver has to know that size to send batches of it.
+        assert p.client.datagram_sizes().contains(expected)
     }
 }
 

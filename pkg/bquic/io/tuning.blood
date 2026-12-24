@@ -1,5 +1,6 @@
 /// Getting the most out of a socket: large buffers, no splitting of datagrams by IP, and on Linux many datagrams
-/// in one call. `listen` and `connect` do this before anything is sent.
+/// in one call. `listen` and `connect` do this before anything is sent, but for the batches of a client: it has to
+/// know first how large a datagram the server takes.
 ///
 /// Nothing here fails. Without any of what it asks the system for, all works, only slower.
 ///
@@ -101,10 +102,7 @@ priv fn tune_socket(mut s: Socket, address: std.sys.SocketAddr, most: u64) -> u6
         return most
     }
     s.tuning = tune_first(s.fd, address.is_v4())
-    let allowed = if s.tuning.is_unsplit { most } else { std.num.min<u64>(most, SMALLEST_MAXIMUM) }
-    add_batch_sockets(mut s, address, bquic.datagram_sizes(allowed))
-    s.tuning.batches = s.outlets.len_linear() > 0
-    allowed
+    if s.tuning.is_unsplit { most } else { std.num.min<u64>(most, SMALLEST_MAXIMUM) }
 }
 
 /// What can be set on the socket that there is.
@@ -116,15 +114,17 @@ priv fn tune_first(fd: std.os.Fd, is_v4: bool) -> Tuning needs { std.sys.Net, So
     }
 }
 
-/// Adds a socket for batches of each of `sizes`, on the same port, as far as the system lets us.
+/// Adds a socket for batches of each of `sizes`, on the same port, as far as the system lets us. `address` is as in
+/// `tune_socket`, which comes first.
 priv fn add_batch_sockets(mut s: Socket, address: std.sys.SocketAddr, sizes: [u64]) needs { std.sys.Net, std.sys.Poll, SocketOptions } {
+    if std.sys.Net.native_fd(s.fd) is .None { return }
     let port = std.sys.Net.local_port(s.fd) ?? 0
     // The system lets another socket onto the port only while all that are there say so, and only one of the same user.
     if std.os.UDP_SEGMENT == 0 || port == 0 || !SocketOptions.set(s.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1) { return }
     // A client's IP address follows from the peer's, as it did for the first socket.
     let own = if s.peer is .None { address } else if address.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
     for size in sizes {
-        let made: Result<std.os.Fd, std.sys.IoError> = try batch_socket(own.with_port(port), s.peer, size, s.tuning.is_unsplit)
+        let made: Result<std.os.Fd, std.sys.IoError> = try batch_socket(own.with_port(port), s.peer, size, s.tuning)
         match move made {
             .Ok(fd) => add_outlet(mut s, move fd, size)
             .Err(_) => break
@@ -132,16 +132,18 @@ priv fn add_batch_sockets(mut s: Socket, address: std.sys.SocketAddr, sizes: [u6
     }
     for o in s.outlets.view_linear() { let _ = SocketOptions.set(o.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 0) }
     let _ = SocketOptions.set(s.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 0)
+    s.tuning.batches = s.outlets.len_linear() > 0
 }
 
-/// A socket at `address` whose writes the system splits into datagrams of `size` bytes. With `is_unsplit` it is
-/// no use if IP may split those again.
-priv fn batch_socket(address: std.sys.SocketAddr, peer: Option<std.sys.SocketAddr>, size: u64, is_unsplit: bool) -> std.os.Fd
+/// A socket at `address` whose writes the system splits into datagrams of `size` bytes. It is no use if it got less
+/// than `first`, the one that there is: IP must not split the datagrams again, and all that arrives may come in here.
+priv fn batch_socket(address: std.sys.SocketAddr, peer: Option<std.sys.SocketAddr>, size: u64, first: Tuning) -> std.os.Fd
     needs { std.sys.Net, SocketOptions } fails { std.sys.IoError } {
     let fd = std.sys.Net.socket(address.family(), .Datagram)?
     errdefer std.sys.Net.close_quiet(move fd)
     let is_set = SocketOptions.set(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1) && SocketOptions.set(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, size.to_i32())
-    if !is_set || (!tune_first(fd, address.is_v4()).is_unsplit && is_unsplit) { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    let t = tune_first(fd, address.is_v4())
+    if !is_set || (first.is_unsplit && !t.is_unsplit) || t.receive_buffer < first.receive_buffer { fail std.sys.io_of(std.os.ENOTSUP, "") }
     std.sys.Net.bind(fd, address)?
     if peer is .Some(to) { std.sys.Net.connect_fd(fd, to)? }
     fd
@@ -172,7 +174,8 @@ priv fn buffer_size(fd: std.os.Fd, name: i32) -> u64 needs { SocketOptions } {
 }
 
 /// Has the system drop what is too large for a link. An IPv6 socket can also have peers with IPv4 addresses. On Linux
-/// those have an option of their own, and on macOS they don't.
+/// those have an option of their own, and on macOS they don't. Before macOS 15 nothing worked for them, but Blood's
+/// programs don't run there.
 priv fn forbid_splitting(fd: std.os.Fd, is_v4: bool) -> bool needs { SocketOptions } {
     match std.os.target() {
         .Linux => SocketOptions.set(fd, IPPROTO_IP, LINUX_IP_MTU_DISCOVER, LINUX_PMTUDISC_PROBE)
