@@ -183,15 +183,17 @@ priv fn check_config(config: ClientConfig) fails { BadConfig } {
 /// until the handshake gets there, which `level()` tells.
 ///
 /// On failure every secret in here is wiped, including any not yet taken, and the connection must
-/// close with the error's `transport_error`. Later calls fail the same way.
+/// close with the error's `transport_error`. Later calls fail the same way. `peer` stays if the handshake
+/// was complete before this call.
 pub fn ClientHandshake.receive(mut h: ClientHandshake, level: Level, bytes: [u8]) fails { HandshakeError } {
     if h.slot[0].phase is .Failed(error) { fail error }
+    let was_complete = h.is_complete()
     try {
         read_messages(mut h.slot[0], level, bytes)?
     } catch {
         error => {
             wipe_state(mut h.slot[0])
-            h.slot[0].peer = .None
+            if !was_complete { h.slot[0].peer = .None }
             h.slot[0].phase = .Failed(error)
             fail error
         }
@@ -227,7 +229,7 @@ pub fn ClientHandshake.take_secrets(mut h: ClientHandshake, level: Level) -> Opt
 pub fn ClientHandshake.is_complete(h: ClientHandshake) -> bool { h.slot[0].phase is .Complete }
 
 /// What was agreed, once the handshake is complete. Until then nothing the server said is
-/// authenticated, so there's nothing to see (RFC 9001 section 8.2).
+/// authenticated, so there's nothing to see (RFC 9001 section 8.2). A failure after that doesn't change it.
 pub fn ClientHandshake.peer(h: ClientHandshake) -> Option<view Peer> {
     if h.slot[0].peer is .Some(peer) { .Some(peer) } else { .None }
 }

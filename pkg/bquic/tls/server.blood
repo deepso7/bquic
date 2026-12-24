@@ -114,15 +114,17 @@ pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: Tra
 /// until the handshake gets there, which `level()` tells.
 ///
 /// On failure every secret in here is wiped, including any not yet taken, and the connection must
-/// close with the error's `transport_error`. Later calls fail the same way.
+/// close with the error's `transport_error`. Later calls fail the same way. `client` stays if the handshake
+/// was complete before this call.
 pub fn ServerHandshake.receive(mut h: ServerHandshake, level: Level, bytes: [u8]) fails { HandshakeError } {
     if h.slot[0].phase is .Failed(error) { fail error }
+    let was_complete = h.is_complete()
     try {
         read_client_messages(mut h.slot[0], level, bytes)?
     } catch {
         error => {
             wipe_server_state(mut h.slot[0])
-            h.slot[0].client = .None
+            if !was_complete { h.slot[0].client = .None }
             h.slot[0].phase = .Failed(error)
             fail error
         }
