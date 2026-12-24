@@ -221,7 +221,7 @@ priv fn first_datagram(mut c: Connection, ms: u64) -> Vec<u8> {
 }
 
 /// A Retry for this client, whose last tag byte is changed by `flip`.
-priv fn retry_for(c: Connection, scid: ConnectionId, token: [u8], flip: u8) -> Batch fails { Unencodable, NotFound } {
+priv fn retry_for(c: Connection, scid: bquic.tls.ConnectionId, token: [u8], flip: u8) -> Batch fails { Unencodable, NotFound } {
     let out = std.bytes.Bytes.new()
     write_retry(mut out, c.local_id, scid, token)?
     let tag = retry_tag(c.original_id.view_of(), out) ?? fail NotFound {}
@@ -318,7 +318,7 @@ test "a datagram padded for its Initial counts as in flight" {
     assert c.recovery.spaces[1].bytes_in_flight > 1000 && eliciting_sent(c.recovery) == 0
 }
 
-priv fn version_negotiation(dcid: ConnectionId, scid: ConnectionId, versions: [u32]) -> Batch fails { Unencodable } {
+priv fn version_negotiation(dcid: bquic.tls.ConnectionId, scid: bquic.tls.ConnectionId, versions: [u32]) -> Batch fails { Unencodable } {
     let out = std.bytes.Bytes.new()
     write_version_negotiation(mut out, 0, dcid.view_of(), scid.view_of(), versions)?
     one_datagram(out)

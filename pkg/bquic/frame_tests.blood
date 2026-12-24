@@ -5,8 +5,7 @@ namespace bquic
 priv fn golden_frames() -> Vec<(Vec<u8>, Frame)> {
     let four = Stream { id: 4 }
     let reset_token: [u8; 16] = b"0123456789abcdef"
-    let id = ConnectionId { bytes: [0; 20], len: 1 }
-    id.bytes[0] = 0xcc
+    let id = connection_id(b"\xcc")
     [
         (b"\x01", .Ping),
         (b"\x04\x04\x40\x99\x05", .ResetStream { stream: four, code: 0x99, final_size: 5 }),
@@ -207,8 +206,8 @@ test "an empty token is refused" {
 
 test "frames that can't be written leave nothing behind" {
     let over = MAX_VARINT + 1
-    let id = ConnectionId.from_bytes(b"\x01")?
-    let none = ConnectionId.from_bytes(b"")?
+    let id = bquic.tls.ConnectionId.from_bytes(b"\x01")?
+    let none = bquic.tls.ConnectionId.from_bytes(b"")?
     let four = Stream { id: 4 }
     let bad: Vec<Frame> = [
         .ResetStream { stream: four, code: 1, final_size: over },
@@ -242,10 +241,11 @@ test "frames that can't be written leave nothing behind" {
 /// Draws a varint, small and large ones alike.
 priv fn draw_varint(mut t: std.Tape) -> u64 { (t.draw<u64>() & MAX_VARINT) >> t.uint_span(0, 61) }
 
-priv fn draw_id(mut t: std.Tape) -> ConnectionId {
-    let id = ConnectionId { bytes: [0; 20], len: t.uint_span(1, 20).to_u8() }
-    for i in 0..id.len() { id.bytes[i] = t.draw<u8>() }
-    id
+priv fn draw_id(mut t: std.Tape) -> bquic.tls.ConnectionId {
+    let len = t.uint_span(1, 20)
+    let bytes: [u8; 20] = [0; 20]
+    for i in 0..len { bytes[i] = t.draw<u8>() }
+    connection_id(bytes[..len])
 }
 
 /// Draws a frame that `write_frame` accepts, whose chunks point into a 100-byte source.
@@ -419,7 +419,7 @@ priv fn read_without_allocating(datagram: [u8]) -> (u64, u64) fails { FrameError
 
 /// Writes a packet into a buffer that is already large enough.
 @budget(max_heap_allocs: 0)
-priv fn write_without_allocating(mut out: std.bytes.Bytes, dcid: ConnectionId, ranges: [AckRange], data: [u8]) fails { Unencodable } {
+priv fn write_without_allocating(mut out: std.bytes.Bytes, dcid: bquic.tls.ConnectionId, ranges: [AckRange], data: [u8]) fails { Unencodable } {
     write_short_header(mut out, dcid, false, true, 42, 2)?
     write_ack(mut out, ranges, 25, .None)?
     write_frame(mut out, .MaxData { max: 1 << 20 }, b"")?
@@ -431,6 +431,6 @@ test "writing and reading a typical packet does not allocate" {
     let out = std.bytes.Bytes.with_capacity(1500)
     let data = std.bytes.Bytes.zeroed(1100)
     let ranges: Vec<AckRange> = [AckRange { smallest: 0, largest: 9 }, AckRange { smallest: 12, largest: 40 }]
-    write_without_allocating(mut out, ConnectionId.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08")?, ranges, data)?
+    write_without_allocating(mut out, bquic.tls.ConnectionId.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08")?, ranges, data)?
     assert read_without_allocating(out)? == (1100, 2)
 }

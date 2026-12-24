@@ -73,14 +73,14 @@ pub struct ServerConfig {
 priv struct FirstPacket {
     pub address: std.sys.SocketAddr
     /// The ID that the client made up for us, or the one that our Retry chose.
-    pub dcid: ConnectionId
+    pub dcid: bquic.tls.ConnectionId
     /// What its token says, if it came back after a Retry.
     pub claim: Option<TokenClaim> = .None
 }
 
 /// The parts of a connection that its server makes up.
 priv struct ServerSecrets {
-    pub id: ConnectionId
+    pub id: bquic.tls.ConnectionId
     pub reset_token: [u8; 16]
     pub seed: [u8; 32]
 }
@@ -100,7 +100,7 @@ priv fn server_connection(
     now: std.time.Instant,
 ) -> Connection fails { bquic.tls.ParameterError } {
     let original = first.dcid
-    let retry_id: Option<ConnectionId> = .None
+    let retry_id: Option<bquic.tls.ConnectionId> = .None
     let is_proven = false
     if first.claim is .Some(claim) {
         original = claim.original

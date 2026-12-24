@@ -122,11 +122,11 @@ priv fn continue_as_server(mut c: Connection) fails { FrameError } {
 
 /// The client's Finished came, so the handshake is complete, and for a server that is confirmed too (RFC
 /// 9001 section 4.1.2).
-priv fn complete_as_server(mut c: Connection, move secret: TrafficSecret) {
+priv fn complete_as_server(mut c: Connection, move secret: bquic.tls.TrafficSecret) {
     match move std.mem.replace(mut c.keys[2], .None) {
         .Some(keys) => {
-            wipe_key(std.mem.replace(mut keys.open, .Some(secret.packet_key())))
-            wipe_header_key(std.mem.replace(mut keys.open_header, .Some(secret.header_key())))
+            wipe_key(std.mem.replace(mut keys.open, .Some(derive_packet_key(secret))))
+            wipe_header_key(std.mem.replace(mut keys.open_header, .Some(derive_header_key(secret))))
             wipe_keys(std.mem.replace(mut c.keys[2], .Some(move keys)))
         }
         .None => {}
@@ -225,7 +225,7 @@ priv fn forget_probes(mut c: Connection, space: Space, now: std.time.Instant) {
 
 /// Starts again with the token and connection ID of a Retry packet, if it is the first, comes before
 /// anything else, and has the right tag (RFC 9000 section 17.2.5). `datagram` is the whole packet.
-priv fn take_retry(mut c: Connection, datagram: [u8], dcid: ConnectionId, scid: ConnectionId, token: Chunk) -> bool {
+priv fn take_retry(mut c: Connection, datagram: [u8], dcid: bquic.tls.ConnectionId, scid: bquic.tls.ConnectionId, token: Chunk) -> bool {
     if is_server(c) || !(c.phase is .Open) || c.peer_id is .Some(_) || c.retry_id is .Some(_) { return false }
     if dcid != c.local_id || scid == c.original_id || token.len > MAX_TOKEN_LEN { return false }
     if !verify_retry(c.original_id.view_of(), datagram) { return false }

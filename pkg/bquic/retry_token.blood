@@ -38,7 +38,7 @@ priv const TOKEN_NONCE: [u8; 12] = [0; 12]
 @derive(Copy, Eq)
 priv struct TokenClaim {
     /// Where the client's first Initial went.
-    pub original: ConnectionId
+    pub original: bquic.tls.ConnectionId
     /// Whether the client is at the address the token was sent to, and in time.
     pub is_good: bool
 }
@@ -61,7 +61,7 @@ priv fn address_bytes(a: std.sys.SocketAddr) -> [u8; 22] {
 
 /// The token for a client at `from` whose first Initial went to `original`. It has to come back with the
 /// connection ID `retry_id`, which must be new. `.None` can't happen.
-priv fn seal_token(secret: [u8; 32], retry_id: ConnectionId, original: ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<std.bytes.Bytes> {
+priv fn seal_token(secret: [u8; 32], retry_id: bquic.tls.ConnectionId, original: bquic.tls.ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<std.bytes.Bytes> {
     let body: [u8; 51] = [0; 51]
     std.bytes.store_u64_be_slice(mut body, 0, now.ns)
     let _ = std.slice.copy_bytes(mut body[TOKEN_ADDRESS_AT..TOKEN_ID_AT], address_bytes(from))
@@ -77,7 +77,7 @@ priv fn seal_token(secret: [u8; 32], retry_id: ConnectionId, original: Connectio
 
 /// Reads the token of an Initial that went to `dcid`. `.None` if it isn't one that this endpoint made for that
 /// ID, whatever else it may be.
-priv fn open_token(secret: [u8; 32], token: [u8], dcid: ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<TokenClaim> {
+priv fn open_token(secret: [u8; 32], token: [u8], dcid: bquic.tls.ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<TokenClaim> {
     // Those of other servers seldom get further.
     if token.len() != TOKEN_LEN || dcid.len() != RETRY_ID_LEN { return .None }
     let key: [u8; 32] = [0; 32]
@@ -88,7 +88,7 @@ priv fn open_token(secret: [u8; 32], token: [u8], dcid: ConnectionId, from: std.
     if opened.is_err() { return .None }
     let len = body[TOKEN_ID_AT].to_u64()
     if len > MAX_CONNECTION_ID_LEN { return .None }
-    let original = (try ConnectionId.from_bytes(body[TOKEN_ID_AT + 1..TOKEN_ID_AT + 1 + len])).ok()?
+    let original = (try bquic.tls.ConnectionId.from_bytes(body[TOKEN_ID_AT + 1..TOKEN_ID_AT + 1 + len])).ok()?
     let is_here = std.crypto.ct_eq_fixed(body[TOKEN_ADDRESS_AT..TOKEN_ID_AT], address_bytes(from))
     let made = std.time.Instant { ns: std.bytes.load_u64_be(body, 0) }
     .Some(TokenClaim { original, is_good: is_here && now <= later(made, TOKEN_LIFETIME) })

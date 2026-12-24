@@ -14,7 +14,7 @@ priv fn fill_batch(mut w: PacketWriter, mut batch: Batch, k: LevelKeys, count: u
     protect_packets(mut w, mut batch, .OneRtt, k.header)?
 }
 
-priv fn send_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite, count: u64) -> u64 fails { BadSecretLength, Unencodable, Unsampleable } {
+priv fn send_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite, count: u64) -> u64 fails { bquic.tls.BadSecretLength, Unencodable, Unsampleable } {
     let k = level_keys(suite)?
     defer wipe_level(move k)
     let data: [u8; 1169] = [3; 1169]
@@ -26,7 +26,7 @@ priv fn send_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite, count: u64) 
 
 /// Includes copying the datagrams into place, since reading them removes header protection.
 priv fn receive_bench(mut b: std.perf.Bencher, suite: tls.CipherSuite, count: u64) -> u64
-    fails { BadSecretLength, Unencodable, Unsampleable, OpenFailed, TransportError } {
+    fails { bquic.tls.BadSecretLength, Unencodable, Unsampleable, OpenFailed, TransportError } {
     let k = level_keys(suite)?
     defer wipe_level(move k)
     let data: [u8; 1169] = [3; 1169]

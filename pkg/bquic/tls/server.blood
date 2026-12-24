@@ -66,9 +66,9 @@ priv linear struct ServerState {
     priv initial_output: std.bytes.Bytes
     priv handshake_output: std.bytes.Bytes
     priv handshake_secrets: Option<LevelSecrets>
-    priv send_secret: Option<bquic.TrafficSecret>
+    priv send_secret: Option<TrafficSecret>
     /// Not to be taken before the handshake is complete.
-    priv receive_secret: Option<bquic.TrafficSecret>
+    priv receive_secret: Option<TrafficSecret>
 }
 
 /// A server handshake in progress or complete. The compiler refuses to copy or drop one: `wipe`
@@ -144,20 +144,20 @@ pub fn ServerHandshake.take_output(mut h: ServerHandshake, level: Level, mut out
     }
 }
 
-/// Takes both sides' Handshake secrets, once, after a ClientHello is answered. Initial secrets come
-/// from `bquic.InitialSecrets`.
+/// Takes both sides' Handshake secrets, once, after a ClientHello is answered. Initial secrets
+/// have nothing to do with TLS (RFC 9001 section 5.2).
 pub fn ServerHandshake.take_handshake_secrets(mut h: ServerHandshake) -> Option<LevelSecrets> {
     std.mem.replace(mut h.slot[0].handshake_secrets, .None)
 }
 
 /// Takes the secret for the 1-RTT packets we send, once, after a ClientHello is answered.
-pub fn ServerHandshake.take_send_secret(mut h: ServerHandshake) -> Option<bquic.TrafficSecret> {
+pub fn ServerHandshake.take_send_secret(mut h: ServerHandshake) -> Option<TrafficSecret> {
     std.mem.replace(mut h.slot[0].send_secret, .None)
 }
 
 /// Takes the secret for the 1-RTT packets the client sends, once. There's none until the handshake
 /// is complete, because a server must not process them sooner (RFC 9001 section 5.7).
-pub fn ServerHandshake.take_receive_secret(mut h: ServerHandshake) -> Option<bquic.TrafficSecret> {
+pub fn ServerHandshake.take_receive_secret(mut h: ServerHandshake) -> Option<TrafficSecret> {
     if !h.is_complete() { return .None }
     std.mem.replace(mut h.slot[0].receive_secret, .None)
 }
@@ -207,7 +207,7 @@ priv fn end_config(move config: Option<SharedServerConfig>) {
     }
 }
 
-priv fn end_secret(move secret: Option<bquic.TrafficSecret>) {
+priv fn end_secret(move secret: Option<TrafficSecret>) {
     match move secret {
         .Some(s) => s.wipe()
         .None => {}

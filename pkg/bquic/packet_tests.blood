@@ -6,8 +6,8 @@ priv const CLIENT_INITIAL: [u8; 22] = b"\xc3\x00\x00\x00\x01\x08\x83\x94\xc8\xf0
 /// The Retry packet of RFC 9001 appendix A.4.
 priv const RETRY: [u8; 36] = b"\xff\x00\x00\x00\x01\x00\x08\xf0\x67\xa5\x50\x2a\x42\x62\xb5token\x04\xa2\x65\xba\x2e\xff\x4d\x82\x90\x58\xfb\x3f\x0f\x24\x96\xba"
 
-priv fn id_of(bytes: [u8]) -> ConnectionId {
-    ConnectionId.from_bytes(bytes) catch { ConnectionIdTooLong { .. } => ConnectionId { bytes: [0; 20], len: 0 } }
+priv fn id_of(bytes: [u8]) -> bquic.tls.ConnectionId {
+    bquic.tls.ConnectionId.from_bytes(bytes) catch { bquic.tls.ConnectionIdTooLong { .. } => connection_id(b"") }
 }
 
 /// The only packet in `datagram`, if it's a protected one.

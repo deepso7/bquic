@@ -15,22 +15,22 @@ priv const MASK_BATCH: u64 = 16
 
 /// Where one packet lies in a buffer. Packets passed together must not overlap.
 @derive(Copy, Eq, Show)
-pub struct PacketSpan {
+priv struct PacketSpan {
     /// Its first byte.
     pub start: u64
     /// The first byte of its packet number.
     pub number_at: u64
     /// Just past its tag.
     pub end: u64
-    /// Bytes in its packet number, 1 to 4. `unprotect` sets it, or sets `.None` for a packet too
-    /// short to sample, which must be dropped (RFC 9001 section 5.4.2). `protect` ignores it.
+    /// Bytes in its packet number, 1 to 4. `unprotect_headers` sets it, or sets `.None` for a packet too
+    /// short to sample, which must be dropped (RFC 9001 section 5.4.2). `protect_headers` ignores it.
     pub number_len: Option<u64> = .None
 }
 
 /// A packet that doesn't fit in the buffer, or is too short to sample. Pad the payload so that it
 /// and the packet number come to at least 4 bytes (RFC 9001 section 5.4.2).
 @derive(Copy, Eq, Show)
-pub struct Unsampleable {
+priv struct Unsampleable {
     /// Its place in the list.
     pub index: u64
 }
@@ -87,7 +87,7 @@ priv fn apply_mask(mut buffer: [u8], p: PacketSpan, mask: [u8], removing: bool) 
 /// Protects the headers of sealed packets in `buffer`, all under this key (RFC 9001 section
 /// 5.4.1). If any packet can't be sampled it fails without changing one, so nothing is sent half
 /// protected.
-pub fn HeaderKey.protect(k: HeaderKey, mut buffer: [u8], packets: [PacketSpan]) fails { Unsampleable } {
+priv fn protect_headers(k: HeaderKey, mut buffer: [u8], packets: [PacketSpan]) fails { Unsampleable } {
     for i in 0..packets.len() {
         if !can_sample(packets[i], buffer.len()) { fail Unsampleable { index: i } }
     }
@@ -106,9 +106,9 @@ pub fn HeaderKey.protect(k: HeaderKey, mut buffer: [u8], packets: [PacketSpan]) 
 
 /// Removes header protection from received packets in `buffer`, all under this key (RFC 9001
 /// section 5.4.1), and sets each `number_len`. A packet that can't be sampled is left alone and
-/// gets `.None`; the rest still work. Nothing is authentic until `PacketKey.open` accepts it, and
+/// gets `.None`; the rest still work. Nothing is authentic until `open_payload` accepts it, and
 /// only then may the reserved bits be judged (RFC 9000 section 17.2).
-pub fn HeaderKey.unprotect(k: HeaderKey, mut buffer: [u8], mut packets: [PacketSpan]) {
+priv fn unprotect_headers(k: HeaderKey, mut buffer: [u8], mut packets: [PacketSpan]) {
     let blocks: [u8; 256] = [0; 256]
     let from: u64 = 0
     while from < packets.len() {

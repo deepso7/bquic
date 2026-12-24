@@ -3,21 +3,21 @@
 namespace bquic
 
 /// How many bytes sealing adds to a payload (RFC 9001 section 5.3).
-pub const TAG_LEN: u64 = 16
+priv const TAG_LEN: u64 = 16
 
 /// The most packets one AES-GCM key may seal, 2^23 (RFC 9001 section 6.6).
-pub const AES_GCM_CONFIDENTIALITY_LIMIT: u64 = 0x80_0000
+priv const AES_GCM_CONFIDENTIALITY_LIMIT: u64 = 0x80_0000
 
 /// The most forged packets a connection using AES-GCM may reject, 2^52 (RFC 9001 section 6.6).
-pub const AES_GCM_INTEGRITY_LIMIT: u64 = 0x10_0000_0000_0000
+priv const AES_GCM_INTEGRITY_LIMIT: u64 = 0x10_0000_0000_0000
 
 /// The most forged packets a connection using ChaCha20-Poly1305 may reject, 2^36 (RFC 9001
 /// section 6.6).
-pub const CHACHA20_POLY1305_INTEGRITY_LIMIT: u64 = 0x10_0000_0000
+priv const CHACHA20_POLY1305_INTEGRITY_LIMIT: u64 = 0x10_0000_0000
 
 /// How many packets one key of this suite may seal. ChaCha20-Poly1305 has no limit of its own, so
 /// that's every packet number, 2^62 (RFC 9001 section 6.6).
-pub fn confidentiality_limit(suite: tls.CipherSuite) -> u64 {
+priv fn confidentiality_limit(suite: tls.CipherSuite) -> u64 {
     match suite {
         .Aes128GcmSha256 | .Aes256GcmSha384 => AES_GCM_CONFIDENTIALITY_LIMIT
         .ChaCha20Poly1305Sha256 => MAX_VARINT + 1
@@ -26,7 +26,7 @@ pub fn confidentiality_limit(suite: tls.CipherSuite) -> u64 {
 
 /// How many packets may fail to open before the connection must close, counted across all its keys
 /// (RFC 9001 section 6.6).
-pub fn integrity_limit(suite: tls.CipherSuite) -> u64 {
+priv fn integrity_limit(suite: tls.CipherSuite) -> u64 {
     match suite {
         .Aes128GcmSha256 | .Aes256GcmSha384 => AES_GCM_INTEGRITY_LIMIT
         .ChaCha20Poly1305Sha256 => CHACHA20_POLY1305_INTEGRITY_LIMIT
@@ -35,7 +35,7 @@ pub fn integrity_limit(suite: tls.CipherSuite) -> u64 {
 
 /// Why a packet couldn't be sealed.
 @derive(Copy, Eq, Show)
-pub enum SealError {
+priv enum SealError {
     /// The packet number is over 2^62 - 1 (RFC 9000 section 12.3).
     BadPacketNumber
     /// The payload is longer than the AEAD allows, far beyond any UDP datagram.
@@ -44,7 +44,7 @@ pub enum SealError {
 
 /// A packet that isn't authentic, or is too short to be. It says no more than that on purpose.
 @derive(Copy, Eq, Show)
-pub struct OpenFailed {}
+priv struct OpenFailed {}
 
 /// The IV XORed with the packet number, right-aligned and big-endian (RFC 9001 section 5.3).
 @inline
@@ -60,7 +60,7 @@ priv fn packet_nonce(iv: [u8; 12], number: u64) -> [u8; 12] {
 /// `header` is the whole header before header protection, packet number included. It is only
 /// authenticated: the caller writes it. `number` is the full packet number. Sealing two packets
 /// with the same number under one key breaks the encryption. On failure `out` is unchanged.
-pub fn PacketKey.seal(
+priv fn seal_payload(
     k: PacketKey,
     number: u64,
     header: [u8],
@@ -98,7 +98,7 @@ priv fn seal_with(
 /// `header` is the header with its protection removed, packet number included. `sealed` is the
 /// rest of the packet, tag included. `number` is the full packet number. On failure `out` holds
 /// what it did before, and the failure doesn't say what was wrong.
-pub fn PacketKey.open(
+priv fn open_payload(
     k: PacketKey,
     number: u64,
     header: [u8],

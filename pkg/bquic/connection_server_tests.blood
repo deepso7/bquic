@@ -92,13 +92,13 @@ priv struct ServerBroken {}
 priv struct ServerScript {
     pub plan: bquic.tls.ServerPlan
     /// Its connection ID.
-    pub id: ConnectionId
+    pub id: bquic.tls.ConnectionId
     /// Asks for a Retry with this token.
     pub retry_token: Vec<u8> = []
     /// The connection IDs it claims in its transport parameters, when not the true ones.
-    pub claimed_original: Option<ConnectionId> = .None
-    pub claimed_source: Option<ConnectionId> = .None
-    pub claimed_retry: Option<Option<ConnectionId>> = .None
+    pub claimed_original: Option<bquic.tls.ConnectionId> = .None
+    pub claimed_source: Option<bquic.tls.ConnectionId> = .None
+    pub claimed_retry: Option<Option<bquic.tls.ConnectionId>> = .None
 }
 
 priv fn usual_server() -> ServerScript {
@@ -128,9 +128,9 @@ priv linear struct TestServer {
     /// Every frame of the client's but PADDING, ACK and CRYPTO.
     pub frames: Vec<SeenFrame> = []
     pub confirmed: bool = false
-    pub client_id: ConnectionId
+    pub client_id: bquic.tls.ConnectionId
     /// The destination of the first Initial.
-    pub original: Option<ConnectionId> = .None
+    pub original: Option<bquic.tls.ConnectionId> = .None
     priv retried: bool = false
     priv keys: Vec<Option<SpaceKeys>>
     /// 1-RTT keys by generation, as far as they were needed. Only their `seal` and `open` are right.
@@ -189,9 +189,9 @@ priv fn server_address() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(44
 
 /// The server's keys, given secrets as `ServerAnswer` has them.
 priv fn server_keys(client: [u8], server: [u8]) -> SpaceKeys fails { ServerBroken } {
-    let ours = TrafficSecret.new(.Aes128GcmSha256, server) ?? fail ServerBroken {}
+    let ours = bquic.tls.TrafficSecret.new(.Aes128GcmSha256, server) ?? fail ServerBroken {}
     defer ours.wipe()
-    let theirs = TrafficSecret.new(.Aes128GcmSha256, client) ?? fail ServerBroken {}
+    let theirs = bquic.tls.TrafficSecret.new(.Aes128GcmSha256, client) ?? fail ServerBroken {}
     defer theirs.wipe()
     space_keys(ours, theirs)
 }
@@ -540,7 +540,7 @@ priv fn forge_packet(mut s: TestServer, space: Space, payload: [u8]) -> Vec<u8> 
 }
 
 /// `forge_packet`, with any Source Connection ID and token.
-priv fn forge_packet_from(mut s: TestServer, scid: ConnectionId, token: [u8], space: Space, payload: [u8]) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
+priv fn forge_packet_from(mut s: TestServer, scid: bquic.tls.ConnectionId, token: [u8], space: Space, payload: [u8]) -> Vec<u8> fails { ServerBroken, Unencodable, Unsampleable } {
     let number = s.recovery.spaces[space_index(space)].next_number
     let bytes = if space is .Application {
         let generation = s.sealing

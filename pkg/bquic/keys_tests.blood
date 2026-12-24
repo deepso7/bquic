@@ -2,7 +2,7 @@ namespace bquic
 
 /// Compares a secret and what it expands to with hex values. `next` is empty when there's no
 /// vector for it.
-priv fn check_keys(s: TrafficSecret, secret: str, key: str, iv: str, hp: str, next: str)
+priv fn check_keys(s: bquic.tls.TrafficSecret, secret: str, key: str, iv: str, hp: str, next: str)
     needs { std.test.Asserts } {
     let suite = s.suite()
     let len = suite.aead().key_len()
@@ -11,15 +11,15 @@ priv fn check_keys(s: TrafficSecret, secret: str, key: str, iv: str, hp: str, ne
     expand_secret(s, "quic key", mut raw[..len])
     assert std.enc.hex_str(raw[..len]) == key
 
-    let packet = s.packet_key()
+    let packet = derive_packet_key(s)
     assert std.enc.hex_str(packet.body[0].iv) == iv
-    packet.wipe()
+    end_packet_key(move packet)
 
-    let header = s.header_key()
+    let header = derive_header_key(s)
     // An AES schedule starts with the key itself (FIPS 197 section 5.2).
     let got = if suite is .ChaCha20Poly1305Sha256 { std.enc.hex_str(header.body[0].chacha) } else { std.enc.hex_str(header.body[0].round_keys[..len]) }
     assert got == hp
-    header.wipe()
+    end_header_key(move header)
 
     if !next.is_empty() {
         let after = s.next()
@@ -30,8 +30,8 @@ priv fn check_keys(s: TrafficSecret, secret: str, key: str, iv: str, hp: str, ne
 }
 
 test "RFC 9001 appendix A.1 Initial keys" {
-    let secrets = InitialSecrets.new(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
-    defer secrets.wipe()
+    let secrets = initial_secrets(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    defer wipe_initial_secrets(move secrets)
     check_keys(
         secrets.client,
         "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea",
@@ -52,7 +52,7 @@ test "RFC 9001 appendix A.1 Initial keys" {
 
 test "RFC 9001 appendix A.5 ChaCha20-Poly1305 keys and key update" {
     let secret = "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"
-    let s = TrafficSecret.new(.ChaCha20Poly1305Sha256, std.enc.hex_decode_vec(secret)?)?
+    let s = bquic.tls.TrafficSecret.new(.ChaCha20Poly1305Sha256, std.enc.hex_decode_vec(secret)?)?
     defer s.wipe()
     check_keys(
         s,
@@ -68,7 +68,7 @@ test "RFC 9001 appendix A.5 ChaCha20-Poly1305 keys and key update" {
 test "AES-256-GCM keys use SHA-384 and a 48-byte secret" {
     let raw: [u8; 48] = [0; 48]
     for i in 0..48 { raw[i] = i.to_u8() }
-    let s = TrafficSecret.new(.Aes256GcmSha384, raw)?
+    let s = bquic.tls.TrafficSecret.new(.Aes256GcmSha384, raw)?
     defer s.wipe()
     check_keys(
         s,
@@ -84,7 +84,7 @@ test "a secret of the wrong length for its hash is refused" {
     let raw: [u8; 64] = [0; 64]
     for suite in tls.SUITES {
         for len in 0..65 {
-            match (try TrafficSecret.new(suite, raw[..len])) {
+            match (try bquic.tls.TrafficSecret.new(suite, raw[..len])) {
                 .Ok(s) => { s.wipe(); assert len == suite.hash().len() }
                 .Err(e) => { assert e.len == len && len != suite.hash().len() }
             }
@@ -95,15 +95,15 @@ test "a secret of the wrong length for its hash is refused" {
 test "wiping a key clears every byte" {
     let raw: [u8; 48] = [0xa5; 48]
     for suite in tls.SUITES {
-        let s = TrafficSecret.new(suite, raw[..suite.hash().len()])?
-        let packet = s.packet_key()
+        let s = bquic.tls.TrafficSecret.new(suite, raw[..suite.hash().len()])?
+        let packet = derive_packet_key(s)
         zero_packet_key(mut packet.body[0])
         assert packet.body[0].aes.is_wiped() && packet.body[0].chacha.eq([0u8; 32]) && packet.body[0].iv.eq([0u8; 12])
-        packet.wipe()
-        let header = s.header_key()
+        end_packet_key(move packet)
+        let header = derive_header_key(s)
         zero_header_key(mut header.body[0])
         assert header.body[0].round_keys.eq([0u8; 240]) && header.body[0].chacha.eq([0u8; 32])
-        header.wipe()
+        end_header_key(move header)
         s.wipe()
     }
 }

@@ -2,10 +2,10 @@ namespace bquic
 
 priv const TOKEN_SECRET: [u8; 32] = [3; 32]
 
-priv fn some_retry_id() -> ConnectionId { id_of(SOME_RETRY_ID) }
+priv fn some_retry_id() -> bquic.tls.ConnectionId { id_of(SOME_RETRY_ID) }
 
 /// A token for a client at port 5000 whose first Initial went to `original`, made after 100 s.
-priv fn some_token(original: ConnectionId) -> Vec<u8> {
+priv fn some_token(original: bquic.tls.ConnectionId) -> Vec<u8> {
     let made = seal_token(TOKEN_SECRET, some_retry_id(), original, client_address(0), at_ms(100_000))
     if made is .Some(token) { token.view_of().to_vec() } else { [] }
 }

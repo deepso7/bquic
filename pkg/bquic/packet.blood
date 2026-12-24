@@ -4,7 +4,7 @@
 ///
 /// 1. `next_packet` finds each packet in a datagram, from the parts that are never protected.
 /// 2. Header protection is removed from the bytes between `start` and `end`.
-/// 3. `read_header` reads what that uncovered, and `PacketKey.open` checks the packet.
+/// 3. `read_header` reads what that uncovered, and `open_payload` checks the packet.
 /// 4. `check_reserved_bits` comes last: judging those bits before the packet is known to be
 ///    authentic would leak information (RFC 9000 section 17.2).
 namespace bquic
@@ -34,9 +34,9 @@ priv enum PacketKind {
 priv struct ProtectedPacket {
     pub kind: PacketKind
     pub start: u64
-    pub dcid: ConnectionId
+    pub dcid: bquic.tls.ConnectionId
     /// Empty for `OneRtt`, which doesn't carry one.
-    pub scid: ConnectionId
+    pub scid: bquic.tls.ConnectionId
     /// Empty except for `Initial`. Only a client may send one: a client that receives one must drop
     /// the packet or close with `ProtocolViolation` (RFC 9000 section 17.2.2).
     pub token: Chunk
@@ -52,7 +52,7 @@ priv enum Packet {
     Protected(ProtectedPacket)
     /// A Retry with a non-empty token. Its tag is the last 16 bytes of the datagram and is not
     /// checked here (RFC 9000 section 17.2.5).
-    Retry { dcid: ConnectionId, scid: ConnectionId, token: Chunk }
+    Retry { dcid: bquic.tls.ConnectionId, scid: bquic.tls.ConnectionId, token: Chunk }
     /// The IDs can be up to 255 bytes. `versions` holds at least one, 4 bytes each: see
     /// `offers_version` (RFC 9000 section 17.2.1).
     VersionNegotiation { dcid: Chunk, scid: Chunk, versions: Chunk }
@@ -67,7 +67,7 @@ priv struct PacketWalk {
     /// The length of the connection IDs we issue, since a short header doesn't say.
     pub short_id_len: u64
     pub at: u64 = 0
-    pub first_dcid: Option<ConnectionId> = .None
+    pub first_dcid: Option<bquic.tls.ConnectionId> = .None
 }
 
 /// The next packet in `datagram`, or `.None` when there are no more (RFC 9000 section 12.2).
@@ -153,8 +153,8 @@ priv fn take_long_id(d: [u8], mut at: u64) -> Option<Chunk> {
 }
 
 /// `.None` if it's over 20 bytes.
-priv fn connection_id_in(d: [u8], c: Chunk) -> Option<ConnectionId> {
-    (try ConnectionId.from_bytes(chunk_bytes(d, c))).ok()
+priv fn connection_id_in(d: [u8], c: Chunk) -> Option<bquic.tls.ConnectionId> {
+    (try bquic.tls.ConnectionId.from_bytes(chunk_bytes(d, c))).ok()
 }
 
 /// Whether a Version Negotiation packet lists `version`. A client must ignore the packet if it
@@ -210,7 +210,7 @@ priv fn check_reserved_bits(first: u8) fails { TransportError } {
 }
 
 /// The size of the header `write_long_header` writes, packet number included.
-priv fn long_header_len(kind: PacketKind, dcid: ConnectionId, scid: ConnectionId, token_len: u64, number_len: u64) -> u64 fails { Unencodable } {
+priv fn long_header_len(kind: PacketKind, dcid: bquic.tls.ConnectionId, scid: bquic.tls.ConnectionId, token_len: u64, number_len: u64) -> u64 fails { Unencodable } {
     // First byte, version, two ID lengths, and the 2-byte Length.
     let len = 9 + dcid.len() + scid.len() + number_len
     if !(kind is .Initial) { return len }
@@ -227,8 +227,8 @@ priv fn long_header_len(kind: PacketKind, dcid: ConnectionId, scid: ConnectionId
 priv fn write_long_header(
     mut out: std.bytes.Bytes,
     kind: PacketKind,
-    dcid: ConnectionId,
-    scid: ConnectionId,
+    dcid: bquic.tls.ConnectionId,
+    scid: bquic.tls.ConnectionId,
     token: [u8],
     number: u64,
     number_len: u64,
@@ -256,7 +256,7 @@ priv fn write_long_header(
 /// `number_len` comes from `packet_number_len`.
 priv fn write_short_header(
     mut out: std.bytes.Bytes,
-    dcid: ConnectionId,
+    dcid: bquic.tls.ConnectionId,
     spin: bool,
     key_phase: bool,
     number: u64,
@@ -272,7 +272,7 @@ priv fn write_short_header(
 }
 
 /// Appends a Retry packet without the integrity tag that must follow it (RFC 9000 section 17.2.5).
-priv fn write_retry(mut out: std.bytes.Bytes, dcid: ConnectionId, scid: ConnectionId, token: [u8]) fails { Unencodable } {
+priv fn write_retry(mut out: std.bytes.Bytes, dcid: bquic.tls.ConnectionId, scid: bquic.tls.ConnectionId, token: [u8]) fails { Unencodable } {
     if token.is_empty() { fail Unencodable {} }
     write_long_start(mut out, 0xf0, VERSION_1, dcid.view_of(), scid.view_of())?
     out.push_bytes(token)

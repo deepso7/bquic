@@ -10,7 +10,7 @@ namespace bquic
 priv struct Known {
     priv id: ConnId
     /// Which connection it was at first.
-    priv original: ConnectionId
+    priv original: bquic.tls.ConnectionId
     priv ended: bool = false
 }
 
@@ -149,7 +149,7 @@ priv fn note_event(mut a: Attack, id: ConnId, e: Event) {
 priv fn check_names(mut a: Attack) {
     for i in 0..a.known.len() {
         let k = a.known[i]
-        let found: Option<ConnectionId> = if a.n.server.connection(k.id) is .Some(c) { .Some(c.original_id) } else { .None }
+        let found: Option<bquic.tls.ConnectionId> = if a.n.server.connection(k.id) is .Some(c) { .Some(c.original_id) } else { .None }
         if found is .Some(id) && id != k.original { accuse(mut a, "a name that means another connection") }
         if found is .None && !k.ended { accuse(mut a, "a connection gone without a word") }
     }

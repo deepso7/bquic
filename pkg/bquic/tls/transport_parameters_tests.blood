@@ -5,8 +5,8 @@ namespace bquic.tls
 priv struct SetupFailed {}
 
 /// A connection ID of up to 20 bytes. A longer one comes out empty.
-priv fn cid(bytes: [u8]) -> bquic.ConnectionId {
-    let made = try bquic.ConnectionId.from_bytes(bytes)
+priv fn cid(bytes: [u8]) -> ConnectionId {
+    let made = try ConnectionId.from_bytes(bytes)
     if made is .Ok(id) { id } else { cid(b"") }
 }
 
