@@ -42,8 +42,9 @@ pub enum ParameterError {
     Missing { id: u64 }
 }
 
-/// Where a server would like to be reached after the handshake (RFC 9000 section 18.2). An
-/// address family it doesn't offer has an all-zero address and port.
+/// Where a server would like to be reached after the handshake (RFC 9000 section 18.2). An address family
+/// it doesn't offer has an all-zero address and port. If only one of the two is zero, that family can't be
+/// used either, but it isn't an error as long as the other one can.
 @derive(Copy, Eq)
 pub struct PreferredAddress {
     pub ipv4: [u8; 4]
