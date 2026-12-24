@@ -660,6 +660,124 @@ test "what isn't a client's first Initial leaves nothing behind" {
     assert answer_to(mut n, both, from).len() > 0 && n.server.connection_count() == 2
 }
 
+/// Whether a connection made for this datagram, whatever is in it, finds a client there.
+priv fn finds_client(e: Endpoint, datagram: [u8], from: std.sys.SocketAddr) -> bool {
+    if datagram.len() < 1200 { return false }
+    let .Some(.Protected(p)) = next_packet(datagram, mut PacketWalk { short_id_len: LOCAL_ID_LEN }) else { return false }
+    if !(p.kind is .Initial) || p.dcid.len() < 8 { return false }
+    let secrets = ServerSecrets { id: id_of(b"ours-now"), reset_token: [1; 16], seed: [2; 32] }
+    let made: Option<Connection> = try server_connection(
+        e.tls, e.parameters, e.limits, e.max_datagram, at_ms(1000), FirstPacket { address: from, dcid: p.dcid }, secrets, first_keys(p.dcid), at_ms(0),
+    )
+    let .Some(c) = made else { return false }
+    let batch = one_datagram(datagram)
+    batch.items[0].peer = from
+    c.receive(mut batch, at_ms(0))
+    let is_client = is_begun(c)
+    c.wipe()
+    is_client
+}
+
+/// Part of a datagram: a good Initial to `dcid`, perhaps damaged or cut, or something like one.
+priv fn draw_piece(mut t: std.Tape, dcid: [u8]) -> Vec<u8> {
+    let good = first_packet(dcid, t.bytes(t.pick(3) * 20))
+    match t.pick(7) {
+        0 | 1 => good
+        2 => {
+            good[t.pick(good.len())] ^= (1 + t.pick(255)).to_u8()
+            good
+        }
+        3 => {
+            good.truncate(1 + t.pick(good.len()))
+            good
+        }
+        4 => hollow_initial(dcid, 40 + t.pick(1200)) ?? []
+        5 => long_header(1, [0xd0u8, 0xe0, 0xf0, 0xc0][t.pick(4)], dcid, b"abc", 30 + t.pick(200)) ?? []
+        _ => t.bytes(60)
+    }
+}
+
+test "a stranger's datagram starts a connection exactly if there is a client in it" {
+    let started: u64 = 0
+    let not_first: u64 = 0
+    let t = std.tape.fresh(8)
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    for i in 0..400 {
+        let datagram: Vec<u8> = []
+        for _ in 0..1 + t.pick(4) { datagram.push_bytes(draw_piece(mut t, made_up(if t.pick(5) == 4 { 9999 } else { i }))) }
+        let from = client_address(i)
+        let expected = finds_client(n.server, datagram, from)
+        let before = n.server.connection_count()
+        answer_to(mut n, datagram, from)
+        assert n.server.connection_count() == before + (if expected { 1 } else { 0 })
+        assert expected || (n.server.routes.is_empty() && n.server.crowds.is_empty() && n.server.deadline() is .None)
+        if expected {
+            started += 1
+            assert is_begun(connection_at(n.server, n.server.slots.len_linear() - 1))
+            if !finds_client(n.server, datagram.view_of()[..1200], from) { not_first += 1 }
+        }
+        // All of them can start again.
+        for k in 0..n.server.slots.len() { if !n.server.slots[k].connection.is_empty() { remove_connection(mut n.server, k) } }
+    }
+    // Both happen often enough, also that only a later packet can be opened.
+    assert started > 80 && started < 320 && not_first > 5
+}
+
+test "what isn't a client is treated as one until there is room, and never takes any" {
+    // A Retry, a refusal or silence, all without looking inside.
+    let hollow = hollow_initial(b"12345678", 1200)?
+    let busy = new_net(ServerConfig { retry: .Always, ..test_server_config()? })?
+    defer wipe_net(move busy)
+    assert retry_of(answer_to(mut busy, hollow, client_address(0))) is .Some(_)
+    let full = new_net(test_server_config()?)?
+    defer wipe_net(move full)
+    full.server.max_connections = 0
+    assert refusal_of(answer_to(mut full, hollow, client_address(0)), id_of(b"12345678")) == .Some(.ConnectionRefused)
+    // Those that came in the same batch don't make an idle server send a real client away, nor refuse it.
+    for retry in [RetryPolicy.WhenBusy, .Never] {
+        let n = new_net(ServerConfig { retry, max_handshakes: 4, max_connections: 4, ..test_server_config()? })?
+        defer wipe_net(move n)
+        let batch = Batch.new()
+        for k in 0..20 { batch.push(hollow_initial(made_up(k), 1200)?, client_address(k)) }
+        batch.push(first_packet(b"a client", b""), client_address(20))
+        n.server.receive(mut batch, at_ms(0))
+        assert n.server.connection_count() == 1 && n.server.handshakes == 1 && n.server.retry_count() == 0
+        assert connection_at(n.server, 0).path.address == client_address(20)
+        check_endpoint(mut n)
+        assert n.faults == []
+    }
+}
+
+/// An authentic Initial with 600 PINGs, whose reserved bits are `reserved`.
+priv fn reserved_initial(dcid: [u8], reserved: u8, number: u64) -> Vec<u8> fails { Unencodable, SealError, Unsampleable } {
+    let keys = initial_keys(.Client, id_of(dcid))
+    defer wipe_keys(.Some(move keys))
+    let payload = Vec.filled(600, 1u8)
+    let out = std.bytes.Bytes.new()
+    write_long_header(mut out, .Initial, id_of(dcid), id_of(b"abc"), b"", number, 1, payload.len() + TAG_LEN)?
+    let header = out.view_of().to_vec()
+    header[0] |= reserved
+    out.clear()
+    out.push_bytes(header)
+    seal_payload(keys.seal, number, header, payload, b"", b"", mut out)?
+    let len = out.len()
+    protect_headers(keys.seal_header, mut out.slice_mut(0, len), [PacketSpan { start: 0, number_at: header.len() - 1, end: len }])?
+    out.into_vec()
+}
+
+test "a stranger whose Initial has reserved bits set takes no place, though a good one follows" {
+    let n = new_net(ServerConfig { retry: .Never, max_handshakes: 1, ..test_server_config()? })?
+    defer wipe_net(move n)
+    let odd = reserved_initial(b"stranger", 0x04, 0)?
+    odd.push_bytes(reserved_initial(b"stranger", 0, 1)?)
+    let batch = Batch.new()
+    batch.push(odd, client_address(0))
+    batch.push(first_packet(b"a client", b""), client_address(1))
+    n.server.receive(mut batch, at_ms(0))
+    assert n.server.begun == 1 && n.server.connection_count() == 1
+}
+
 test "a Stateless Reset is for 1-RTT packets that nobody expects, and shorter than they are" {
     let n = settled_net(test_server_config()?, App {})?
     defer wipe_net(move n)

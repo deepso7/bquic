@@ -26,7 +26,7 @@
 ///   with the defaults it takes 9 addresses to have them all. Past the limit first packets are dropped, unread but
 ///   for the header and token.
 /// - Have a token opened, or made, for each datagram of 1200 bytes. That leaves nothing either.
-/// - Have us try an Initial that turns out not to be one. That takes the keys to try it with, and leaves
+/// - Have us try an Initial that turns out not to be one. That takes half of the keys, to try it with, and leaves
 ///   nothing.
 /// - Have each of those send three times what it received, and then nothing.
 /// - Have up to `MAX_LOOSE` short answers wait to be sent, none longer than what it answers.
@@ -136,6 +136,8 @@ pub linear struct Endpoint {
     /// Where in `arrived` the first is for each slot that has any.
     priv firsts: Vec<u64> = []
     priv group: Batch
+    /// A copy of a stranger's datagram, to see whether it can be opened.
+    priv trial: Batch
     /// Lent to the connection that reads or builds packets, so that the others don't each need one.
     priv lent: LentBuffers = LentBuffers {}
 }
@@ -181,6 +183,7 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
         crowds: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(crowd_key)),
         loose: Batch.new(),
         group: Batch.new(),
+        trial: Batch.new(),
     }
 }
 
