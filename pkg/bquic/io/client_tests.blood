@@ -271,6 +271,19 @@ test "once the server closes, every call says so and what came can be read" {
     } }
 }
 
+test "when TLS fails after connect, the connection is closed and the server still known" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [])
+        Peer.after(10, .Server(.BreaksTls))
+        let cause: bquic.CloseCause = .Tls(.Protocol(.UnexpectedMessage))
+        assert c.next()? == .Some(.Closed(cause.clone())) && c.next()? is .None
+        let closed: Option<Error> = .Some(.Closed(cause))
+        assert failure(try c.open(.Bidi)) == closed && failure(try c.request(b"", 9)) == closed
+        assert c.alpn() == "echo" && c.peer() is .Some(_)
+    } }
+}
+
 test "disconnect sends the application's code and reason" {
     provide { Simulation } { provide { ClientSide } {
         let c = connected(bquic.RemotePlan {})?

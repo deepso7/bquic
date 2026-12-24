@@ -58,7 +58,7 @@ pub enum ServerEvent {
 }
 
 /// Fails if the connection has ended.
-priv fn check_not_closed(c: bquic.Connection) fails { Error } { if c.close_cause() is .Some(cause) { fail cause_error(cause) } }
+priv fn check_not_closed(c: bquic.Connection) fails { Error } { if c.close_cause() is .Some(cause) { fail .Closed(cause.clone()) } }
 
 priv fn write_to(mut c: bquic.Connection, s: bquic.Stream, data: [u8]) -> u64 fails { Error } {
     check_not_closed(c)?

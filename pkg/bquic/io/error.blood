@@ -21,7 +21,8 @@ pub enum Error {
     Closed { cause: bquic.CloseCause }
     /// The connection ended some time ago, and the server has forgotten why.
     Gone
-    /// The server's side of the TLS handshake was refused, such as its certificate.
+    /// `connect` or `connect_addr` refused the server's side of the TLS handshake, such as its certificate. If TLS
+    /// fails later, calls fail with `Closed`, whose cause says so.
     Tls { error: bquic.tls.HandshakeError }
     /// `connect` wants `host:port`, and brackets around an IPv6 address. `connect_addr` wants a name or
     /// an IP address.
@@ -58,8 +59,4 @@ impl std.Show for Error {
             .Io(error) => s.push("$error")
         }
     }
-}
-
-priv fn cause_error(cause: bquic.CloseCause) -> Error {
-    if cause is .Tls(error) { .Tls(error) } else { .Closed(cause.clone()) }
 }
