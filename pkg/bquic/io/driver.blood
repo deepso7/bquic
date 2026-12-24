@@ -58,15 +58,20 @@ priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time
         let is_urgent = send_batches(mut d)? || d.socket.unreachable is .Some(_)
         let wake_at = until
         if d.engine.wakes_at() is .Some(at) { wake_at = .Some(std.num.min<std.time.Instant>(at, until ?? at)) }
-        let now = std.sys.Clock.now()
-        let timeout: Option<u64> = if wake_at is .Some(at) { .Some(if is_urgent { 0 } else { at.ns.saturating_sub(now) }) } else { .None }
-        let woken = wait_for_socket(mut d.socket, timeout)?
+        let woken = wait_for_socket(mut d.socket, time_to_wait(wake_at, is_urgent, instant()))?
         if woken.by_waker { d.woken = true }
         if woken.readable && read_arrived(mut d.socket)? { d.engine.take_in(mut d.socket.arrived, instant()) }
         if is_overdue(d) { d.engine.run_timers(instant()) }
     } catch {
         std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
     }
+}
+
+/// How many ns to wait for the socket until `wake_at`. `.None` means for as long as it takes.
+priv fn time_to_wait(wake_at: Option<std.time.Instant>, is_urgent: bool, now: std.time.Instant) -> Option<u64> {
+    if is_urgent { return .Some(0) }
+    let at = wake_at?
+    .Some(at.ns.saturating_sub(now.ns))
 }
 
 /// Sends what the engine has to say. Returns whether there may be more.
