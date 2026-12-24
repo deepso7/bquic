@@ -300,10 +300,8 @@ async def main():
     parser.add_argument("--example", help="the built example client; without it, it isn't checked")
     parser.add_argument("--server", help="the built interop server; without it, only our client is checked")
     parser.add_argument("--example-server", help="the built example server; without it, it isn't checked")
-    parser.add_argument("--tuned", action="store_true", help="have our client and server call `bquic.io.tune`")
     args = parser.parse_args()
-    tuned = ["tuned"] if args.tuned else []
-    own = [args.client, *tuned]
+    own = [args.client]
     ports = itertools.count(args.port)
     container = None
     with tempfile.TemporaryDirectory(prefix="bquic-interop-") as name:
@@ -336,7 +334,7 @@ async def main():
             if args.quinn:
                 checks["quinn-example"] = quinn_with(example=args.example)
         if args.server:
-            own_with = lambda name, client, **options: lambda port: check_own_server(name, client, folder, port, [args.server, *tuned], **options)
+            own_with = lambda name, client, **options: lambda port: check_own_server(name, client, folder, port, [args.server], **options)
             clients = {"bquic": ("our client", own, "request")}
             clients["aioquic"] = (f"aioquic {aioquic.__version__}", [sys.executable, pathlib.Path(__file__).parent / "aioquic_client.py"], "echo")
             if args.quinn:

@@ -7,7 +7,7 @@ priv fn usual_config() -> Config fails { bquic.tls.PlanFailed } {
 
 /// A client of a server that does this.
 priv fn connected(plan: bquic.RemotePlan) -> Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.DnsTable, std.sim.ClockCtrl, std.sim.NetCtrl, Peer }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native, std.sys.DnsTable, std.sim.ClockCtrl, std.sim.NetCtrl, Peer }
     fails { Error, bquic.tls.PlanFailed } {
     begin_simulation()
     Peer.serve(plan)

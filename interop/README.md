@@ -39,7 +39,7 @@ rm -r /tmp/bquic-quinn
 - `aioquic_client.py` is a client on aioquic. The server on it runs inside `run.py`.
 - `run.py` makes certificates, starts the servers and is the proxy.
 
-`--tuned` has our client and server call `bquic.io.tune`. Most of that only works on Linux, so run it there too.
+Our sockets send batches only on Linux, so run our client and server there too.
 
 `--port` and `--image` let two copies run at once.
 

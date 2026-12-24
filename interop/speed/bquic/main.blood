@@ -1,5 +1,5 @@
-/// Usage: `bquic-speed [tuned] server ADDRESS CERT.PEM KEY.PEM`, or `bquic-speed [tuned] client ADDRESS ROOT.PEM
-/// TASK COUNT`. With `tuned` it calls `bquic.io.tune`. `interop/speed/README.md` has the tasks. Nothing that arrives is checked, only counted.
+/// Usage: `bquic-speed server ADDRESS CERT.PEM KEY.PEM`, or `bquic-speed client ADDRESS ROOT.PEM
+/// TASK COUNT`. `interop/speed/README.md` has the tasks. Nothing that arrives is checked, only counted.
 namespace bquic_speed
 
 /// Why the run failed, apart from what `bquic.io` says.
@@ -23,20 +23,18 @@ priv struct Job {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let args = std.os.args()
-    let is_tuned = args.len() > 0 && args[0] == "tuned"
-    if is_tuned { let _ = args.try_remove(0) }
     try {
         if args.len() == 4 && args[0] == "server" {
-            provide { std.os.Libc } { serve(args[1], args[2], args[3], is_tuned)? }
+            provide { bquic.io.Native } { serve(args[1], args[2], args[3])? }
         } else if args.len() == 5 && args[0] == "client" {
             let count = std.num.parse_u64(args[4]) ?? fail Failed.Usage
-            provide { std.os.Libc } { run(args[1], args[2], args[3], count, is_tuned)? }
+            provide { bquic.io.Native } { run(args[1], args[2], args[3], count)? }
         } else {
             fail Failed.Usage
         }
         0
     } catch {
-        Failed.Usage => complain("usage: bquic-speed [tuned] server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT")
+        Failed.Usage => complain("usage: bquic-speed server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT")
         Failed.BadRoot => complain("the root certificate can't be used")
         Failed.Ended => complain("the connection ended")
         Failed.WrongReply => complain("a wrong reply")
@@ -58,14 +56,13 @@ priv fn block() -> std.bytes.Bytes {
     b
 }
 
-priv fn serve(address: str, chain: str, key: str, is_tuned: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+priv fn serve(address: str, chain: str, key: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native }
     fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
     let at = std.sys.SocketAddr.parse(address)?
     let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
     let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["speed"] })?
     defer server.close()
-    if is_tuned { let _ = bquic.io.tune.server(mut server) }
     std.sys.Stdio.write_out("listening\n")?
     let data = block()
     let buf = std.bytes.Bytes.with_capacity(BLOCK)
@@ -125,8 +122,8 @@ priv fn take(mut j: Job, bytes: [u8], ended: bool) {
     if ended && j.kind == 'u' { j.waiting.push_u64_be(j.got - 1) }
 }
 
-priv fn run(address: str, root: str, task: str, count: u64, is_tuned: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
+priv fn run(address: str, root: str, task: str, count: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, bquic.io.Native }
     fails { Failed, bquic.io.Error, std.sys.IoError, std.Malformed } {
     let pem = std.sys.Fs.read(root)?
     let c = bquic.io.connect_addr(std.sys.SocketAddr.parse(address)?, "localhost", .{
@@ -134,7 +131,6 @@ priv fn run(address: str, root: str, task: str, count: u64, is_tuned: bool)
         roots: .Some(tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot),
     })?
     defer c.close()
-    if is_tuned { let _ = bquic.io.tune.client(mut c) }
     let data = block()
     let echo = std.bytes.Bytes.new()
     echo.push_byte('e')

@@ -1,0 +1,183 @@
+/// Getting the most out of a socket: large buffers, no splitting of datagrams by IP, and on Linux many datagrams
+/// in one call. `listen` and `connect` do this before anything is sent.
+///
+/// Nothing here fails. Without any of what it asks the system for, all works, only slower.
+///
+/// **Splitting.** The engine finds the largest datagram that gets through, and can't see it if IP splits a datagram
+/// in two on the way. So it only looks for more than 1200 bytes if the system promises not to do that.
+///
+/// **Batches.** Linux can split one long write into datagrams of a size that was set for the socket
+/// (UDP_SEGMENT), for a third of what it costs to send them one by one. But that setting is no good for all
+/// that a server sends:
+///
+/// - Longer datagrams are split too, which breaks them, and connections have different sizes.
+/// - Many kernels then refuse every datagram to a peer whose link is smaller than the size that was set, however
+///   short it is (EINVAL). Ubuntu's first 6.8 does, for one.
+/// - Older ones, such as 6.1, refuse everything on a device that can't compute checksums (EIO).
+///
+/// So the first socket has no such size, and sends single datagrams. For batches there is one more for each usual
+/// size, on the same port. If one can't send a batch, the first socket sends its datagrams one by one.
+///
+/// **Simulated networks.** A `std.sys.Net` that isn't the system's makes up the numbers of its sockets, and the
+/// system may have given the same number to a file. `std.sys.Net.native_fd` tells them apart, so only sockets of the
+/// system's own are ever touched here. Others stay as they are, and count as not splitting anything.
+namespace bquic.io
+
+/// The few functions of the C library that `std` has no safe calls for. `main` has to provide it, and so does
+/// a test:
+///
+/// ```blood
+/// provide { bquic.io.Native } { serve()? }
+/// ```
+///
+/// Only `listen`, `connect` and `connect_addr` need it, and only `bquic.io` can call what is in it.
+pub shareable extern service Native {
+    priv fn setsockopt(fd: i32, level: i32, name: i32, value: std.os.SockOpt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn getsockopt(fd: i32, level: i32, name: i32, mut value: std.os.SockOpt, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getsockopt";
+}
+
+/// `Native` for integer options of a socket. Tests put something else in its place, which can't be done with an
+/// `extern service`.
+priv shareable service SocketOptions {
+    /// Returns false if the system refused.
+    fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool
+    /// The value, or 0 if the system doesn't say.
+    fn get(fd: std.os.Fd, level: i32, name: i32) -> i32
+}
+
+// It is `pub` only because Blood refuses a `pub` function that provides a `priv` layer. Without the service, nobody
+// else can do anything with it.
+pub layer SocketOptions.System: SocketOptions needs { Native } {
+    fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool {
+        let done: Option<i32> = try Native.setsockopt(fd.borrow().raw_fd(), level, name, std.os.SockOpt { value }, 4)
+        done is .Some(_)
+    }
+    fn get(fd: std.os.Fd, level: i32, name: i32) -> i32 {
+        let value = std.os.SockOpt { value: 0 }
+        let len = std.os.SockLen { len: 4 }
+        let done: Option<i32> = try Native.getsockopt(fd.borrow().raw_fd(), level, name, mut value, mut len)
+        if done is .Some(_) { value.value } else { 0 }
+    }
+}
+
+/// What the system granted to a socket.
+@derive(Copy, Eq, Show)
+pub struct Tuning {
+    /// The size of the socket's buffers, as the system counts it, or 0 if it doesn't say. Linux allows no more than
+    /// twice `net.core.rmem_max` and `net.core.wmem_max`.
+    pub receive_buffer: u64 = 0
+    pub send_buffer: u64 = 0
+    /// Whether datagrams that are too large for a link are dropped, and not split by IP. If not, none is ever larger
+    /// than 1200 bytes.
+    pub is_unsplit: bool = false
+    /// Whether many datagrams can go out in one call. Only Linux does that.
+    pub batches: bool = false
+}
+
+/// The buffers to ask for. On Linux that is room for about 3500 datagrams.
+priv const LARGE_BUFFER: i32 = 4_194_304
+
+/// The least that is worth asking for.
+priv const SMALL_BUFFER: i32 = 262_144
+
+/// The largest datagram that every path carries whole (RFC 9000 section 14).
+priv const SMALLEST_MAXIMUM: u64 = 1200
+
+// `std` has no names for these.
+priv const IPPROTO_IP: i32 = 0
+priv const IPPROTO_IPV6: i32 = 41
+priv const LINUX_IP_MTU_DISCOVER: i32 = 10
+priv const LINUX_IPV6_MTU_DISCOVER: i32 = 23
+/// Never splits, and leaves it to us to find out what a path carries, whatever an ICMP message says.
+priv const LINUX_PMTUDISC_PROBE: i32 = 3
+priv const MACOS_IP_DONTFRAG: i32 = 28
+priv const MACOS_IPV6_DONTFRAG: i32 = 62
+
+/// Tunes a socket that was just opened for `address`: the peer's, or that to listen at. Returns the largest datagram
+/// that may be sent with it, which is `most` or less. Until that is known, nothing may be sent.
+priv fn tune_socket(mut s: Socket, address: std.sys.SocketAddr, most: u64) -> u64 needs { std.sys.Net, std.sys.Poll, SocketOptions } {
+    if std.sys.Net.native_fd(s.fd) is .None {
+        s.tuning = Tuning { is_unsplit: true }
+        return most
+    }
+    s.tuning = tune_first(s.fd, address.is_v4())
+    let allowed = if s.tuning.is_unsplit { most } else { std.num.min<u64>(most, SMALLEST_MAXIMUM) }
+    add_batch_sockets(mut s, address, bquic.datagram_sizes(allowed))
+    s.tuning.batches = s.outlets.len_linear() > 0
+    allowed
+}
+
+/// What can be set on the socket that there is.
+priv fn tune_first(fd: std.os.Fd, is_v4: bool) -> Tuning needs { std.sys.Net, SocketOptions } {
+    Tuning {
+        is_unsplit: forbid_splitting(fd, is_v4),
+        receive_buffer: enlarge_buffer(fd, std.os.SO_RCVBUF),
+        send_buffer: enlarge_buffer(fd, std.os.SO_SNDBUF),
+    }
+}
+
+/// Adds a socket for batches of each of `sizes`, on the same port, as far as the system lets us.
+priv fn add_batch_sockets(mut s: Socket, address: std.sys.SocketAddr, sizes: [u64]) needs { std.sys.Net, std.sys.Poll, SocketOptions } {
+    let port = std.sys.Net.local_port(s.fd) ?? 0
+    // The system lets another socket onto the port only while all that are there say so, and only one of the same user.
+    if std.os.UDP_SEGMENT == 0 || port == 0 || !SocketOptions.set(s.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1) { return }
+    // A client's IP address follows from the peer's, as it did for the first socket.
+    let own = if s.peer is .None { address } else if address.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    for size in sizes {
+        let made: Result<std.os.Fd, std.sys.IoError> = try batch_socket(own.with_port(port), s.peer, size, s.tuning.is_unsplit)
+        match move made {
+            .Ok(fd) => add_outlet(mut s, move fd, size)
+            .Err(_) => break
+        }
+    }
+    for o in s.outlets.view_linear() { let _ = SocketOptions.set(o.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 0) }
+    let _ = SocketOptions.set(s.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 0)
+}
+
+/// A socket at `address` whose writes the system splits into datagrams of `size` bytes. With `is_unsplit` it is
+/// no use if IP may split those again.
+priv fn batch_socket(address: std.sys.SocketAddr, peer: Option<std.sys.SocketAddr>, size: u64, is_unsplit: bool) -> std.os.Fd
+    needs { std.sys.Net, SocketOptions } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(address.family(), .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let is_set = SocketOptions.set(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1) && SocketOptions.set(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, size.to_i32())
+    if !is_set || (!tune_first(fd, address.is_v4()).is_unsplit && is_unsplit) { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    std.sys.Net.bind(fd, address)?
+    if peer is .Some(to) { std.sys.Net.connect_fd(fd, to)? }
+    fd
+}
+
+/// Asks for as large a buffer as there is, but never makes it smaller. Returns its size now.
+priv fn enlarge_buffer(fd: std.os.Fd, name: i32) -> u64 needs { std.sys.Net, SocketOptions } {
+    if largest_buffer(name) > buffer_size(fd, name) { request_buffer(fd, name) }
+    buffer_size(fd, name)
+}
+
+/// What a socket gets when it asks. Linux doesn't fail if that is too much, but gives what it allows, which can
+/// be less than sockets have from the start.
+priv fn largest_buffer(name: i32) -> u64 needs { std.sys.Net, SocketOptions } {
+    let fd = std.sys.Net.socket(.V4, .Datagram) ?? return 0
+    defer std.sys.Net.close_quiet(move fd)
+    request_buffer(fd, name)
+    buffer_size(fd, name)
+}
+
+priv fn request_buffer(fd: std.os.Fd, name: i32) needs { SocketOptions } {
+    let size = LARGE_BUFFER
+    while size >= SMALL_BUFFER && !SocketOptions.set(fd, std.os.SOL_SOCKET, name, size) { size = size / 2 }
+}
+
+priv fn buffer_size(fd: std.os.Fd, name: i32) -> u64 needs { SocketOptions } {
+    std.num.max<i32>(SocketOptions.get(fd, std.os.SOL_SOCKET, name), 0).to_u64()
+}
+
+/// Has the system drop what is too large for a link. An IPv6 socket can also have peers with IPv4 addresses. On Linux
+/// those have an option of their own, and on macOS they don't.
+priv fn forbid_splitting(fd: std.os.Fd, is_v4: bool) -> bool needs { SocketOptions } {
+    match std.os.target() {
+        .Linux => SocketOptions.set(fd, IPPROTO_IP, LINUX_IP_MTU_DISCOVER, LINUX_PMTUDISC_PROBE)
+            && (is_v4 || SocketOptions.set(fd, IPPROTO_IPV6, LINUX_IPV6_MTU_DISCOVER, LINUX_PMTUDISC_PROBE))
+        .MacOs => if is_v4 { SocketOptions.set(fd, IPPROTO_IP, MACOS_IP_DONTFRAG, 1) } else { SocketOptions.set(fd, IPPROTO_IPV6, MACOS_IPV6_DONTFRAG, 1) }
+        _ => false
+    }
+}

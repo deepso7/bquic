@@ -1,8 +1,8 @@
-/// Usage: `server [tuned] ADDRESS CERT.PEM KEY.PEM [update] [retry]`, such as `server 127.0.0.1:4433 cert.pem key.pem`.
+/// Usage: `server ADDRESS CERT.PEM KEY.PEM [update] [retry]`, such as `server 127.0.0.1:4433 cert.pem key.pem`.
 ///
 /// Serves the tasks of `interop/client` on the streams of each connection, and says how connections end.
-/// With `update` it changes to new keys as soon as a client is connected, with `retry` it has every client come back
-/// with a token, and with `tuned` it calls `bquic.io.tune`.
+/// With `update` it changes to new keys as soon as a client is connected, and with `retry` it has every client come
+/// back with a token. It starts by saying what the system granted to its socket.
 namespace bquic_interop_server
 
 /// What is left to do on a stream.
@@ -24,16 +24,14 @@ priv struct Job {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
-    let is_tuned = args.len() > 0 && args[0] == "tuned"
-    if is_tuned { let _ = args.try_remove(0) }
     let updates = args.len() > 3 && args[3] == "update"
     let retries = args.len() > 3 && args[args.len() - 1] == "retry"
     if args.len() < 3 || args.len() != 3 + (if updates { 1u64 } else { 0 }) + (if retries { 1u64 } else { 0 }) {
-        std.sys.Stdio.eprintln("usage: server [tuned] ADDRESS CERT.PEM KEY.PEM [update] [retry]")
+        std.sys.Stdio.eprintln("usage: server ADDRESS CERT.PEM KEY.PEM [update] [retry]")
         return 2
     }
     try {
-        provide { std.os.Libc } { serve(args[0], args[1], args[2], updates, if retries { .Always } else { .WhenBusy }, is_tuned)? }
+        provide { bquic.io.Native } { serve(args[0], args[1], args[2], updates, if retries { .Always } else { .WhenBusy })? }
         0
     } catch {
         bquic.io.Error.Io(e) => complain("${e.path}: ${e.kind}")
@@ -48,14 +46,14 @@ priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn serve(address: str, chain: str, key: str, updates: bool, retry: bquic.RetryPolicy, is_tuned: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+priv fn serve(address: str, chain: str, key: str, updates: bool, retry: bquic.RetryPolicy)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native }
     fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
     let at = std.sys.SocketAddr.parse(address)?
     let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
     let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["echo"], retry })?
     defer server.close()
-    if is_tuned { std.sys.Stdio.write_out("${bquic.io.tune.server(mut server)}\n")? }
+    std.sys.Stdio.write_out("${server.tuning()}\n")?
     std.sys.Stdio.write_out("listening\n")?
     let jobs: Map<bquic.io.Stream, Job> = Map.new()
     while server.next()? is .Some(e) {

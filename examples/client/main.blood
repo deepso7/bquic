@@ -20,7 +20,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, 
             config.roots = .Some(tls.TrustStore.from_pem(pem) catch { e => return complain("${args[2]}: $e") })
         }
 
-        let c = bquic.io.connect(args[0], config)?
+        let c = provide { bquic.io.Native } { bquic.io.connect(args[0], config)? }
         defer c.close()
         let reply = c.request(args[1], 65_536)?
 

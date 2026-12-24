@@ -2,11 +2,12 @@
 ///
 /// `bquic.io`: QUIC over real UDP, driving `bquic`. `.Net` is for sockets, polling and DNS, `.Clock`
 /// for timers and to judge certificates by, `.Random` for keys, and `.Fs` for the system's root
-/// certificates.
+/// certificates. The C functions are for options of the socket: see `bquic.io.Native`. There is no C code.
 Package {
     name: "bquic.io"
     caps: [.Fs, .Net, .Clock, .Random]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["getsockopt", "setsockopt"] }
     deps: [
         Dep { name: "bquic", caps: [.Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

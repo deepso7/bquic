@@ -7,7 +7,7 @@ priv layer CertificateClock: std.sys.Clock needs { std.sys.Clock } {
     ..
 }
 
-priv bundle Real = { std.sys.Host, std.tasks.PoolTasks }
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, Native }
 
 /// Serves one client until it closes, or for ten seconds. Returns what the client did wrong.
 priv fn serve_one(socket: std.os.Fd, plan: bquic.RemotePlan) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
@@ -37,7 +37,7 @@ priv fn serve_one(socket: std.os.Fd, plan: bquic.RemotePlan) -> Vec<str> needs {
 }
 
 priv fn connect_to(socket: std.os.Fd, address: std.sys.SocketAddr) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
     connect_addr(address.with_port(std.sys.Net.local_port(socket)?), "example.test", usual_config()?)?
 }
@@ -48,7 +48,7 @@ priv fn server_socket(address: std.sys.SocketAddr) -> std.os.Fd from {} needs { 
 priv fn v4() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
 
 priv fn echo_once(socket: std.os.Fd, address: std.sys.SocketAddr) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
     let c = connect_to(socket, address)?
     defer c.close()
@@ -73,7 +73,7 @@ test "a request over real UDP, with IPv4 and IPv6" {
 
 /// The size of the datagrams in the end, or 0 if something came back wrong.
 priv fn size_reached(socket: std.os.Fd, most: u64, least: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
     let address = v4().with_port(std.sys.Net.local_port(socket)?)
     let c = connect_addr(address, "example.test", Config { max_datagram: most, ..usual_config()? })?
@@ -89,10 +89,12 @@ priv fn size_reached(socket: std.os.Fd, most: u64, least: u64) -> u64
 
 test "datagrams grow on this machine, and those it refuses to send do no harm" {
     provide { Real } { provide { CertificateClock } {
-        // macOS sends no more than 9216 bytes.
+        // Loopback on macOS takes 16 kB.
         for (most, least) in [(1200u64, 1200u64), (1452, 1452), (20_000, 4000)] {
             let socket = server_socket(v4())?
             defer std.sys.Net.close_quiet(move socket)
+            // As the server of a program would have it. Without that a few large datagrams fill it.
+            provide { SocketOptions.System } { request_buffer(socket, std.os.SO_RCVBUF) }
             scope {
                 let server = fork { serve_one(socket, bquic.RemotePlan {})? }
                 let size = size_reached(socket, most, least) ?? 0
@@ -106,7 +108,7 @@ test "datagrams grow on this machine, and those it refuses to send do no harm" {
 
 /// What connecting to this port fails with. The client must not get through.
 priv fn refusal(port: u16) -> Option<Error>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bquic.tls.PlanFailed } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { bquic.tls.PlanFailed } {
     let c: Result<Client, Error> = try connect_addr(std.sys.SocketAddr.localhost(port), "example.test", usual_config()?)
     match move c {
         .Ok(c) => {
@@ -156,7 +158,7 @@ priv fn cancelled_call(mut c: Client, call: u64) -> Option<Error> needs { std.sy
 
 /// Makes all of them, and returns what they failed with and how long each took.
 priv fn cancelled_calls(socket: std.os.Fd) -> Vec<(Option<Error>, u64)>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native, std.tasks.Tasks }
     fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
     let c = connect_to(socket, v4())?
     defer c.close()
@@ -201,7 +203,7 @@ test "cancelling a task ends whatever it waits for" {
 
 /// Waits for work from another task, as PLAN.md does it.
 priv fn await_work(socket: std.os.Fd) -> (Option<Event>, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native, std.tasks.Tasks }
     fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
     let c = connect_to(socket, v4())?
     defer c.close()
@@ -238,7 +240,7 @@ test "another task hands over work with a waker" {
 
 /// How many heap allocations it takes to exchange 2 MB, after as much to warm up.
 priv fn warm_allocations(socket: std.os.Fd) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
     let c = connect_to(socket, v4())?
     defer c.close()

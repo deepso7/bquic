@@ -6,12 +6,12 @@ priv fn server_config() -> bquic.ServerConfig fails { bquic.tls.PlanFailed } {
     bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["other", "echo"] }
 }
 
-priv fn local_server() -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error, bquic.tls.PlanFailed } {
+priv fn local_server() -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Random, Native } fails { Error, bquic.tls.PlanFailed } {
     listen(v4(), server_config()?)?
 }
 
 priv fn client_of(address: std.sys.SocketAddr) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
     connect_addr(address, "example.test", client_config()?)?
 }
 
@@ -57,7 +57,7 @@ priv fn leave(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 
 /// Has `len` bytes echoed, `times` times.
 priv fn ask_for_echoes(address: std.sys.SocketAddr, len: u64, times: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
     let c = client_of(address)?
     defer leave(move c)
     let data = bquic.remote_bytes(0, 0, len)
@@ -72,7 +72,7 @@ test "clients have their data echoed, with IPv4 and IPv6" {
             defer server.close()
             let at = server.address()
             assert at.port() != 0 && at.ip() == address.ip()
-            assert (std.sys.Net.local_port(server.socket()) ?? 0) == at.port()
+            assert (std.sys.Net.local_port(server.driver.socket.fd) ?? 0) == at.port()
             scope {
                 let a = fork { ask_for_echoes(at, 300_000, 2)? }
                 let b = fork { ask_for_echoes(at, 0, 3)? }
@@ -88,7 +88,7 @@ test "clients have their data echoed, with IPv4 and IPv6" {
 
 /// Writes 200 kB, but reads only 2 kB every 2 ms.
 priv fn read_slowly(address: std.sys.SocketAddr) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
     let config = client_config()?
     config.limits = bquic.Limits { stream_window: 5000, connection_window: 5000 }
     let c = connect_addr(address, "example.test", move config)?
@@ -111,7 +111,7 @@ priv fn read_slowly(address: std.sys.SocketAddr) -> bool
 
 /// The longest that one of 50 small requests took, in ms.
 priv fn longest_wait(address: std.sys.SocketAddr) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
     let c = client_of(address)?
     defer leave(move c)
     let longest: u64 = 0
@@ -141,7 +141,7 @@ test "a slow reader gets everything, and nobody waits for it" {
 
 /// Connects, and drives the connection until it ends. Returns why it did.
 priv fn stay(address: std.sys.SocketAddr) -> Option<bquic.CloseCause>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
     let c = client_of(address)?
     defer c.close()
     let buf = std.bytes.Bytes.new()
@@ -231,7 +231,7 @@ priv fn cancelled_server_call(mut server: Server, shuts: bool) -> Option<Error> 
 }
 
 /// Connects, says so, and then doesn't answer for a while.
-priv fn freeze(address: std.sys.SocketAddr, ms: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn freeze(address: std.sys.SocketAddr, ms: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
     let c = client_of(address)?
     defer c.close()
     std.sys.Clock.sleep(std.time.millis(ms))
@@ -288,7 +288,7 @@ test "shutdown delivers what was written, refuses new clients, and ends the even
 
 /// `stay`, a little later.
 priv fn stay_later(address: std.sys.SocketAddr) -> Option<bquic.CloseCause>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
     std.sys.Clock.sleep(std.time.millis(50))
     stay(address)?
 }
@@ -326,7 +326,7 @@ test "a server that can't start says why" {
 }
 
 priv fn server_refusal(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Option<Error>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } {
     let made: Result<Server, Error> = try listen(address, move config)
     match move made {
         .Ok(server) => {

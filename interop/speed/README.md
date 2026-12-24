@@ -9,7 +9,6 @@ uv run interop/speed/run.py                                        # everything,
 uv run interop/speed/run.py --linux                                # everything, in a container
 uv run interop/speed/run.py --linux --libraries bquic,quinn download loss-1
 uv run interop/speed/run.py --libraries bquic --bquic main --bquic . clean   # this checkout against main
-uv run interop/speed/run.py --linux --libraries bquic,quinn --tuned          # bquic with `bquic.io.tune` and without
 docker image rm bquic-speed
 rm -r /tmp/bquic-speed
 ```
@@ -30,6 +29,6 @@ It prints the median and the range of `--rounds` runs, and the CPU time of the s
 - `/tmp/bquic-bench.lock` exists during each round, so that copies of this take turns. If one was killed with `kill -9`, remove it with `rmdir`.
 - Nothing that arrives is checked but its length. `interop/run.py` does that.
 - On Linux it also says how many datagrams were dropped because a socket's buffer was full. With the relay, some of those sockets are the relay's.
-- A bquic commit is built with the program from this checkout, so its API has to fit. Blood refuses commits that pin an older version than it allows, unless `BLOOD_TOOLCHAIN` names that version. The container has only the version in `Dockerfile`, so change it there for such commits.
+- A bquic commit is built with the program from this checkout, so its API has to fit. Those from before `bquic.io` tuned its sockets are measured without that, though some could with `bquic.io.tune`. Blood refuses commits that pin an older version than it allows, unless `BLOOD_TOOLCHAIN` names that version. The container has only the version in `Dockerfile`, so change it there for such commits.
 
 `bquic/`, `ngtcp2/`, `go/` and `rust/` are the programs, and `go/` has the relay. `run.py` builds and compares, and `measure.py` runs one round. CI doesn't run any of this.

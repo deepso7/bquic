@@ -1,0 +1,384 @@
+/// What `listen` and `connect` do to the sockets of this system, whatever it can do, and what follows if it refuses.
+namespace bquic.io
+
+/// The longest datagram there is without batches.
+priv const LONGEST: u64 = 1452
+
+/// Fails with `code` if anything longer than a datagram is sent.
+priv layer NoBatches(code: i32): std.sys.Net needs { std.sys.Net } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() > LONGEST { fail std.sys.io_of(code, "") }
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > LONGEST { fail std.sys.io_of(code, "") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+/// A system that refuses to set any of these options, and otherwise does what is asked.
+priv layer Refuses(names: Vec<i32>): SocketOptions needs { SocketOptions } {
+    fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool { !names.contains(name) && SocketOptions.set(fd, level, name, value) }
+    ..
+}
+
+/// A system that has nothing but files under the numbers of simulated sockets.
+priv layer OnlyFiles: SocketOptions {
+    fn set(_fd: std.os.Fd, _level: i32, _name: i32, _value: i32) -> bool {
+        assert false
+        false
+    }
+    fn get(_fd: std.os.Fd, _level: i32, _name: i32) -> i32 {
+        assert false
+        0
+    }
+}
+
+/// The options that forbid splitting, for a socket of either family.
+priv fn splitting_options() -> Vec<i32> {
+    if std.os.target() is .Linux { [LINUX_IP_MTU_DISCOVER, LINUX_IPV6_MTU_DISCOVER] } else { [MACOS_IP_DONTFRAG, MACOS_IPV6_DONTFRAG] }
+}
+
+/// Whether this system splits what is written to a socket into datagrams. Not every Linux does.
+priv fn can_batch() -> bool needs { std.sys.Net, std.sys.Clock, SocketOptions } fails { std.sys.IoError } {
+    if std.os.UDP_SEGMENT == 0 { return false }
+    let to = std.sys.bind_udp(v4())?
+    defer std.sys.Net.close_quiet(move to)
+    let from = std.sys.bind_udp(v4())?
+    defer std.sys.Net.close_quiet(move from)
+    if !SocketOptions.set(from, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 1200) { return false }
+    let port = std.sys.Net.local_port(to)?
+    let sent: Option<u64> = try std.sys.Net.send_to(from, v4().with_port(port), Vec.filled(2400, 1u8))
+    if sent is .None { return false }
+    // It may get lost, so don't wait for ever.
+    std.sys.Net.set_nonblocking(to, true)?
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        let arrived: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(to, mut buf, 65_535)
+        if arrived is .Some(d) { return d.len == 1200 }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// How many batches were sent, and the longest datagram outside of one.
+@derive(Copy)
+priv struct Counts {
+    pub by_client: u64 = 0
+    pub by_server: u64 = 0
+    pub longest: u64 = 0
+}
+
+priv shareable service Tally {
+    fn add(more: Counts)
+    fn total() -> Counts
+}
+
+priv layer Tally.Live(): Tally {
+    let counts: std.sync.Shared<std.sync.Mutex<Counts>> = std.sync.Shared.new_mutex(Counts {})
+    defer release_counts(move counts)
+
+    fn add(more: Counts) {
+        std.sync.Shared.with_mutex(counts, { mut c =>
+            c.by_client += more.by_client
+            c.by_server += more.by_server
+            c.longest = std.num.max<u64>(c.longest, more.longest)
+        })
+    }
+    fn total() -> Counts { std.sync.Shared.with_mutex(counts, { mut c => c }) }
+}
+
+priv fn release_counts(move counts: std.sync.Shared<std.sync.Mutex<Counts>>) { std.sync.Shared.release_mutex(move counts) }
+
+/// Counts what the program asks to have sent, whether or not the system takes it.
+priv layer CountSent: std.sys.Net needs { std.sys.Net, Tally } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        Tally.add(if bytes.len() > LONGEST { Counts { by_client: 1 } } else { Counts { longest: bytes.len() } })
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        Tally.add(if bytes.len() > LONGEST { Counts { by_server: 1 } } else { Counts { longest: bytes.len() } })
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+/// `listen` and `connect_addr`, with the options that a test provides.
+priv fn listen_at(address: std.sys.SocketAddr) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions } fails { Error, bquic.tls.PlanFailed } {
+    listen_with(address, server_config()?)?
+}
+
+priv fn connect_at(address: std.sys.SocketAddr) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, SocketOptions } fails { Error } {
+    let name = tls.ServerName.parse("example.test") ?? fail .Cancelled
+    connect_any([address], new_plan(name, client_config()?)?, time_limit(std.time.seconds(20)))?
+}
+
+/// What a client had in the end.
+@derive(Copy)
+priv struct Reached {
+    pub is_right: bool = false
+    pub size: u64 = 0
+    pub tuning: Tuning = Tuning {}
+}
+
+/// Has 3 MB echoed.
+priv fn ask(address: std.sys.SocketAddr) -> Reached
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, SocketOptions } fails { Error } {
+    let c = connect_at(address)?
+    defer leave(move c)
+    let data = bquic.remote_bytes(0, 0, 3_000_000)
+    let is_right = c.request(data, data.len())?.view_of().eq(data)
+    Reached { is_right, size: c.stats().datagram_size, tuning: c.tuning() }
+}
+
+/// Serves one client. Returns the largest size its connection had, seen from the server.
+priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let size: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while server.next_within(std.time.seconds(20))? is .Some(e) {
+        match e {
+            .Readable(s) | .Writable(s) => {
+                echo(mut server, s, mut buf) catch { e => server.abandon(s, if e is .StreamStopped(code) { code } else { 1 }) }
+                if server.stats(s.connection()) is .Some(stats) { size = std.num.max<u64>(size, stats.datagram_size) }
+            }
+            .Closed { .. } => return size
+            _ => {}
+        }
+    }
+    size
+}
+
+/// Serves a new client. Returns what that had in the end, and the size of the server's datagrams.
+priv fn exchange(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, SocketOptions } {
+    let address = to.with_port(server.address().port())
+    let reached = Reached {}
+    let size: u64 = 0
+    scope {
+        let a = fork { ask(address)? }
+        size = serve_and_measure(mut server) ?? 0
+        reached = a.join().ok() ?? Reached {}
+    }
+    (reached, size)
+}
+
+/// `exchange` until datagrams have grown on both sides. On a busy machine the only probe for a size can get lost.
+priv fn exchange_until_grown(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, SocketOptions } {
+    let last = exchange(mut server, to)
+    for _ in 0..8 {
+        if !last.0.is_right || (last.0.size == LONGEST && last.1 == LONGEST) { break }
+        last = exchange(mut server, to)
+    }
+    last
+}
+
+/// Whether IP may not split what goes out on this socket. macOS has its own way to say yes.
+priv fn is_unsplit(fd: std.os.Fd, is_v4: bool) -> bool needs { SocketOptions } {
+    if std.os.target() is .MacOs {
+        return if is_v4 { SocketOptions.get(fd, IPPROTO_IP, MACOS_IP_DONTFRAG) != 0 } else { SocketOptions.get(fd, IPPROTO_IPV6, MACOS_IPV6_DONTFRAG) != 0 }
+    }
+    SocketOptions.get(fd, IPPROTO_IP, LINUX_IP_MTU_DISCOVER) == LINUX_PMTUDISC_PROBE
+        && (is_v4 || SocketOptions.get(fd, IPPROTO_IPV6, LINUX_IPV6_MTU_DISCOVER) == LINUX_PMTUDISC_PROBE)
+}
+
+/// How long the datagrams are that the system makes of a write, or 0 if it leaves it as it is.
+priv fn segment(fd: std.os.Fd) -> u64 needs { SocketOptions } {
+    if std.os.UDP_SEGMENT == 0 { 0 } else { SocketOptions.get(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT).to_u64() }
+}
+
+/// Whether all sockets of a client or a server have what the first was granted, on one port that they keep to
+/// themselves.
+priv fn is_well_set(s: Socket, is_v4: bool) -> bool needs { std.sys.Net, SocketOptions } {
+    let port = std.sys.Net.local_port(s.fd) ?? 0
+    let is_first_right = is_unsplit(s.fd, is_v4) && segment(s.fd) == 0 && SocketOptions.get(s.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT) == 0
+        && buffer_size(s.fd, std.os.SO_RCVBUF) == s.tuning.receive_buffer && buffer_size(s.fd, std.os.SO_SNDBUF) == s.tuning.send_buffer
+    is_first_right && s.outlets.view_linear().all({ o =>
+        is_unsplit(o.fd, is_v4) && segment(o.fd) == o.size && SocketOptions.get(o.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT) == 0
+            && buffer_size(o.fd, std.os.SO_RCVBUF) == s.tuning.receive_buffer && (std.sys.Net.local_port(o.fd) ?? 0) == port
+    })
+}
+
+/// Connects as programs do. Returns what the system granted, or `.None` if that isn't what the sockets have.
+priv fn tuning_of_client(address: std.sys.SocketAddr) -> Option<Tuning>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native, SocketOptions } fails { Error } {
+    let c = client_of(address)?
+    defer leave(move c)
+    if is_well_set(c.driver.socket, address.is_v4()) { .Some(c.tuning()) } else { .None }
+}
+
+test "every socket gets what this system has" {
+    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+        let plain = std.sys.bind_udp(v4())?
+        defer std.sys.Net.close_quiet(move plain)
+        let (receive, send) = (buffer_size(plain, std.os.SO_RCVBUF), buffer_size(plain, std.os.SO_SNDBUF))
+        for at in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            // The functions that programs call.
+            let server = listen(at, server_config()?)?
+            defer server.close()
+            let address = server.address()
+            assert is_well_set(server.driver.socket, at.is_v4())
+            let t = server.tuning()
+            assert t.is_unsplit && t.receive_buffer >= receive && t.send_buffer >= send
+            assert t.receive_buffer == largest_buffer(std.os.SO_RCVBUF) && t.send_buffer == largest_buffer(std.os.SO_SNDBUF)
+            // macOS always allows more than it gives by itself. Whether Linux does is up to its settings.
+            if std.os.target() is .MacOs { assert t.receive_buffer > receive && t.send_buffer > send }
+            assert t.batches == can_batch()? && server.driver.socket.outlets.len_linear() == (if t.batches { 3 } else { 0 })
+            // Nobody else gets onto the port, even by the same means.
+            let other = std.sys.Net.socket(address.family(), .Datagram)?
+            defer std.sys.Net.close_quiet(move other)
+            assert SocketOptions.set(other, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)
+            let bound: Option<()> = try std.sys.Net.bind(other, address)
+            assert bound is .None
+            scope {
+                let client = fork { tuning_of_client(address)? }
+                serve_echo(mut server, 1) ?? []
+                assert client.join().ok() == .Some(.Some(t))
+            }
+        }
+    } }
+}
+
+test "a datagram that is too large for a link isn't sent in pieces" {
+    provide { Real } { provide { SocketOptions.System } {
+        let v6 = std.sys.SocketAddr.localhost_v6(0)
+        // An IPv6 socket also has peers with IPv4 addresses.
+        let mapped = std.sys.SocketAddr.parse("[::ffff:127.0.0.1]:0")?
+        for (at, to) in [(v4(), v4()), (v6, v6), (std.sys.SocketAddr.unspecified_v6(0), v6), (std.sys.SocketAddr.unspecified_v6(0), mapped)] {
+            let s = bind_socket(at)?
+            defer close_socket(move s)
+            assert send_long(s.fd, to.with_port(9)) is .Ok(20_000)
+            assert tune_socket(mut s, at, 5000) == 5000
+            let sent = send_long(s.fd, to.with_port(9))
+            // Loopback on macOS takes 16 kB. On Linux it takes the longest datagram there is.
+            assert if std.os.target() is .MacOs { sent is .Err(e) && e.kind == std.sys.io_of(std.os.EMSGSIZE, "").kind } else { sent is .Ok(20_000) }
+        }
+    } }
+}
+
+/// Sends 20 kB in one datagram, with room for it.
+priv fn send_long(fd: std.os.Fd, to: std.sys.SocketAddr) -> Result<u64, std.sys.IoError> needs { std.sys.Net, SocketOptions } {
+    request_buffer(fd, std.os.SO_SNDBUF)
+    try std.sys.Net.send_to(fd, to, Vec.filled(20_000, 1u8))
+}
+
+test "all arrives, over IPv4 and IPv6, in datagrams that grow" {
+    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+        let v6 = std.sys.SocketAddr.localhost_v6(0)
+        // Where the server listens, and where its client goes.
+        for (at, to) in [(v4(), v4()), (v6, v6), (std.sys.SocketAddr.unspecified(0), v4()), (std.sys.SocketAddr.unspecified_v6(0), v6), (std.sys.SocketAddr.unspecified_v6(0), v4())] {
+            let server = listen_at(at)?
+            defer server.close()
+            let (client, size) = exchange_until_grown(mut server, to)
+            assert client.is_right && client.tuning.is_unsplit && client.size == LONGEST && size == LONGEST
+        }
+    } }
+}
+
+test "no datagram is over 1200 bytes where IP may split it, whatever the other side does" {
+    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+        let batches = can_batch()?
+        for at in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            // Neither side.
+            provide { Tally.Live() } { provide { Refuses(splitting_options()), CountSent } {
+                let server = listen_at(at)?
+                defer server.close()
+                let (client, size) = exchange(mut server, at)
+                assert client.is_right && client.size == 1200 && size == 1200
+                // Not even to try. The rest is as ever.
+                assert Tally.total().longest <= 1200
+                assert !client.tuning.is_unsplit && client.tuning.receive_buffer > 0 && client.tuning.batches == batches && !server.tuning().is_unsplit
+            } }
+            // Only the server.
+            let split_server = provide { Refuses(splitting_options()) } { listen_at(at)? }
+            defer split_server.close()
+            let most: u64 = 0
+            for _ in 0..8 {
+                if most == LONGEST { break }
+                let (client, size) = exchange(mut split_server, at)
+                assert client.is_right && size == 1200
+                most = client.size
+            }
+            assert most == LONGEST
+            // Only the client.
+            let server = listen_at(at)?
+            defer server.close()
+            provide { Refuses(splitting_options()) } {
+                most = 0
+                for _ in 0..8 {
+                    if most == LONGEST { break }
+                    let (client, size) = exchange(mut server, at)
+                    assert client.is_right && client.size == 1200
+                    most = size
+                }
+                assert most == LONGEST
+            }
+        }
+    } }
+}
+
+test "on Linux an IPv6 socket is only as good as what it does with IPv4 peers" {
+    provide { Real } { provide { SocketOptions.System } {
+        provide { Refuses([LINUX_IP_MTU_DISCOVER]) } {
+            let server = listen_at(std.sys.SocketAddr.unspecified_v6(0))?
+            defer server.close()
+            assert server.tuning().is_unsplit != (std.os.target() is .Linux)
+        }
+    } }
+}
+
+test "a system that refuses everything has no say in whether it works" {
+    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+        let all: Vec<i32> = [std.os.SO_RCVBUF, std.os.SO_SNDBUF, std.os.SO_REUSEPORT, std.os.UDP_SEGMENT]
+        for name in splitting_options() { all.push(name) }
+        provide { Refuses(all) } {
+            let server = listen_at(v4())?
+            defer server.close()
+            let t = server.tuning()
+            assert !t.is_unsplit && !t.batches && t.receive_buffer == buffer_size(server.driver.socket.fd, std.os.SO_RCVBUF) && t.receive_buffer > 0
+            assert exchange(mut server, v4()).0.is_right
+        }
+    } }
+}
+
+test "both sides send batches where the system can" {
+    provide { Real } { provide { Tally.Live(), SocketOptions.System } { provide { CertificateClock, CountSent } {
+        let server = listen_at(v4())?
+        defer server.close()
+        // If batches of the largest size broke, it would never last.
+        let (client, size) = exchange_until_grown(mut server, v4())
+        assert client.size == LONGEST && size == LONGEST
+        // 3 MB are over 2000 datagrams each way.
+        let sent = Tally.total()
+        assert if can_batch()? { sent.by_client > 50 && sent.by_server > 50 } else { sent.by_client + sent.by_server == 0 }
+    } } }
+}
+
+test "all arrives if the system turns out not to send batches" {
+    for code in [std.os.EINVAL, std.os.EIO, std.os.EMSGSIZE, std.os.ENOBUFS] {
+        provide { Real } { provide { SocketOptions.System, CertificateClock, NoBatches(code) } {
+            let server = listen_at(v4())?
+            defer server.close()
+            assert exchange(mut server, v4()).0.is_right
+        } }
+    }
+}
+
+test "the system hears nothing of simulated sockets, whose numbers may be those of files" {
+    provide { Simulation } { provide { ClientSide, OnlyFiles } {
+        begin_simulation()
+        Peer.serve(bquic.RemotePlan {})
+        let c = connect_at(std.sys.SocketAddr.localhost(4433))?
+        defer c.close()
+        // Nobody splits datagrams there, so they grow.
+        assert c.tuning() == Tuning { is_unsplit: true }
+        let data = bquic.remote_bytes(0, 0, 300_000)
+        assert c.request(data, 300_000)?.view_of().eq(data) && c.stats().datagram_size == LONGEST
+        let server = listen_at(std.sys.SocketAddr.localhost(4434))?
+        defer server.close()
+        assert server.tuning() == Tuning { is_unsplit: true }
+    } }
+}
