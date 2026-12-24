@@ -118,7 +118,7 @@ priv fn listen_at(address: std.sys.SocketAddr) -> Server
 }
 
 priv fn connect_at(address: std.sys.SocketAddr) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, SocketOptions } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions } fails { Error } {
     let name = tls.ServerName.parse("example.test") ?? fail .Cancelled
     connect_any([address], new_plan(name, client_config()?)?, time_limit(std.time.seconds(20)))?
 }
@@ -133,7 +133,7 @@ priv struct Reached {
 
 /// Has 3 MB echoed.
 priv fn ask(address: std.sys.SocketAddr) -> Reached
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, SocketOptions } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions } fails { Error } {
     let c = connect_at(address)?
     defer leave(move c)
     let data = bquic.remote_bytes(0, 0, 3_000_000)
@@ -160,7 +160,7 @@ priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sy
 
 /// Serves a new client. Returns what that had in the end, and the size of the server's datagrams.
 priv fn exchange(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, SocketOptions } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SocketOptions } {
     let address = to.with_port(server.local_address().port())
     let reached = Reached {}
     let size: u64 = 0
@@ -174,7 +174,7 @@ priv fn exchange(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
 
 /// `exchange` until datagrams have grown on both sides. On a busy machine the only probe for a size can get lost.
 priv fn exchange_until_grown(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, SocketOptions } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SocketOptions } {
     let last = exchange(mut server, to)
     for _ in 0..8 {
         if !last.0.is_right || (last.0.size == LONGEST && last.1 == LONGEST) { break }

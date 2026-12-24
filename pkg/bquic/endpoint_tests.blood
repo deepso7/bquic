@@ -851,26 +851,32 @@ priv fn bad_limits() -> [(BadLimit, Limits); 5] {
     ]
 }
 
-/// What is wrong with a client's config.
-priv fn client_fault(limits: Limits, idle_ns: i64, alpn: Vec<str>) -> Option<BadClientConfig> fails { bquic.tls.PlanFailed } {
+/// What is wrong with a client's config, which `check` has to know too.
+priv fn client_fault(limits: Limits, idle_ns: i64, alpn: Vec<str>) -> Option<BadClientConfig> needs { std.test.Asserts } fails { bquic.tls.PlanFailed } {
     let config = ClientConfig {
         server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
         roots: bquic.tls.trusted_roots()?, alpn: alpn.clone(), idle_timeout: std.time.Duration { ns: idle_ns }, limits,
     }
+    let checked: Result<(), BadClientConfig> = try config.check()
     let made: Result<Connection, BadClientConfig> = try Connection.client(move config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())
     match move made {
         .Ok(c) => {
             c.wipe()
+            assert checked is .Ok(_)
             .None
         }
-        .Err(fault) => .Some(fault)
+        .Err(fault) => {
+            assert checked is .Err(same) && same == fault
+            .Some(fault)
+        }
     }
 }
 
 test "a config that a client can't connect with is refused" {
     for (bad, limits) in bad_limits() { assert client_fault(limits, 1_000_000, ["echo"])? == .Some(.Limits(bad)) }
     for ns in [-1i64, 0, 999_999] { assert client_fault(Limits {}, ns, ["echo"])? == .Some(.Limits(.IdleTimeout)) }
-    assert client_fault(Limits {}, 1_000_000, [])? == .Some(.Tls(.NoAlpn))
+    assert client_fault(Limits {}, 1_000_000, [])? == .Some(.Tls(.NoAlpn)) && client_fault(Limits {}, 1_000_000, [""])? == .Some(.Tls(.BadAlpn))
+    assert client_fault(Limits {}, 1_000_000, ["echo"])? is .None
 }
 
 test "a server that could never let anyone in is refused" {

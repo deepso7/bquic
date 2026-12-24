@@ -48,7 +48,9 @@ test "connect says what failed" {
         assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.NotFound("other.test")))
         std.sys.DnsTable.set_error("other.test", .TemporaryFailure("other.test"))
         assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.TemporaryFailure("other.test")))
-        assert connect_failure("example.test:4433", ClientConfig { alpn: [], ..usual_config()? }) == .Some(.BadClientConfig(.Tls(.NoAlpn)))
+        // A bad config comes to light before anyone is asked for the name, or for roots.
+        assert connect_failure("other.test:4433", ClientConfig { alpn: [] }) == .Some(.BadClientConfig(.Tls(.NoAlpn)))
+        assert connect_failure("other.test:4433", ClientConfig { alpn: ["echo"], idle_timeout: std.time.nanos(1) }) == .Some(.BadClientConfig(.Limits(.IdleTimeout)))
         let limits = bquic.Limits { send_buffer: 0 }
         let refused = connect_failure("example.test:4433", ClientConfig { limits, ..usual_config()? })
         assert refused == .Some(.BadClientConfig(.Limits(.SendBuffer)))
@@ -163,8 +165,46 @@ test "an address that stays silent past the idle timeout isn't the end" {
         config.timeout = std.time.seconds(20)
         config.idle_timeout = std.time.seconds(1)
         connect("example.test:4433", move config)?.close()
-        // With no other address, that is what went wrong.
-        assert connect_failure("example.test:4434", ClientConfig { idle_timeout: std.time.seconds(1), ..usual_config()? }) is .Some(.Timeout | .Closed(_))
+        // With no other address it is the same.
+        for addresses in [Vec.filled(1, "127.0.0.1"), ["192.0.2.1", "192.0.2.2"]] {
+            std.sys.DnsTable.set("example.test", addresses)
+            let start = now_ms()
+            assert connect_failure("example.test:4434", ClientConfig { idle_timeout: std.time.seconds(1), ..usual_config()? }) == .Some(.Timeout)
+            assert now_ms() == start + 5000
+        }
+    } }
+}
+
+/// A resolver that takes six seconds.
+priv layer SlowDns: std.sys.Dns needs { std.sys.Dns, std.sim.ClockCtrl } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sim.ClockCtrl.advance(6_000_000_000)
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+/// A system whose roots can't be read.
+priv layer LostRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "roots") }
+}
+
+test "a resolver that takes all the time leaves none to load roots or open a socket" {
+    provide { Simulation } { provide { ClientSide, SlowDns, LostRoots } {
+        begin_simulation()
+        assert connect_failure("example.test:4433", ClientConfig { alpn: ["echo"], timeout: std.time.seconds(5) }) == .Some(.Timeout)
+        // With more time the roots are next.
+        assert connect_failure("example.test:4433", ClientConfig { alpn: ["echo"], timeout: std.time.seconds(7) }) is .Some(.Roots(_))
+    } }
+}
+
+test "a server that can't start leaves no socket behind" {
+    provide { Simulation } { provide { ClientSide } {
+        begin_simulation()
+        let before = std.sim.NetCtrl.open_socket_count()
+        assert server_refusal(v4(), bquic.ServerConfig { max_handshakes: 0, ..server_config()? }) == .Some(.BadServerConfig(.Limits(.MaxHandshakes)))
+        // The scripted server is there already.
+        assert server_refusal(std.sys.SocketAddr.localhost(4433), server_config()?) is .Some(.Io(_))
+        assert std.sim.NetCtrl.open_socket_count() == before && std.sim.NetCtrl.live_pollers() == []
     } }
 }
 
