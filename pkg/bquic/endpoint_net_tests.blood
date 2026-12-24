@@ -373,10 +373,11 @@ priv fn next_time(n: TestNet) -> u64 {
     for a in n.air { next = std.num.min<u64>(next, a.at) }
     for k in 0..n.guests.len() {
         if n.guests[k].c.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
-        if !n.guests[k].unsent.items.is_empty() { next = std.num.min<u64>(next, n.guests[k].blocked_until) }
+        // What waited may have been dropped since, and more may have to go out.
+        if !n.guests[k].unsent.items.is_empty() || n.guests[k].blocked_until > n.ms { next = std.num.min<u64>(next, n.guests[k].blocked_until) }
     }
     if n.server.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
-    if !n.unsent.items.is_empty() { next = std.num.min<u64>(next, n.blocked_until) }
+    if !n.unsent.items.is_empty() || n.blocked_until > n.ms { next = std.num.min<u64>(next, n.blocked_until) }
     next
 }
 

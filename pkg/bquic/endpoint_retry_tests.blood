@@ -317,6 +317,20 @@ test "a client that was sent several Retries follows the first, and late copies 
     assert n.server.connection_count() == 1 && n.server.retry_count() == before + hello.len() && n.guests[0].events == [.Connected]
 }
 
+test "a client whose socket is blocked when the Retry comes sends nothing from before it" {
+    let n = new_net(retry_config(.Always, 10)?)?
+    defer wipe_net(move n)
+    // The first of two datagrams goes out, and nothing more for a second.
+    join(mut n, App {}, Limits {}, 10)?
+    n.weather = Weather { block: 8 }
+    let t = std.Tape.replaying([92, 1, 1039])
+    guest_turn(mut t, mut n, 0)
+    assert n.air.len() == 1 && n.guests[0].unsent.items.len() == 1
+    for _ in 0..3 { step(mut t, mut n) }
+    assert n.server.retry_count() == 1 && n.guests[0].unsent.items.is_empty()
+    assert run_net(mut t, mut n, 100) == [] && n.server.retry_count() == 1 && n.server.connection_count() == 1
+}
+
 test "a client whose token is no longer good learns so at once" {
     let n = new_net(retry_config(.Always, 10)?)?
     defer wipe_net(move n)

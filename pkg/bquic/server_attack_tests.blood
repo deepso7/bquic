@@ -160,9 +160,9 @@ priv fn when_next(a: Attack) -> u64 {
     let next = std.u64.MAX
     for d in a.n.air { next = std.num.min<u64>(next, d.at) }
     if a.n.guests.view_linear()[0].c.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
-    if !a.n.guests.view_linear()[0].unsent.items.is_empty() { next = std.num.min<u64>(next, a.n.guests.view_linear()[0].blocked_until) }
+    if !a.n.guests.view_linear()[0].unsent.items.is_empty() || a.n.guests.view_linear()[0].blocked_until > a.n.ms { next = std.num.min<u64>(next, a.n.guests.view_linear()[0].blocked_until) }
     if a.n.server.deadline() is .Some(at) { next = std.num.min<u64>(next, ms_until(at)) }
-    if !a.n.unsent.items.is_empty() { next = std.num.min<u64>(next, a.n.blocked_until) }
+    if !a.n.unsent.items.is_empty() || a.n.blocked_until > a.n.ms { next = std.num.min<u64>(next, a.n.blocked_until) }
     next
 }
 
