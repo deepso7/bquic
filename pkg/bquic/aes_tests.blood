@@ -2,8 +2,8 @@ namespace bquic
 
 /// Encrypts `plain` in every slot of a batch, among different neighbours, and compares.
 priv fn check_aes(key: str, plain: str, cipher: str) needs { std.test.Asserts } fails { std.Malformed } {
-    let round_keys: [u8; 240] = [0; 240]
-    let rounds = aes_expand_rk(std.enc.hex_decode_vec(key)?, mut round_keys)
+    let round_keys = Vec.filled(aes_schedule_len(key.len() / 2), 0u8)
+    aes_expand_rk(std.enc.hex_decode_vec(key)?, mut round_keys)
     let block = std.enc.hex_decode_vec(plain)?
     let want = std.enc.hex_decode_vec(cipher)?
     for slot in 0..16 {
@@ -11,7 +11,7 @@ priv fn check_aes(key: str, plain: str, cipher: str) needs { std.test.Asserts } 
         for i in 0..256 { batch[i] = (i * 7 + slot).to_u8() }
         let _ = std.slice.copy_bytes(mut batch[16 * slot..16 * slot + 16], block)
         let before = batch
-        aes_encrypt_blocks(round_keys, rounds, mut batch, slot / 8 * 128)
+        aes_encrypt_blocks(round_keys, mut batch, slot / 8 * 128)
         assert batch[16 * slot..16 * slot + 16].eq(want)
         // The other eight are left alone.
         let other = 128 - slot / 8 * 128

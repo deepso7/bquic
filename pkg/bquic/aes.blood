@@ -259,8 +259,12 @@ priv fn aes_subword(x: u32) -> u32 {
     out
 }
 
+/// How many bytes of round keys `aes_expand_rk` makes from a key of `key_len` bytes: 16 for each round, and 16
+/// more.
+priv fn aes_schedule_len(key_len: u64) -> u64 requires key_len == 16 || key_len == 32 { 4 * key_len + 112 }
+
 /// FIPS 197 §5.2 compact round-key schedule in constant-time bit planes via `aes_subword`.
-priv fn aes_expand_rk(key: [u8], mut expanded: [u8; 240]) -> u64 requires key.len == 16 || key.len == 32 {
+priv fn aes_expand_rk(key: [u8], mut expanded: [u8]) requires (key.len == 16 || key.len == 32) && expanded.len == 4 * key.len + 112 {
     let nk: u64 = key.len >> 2
     let rounds: u64 = nk + 6
     for i in 0..key.len { expanded[i] = key[i] }
@@ -276,14 +280,13 @@ priv fn aes_expand_rk(key: [u8], mut expanded: [u8; 240]) -> u64 requires key.le
         let left = std.bytes.load_u32_le(expanded, 4 * (i - nk))
         std.bytes.store_u32_le_slice(mut expanded, 4 * i, word ^ left)
     }
-    rounds
 }
 
 /// XORs round key `r` into every block, one bit plane at a time. `affine` is the `0x63` of the S-box
 /// if the round has one: `aes_sub_core` leaves it out, and it commutes with ShiftRows and MixColumns.
 @inline
 @overflow(wrap)
-priv fn aes_add_key(mut q: [simd<u8, 16>; 8], round_keys: [u8; 240], r: u64, affine: u8) {
+priv fn aes_add_key(mut q: [simd<u8, 16>; 8], round_keys: [u8], r: u64, affine: u8) {
     let k = std.simd.u8x16.load(round_keys, 16 * r) ^ std.simd.u8x16.splat(affine)
     let zero = std.simd.u8x16.splat(0)
     let one = std.simd.u8x16.splat(1)
@@ -294,7 +297,8 @@ priv fn aes_add_key(mut q: [simd<u8, 16>; 8], round_keys: [u8; 240], r: u64, aff
 
 /// Encrypts the eight independent blocks at `at` in place (FIPS 197 section 5.1), under the round
 /// keys `aes_expand_rk` made. Fewer blocks cost the same, so batch them.
-priv fn aes_encrypt_blocks(round_keys: [u8; 240], rounds: u64, mut blocks: [u8; 256], at: u64) requires (rounds == 10 || rounds == 14) && at <= 128 {
+priv fn aes_encrypt_blocks(round_keys: [u8], mut blocks: [u8; 256], at: u64) requires (round_keys.len == 176 || round_keys.len == 240) && at <= 128 {
+    let rounds = round_keys.len / 16 - 1
     let q: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
     for i in 0..8 { q[i] = std.simd.u8x16.load(blocks, at + 16 * i) }
     aes_transpose(mut q)

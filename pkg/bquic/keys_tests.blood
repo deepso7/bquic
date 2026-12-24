@@ -17,8 +17,7 @@ priv fn check_keys(s: bquic.tls.TrafficSecret, secret: str, key: str, iv: str, h
 
     let header = derive_header_key(s)
     // An AES schedule starts with the key itself (FIPS 197 section 5.2).
-    let got = if suite is .ChaCha20Poly1305Sha256 { std.enc.hex_str(header.body[0].chacha) } else { std.enc.hex_str(header.body[0].round_keys[..len]) }
-    assert got == hp
+    assert std.enc.hex_str(header.body.view_of()[..len]) == hp
     end_header_key(move header)
 
     if !next.is_empty() {
@@ -101,8 +100,8 @@ test "wiping a key clears every byte" {
         assert packet.body[0].aes.is_wiped() && packet.body[0].chacha.eq([0u8; 32]) && packet.body[0].iv.eq([0u8; 12])
         end_packet_key(move packet)
         let header = derive_header_key(s)
-        zero_header_key(mut header.body[0])
-        assert header.body[0].round_keys.eq([0u8; 240]) && header.body[0].chacha.eq([0u8; 32])
+        zero_header_key(mut header.body)
+        assert header.body.len() >= 32 && !header.body.view_of().any({ b => b != 0 })
         end_header_key(move header)
         s.wipe()
     }
