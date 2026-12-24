@@ -857,6 +857,61 @@ test "a ClientHello in two datagrams, in either order and with other clients in 
     assert n.server.slots[0].connection[0].recovery.has_handshake_keys && !n.server.slots[1].connection[0].recovery.has_handshake_keys
 }
 
+/// What client `k` has to send, added to `batch` as one datagram.
+priv fn push_from_guest(mut n: TestNet, k: u64, mut batch: Batch) {
+    let out = Batch.new()
+    n.guests[k].c.transmit(mut out, at_ms(n.ms))
+    for d in 0..out.items.len() { batch.push(datagram_bytes(out, d), n.guests[k].address) }
+    n.guests[k].c.sent(mut out, out.items.len(), at_ms(n.ms))
+}
+
+test "each connection reads its own of a mixed batch, in the order they came" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    for _ in 0..3 { join(mut n, App {}, Limits {}, 0)? }
+    assert run_net(mut no_chance(), mut n, 3000) == []
+    pass_time(mut n, 100)
+    let ids = n.server.open_connections()
+    assert ids.len() == 3
+    let before: Vec<u64> = []
+    for id in ids { before.push(connection_at(n.server, id.slot).datagrams_received) }
+    // Each time a stream whose data comes before what ends it. The second batch finds nothing left of the first.
+    for round in 0..2 {
+        let batch = Batch.new()
+        let streams: Vec<Stream> = []
+        for k in 0..3 {
+            let s = n.guests[k].c.open(.Bidi)?
+            n.guests[k].c.write(s, b"x")?
+            streams.push(s)
+            push_from_guest(mut n, k, mut batch)
+        }
+        // For a connection that is long gone.
+        batch.push(Vec.filled(100, 0x41u8), client_address(9))
+        for k in [2u64, 0] {
+            if round == 1 { n.guests[k].c.disconnect(k, "", at_ms(n.ms)) } else { n.guests[k].c.finish(streams[k]) }
+            push_from_guest(mut n, k, mut batch)
+        }
+        assert batch.items.len() == 6
+        n.server.receive(mut batch, at_ms(n.ms))
+        let heard: Vec<Vec<Event>> = [[], [], []]
+        while n.server.event() is .Some((id, e)) {
+            for i in 0..3 { if ids[i] == id { heard[i].push(e.clone()) } }
+        }
+        for i in 0..3 {
+            // Which client a connection belongs to.
+            let c = connection_at(n.server, ids[i].slot)
+            let k = c.path.address.port().to_u64() - 10_000
+            let expected: Vec<Event> = [.Opened(streams[k]), .Readable(streams[k])]
+            if round == 1 && k != 1 { expected.push(.Closed(.Application { code: k, reason: "" })) }
+            assert heard[i] == expected
+            assert c.datagrams_received == before[i] + (round + 1) * (if k == 1 { 1 } else { 2 })
+        }
+        assert server_says_now(mut n).len() > 0
+        check_endpoint(mut n)
+        assert n.faults == []
+    }
+}
+
 test "a client's close reaches the application, and late packets find the connection until it is forgotten" {
     let n = settled_net(test_server_config()?, App {})?
     defer wipe_net(move n)

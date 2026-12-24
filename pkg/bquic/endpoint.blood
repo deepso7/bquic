@@ -63,6 +63,8 @@ priv linear struct Slot {
     priv is_sending: bool = false
     priv is_speaking: bool = false
     priv is_done: bool = false
+    /// While `receive` sorts what arrived: where in `Endpoint.arrived` the last is for this one.
+    priv last_arrived: Option<u64> = .None
 }
 
 /// What an endpoint derives from its seed.
@@ -129,6 +131,8 @@ pub linear struct Endpoint {
     priv runs: Vec<Run> = []
     /// For `receive`: which slot each datagram is for, and those of one slot.
     priv arrived: Vec<Arrived> = []
+    /// Where in `arrived` the first is for each slot that has any.
+    priv firsts: Vec<u64> = []
     priv group: Batch
     /// Lent to the connection that reads or builds packets, so that the others don't each need one.
     priv lent: LentBuffers = LentBuffers {}
