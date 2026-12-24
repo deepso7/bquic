@@ -43,9 +43,6 @@ pub struct ConnId {
     priv serial: u64
 }
 
-/// The name of the only connection of a client.
-pub const ONLY_CONNECTION: ConnId = ConnId { slot: 0, serial: 0 }
-
 /// A place for a connection.
 priv linear struct Slot {
     /// One or none. That is what lets it be changed in place.

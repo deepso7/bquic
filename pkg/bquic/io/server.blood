@@ -44,6 +44,9 @@ pub linear struct Server {
 /// Starts serving clients at `address`, such as `std.sys.SocketAddr.unspecified(4433)` for every IPv4
 /// address of this machine. With port 0 the system picks one, which `Server.local_address` tells.
 ///
+/// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
+/// `provide { bquic.io.Native } { bquic.io.listen(..)? }`.
+///
 /// If the machine has several addresses, listen on the one that clients use. Otherwise the system chooses
 /// where replies come from, and clients ignore those from another address than they asked.
 pub fn listen(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
@@ -118,9 +121,9 @@ priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option
 priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {
     match e {
         .Connected => .Connected(connection)
-        .Opened(stream) => .Opened(Stream { connection, stream })
-        .Readable(stream) => .Readable(Stream { connection, stream })
-        .Writable(stream) => .Writable(Stream { connection, stream })
+        .Opened(stream) => .Opened(Stream { connection: .Some(connection), stream })
+        .Readable(stream) => .Readable(Stream { connection: .Some(connection), stream })
+        .Writable(stream) => .Writable(Stream { connection: .Some(connection), stream })
         .StreamsAvailable(dir) => .StreamsAvailable { connection, dir }
         .Closed(cause) => .Closed { connection, cause: cause.clone() }
     }
@@ -132,7 +135,7 @@ pub fn Server.open(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir) -> S
         check_not_closed(c)?
         c.open(dir) catch { _ => fail Error.StreamLimit }
     }?
-    Stream { connection, stream: stream ?? fail .Gone }
+    Stream { connection: .Some(connection), stream: stream ?? fail .Gone }
 }
 
 /// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the stream
@@ -140,14 +143,14 @@ pub fn Server.open(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir) -> S
 ///
 /// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the client sends on.
 pub fn Server.write(mut v: Server, s: Stream, data: [u8]) -> u64 fails { Error } {
-    let took = v.driver.engine.with(s.connection) { mut c => write_to(mut c, s.stream, data)? }?
+    let took = v.driver.engine.with(s.connection ?? fail .Gone) { mut c => write_to(mut c, s.stream, data)? }?
     took ?? fail .Gone
 }
 
 /// How many bytes `write` would take now. If that is 0, `Writable` says when it is more, except after
 /// `finish` or `reset`, or on a stream that is gone or only the client sends on.
 pub fn Server.writable(mut v: Server, s: Stream) -> u64 fails { Error } {
-    let room = v.driver.engine.with(s.connection) { mut c => room_on(mut c, s.stream)? }?
+    let room = v.driver.engine.with(s.connection ?? fail .Gone) { mut c => room_on(mut c, s.stream)? }?
     room ?? fail .Gone
 }
 
@@ -158,29 +161,35 @@ pub fn Server.writable(mut v: Server, s: Stream) -> u64 fails { Error } {
 /// What arrived before the connection ended can still be read. After that it fails with `Closed`, unless
 /// it was all.
 pub fn Server.read(mut v: Server, s: Stream, mut out: std.bytes.Bytes, max: u64) -> bquic.Read fails { Error } {
-    let r = v.driver.engine.with(s.connection) { mut c => read_from(mut c, s.stream, mut out, max)? }?
+    let r = v.driver.engine.with(s.connection ?? fail .Gone) { mut c => read_from(mut c, s.stream, mut out, max)? }?
     r ?? fail .Gone
 }
 
 /// Says that nothing more will be written. What was written is still sent. Calling it again does
 /// nothing.
-pub fn Server.finish(mut v: Server, s: Stream) { let _ = v.driver.engine.with(s.connection) { mut c => c.finish(s.stream) } }
+pub fn Server.finish(mut v: Server, s: Stream) {
+    let .Some(id) = s.connection else { return }
+    let _ = v.driver.engine.with(id) { mut c => c.finish(s.stream) }
+}
 
 /// Gives up sending, and tells the client so with a code of the application's. What it doesn't have yet
 /// may never arrive. It does nothing if there is nothing to give up.
 pub fn Server.reset(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
-    let _ = v.driver.engine.with(s.connection) { mut c => c.reset(s.stream, code) }
+    let .Some(id) = s.connection else { return }
+    let _ = v.driver.engine.with(id) { mut c => c.reset(s.stream, code) }
 }
 
 /// Throws away what wasn't read, and asks the client to stop sending, with a code of the application's.
 /// It does nothing if there is nothing to stop.
 pub fn Server.stop(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
-    let _ = v.driver.engine.with(s.connection) { mut c => c.stop(s.stream, code) }
+    let .Some(id) = s.connection else { return }
+    let _ = v.driver.engine.with(id) { mut c => c.stop(s.stream, code) }
 }
 
 /// Gives up both directions: `reset` and `stop`.
 pub fn Server.abandon(mut v: Server, s: Stream, code: u64) requires code <= bquic.MAX_VARINT {
-    let _ = v.driver.engine.with(s.connection) { mut c => c.abandon(s.stream, code) }
+    let .Some(id) = s.connection else { return }
+    let _ = v.driver.engine.with(id) { mut c => c.abandon(s.stream, code) }
 }
 
 /// Closes a client's connection with a code and a reason of the application's. `Closed` follows. What
@@ -230,7 +239,7 @@ pub fn Server.retry_count(v: Server) -> u64 { v.driver.engine.retry_count() }
 /// machine may be trying to take every place, or the limits are too low for a crowd behind one address.
 pub fn Server.turned_away_count(v: Server) -> u64 { v.driver.engine.turned_away_count() }
 
-/// Where the server listens.
+/// Where the server listens, with the port that the system picked if it was to.
 pub fn Server.local_address(v: Server) -> std.sys.SocketAddr { v.address }
 
 /// What the system granted to the socket.

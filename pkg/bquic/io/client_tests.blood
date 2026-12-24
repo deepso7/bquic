@@ -144,6 +144,26 @@ test "a request waits for a stream, and leaves other events in order" {
     } }
 }
 
+test "a stream of a server's isn't taken for the client's own" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan {})?
+        defer check_end(move c, [(0, "")])
+        let s = c.open(.Bidi)?
+        assert s.connection() is .None
+        let foreign = Stream { connection: .Some(bquic.no_connection()), stream: s.stream }
+        let buf = std.bytes.Bytes.new()
+        assert failure(try c.write(foreign, b"x")) == .Some(.Gone) && failure(try c.writable(foreign)) == .Some(.Gone)
+        assert failure(try c.read(foreign, mut buf, 9)) == .Some(.Gone)
+        c.finish(foreign)
+        c.reset(foreign, 1)
+        c.stop(foreign, 1)
+        c.abandon(foreign, 1)
+        // None of that did anything.
+        assert c.write(s, bquic.remote_bytes(0, 0, 3))? == 3 && c.next()? == .Some(.Readable(s)) && c.read(s, mut buf, 9)?.len == 3
+        c.finish(s)
+    } }
+}
+
 test "the loop in the docs sends and receives everything" {
     provide { Simulation } { provide { ClientSide } {
         begin_simulation()

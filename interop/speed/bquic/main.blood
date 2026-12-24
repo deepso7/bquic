@@ -81,7 +81,8 @@ priv fn serve(address: str, chain: str, key: str)
                 } }
                 if !done { jobs.insert(s, move job) }
             }
-            .Closed { connection, .. } => jobs.retain { s, _ => s.connection() != connection }
+            // There is only one client. This also builds with commits whose `Stream.connection` is different.
+            .Closed { .. } => jobs.clear()
             _ => {}
         }
     }

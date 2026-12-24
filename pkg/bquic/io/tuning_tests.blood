@@ -149,7 +149,7 @@ priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sy
         match e {
             .Readable(s) | .Writable(s) => {
                 echo(mut server, s, mut buf) catch { e => server.abandon(s, if e is .StreamStopped(code) { code } else { 1 }) }
-                if server.stats(s.connection()) is .Some(stats) { size = std.num.max<u64>(size, stats.datagram_size) }
+                if s.connection() is .Some(id) && server.stats(id) is .Some(stats) { size = std.num.max<u64>(size, stats.datagram_size) }
             }
             .Closed { .. } => return size
             _ => {}

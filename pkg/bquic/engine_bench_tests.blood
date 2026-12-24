@@ -25,7 +25,7 @@ priv fn bench_link(clients: u64, limits: Limits) -> BenchLink fails { bquic.tls.
             fail error
         } }
     }
-    let l = BenchLink { n, id: ONLY_CONNECTION, out: Batch.new(), wire: Batch.new(), buf: std.bytes.Bytes.new() }
+    let l = BenchLink { n, id: ConnId { slot: 0, serial: 0 }, out: Batch.new(), wire: Batch.new(), buf: std.bytes.Bytes.new() }
     for _ in 0..200 {
         for k in 0..clients { to_server(mut l, k) }
         to_clients(mut l)
