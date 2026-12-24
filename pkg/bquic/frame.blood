@@ -51,7 +51,7 @@ priv enum Frame {
     StreamDataBlocked { stream: Stream, limit: u64 }
     StreamsBlocked { dir: Dir, limit: u64 }
     /// `id` is never empty, and `retire_prior_to` is at most `sequence`.
-    NewConnectionId { sequence: u64, retire_prior_to: u64, id: ConnectionId, reset_token: [u8; 16] }
+    NewConnectionId { sequence: u64, retire_prior_to: u64, id: bquic.tls.ConnectionId, reset_token: [u8; 16] }
     RetireConnectionId { sequence: u64 }
     PathChallenge { data: [u8; 8] }
     PathResponse { data: [u8; 8] }

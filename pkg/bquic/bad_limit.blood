@@ -56,7 +56,7 @@ priv fn own_parameters(limits: Limits, idle_timeout: std.time.Duration) -> bquic
         initial_max_stream_data_uni: limits.stream_window,
         initial_max_streams_bidi: limits.bidi_streams,
         initial_max_streams_uni: limits.uni_streams,
-        initial_source_connection_id: ConnectionId { bytes: [0; 20], len: 0 },
+        initial_source_connection_id: connection_id(b""),
     }
 }
 

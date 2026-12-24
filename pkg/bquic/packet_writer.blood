@@ -12,9 +12,9 @@ priv const MIN_INITIAL_DATAGRAM: u64 = 1200
 @derive(Copy, Eq, Show)
 priv struct PacketHeader {
     pub kind: PacketKind
-    pub dcid: ConnectionId
+    pub dcid: bquic.tls.ConnectionId
     /// Not sent in `OneRtt`.
-    pub scid: ConnectionId
+    pub scid: bquic.tls.ConnectionId
     pub number: u64
     /// From `packet_number_len`.
     pub number_len: u64
@@ -129,7 +129,7 @@ priv fn seal_packet(
     let front = if pad > 0 || joins { w.scratch.view_of()[header_len..] } else { frames }
     let first = if joins { a[..0] } else { a }
     let second = if joins { b[..0] } else { b }
-    key.seal(h.number, header, front, first, second, mut batch.bytes) catch { _ => {
+    seal_payload(key, h.number, header, front, first, second, mut batch.bytes) catch { _ => {
         batch.bytes.truncate(start)
         fail Unencodable {}
     } }
@@ -151,6 +151,6 @@ priv fn seal_packet(
 priv fn protect_packets(mut w: PacketWriter, mut batch: Batch, kind: PacketKind, key: HeaderKey) fails { Unsampleable } {
     let .Some(index) = sending_index(kind) else { return }
     let len = batch.bytes.len()
-    key.protect(mut batch.bytes.slice_mut(0, len), w.bare[index])?
+    protect_headers(key, mut batch.bytes.slice_mut(0, len), w.bare[index])?
     w.bare[index].clear()
 }

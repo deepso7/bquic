@@ -6,19 +6,19 @@ pub const MAX_VARINT: u64 = 0x3fff_ffff_ffff_ffff
 
 /// A value over `MAX_VARINT`, which has no encoding.
 @derive(Copy, Eq, Show)
-pub struct VarintTooLarge {
+priv struct VarintTooLarge {
     pub value: u64
 }
 
 /// A decoded varint and the number of bytes it took.
 @derive(Copy, Eq, Show)
-pub struct Varint {
+priv struct Varint {
     pub value: u64
     pub len: u64
 }
 
 /// The length of the shortest encoding of `value`: 1, 2, 4 or 8 (RFC 9000 section 16, table 4).
-pub fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
+priv fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
     if value < 0x40 { return 1 }
     if value < 0x4000 { return 2 }
     if value < 0x4000_0000 { return 4 }
@@ -28,7 +28,7 @@ pub fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
 
 /// Appends the shortest encoding of `value` to `out` (RFC 9000 section 16). On failure `out` is
 /// unchanged.
-pub fn encode_varint(value: u64, mut out: std.bytes.Bytes) fails { VarintTooLarge } {
+priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) fails { VarintTooLarge } {
     match varint_len(value)? {
         1 => out.push_byte(value.to_u8())
         2 => out.push_u16_be(0x4000 | value.to_u16())
@@ -40,7 +40,7 @@ pub fn encode_varint(value: u64, mut out: std.bytes.Bytes) fails { VarintTooLarg
 /// Decodes the varint at the start of `src`, ignoring anything after it. `.None` means `src` ends
 /// too soon. Longer encodings than necessary are valid (RFC 9000 section 16); frame types are the
 /// exception, and their reader must check `len` (RFC 9000 section 12.4).
-pub fn decode_varint(src: [u8]) -> Option<Varint> {
+priv fn decode_varint(src: [u8]) -> Option<Varint> {
     if src.is_empty() { return .None }
     let len: u64 = 1 << (src[0] >> 6).to_u64()
     if src.len() < len { return .None }

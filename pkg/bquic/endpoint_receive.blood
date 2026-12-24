@@ -122,17 +122,15 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64
 }
 
 /// A connection ID that no other connection has.
-priv fn make_id(mut e: Endpoint) -> ConnectionId {
+priv fn make_id(mut e: Endpoint) -> bquic.tls.ConnectionId {
     loop {
-        let bytes = make_secret(mut e)
-        let id = ConnectionId { bytes: [0; 20], len: LOCAL_ID_LEN.to_u8() }
-        for i in 0..LOCAL_ID_LEN { id.bytes[i] = bytes[i] }
+        let id = connection_id(make_secret(mut e)[..LOCAL_ID_LEN])
         if !e.routes.contains(id) { return id }
     }
 }
 
 /// The token that ends a Stateless Reset for a connection ID of ours (RFC 9000 section 10.3.2).
-priv fn reset_token(e: Endpoint, id: ConnectionId) -> [u8; 16] {
+priv fn reset_token(e: Endpoint, id: bquic.tls.ConnectionId) -> [u8; 16] {
     let whole = std.crypto.hmac_sha256(e.keys.resets, id.view_of())
     let token: [u8; 16] = [0; 16]
     for i in 0..16 { token[i] = whole[i] }
@@ -152,7 +150,7 @@ priv fn offer_version(mut e: Endpoint, to: std.sys.SocketAddr, dcid: [u8], scid:
 /// shorter, so that two endpoints can't go on answering each other (section 10.3.3).
 ///
 /// What asks for one can be 22 bytes long, and other answers take 1200. So half of `MAX_LOOSE` is kept for those.
-priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: ConnectionId, received: u64) {
+priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: bquic.tls.ConnectionId, received: u64) {
     if received <= MIN_RESET_LEN || e.loose.items.len() >= MAX_LOOSE / 2 { return }
     let len = std.num.min<u64>(received - 1, RESET_LEN)
     let noise = make_secret(mut e)
@@ -168,8 +166,7 @@ priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: ConnectionId, re
 priv fn send_retry(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, now: std.time.Instant) {
     if e.loose.items.len() >= MAX_LOOSE { return }
     // Nobody can guess it, so it isn't the one that the client made up (RFC 9000 section 17.2.5.1).
-    let id = ConnectionId { bytes: [0; 20], len: RETRY_ID_LEN.to_u8() }
-    let _ = std.slice.copy_bytes(mut id.bytes[..RETRY_ID_LEN], make_secret(mut e)[..RETRY_ID_LEN])
+    let id = connection_id(make_secret(mut e)[..RETRY_ID_LEN])
     let .Some(token) = seal_token(e.keys.retries, id, p.dcid, to, now) else { return }
     let at = e.loose.bytes.len()
     write_retry(mut e.loose.bytes, p.scid, id, token) ?? return

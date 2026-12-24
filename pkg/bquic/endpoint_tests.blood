@@ -374,9 +374,9 @@ priv fn short_initial(mut n: TestNet, k: u64, payload: [u8]) -> Vec<u8> fails { 
     write_long_header(mut out, .Initial, h.dcid, h.scid, b"", h.number, h.number_len, payload.len() + TAG_LEN)?
     let header = out.view_of().to_vec()
     let .Some(keys) = n.guests[k].c.keys[0] else { fail ServerBroken {} }
-    keys.seal.seal(h.number, header, payload, b"", b"", mut out)?
+    seal_payload(keys.seal, h.number, header, payload, b"", b"", mut out)?
     let len = out.len()
-    keys.seal_header.protect(mut out.slice_mut(0, len), [PacketSpan { start: 0, number_at: header.len() - h.number_len, end: len }])?
+    protect_headers(keys.seal_header, mut out.slice_mut(0, len), [PacketSpan { start: 0, number_at: header.len() - h.number_len, end: len }])?
     out.into_vec()
 }
 

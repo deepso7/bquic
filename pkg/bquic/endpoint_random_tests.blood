@@ -166,7 +166,7 @@ priv fn honest_run(mut t: std.Tape) -> Vec<str> fails { bquic.tls.PlanFailed, Ba
 }
 
 /// The connection ID and token of a Retry, one of them damaged now and then, and whom it was sent to.
-priv fn draw_retry(mut t: std.Tape, n: TestNet) -> (ConnectionId, Vec<u8>, std.sys.SocketAddr) {
+priv fn draw_retry(mut t: std.Tape, n: TestNet) -> (bquic.tls.ConnectionId, Vec<u8>, std.sys.SocketAddr) {
     let i = t.pick(n.retries.len())
     let id = n.retries[i].id
     let token = n.retries[i].token.clone()
@@ -174,14 +174,18 @@ priv fn draw_retry(mut t: std.Tape, n: TestNet) -> (ConnectionId, Vec<u8>, std.s
         0 => token[t.pick(token.len())] ^= (1 + t.pick(255)).to_u8()
         1 => token.truncate(t.pick(token.len()))
         2 => token.push_bytes(t.bytes(1 + t.pick(300)))
-        3 => id.bytes[t.pick(RETRY_ID_LEN)] ^= (1 + t.pick(255)).to_u8()
+        3 => {
+            let bytes = id.view_of().to_vec()
+            bytes[t.pick(RETRY_ID_LEN)] ^= (1 + t.pick(255)).to_u8()
+            id = connection_id(bytes)
+        }
         _ => {}
     }
     (id, token, n.retries[i].to)
 }
 
 /// What a client's Initials go to until it hears of the server's own ID.
-priv fn asked_id(c: Connection) -> ConnectionId { c.retry_id ?? c.original_id }
+priv fn asked_id(c: Connection) -> bquic.tls.ConnectionId { c.retry_id ?? c.original_id }
 
 /// A datagram that a hostile client makes with its own keys, or `.None` if it has none for that.
 priv fn hostile_datagram(mut t: std.Tape, mut n: TestNet, k: u64) -> Option<Vec<u8>> {

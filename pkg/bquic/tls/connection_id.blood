@@ -1,10 +1,8 @@
 /// Connection IDs (RFC 9000 section 5.1).
-namespace bquic
+namespace bquic.tls
 
-/// The longest connection ID in QUIC v1 (RFC 9000 section 17.2).
-priv const MAX_CONNECTION_ID_LEN: u64 = 20
-
-/// A connection ID of 0 to 20 bytes (RFC 9000 section 17.2).
+/// What packets are addressed to: 0 to 20 bytes (RFC 9000 section 17.2). An application only sees it in transport
+/// parameters. `bquic.ConnId` is what names a connection of a server.
 @derive(Copy, Eq, Hash)
 pub struct ConnectionId {
     /// Zero after the first `len` bytes, so derived equality and hashing are right.
@@ -20,7 +18,12 @@ pub struct ConnectionIdTooLong {
 
 /// Copies `src` into a connection ID (RFC 9000 section 17.2).
 pub fn ConnectionId.from_bytes(src: [u8]) -> ConnectionId fails { ConnectionIdTooLong } {
-    if src.len() > MAX_CONNECTION_ID_LEN { fail ConnectionIdTooLong { len: src.len() } }
+    if src.len() > bquic.MAX_CONNECTION_ID_LEN { fail ConnectionIdTooLong { len: src.len() } }
+    connection_id(src)
+}
+
+/// The same for bytes that are known to be short enough.
+priv fn connection_id(src: [u8]) -> ConnectionId requires src.len() <= 20 {
     let bytes: [u8; 20] = [0; 20]
     for i in 0..src.len() { bytes[i] = src[i] }
     ConnectionId { bytes, len: src.len().to_u8() }
@@ -43,3 +46,12 @@ impl std.Show for ConnectionId {
 impl std.SipHash for ConnectionId {
     fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.view_of()) }
 }
+
+// The engine makes up connection IDs too. Only this file can build one: see `keys`.
+namespace bquic
+
+/// The longest connection ID in QUIC v1 (RFC 9000 section 17.2).
+priv const MAX_CONNECTION_ID_LEN: u64 = 20
+
+/// A connection ID of at most 20 bytes.
+priv fn connection_id(src: [u8]) -> bquic.tls.ConnectionId requires src.len() <= 20 { bquic.tls.connection_id(src) }

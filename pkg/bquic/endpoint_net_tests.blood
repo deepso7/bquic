@@ -51,7 +51,7 @@ priv struct Ledger {
 /// A Retry that the server sent.
 priv struct SentRetry {
     priv to: std.sys.SocketAddr
-    priv id: ConnectionId
+    priv id: bquic.tls.ConnectionId
     priv token: Vec<u8>
     priv ms: u64
 }

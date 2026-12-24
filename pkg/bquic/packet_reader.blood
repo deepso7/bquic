@@ -62,7 +62,7 @@ priv fn uncover_packet(mut r: PacketReader, mut batch: Batch, i: u64, key: Heade
             r.packets[j].bare = true
         }
         let len = batch.bytes.len()
-        key.unprotect(mut batch.bytes.slice_mut(0, len), mut r.spans.view_of_mut())
+        unprotect_headers(key, mut batch.bytes.slice_mut(0, len), mut r.spans.view_of_mut())
     }
     if p.end - p.number_at < SAMPLE_SKIP + SAMPLE_LEN { return .None }
     read_header(datagram_bytes(batch, r.packets[i].datagram), p, largest)
@@ -86,6 +86,6 @@ priv fn open_packet(
     payload.clear()
     let .Protected(p) = r.packets[i].packet else { fail OpenFailed {} }
     let bytes = datagram_bytes(batch, r.packets[i].datagram)
-    key.open(h.number, bytes[p.start..h.payload_at], bytes[h.payload_at..p.end], mut payload)?
+    open_payload(key, h.number, bytes[p.start..h.payload_at], bytes[h.payload_at..p.end], mut payload)?
     check_reserved_bits(bytes[p.start])?
 }

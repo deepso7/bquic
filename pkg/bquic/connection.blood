@@ -157,16 +157,16 @@ pub linear struct Connection {
     /// When a server gives up on a handshake.
     priv connect_by: Option<std.time.Instant> = .None
     /// The connection ID we chose for ourselves.
-    priv local_id: ConnectionId
+    priv local_id: bquic.tls.ConnectionId
     /// The one the client made up for the server. On a server, the one its first Initial here went to, which
     /// is from our Retry if there was one.
-    priv original_id: ConnectionId
+    priv original_id: bquic.tls.ConnectionId
     /// The one from a Retry, whose token every Initial then carries.
-    priv retry_id: Option<ConnectionId> = .None
+    priv retry_id: Option<bquic.tls.ConnectionId> = .None
     priv token: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The one from the peer's first Initial. Long headers with another are ignored (RFC 9000 section
     /// 7.2).
-    priv peer_id: Option<ConnectionId> = .None
+    priv peer_id: Option<bquic.tls.ConnectionId> = .None
     priv peer_ids: PeerIds
 
     /// Everything from here to `probe` is indexed by `space_index`.
@@ -247,8 +247,8 @@ priv fn new_connection(
     role: Role,
     path: Path,
     move handshake: Handshake,
-    local_id: ConnectionId,
-    original_id: ConnectionId,
+    local_id: bquic.tls.ConnectionId,
+    original_id: bquic.tls.ConnectionId,
     limits: Limits,
     idle_timeout: std.time.Duration,
     max_datagram: u64,
@@ -293,10 +293,10 @@ priv fn new_connection(
 priv fn is_server(c: Connection) -> bool { c.recovery.role is .Server }
 
 /// A connection ID that can't be guessed without the seed.
-priv fn made_up_id(seed: [u8; 32], label: str, len: u64) -> ConnectionId requires len <= 20 {
-    let id = ConnectionId { bytes: [0; 20], len: len.to_u8() }
-    tls.hkdf_expand(.Sha256, seed, label, mut id.bytes[..len])
-    id
+priv fn made_up_id(seed: [u8; 32], label: str, len: u64) -> bquic.tls.ConnectionId requires len <= 20 {
+    let bytes: [u8; 20] = [0; 20]
+    tls.hkdf_expand(.Sha256, seed, label, mut bytes[..len])
+    connection_id(bytes[..len])
 }
 
 /// The next event, or `.None` if nothing more has happened.

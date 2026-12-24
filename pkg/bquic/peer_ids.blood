@@ -13,7 +13,7 @@ priv const MAX_RETIRING: u64 = 8
 @derive(Copy)
 priv struct PeerId {
     pub sequence: u64
-    pub id: ConnectionId
+    pub id: bquic.tls.ConnectionId
     /// What a Stateless Reset for this ID ends with. The peer needn't give one for its first ID.
     pub reset_token: Option<[u8; 16]> = .None
 }
@@ -36,7 +36,7 @@ priv struct PeerIds {
 }
 
 /// The ID to send to.
-priv fn current_id(p: PeerIds) -> ConnectionId { p.active[0].id }
+priv fn current_id(p: PeerIds) -> bquic.tls.ConnectionId { p.active[0].id }
 
 /// Takes the ID of a NEW_CONNECTION_ID frame, and stops using those the frame retires (RFC 9000
 /// sections 5.1.2 and 19.15). `retire_prior_to` is at most `new.sequence`. A failure must close the

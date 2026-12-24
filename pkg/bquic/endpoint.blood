@@ -116,7 +116,7 @@ pub linear struct Endpoint {
     priv handshakes: u64 = 0
     /// Slots by the connection ID we gave, and by the one the client made up, which it uses at first.
     /// Both stay until late packets can no longer be mistaken for new ones.
-    priv routes: std.SecureMap<ConnectionId, u64>
+    priv routes: std.SecureMap<bquic.tls.ConnectionId, u64>
     /// Every address that a connection started from. When those are gone, so is its entry.
     priv crowds: std.SecureMap<Origin, Crowd>
     priv timers: Timers = Timers {}

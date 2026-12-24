@@ -215,7 +215,7 @@ pub fn ClientHandshake.take_output(mut h: ClientHandshake, level: Level, mut out
 
 /// Takes the secrets for `level`, once. Those for `.Handshake` are ready after ServerHello, and
 /// those for `.OneRtt` when the handshake completes, not before (RFC 9001 section 5.7). Initial
-/// secrets come from `bquic.InitialSecrets`.
+/// secrets have nothing to do with TLS (RFC 9001 section 5.2).
 pub fn ClientHandshake.take_secrets(mut h: ClientHandshake, level: Level) -> Option<LevelSecrets> {
     match level {
         .Initial => .None

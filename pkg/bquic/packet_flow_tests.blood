@@ -16,19 +16,19 @@ priv linear struct FlowKeys {
     one_rtt: LevelKeys
 }
 
-priv fn level_keys(suite: tls.CipherSuite) -> LevelKeys fails { BadSecretLength } {
+priv fn level_keys(suite: tls.CipherSuite) -> LevelKeys fails { bquic.tls.BadSecretLength } {
     let s = sample_secret(suite)?
     defer s.wipe()
-    LevelKeys { packet: s.packet_key(), header: s.header_key() }
+    LevelKeys { packet: derive_packet_key(s), header: derive_header_key(s) }
 }
 
 priv fn wipe_level(move k: LevelKeys) {
     let LevelKeys { packet, header } = k
-    packet.wipe()
-    header.wipe()
+    end_packet_key(move packet)
+    end_header_key(move header)
 }
 
-priv fn flow_keys() -> FlowKeys fails { BadSecretLength } {
+priv fn flow_keys() -> FlowKeys fails { bquic.tls.BadSecretLength } {
     let initial = level_keys(.Aes128GcmSha256)?
     errdefer wipe_level(move initial)
     let handshake = level_keys(.ChaCha20Poly1305Sha256)?
@@ -120,12 +120,12 @@ priv fn batch_of(datagrams: Vec<Vec<u8>>) -> Batch {
 }
 
 /// Reads the only packet of `wire`, checks it, then builds the same packet and compares.
-priv fn check_flow(s: TrafficSecret, wire: [u8], h: PacketHeader, largest: Option<u64>, payload: [u8], last: Option<std.sys.SocketAddr>)
+priv fn check_flow(s: bquic.tls.TrafficSecret, wire: [u8], h: PacketHeader, largest: Option<u64>, payload: [u8], last: Option<std.sys.SocketAddr>)
     needs { std.test.Asserts } fails { Unencodable, Unsampleable, OpenFailed, TransportError, NotFound } {
-    let packet_key = s.packet_key()
-    defer packet_key.wipe()
-    let header_key = s.header_key()
-    defer header_key.wipe()
+    let packet_key = derive_packet_key(s)
+    defer end_packet_key(move packet_key)
+    let header_key = derive_header_key(s)
+    defer end_header_key(move header_key)
 
     let batch = batch_of([wire.to_vec()])
     let r = PacketReader {}
@@ -149,16 +149,16 @@ test "RFC 9001 appendix A.2 client Initial, read and rebuilt" {
     let payload = std.enc.hex_decode_vec(client_frames())?
     while payload.len() < 1162 { payload.push(0) }
     let dcid = id_of(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
-    let secrets = InitialSecrets.new(dcid.view_of())
-    defer secrets.wipe()
+    let secrets = initial_secrets(dcid.view_of())
+    defer wipe_initial_secrets(move secrets)
     let h = PacketHeader { kind: .Initial, dcid, scid: id_of(b""), number: 2, number_len: 4 }
     // It is already 1200 bytes, so ending the datagram adds nothing.
     check_flow(secrets.client, std.enc.hex_decode_vec(client_packet())?, h, .None, payload, .Some(peer()))?
 }
 
 test "RFC 9001 appendix A.3 server Initial, read and rebuilt" {
-    let secrets = InitialSecrets.new(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
-    defer secrets.wipe()
+    let secrets = initial_secrets(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    defer wipe_initial_secrets(move secrets)
     let h = PacketHeader { kind: .Initial, dcid: id_of(b""), scid: id_of(b"\xf0\x67\xa5\x50\x2a\x42\x62\xb5"), number: 1, number_len: 2 }
     // The example isn't padded, so leave the datagram unfinished.
     check_flow(secrets.server, std.enc.hex_decode_vec(server_packet())?, h, .None, std.enc.hex_decode_vec(server_frames())?, .None)?
@@ -166,7 +166,7 @@ test "RFC 9001 appendix A.3 server Initial, read and rebuilt" {
 
 test "RFC 9001 appendix A.5 short header packet, read and rebuilt" {
     let raw = std.enc.hex_decode_vec("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")?
-    let s = TrafficSecret.new(.ChaCha20Poly1305Sha256, raw)?
+    let s = bquic.tls.TrafficSecret.new(.ChaCha20Poly1305Sha256, raw)?
     defer s.wipe()
     let wire = std.enc.hex_decode_vec("4cfe4189655e5cd55c41f69080575d7999c25a5bfb")?
     let h = PacketHeader { kind: .OneRtt, dcid: id_of(b""), scid: id_of(b""), number: 654_360_564, number_len: 3 }
@@ -301,10 +301,10 @@ test "reserved bits only matter in a packet that opens" {
         let header = b"\x58\x01\x02\x03\x04\x00"
         let wire = std.bytes.Bytes.new()
         wire.push_bytes(header)
-        keys.at(2).packet.seal(0, header, b"data", b"", b"", mut wire)?
+        seal_payload(keys.at(2).packet, 0, header, b"data", b"", b"", mut wire)?
         let len = wire.len()
         if forge { wire.set(len - 1, wire.byte(len - 1) ^ 1) }
-        keys.at(2).header.protect(mut wire.slice_mut(0, len), [PacketSpan { start: 0, number_at: 5, end: len }])?
+        protect_headers(keys.at(2).header, mut wire.slice_mut(0, len), [PacketSpan { start: 0, number_at: 5, end: len }])?
         let batch = batch_of([wire.view_of().to_vec()])
         let r = PacketReader {}
         find_packets(mut r, batch, 0, 4)
@@ -323,12 +323,12 @@ test "the key phase and spin bits survive, and the header key outlives a key upd
     defer s.wipe()
     let next = s.next()
     defer next.wipe()
-    let header_key = s.header_key()
-    defer header_key.wipe()
-    let old_key = s.packet_key()
-    defer old_key.wipe()
-    let new_key = next.packet_key()
-    defer new_key.wipe()
+    let header_key = derive_header_key(s)
+    defer end_header_key(move header_key)
+    let old_key = derive_packet_key(s)
+    defer end_packet_key(move old_key)
+    let new_key = derive_packet_key(next)
+    defer end_packet_key(move new_key)
     let w = PacketWriter {}
     let batch = Batch.new()
     let h = plain_header(.OneRtt, 0)

@@ -18,14 +18,14 @@ priv fn made_up(n: u64) -> [u8; 8] {
 }
 
 /// The only answer, if it is a Retry: the ID it chose and its token.
-priv fn retry_of(said: Vec<Vec<u8>>) -> Option<(ConnectionId, Vec<u8>)> {
+priv fn retry_of(said: Vec<Vec<u8>>) -> Option<(bquic.tls.ConnectionId, Vec<u8>)> {
     if said.len() != 1 { return .None }
     let .Some(.Retry { scid, token, .. }) = next_packet(said[0], mut PacketWalk { short_id_len: LOCAL_ID_LEN }) else { return .None }
     .Some((scid, chunk_bytes(said[0], token).to_vec()))
 }
 
 /// The error in the only answer, if that is a CONNECTION_CLOSE for a client whose first packet went to `dcid`.
-priv fn refusal_of(said: Vec<Vec<u8>>, dcid: ConnectionId) -> Option<TransportError> {
+priv fn refusal_of(said: Vec<Vec<u8>>, dcid: bquic.tls.ConnectionId) -> Option<TransportError> {
     if said.len() != 1 { return .None }
     let batch = one_datagram(said[0])
     let reader = PacketReader {}
@@ -79,7 +79,7 @@ test "a Retry is what RFC 9000 says, keeps nothing, and is short" {
 }
 
 /// A server and a token of its for a client at address 0, whose first packet went to `12345678`.
-priv fn with_token(move config: ServerConfig) -> (TestNet, ConnectionId, Vec<u8>) fails { BadServerConfig, bquic.tls.PlanFailed } {
+priv fn with_token(move config: ServerConfig) -> (TestNet, bquic.tls.ConnectionId, Vec<u8>) fails { BadServerConfig, bquic.tls.PlanFailed } {
     let n = new_net(move config)?
     let retry = retry_of(answer_to(mut n, first_packet(b"12345678", b""), client_address(0)))
     if retry is .Some((id, token)) { return (move n, id, token.clone()) }
@@ -171,7 +171,7 @@ test "Retry starts when half of the places are taken, and ends when they are fre
     }
     assert wants == [false, false, true] && n.server.connection_count() == 2
     // From here on nobody gets in without a token.
-    let tokens: Vec<(ConnectionId, Vec<u8>)> = []
+    let tokens: Vec<(bquic.tls.ConnectionId, Vec<u8>)> = []
     for i in 2..8 { if retry_of(answer_to(mut n, first_packet(made_up(i), b""), client_address(i))) is .Some((id, token)) { tokens.push((id, token.clone())) } }
     assert tokens.len() == 6 && n.server.connection_count() == 2
     // Two do with one, and then all places are taken. The others are not told anything, since they try again.
@@ -195,7 +195,7 @@ test "Retry starts when half of the places are taken, and ends when they are fre
 }
 
 /// The slot of the connection whose first packet here went to `id`.
-priv fn find_original(e: Endpoint, id: ConnectionId) -> u64 { e.routes.get_cloned(id) ?? 0 }
+priv fn find_original(e: Endpoint, id: bquic.tls.ConnectionId) -> u64 { e.routes.get_cloned(id) ?? 0 }
 
 test "connections past the handshake leave fewer places, half of which are kept too" {
     let config = retry_config(.WhenBusy, 1000)?

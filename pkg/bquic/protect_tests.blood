@@ -1,49 +1,49 @@
 namespace bquic
 
 /// A secret of the right length for `suite`.
-priv fn sample_secret(suite: tls.CipherSuite) -> TrafficSecret fails { BadSecretLength } {
+priv fn sample_secret(suite: tls.CipherSuite) -> bquic.tls.TrafficSecret fails { bquic.tls.BadSecretLength } {
     let raw: [u8; 48] = [0; 48]
     for i in 0..48 { raw[i] = i.to_u8() }
-    TrafficSecret.new(suite, raw[..suite.hash().len()])?
+    bquic.tls.TrafficSecret.new(suite, raw[..suite.hash().len()])?
 }
 
 /// Seals and protects a packet, compares it with `wire`, then undoes both. The payload goes in as
 /// three pieces.
-priv fn check_packet(s: TrafficSecret, number: u64, header: [u8], number_len: u64, payload: [u8], wire: [u8])
+priv fn check_packet(s: bquic.tls.TrafficSecret, number: u64, header: [u8], number_len: u64, payload: [u8], wire: [u8])
     needs { std.test.Asserts } fails { SealError, Unsampleable, OpenFailed } {
-    let packet_key = s.packet_key()
-    defer packet_key.wipe()
-    let header_key = s.header_key()
-    defer header_key.wipe()
+    let packet_key = derive_packet_key(s)
+    defer end_packet_key(move packet_key)
+    let header_key = derive_header_key(s)
+    defer end_header_key(move header_key)
     let third = payload.len() / 3
     let out = std.bytes.Bytes.new()
     out.push_bytes(header)
-    packet_key.seal(number, header, payload[..third], payload[third..2 * third], payload[2 * third..], mut out)?
+    seal_payload(packet_key, number, header, payload[..third], payload[third..2 * third], payload[2 * third..], mut out)?
     let spans = [PacketSpan { start: 0, number_at: header.len() - number_len, end: out.len() }]
     let len = out.len()
-    header_key.protect(mut out.slice_mut(0, len), spans)?
+    protect_headers(header_key, mut out.slice_mut(0, len), spans)?
     assert out.view_of().eq(wire)
 
-    header_key.unprotect(mut out.slice_mut(0, len), mut spans)
+    unprotect_headers(header_key, mut out.slice_mut(0, len), mut spans)
     assert spans[0].number_len == .Some(number_len)
     assert out.view_of()[..header.len()].eq(header)
     let plain = std.bytes.Bytes.new()
-    packet_key.open(number, header, out.view_of()[header.len()..], mut plain)?
+    open_payload(packet_key, number, header, out.view_of()[header.len()..], mut plain)?
     assert plain.view_of().eq(payload)
 }
 
 test "RFC 9001 appendix A.2 client Initial" {
     let payload = std.enc.hex_decode_vec(client_frames())?
     while payload.len() < 1162 { payload.push(0) }
-    let secrets = InitialSecrets.new(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
-    defer secrets.wipe()
+    let secrets = initial_secrets(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    defer wipe_initial_secrets(move secrets)
     let header = std.enc.hex_decode_vec("c300000001088394c8f03e5157080000449e00000002")?
     check_packet(secrets.client, 2, header, 4, payload, std.enc.hex_decode_vec(client_packet())?)?
 }
 
 test "RFC 9001 appendix A.3 server Initial" {
-    let secrets = InitialSecrets.new(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
-    defer secrets.wipe()
+    let secrets = initial_secrets(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08")
+    defer wipe_initial_secrets(move secrets)
     let header = std.enc.hex_decode_vec("c1000000010008f067a5502a4262b50040750001")?
     let payload = std.enc.hex_decode_vec(server_frames())?
     check_packet(secrets.server, 1, header, 2, payload, std.enc.hex_decode_vec(server_packet())?)?
@@ -51,7 +51,7 @@ test "RFC 9001 appendix A.3 server Initial" {
 
 test "RFC 9001 appendix A.5 ChaCha20-Poly1305 short header packet" {
     let raw = std.enc.hex_decode_vec("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")?
-    let s = TrafficSecret.new(.ChaCha20Poly1305Sha256, raw)?
+    let s = bquic.tls.TrafficSecret.new(.ChaCha20Poly1305Sha256, raw)?
     defer s.wipe()
     let wire = std.enc.hex_decode_vec("4cfe4189655e5cd55c41f69080575d7999c25a5bfb")?
     check_packet(s, 654_360_564, b"\x42\x00\xbf\xf4", 3, b"\x01", wire)?
@@ -72,15 +72,15 @@ test "flipping any bit of a protected packet stops it opening and leaves output 
     for suite in tls.SUITES {
         let s = sample_secret(suite)?
         defer s.wipe()
-        let packet_key = s.packet_key()
-        defer packet_key.wipe()
-        let header_key = s.header_key()
-        defer header_key.wipe()
+        let packet_key = derive_packet_key(s)
+        defer end_packet_key(move packet_key)
+        let header_key = derive_header_key(s)
+        defer end_header_key(move header_key)
         let wire = std.bytes.Bytes.new()
         wire.push_bytes(header)
-        packet_key.seal(0x0102, header, b"some stream data", b" in two", b"", mut wire)?
+        seal_payload(packet_key, 0x0102, header, b"some stream data", b" in two", b"", mut wire)?
         let len = wire.len()
-        header_key.protect(mut wire.slice_mut(0, len), [PacketSpan { start: 0, number_at: 4, end: len }])?
+        protect_headers(header_key, mut wire.slice_mut(0, len), [PacketSpan { start: 0, number_at: 4, end: len }])?
 
         for bit in 0..8 * len + 1 {
             let copy = wire.clone()
@@ -92,11 +92,11 @@ test "flipping any bit of a protected packet stops it opening and leaves output 
                 flip(mut copy.slice_mut(at, at + 1), mask)
             }
             let spans = [PacketSpan { start: 0, number_at: 4, end: len }]
-            header_key.unprotect(mut copy.slice_mut(0, len), mut spans)
+            unprotect_headers(header_key, mut copy.slice_mut(0, len), mut spans)
             let body_at = 4 + (spans[0].number_len ?? fail NotFound {})
             let out = std.bytes.Bytes.new()
             out.push_byte(7)
-            let opened = try packet_key.open(0x0102, copy.view_of()[..body_at], copy.view_of()[body_at..], mut out)
+            let opened = try open_payload(packet_key, 0x0102, copy.view_of()[..body_at], copy.view_of()[body_at..], mut out)
             assert opened.is_err() == flipped
             if flipped { assert out.view_of().eq(b"\x07") }
         }
@@ -109,20 +109,20 @@ test "a packet opens only under its own number and key phase" {
         defer s.wipe()
         let later = s.next()
         defer later.wipe()
-        let key = s.packet_key()
-        defer key.wipe()
-        let next_key = later.packet_key()
-        defer next_key.wipe()
+        let key = derive_packet_key(s)
+        defer end_packet_key(move key)
+        let next_key = derive_packet_key(later)
+        defer end_packet_key(move next_key)
         for number in [0u64, 1, 0xffff_ffff, 0x1_0000_0000, MAX_VARINT] {
             let sealed = std.bytes.Bytes.new()
-            key.seal(number, b"h", b"data", b"", b"", mut sealed)?
+            seal_payload(key, number, b"h", b"data", b"", b"", mut sealed)?
             let out = std.bytes.Bytes.new()
             for bit in 0..62 {
-                assert (try key.open(number ^ (1 << bit), b"h", sealed, mut out)).is_err()
+                assert (try open_payload(key, number ^ (1 << bit), b"h", sealed, mut out)).is_err()
             }
-            assert (try next_key.open(number, b"h", sealed, mut out)).is_err()
+            assert (try open_payload(next_key, number, b"h", sealed, mut out)).is_err()
             assert out.is_empty()
-            key.open(number, b"h", sealed, mut out)?
+            open_payload(key, number, b"h", sealed, mut out)?
             assert out.view_of().eq(b"data")
         }
     }
@@ -132,15 +132,15 @@ test "truncated packets and impossible numbers are refused without a trap" {
     for suite in tls.SUITES {
         let s = sample_secret(suite)?
         defer s.wipe()
-        let key = s.packet_key()
-        defer key.wipe()
+        let key = derive_packet_key(s)
+        defer end_packet_key(move key)
         let sealed = std.bytes.Bytes.new()
-        key.seal(5, b"h", b"data", b"", b"", mut sealed)?
+        seal_payload(key, 5, b"h", b"data", b"", b"", mut sealed)?
         let out = std.bytes.Bytes.new()
-        for n in 0..sealed.len() { assert (try key.open(5, b"h", sealed.view_of()[..n], mut out)).is_err() }
+        for n in 0..sealed.len() { assert (try open_payload(key, 5, b"h", sealed.view_of()[..n], mut out)).is_err() }
         for number in [MAX_VARINT + 1, std.u64.MAX] {
-            assert (try key.open(number, b"h", sealed, mut out)).is_err()
-            assert (try key.seal(number, b"h", b"data", b"", b"", mut out)) is .Err(.BadPacketNumber)
+            assert (try open_payload(key, number, b"h", sealed, mut out)).is_err()
+            assert (try seal_payload(key, number, b"h", b"data", b"", b"", mut out)) is .Err(.BadPacketNumber)
         }
         assert out.is_empty()
     }
@@ -152,13 +152,13 @@ test "how the payload is split doesn't change the packet" {
     for suite in tls.SUITES {
         let s = sample_secret(suite)?
         defer s.wipe()
-        let key = s.packet_key()
-        defer key.wipe()
+        let key = derive_packet_key(s)
+        defer end_packet_key(move key)
         let whole = std.bytes.Bytes.new()
-        key.seal(9, b"h", data, b"", b"", mut whole)?
+        seal_payload(key, 9, b"h", data, b"", b"", mut whole)?
         for (i, j) in [(0u64, 0u64), (0, 200), (1, 1), (15, 17), (16, 64), (63, 129), (200, 200)] {
             let split = std.bytes.Bytes.new()
-            key.seal(9, b"h", data[..i], data[i..j], data[j..], mut split)?
+            seal_payload(key, 9, b"h", data[..i], data[i..j], data[j..], mut split)?
             assert split.view_of().eq(whole)
         }
     }
@@ -170,12 +170,12 @@ priv fn protect_once(packet_key: PacketKey, header_key: HeaderKey, data: [u8], m
     wire.clear()
     plain.clear()
     wire.push_bytes(header)
-    if (try packet_key.seal(1, header, data[..10], data[10..500], data[500..], mut wire)).is_err() { return false }
+    if (try seal_payload(packet_key, 1, header, data[..10], data[10..500], data[500..], mut wire)).is_err() { return false }
     let len = wire.len()
     let spans = [PacketSpan { start: 0, number_at: 1, end: len }]
-    if (try header_key.protect(mut wire.slice_mut(0, len), spans)).is_err() { return false }
-    header_key.unprotect(mut wire.slice_mut(0, len), mut spans)
-    (try packet_key.open(1, header, wire.view_of()[2..], mut plain)).is_ok()
+    if (try protect_headers(header_key, mut wire.slice_mut(0, len), spans)).is_err() { return false }
+    unprotect_headers(header_key, mut wire.slice_mut(0, len), mut spans)
+    (try open_payload(packet_key, 1, header, wire.view_of()[2..], mut plain)).is_ok()
 }
 
 test "sealing and opening don't allocate once warm" {
@@ -183,10 +183,10 @@ test "sealing and opening don't allocate once warm" {
     for suite in tls.SUITES {
         let s = sample_secret(suite)?
         defer s.wipe()
-        let packet_key = s.packet_key()
-        defer packet_key.wipe()
-        let header_key = s.header_key()
-        defer header_key.wipe()
+        let packet_key = derive_packet_key(s)
+        defer end_packet_key(move packet_key)
+        let header_key = derive_header_key(s)
+        defer end_header_key(move header_key)
         let wire = std.bytes.Bytes.with_capacity(1300)
         let plain = std.bytes.Bytes.with_capacity(1300)
         for _ in 0..3 { assert protect_once(packet_key, header_key, data, mut wire, mut plain) }

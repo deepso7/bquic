@@ -14,28 +14,27 @@ priv linear struct SpaceKeys {
 
 /// Derives the keys that go with what we seal with and what the peer does. Both secrets still have to
 /// be wiped.
-priv fn space_keys(ours: TrafficSecret, theirs: TrafficSecret) -> SpaceKeys {
+priv fn space_keys(ours: bquic.tls.TrafficSecret, theirs: bquic.tls.TrafficSecret) -> SpaceKeys {
     SpaceKeys {
         suite: ours.suite(),
-        seal: ours.packet_key(),
-        seal_header: ours.header_key(),
-        open: .Some(theirs.packet_key()),
-        open_header: .Some(theirs.header_key()),
+        seal: derive_packet_key(ours),
+        seal_header: derive_header_key(ours),
+        open: .Some(derive_packet_key(theirs)),
+        open_header: .Some(derive_header_key(theirs)),
     }
 }
 
 /// Keys that can only seal.
-priv fn sealing_keys(ours: TrafficSecret) -> SpaceKeys {
-    SpaceKeys { suite: ours.suite(), seal: ours.packet_key(), seal_header: ours.header_key(), open: .None, open_header: .None }
+priv fn sealing_keys(ours: bquic.tls.TrafficSecret) -> SpaceKeys {
+    SpaceKeys { suite: ours.suite(), seal: derive_packet_key(ours), seal_header: derive_header_key(ours), open: .None, open_header: .None }
 }
 
 /// Initial keys, from the first Destination Connection ID the client sent or the one a Retry gave it
 /// (RFC 9001 section 5.2).
-priv fn initial_keys(role: Role, dcid: ConnectionId) -> SpaceKeys {
-    let (client, server) = InitialSecrets.new(dcid.view_of()).into_parts()
-    let keys = if role is .Client { space_keys(client, server) } else { space_keys(server, client) }
-    client.wipe()
-    server.wipe()
+priv fn initial_keys(role: Role, dcid: bquic.tls.ConnectionId) -> SpaceKeys {
+    let secrets = initial_secrets(dcid.view_of())
+    let keys = if role is .Client { space_keys(secrets.client, secrets.server) } else { space_keys(secrets.server, secrets.client) }
+    wipe_initial_secrets(move secrets)
     keys
 }
 
@@ -44,8 +43,8 @@ priv fn wipe_keys(move keys: Option<SpaceKeys>) {
     match move keys {
         .Some(k) => {
             let SpaceKeys { suite: _, seal, seal_header, open, open_header } = k
-            seal.wipe()
-            seal_header.wipe()
+            end_packet_key(move seal)
+            end_header_key(move seal_header)
             wipe_key(move open)
             wipe_header_key(move open_header)
         }
@@ -55,7 +54,7 @@ priv fn wipe_keys(move keys: Option<SpaceKeys>) {
 
 priv fn wipe_header_key(move key: Option<HeaderKey>) {
     match move key {
-        .Some(k) => k.wipe()
+        .Some(k) => end_header_key(move k)
         .None => {}
     }
 }

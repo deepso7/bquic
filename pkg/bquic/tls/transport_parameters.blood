@@ -51,7 +51,7 @@ pub struct PreferredAddress {
     pub ipv4_port: u16
     pub ipv6: [u8; 16]
     pub ipv6_port: u16
-    pub connection_id: bquic.ConnectionId
+    pub connection_id: ConnectionId
     pub stateless_reset_token: [u8; 16]
 }
 
@@ -60,7 +60,7 @@ pub struct PreferredAddress {
 @derive(Eq)
 pub struct TransportParameters {
     /// The Destination Connection ID of the client's first Initial. Servers must send it.
-    pub original_destination_connection_id: Option<bquic.ConnectionId> = .None
+    pub original_destination_connection_id: Option<ConnectionId> = .None
     /// 0 means no idle timeout.
     pub max_idle_timeout_ms: u64 = 0
     /// Servers only.
@@ -79,9 +79,9 @@ pub struct TransportParameters {
     pub preferred_address: Option<PreferredAddress> = .None
     pub active_connection_id_limit: u64 = 2
     /// The Source Connection ID of the sender's first Initial. Both sides must send it, even empty.
-    pub initial_source_connection_id: bquic.ConnectionId
+    pub initial_source_connection_id: ConnectionId
     /// The Source Connection ID of the server's Retry, if it sent one. Servers only.
-    pub retry_source_connection_id: Option<bquic.ConnectionId> = .None
+    pub retry_source_connection_id: Option<ConnectionId> = .None
 }
 
 /// Checks every limit in RFC 9000 section 18.2, and which side may send what.
@@ -145,8 +145,7 @@ pub fn TransportParameters.encode(p: TransportParameters, from: Side, mut out: s
 
 /// Appends a varint that `check_parameters` or a small constant keeps in range.
 priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
-    let pushed = try bquic.encode_varint(value, mut out)
-    assert pushed.is_ok()
+    assert bquic.push_parameter_varint(mut out, value)
 }
 
 priv fn push_bytes_parameter(mut out: std.bytes.Bytes, id: u64, value: [u8]) {
@@ -158,7 +157,7 @@ priv fn push_bytes_parameter(mut out: std.bytes.Bytes, id: u64, value: [u8]) {
 priv fn push_int_parameter(mut out: std.bytes.Bytes, id: u64, value: u64, default: u64) {
     if value == default { return }
     push_varint(mut out, id)
-    push_varint(mut out, bquic.varint_len(value) ?? 8)
+    push_varint(mut out, bquic.parameter_varint_len(value))
     push_varint(mut out, value)
 }
 
@@ -201,9 +200,7 @@ pub fn TransportParameters.decode(src: [u8], from: Side) -> TransportParameters 
 }
 
 priv fn take_varint(src: [u8], mut at: u64) -> u64 fails { ParameterError } {
-    let .Some(v) = bquic.decode_varint(src[at..]) else { fail .Malformed }
-    at += v.len
-    v.value
+    bquic.take_parameter_varint(src, mut at) ?? fail .Malformed
 }
 
 /// Stores one parameter. `check_parameters` judges its range afterwards.
@@ -235,13 +232,14 @@ priv fn read_parameter(mut p: TransportParameters, id: u64, value: [u8]) fails {
 
 /// An integer parameter is one varint that fills the whole value.
 priv fn read_int(id: u64, value: [u8]) -> u64 fails { ParameterError } {
-    let .Some(v) = bquic.decode_varint(value) else { fail .Invalid { id } }
-    if v.len != value.len() { fail .Invalid { id } }
-    v.value
+    let at: u64 = 0
+    let .Some(n) = bquic.take_parameter_varint(value, mut at) else { fail .Invalid { id } }
+    if at != value.len() { fail .Invalid { id } }
+    n
 }
 
-priv fn read_cid(id: u64, value: [u8]) -> bquic.ConnectionId fails { ParameterError } {
-    try { bquic.ConnectionId.from_bytes(value)? } catch { bquic.ConnectionIdTooLong { .. } => fail .Invalid { id } }
+priv fn read_cid(id: u64, value: [u8]) -> ConnectionId fails { ParameterError } {
+    try { ConnectionId.from_bytes(value)? } catch { ConnectionIdTooLong { .. } => fail .Invalid { id } }
 }
 
 priv fn read_token(id: u64, value: [u8]) -> [u8; 16] fails { ParameterError } {
@@ -269,3 +267,13 @@ priv fn read_preferred_address(value: [u8]) -> PreferredAddress fails { Paramete
         stateless_reset_token: read_token(id, value[25 + cid_len..])?,
     }
 }
+
+// The codec for varints is private to `bquic`, and these pass it on: see `keys`.
+namespace bquic
+
+priv fn take_parameter_varint(src: [u8], mut at: u64) -> Option<u64> { take_varint(src, mut at) }
+
+/// Returns false if there is no encoding for `value`.
+priv fn push_parameter_varint(mut out: std.bytes.Bytes, value: u64) -> bool { (try put_varint(mut out, value)).is_ok() }
+
+priv fn parameter_varint_len(value: u64) -> u64 { varint_field_len(value) }
