@@ -113,8 +113,7 @@ priv fn receive_all(mut batch: Batch, keys: FlowKeys, have: [bool; 3]) -> Vec<st
 priv fn batch_of(datagrams: Vec<Vec<u8>>) -> Batch {
     let batch = Batch.new()
     for d in datagrams {
-        batch.items.push(Datagram { at: batch.bytes.len(), len: d.len(), peer: peer() })
-        batch.bytes.push_bytes(d)
+        batch.push(d, peer())
     }
     batch
 }
@@ -485,8 +484,7 @@ test "random and damaged datagrams never trap, and never disturb a good one" {
                 }
                 d.push_bytes(t.bytes(60))
             }
-            batch.items.push(Datagram { at: batch.bytes.len(), len: d.len(), peer: peer() })
-            batch.bytes.push_bytes(d)
+            batch.push(d, peer())
         }
         let seen = receive_all(mut batch, keys, [true, true, true])
         let mine = seen.filter { line => line.starts_with("$place Packet") }
@@ -501,8 +499,7 @@ test "random and damaged datagrams never trap, and never disturb a good one" {
 /// Sends and reads 20 datagrams, and returns how many packets opened.
 @budget(max_heap_allocs: 0)
 priv fn exchange(mut w: PacketWriter, mut r: PacketReader, mut batch: Batch, mut payload: std.bytes.Bytes, keys: FlowKeys, data: [u8]) -> u64 fails { Unencodable, Unsampleable } {
-    batch.bytes.clear()
-    batch.items.clear()
+    batch.clear()
     r.packets.clear()
     for n in 0..20 {
         // Every other datagram also needs the padding path.

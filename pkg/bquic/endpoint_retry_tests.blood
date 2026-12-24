@@ -391,8 +391,7 @@ test "Retries for strangers don't pile up" {
     for bytes in [first_packet(b"12345678", b""), first_packet(id.view_of(), token)] {
         let batch = Batch.new()
         for i in 0..200 {
-            batch.items.push(Datagram { at: batch.bytes.len(), len: bytes.len(), peer: client_address(1 + i) })
-            batch.bytes.push_bytes(bytes)
+            batch.push(bytes, client_address(1 + i))
         }
         n.server.receive(mut batch, at_ms(0))
         assert n.server.loose.items.len() == MAX_LOOSE && n.server.loose.bytes.len() < 150 * MAX_LOOSE

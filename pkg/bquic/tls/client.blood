@@ -44,8 +44,6 @@ pub struct Peer {
     pub scheme: tls.SigScheme
     pub alpn: str
     pub transport_parameters: TransportParameters
-    /// The quic_transport_parameters extension as the server sent it.
-    pub raw_transport_parameters: Vec<u8>
     /// Certificates in the verified chain, below its anchor.
     pub chain_len: u8
     /// When the server's certificate expires, in Unix seconds.
@@ -100,7 +98,6 @@ priv linear struct State {
     priv leaf: Option<Leaf>
     priv alpn: str
     priv transport_parameters: Option<TransportParameters>
-    priv raw_transport_parameters: Vec<u8>
     priv scheme: Option<tls.SigScheme>
     priv peer: Option<Peer>
     /// One incomplete message, never longer than `max_body_len` allows.
@@ -153,7 +150,6 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
         leaf: .None,
         alpn: "",
         transport_parameters: .None,
-        raw_transport_parameters: [],
         scheme: .None,
         peer: .None,
         inbox: std.bytes.Bytes.new(),
@@ -388,7 +384,6 @@ priv fn on_encrypted_extensions(mut st: State, msg: [u8]) fails { HandshakeError
         fault => fail .TransportParameters(fault)
     }
     st.transport_parameters = .Some(move decoded)
-    st.raw_transport_parameters = std.slice.to_vec(raw)
     st.alpn = st.hello.alpn[said.alpn].clone()
     st.transcript.update(msg)
     st.phase = .Certificate
@@ -470,7 +465,6 @@ priv fn finish_peer(mut st: State, suite: tls.CipherSuite) fails { HandshakeErro
         scheme,
         alpn: std.mem.replace(mut st.alpn, ""),
         transport_parameters,
-        raw_transport_parameters: std.mem.replace(mut st.raw_transport_parameters, []),
         chain_len: leaf.chain_len,
         not_after: leaf.not_after,
     })

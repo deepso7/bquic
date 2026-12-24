@@ -4,8 +4,7 @@ namespace bquic
 
 /// Seals `count` full 1200-byte datagrams and protects their headers.
 priv fn fill_batch(mut w: PacketWriter, mut batch: Batch, k: LevelKeys, count: u64, data: [u8]) fails { Unencodable, Unsampleable } {
-    batch.bytes.clear()
-    batch.items.clear()
+    batch.clear()
     for n in 0..count {
         let h = PacketHeader { number_len: 2, ..plain_header(.OneRtt, n) }
         // An 8-byte STREAM header, and data that wraps around its ring buffer.

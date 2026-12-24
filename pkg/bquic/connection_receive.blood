@@ -21,9 +21,15 @@ priv struct EarlyPacket {
     priv at: std.time.Instant
 }
 
-/// Takes in datagrams, wherever they came from. Header protection is removed in place, so `batch` is
-/// of no use afterwards.
+/// Takes in datagrams, wherever they came from. Header protection is removed in place, so what is left of the
+/// bytes is of no use, and `batch` is empty afterwards.
 pub fn Connection.receive(mut c: Connection, mut batch: Batch, now: std.time.Instant) {
+    read_arrivals(mut c, mut batch, now)
+    batch.clear()
+}
+
+/// `receive`, but leaves in `batch` what other connections have yet to read.
+priv fn read_arrivals(mut c: Connection, mut batch: Batch, now: std.time.Instant) {
     advance_clock(mut c, now)
     read_batch(mut c, mut batch, c.clock, true)
     while c.keys_came {
@@ -150,8 +156,7 @@ priv fn keep_early(mut c: Connection, space: Space, bytes: [u8], at: std.time.In
     if !(c.phase is .Open) || !expected { return }
     if c.early.len() == MAX_EARLY_PACKETS || bytes.len() > MAX_EARLY_LEN { return }
     let batch = Batch.new()
-    batch.bytes.push_bytes(bytes)
-    batch.items.push(Datagram { at: 0, len: bytes.len(), peer: c.path.address })
+    batch.push(bytes, c.path.address)
     c.early.push(EarlyPacket { batch, at })
 }
 

@@ -258,8 +258,7 @@ priv fn drop_server_keys(mut s: TestServer, space: Space, now: std.time.Instant)
 /// A batch as the server's or client's socket would deliver it.
 priv fn one_datagram(bytes: [u8]) -> Batch {
     let batch = Batch.new()
-    batch.bytes.push_bytes(bytes)
-    batch.items.push(Datagram { at: 0, len: bytes.len(), peer: server_address() })
+    batch.push(bytes, server_address())
     batch
 }
 
@@ -687,8 +686,7 @@ priv fn run_with_app(mut t: std.Tape, mut c: Connection, mut s: TestServer, mut 
                 if ok is .None { s.faults.push("something unreadable at $ms ms") }
                 continue
             }
-            arrived.items.push(Datagram { at: arrived.bytes.len(), len: a.bytes.len(), peer: server_address() })
-            arrived.bytes.push_bytes(a.bytes)
+            arrived.push(a.bytes, server_address())
             if weather.batched { continue }
             c.receive(mut arrived, at_ms(ms))
             arrived = Batch.new()

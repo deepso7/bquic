@@ -1,14 +1,6 @@
 /// Datagrams on their way in or out.
 namespace bquic
 
-/// An ECN mark on an IP packet (RFC 3168 section 5).
-@derive(Copy, Eq, Show)
-pub enum Ecn {
-    Ect0
-    Ect1
-    Ce
-}
-
 /// One UDP datagram of a `Batch`.
 @derive(Copy, Eq, Show)
 pub struct Datagram {
@@ -17,11 +9,12 @@ pub struct Datagram {
     pub len: u64
     /// Who it came from or goes to.
     pub peer: std.sys.SocketAddr
-    /// `.None` if the driver can't know it.
-    pub ecn: Option<Ecn> = .None
 }
 
 /// Datagrams that travel together. Reuse one, so that its buffers are only allocated once.
+///
+/// Fill it with `push`. A driver that can read from its socket right into `bytes` saves a copy, and then adds
+/// to `items` itself.
 pub struct Batch {
     pub bytes: std.bytes.Bytes
     /// They must lie inside `bytes` and not overlap.
@@ -30,6 +23,18 @@ pub struct Batch {
 
 /// An empty batch.
 pub fn Batch.new() -> Batch { Batch { bytes: std.bytes.Bytes.new(), items: [] } }
+
+/// Adds a datagram that came from `peer`, or goes there. This copies `bytes`.
+pub fn Batch.push(mut b: Batch, bytes: [u8], peer: std.sys.SocketAddr) {
+    b.items.push(Datagram { at: b.bytes.len(), len: bytes.len(), peer })
+    b.bytes.push_bytes(bytes)
+}
+
+/// Removes all datagrams, but keeps the buffers.
+pub fn Batch.clear(mut b: Batch) {
+    b.bytes.clear()
+    b.items.clear()
+}
 
 /// The bytes of datagram `i`. Traps if there's no such datagram.
 priv fn datagram_bytes(b: Batch, i: u64) -> [u8] {

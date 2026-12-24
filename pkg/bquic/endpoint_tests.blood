@@ -724,8 +724,7 @@ test "answers to strangers don't pile up" {
     defer wipe_net(move n)
     let batch = Batch.new()
     for _ in 0..500 {
-        batch.items.push(Datagram { at: batch.bytes.len(), len: 100, peer: client_address(0) })
-        batch.bytes.push_bytes(Vec.filled(100, 0x41u8))
+        batch.push(Vec.filled(100, 0x41u8), client_address(0))
     }
     n.server.receive(mut batch, at_ms(0))
     assert server_says_now(mut n).len() == MAX_LOOSE / 2
@@ -739,8 +738,7 @@ test "a ClientHello in two datagrams, in either order and with other clients in 
     assert first.len() == 3 && second.len() == 3
     let batch = Batch.new()
     for (from, bytes) in [(0u64, first[2].clone()), (1, second[0].clone()), (0, first[0].clone()), (1, second[1].clone()), (0, first[1].clone())] {
-        batch.items.push(Datagram { at: batch.bytes.len(), len: bytes.len(), peer: client_address(from) })
-        batch.bytes.push_bytes(bytes)
+        batch.push(bytes, client_address(from))
     }
     n.server.receive(mut batch, at_ms(0))
     assert n.server.connection_count() == 2

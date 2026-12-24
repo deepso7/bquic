@@ -57,16 +57,11 @@ priv fn any_address(mut t: std.Tape, a: Attack) -> std.sys.SocketAddr {
 priv fn accuse(mut a: Attack, what: str) { if !a.n.faults.contains(what) { a.n.faults.push(what.clone()) } }
 
 /// Hands over what waits, so that the server has it all at once.
-priv fn hand_over(mut a: Attack) {
-    a.n.server.receive(mut a.arriving, at_ms(a.n.ms))
-    a.arriving.bytes.clear()
-    a.arriving.items.clear()
-}
+priv fn hand_over(mut a: Attack) { a.n.server.receive(mut a.arriving, at_ms(a.n.ms)) }
 
 priv fn send_from(mut t: std.Tape, mut a: Attack, from: std.sys.SocketAddr, bytes: [u8]) {
     for v in mut a.victims { if v.address == from { v.to_server += bytes.len() } }
-    a.arriving.items.push(Datagram { at: a.arriving.bytes.len(), len: bytes.len(), peer: from })
-    a.arriving.bytes.push_bytes(bytes)
+    a.arriving.push(bytes, from)
     if a.is_over || t.pick(4) != 3 { hand_over(mut a) }
 }
 

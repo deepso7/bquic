@@ -337,8 +337,7 @@ test "a question from before a move isn't answered at the new address" {
     let ping = forge_from_guest(mut n, 0, b"\x01", 0)?
     let batch = Batch.new()
     for (bytes, from) in [(question, old), (ping, new_address(true))] {
-        batch.items.push(Datagram { at: batch.bytes.len(), len: bytes.len(), peer: from })
-        batch.bytes.push_bytes(bytes)
+        batch.push(bytes, from)
     }
     n.server.receive(mut batch, at_ms(n.ms))
     assert host_side(n, 0).peer_address() == new_address(true)

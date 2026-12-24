@@ -221,8 +221,7 @@ priv fn arrive(mut n: TestNet, datagrams: Vec<Flying>) {
         let l = ledger(mut n, d.address)
         n.ledgers[l].to_server += d.bytes.len()
         if has_handshake_packet(d.bytes) || bears_token(n, d.address, d.bytes) { n.ledgers[l].proven = true }
-        batch.items.push(Datagram { at: batch.bytes.len(), len: d.bytes.len(), peer: d.address })
-        batch.bytes.push_bytes(d.bytes)
+        batch.push(d.bytes, d.address)
     }
     n.server.receive(mut batch, at_ms(n.ms))
 }

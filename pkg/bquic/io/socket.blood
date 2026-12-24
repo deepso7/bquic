@@ -258,8 +258,7 @@ priv fn wait_for_socket(mut s: Socket, timeout: Option<u64>) -> Woken needs { st
 
 /// Reads what has arrived, up to a limit, into `arrived`. Returns whether there is any.
 priv fn read_arrived(mut s: Socket) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    s.arrived.bytes.clear()
-    s.arrived.items.clear()
+    s.arrived.clear()
     let reads: u64 = 0
     for n in 0..s.readable.len() {
         let number = s.readable[n]
