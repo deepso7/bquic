@@ -325,7 +325,7 @@ priv fn draw_limits(mut t: std.Tape) -> Limits {
 }
 
 /// A client whose ClientHello takes one to three datagrams.
-priv fn draw_client(mut t: std.Tape, idle_ms: i64, limits: Limits) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn draw_client(mut t: std.Tape, idle_ms: i64, limits: Limits) -> Connection fails { bquic.tls.PlanFailed, BadClientConfig } {
     let name = tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {}
     let alpn: Vec<str> = ["echo"]
     for n in 0..t.pick(3) * 10 { alpn.push("filler protocol number ${n + 10} that is long enough to take room in a hello, so that it does not fit") }
@@ -396,7 +396,7 @@ priv const ALL_ACTIONS: u64 = 32
 
 /// Runs a random sequence. Returns what went wrong.
 priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
-    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable, NotFound } {
+    fails { bquic.tls.PlanFailed, BadClientConfig, ServerBroken, Unencodable, Unsampleable, NotFound } {
     let idle: i64 = if hostile { [30_000i64, 1000, 1][t.pick(3)] } else { 1_000_000_000 }
     let limits = draw_limits(mut t)
     let c = draw_client(mut t, idle, limits)?
@@ -641,7 +641,7 @@ test "no hostile server makes a client break the rules" {
 /// How often the client allocates in 200 rounds of getting an ACK and `payload`, and answering with
 /// a PING, once it is warm.
 priv fn allocations(payload: [u8]) -> u64
-    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, ServerBroken, Unencodable, Unsampleable } {
+    needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig, ServerBroken, Unencodable, Unsampleable } {
     let p = confirmed_pair()?
     defer wipe_pair(move p)
     let batch = Batch.new()

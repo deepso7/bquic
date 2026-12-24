@@ -5,7 +5,7 @@ namespace bquic
 /// A run of one client that opens a stream, and one stream back. Returns what went wrong, and how many
 /// datagrams it took.
 priv fn usual_run(mut t: std.Tape, weather: Weather, extra: u64, is_long: bool, retry: RetryPolicy) -> (Vec<str>, u64)
-    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let config = if is_long { long_server_config()? } else { test_server_config()? }
     config.retry = retry
     let n = new_net(move config)?
@@ -92,7 +92,7 @@ test "keys that the application wants changed are, though there is nothing to se
 
 /// A net with one client, connected and quiet.
 priv fn settled_net(move config: ServerConfig, app: App) -> TestNet
-    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(move config)?
     join(mut n, app, Limits {}, 0) catch { error => {
         wipe_net(move n)
@@ -144,7 +144,7 @@ priv fn total_len(datagrams: Vec<Vec<u8>>) -> u64 {
 }
 
 /// The first datagrams of a client that nobody has answered.
-priv fn first_datagrams(k: u64, extra: u64) -> Vec<Vec<u8>> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn first_datagrams(k: u64, extra: u64) -> Vec<Vec<u8>> fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)
     let c = guest_connection(n, k, Limits {}, extra)?
@@ -157,7 +157,7 @@ priv fn first_datagrams(k: u64, extra: u64) -> Vec<Vec<u8>> fails { bquic.tls.Pl
 }
 
 /// The first datagram of a client that a server with `long_server_config` serves.
-priv fn long_hello() -> Vec<u8> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn long_hello() -> Vec<u8> fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(long_server_config()?)?
     defer wipe_net(move n)
     n.has_long_chain = true
@@ -178,7 +178,7 @@ priv fn hollow_initial(dcid: [u8], len: u64) -> Vec<u8> fails { Unencodable } {
 
 /// What a server sends to a client that says hello and then only sends `more` bytes of garbage, until it gives
 /// up: the first answer, and the rest.
-priv fn sent_for(more: u64) -> (u64, u64) fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn sent_for(more: u64) -> (u64, u64) fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(long_server_config()?)?
     defer wipe_net(move n)
     let hello = long_hello()?
@@ -233,7 +233,7 @@ test "a server blocked by the amplification limit has no timer but the last, and
 
 /// Whether a client can read both the Initial and the Handshake packets of a server whose flight was lost, and
 /// so were its probes before number `nth`.
-priv fn is_probe_enough(nth: u64) -> bool fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn is_probe_enough(nth: u64) -> bool fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)
     let c = guest_connection(n, 0, Limits {}, 0)?
@@ -650,7 +650,7 @@ test "a connection's place is used again, but its name isn't" {
 }
 
 /// Two clients to whom the server has much to send, on paths that are known to be good.
-priv fn two_busy() -> TestNet needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn two_busy() -> TestNet needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = settled_net(test_server_config()?, App {})?
     join(mut n, App {}, Limits {}, 0) ?? 0
     pass_time(mut n, 100)
@@ -844,17 +844,74 @@ priv fn server_fault(move config: ServerConfig) -> Option<BadServerConfig> {
     }
 }
 
+/// Limits that neither side can have, each with one fault.
+priv fn bad_limits() -> [(BadLimit, Limits); 5] {
+    [
+        (.StreamWindow, Limits { stream_window: MAX_VARINT + 1 }), (.ConnectionWindow, Limits { connection_window: MAX_VARINT + 1 }),
+        (.BidiStreams, Limits { bidi_streams: MAX_OPEN_STREAMS + 1 }), (.UniStreams, Limits { uni_streams: MAX_OPEN_STREAMS + 1 }),
+        (.SendBuffer, Limits { send_buffer: 0 }),
+    ]
+}
+
+/// What is wrong with a client's config.
+priv fn client_fault(limits: Limits, idle_ns: i64, alpn: Vec<str>) -> Option<BadClientConfig> fails { bquic.tls.PlanFailed } {
+    let config = ClientConfig {
+        server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
+        roots: bquic.tls.trusted_roots()?, alpn: alpn.clone(), idle_timeout: std.time.Duration { ns: idle_ns }, limits,
+    }
+    let made: Result<Connection, BadClientConfig> = try Connection.client(move config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())
+    match move made {
+        .Ok(c) => {
+            c.wipe()
+            .None
+        }
+        .Err(fault) => .Some(fault)
+    }
+}
+
+test "a config that a client can't connect with is refused" {
+    for (bad, limits) in bad_limits() { assert client_fault(limits, 1_000_000, ["echo"])? == .Some(.Limits(bad)) }
+    for ns in [-1i64, 0, 999_999] { assert client_fault(Limits {}, ns, ["echo"])? == .Some(.Limits(.IdleTimeout)) }
+    assert client_fault(Limits {}, 1_000_000, [])? == .Some(.Tls(.NoAlpn))
+}
+
+test "a server that could never let anyone in is refused" {
+    assert server_fault(ServerConfig { handshake_timeout: std.time.nanos(0), ..test_server_config()? }) == .Some(.Limits(.HandshakeTimeout))
+    assert server_fault(ServerConfig { handshake_timeout: std.time.Duration { ns: -1 }, ..test_server_config()? }) == .Some(.Limits(.HandshakeTimeout))
+    assert server_fault(ServerConfig { max_connections: 0, ..test_server_config()? }) == .Some(.Limits(.MaxConnections))
+    assert server_fault(ServerConfig { max_handshakes: 0, ..test_server_config()? }) == .Some(.Limits(.MaxHandshakes))
+    assert server_fault(ServerConfig { max_handshakes_per_address: 0, ..test_server_config()? }) == .Some(.Limits(.MaxHandshakesPerAddress))
+    assert server_fault(ServerConfig { max_connections_per_address: .Some(0), ..test_server_config()? }) == .Some(.Limits(.MaxConnectionsPerAddress))
+}
+
+test "a client gets in with the most and the least that the limits may be" {
+    let most = Limits { stream_window: MAX_VARINT, connection_window: MAX_VARINT, bidi_streams: MAX_OPEN_STREAMS, uni_streams: MAX_OPEN_STREAMS, send_buffer: std.u64.MAX, max_window: std.u64.MAX }
+    // Nobody may send anything, which can be what is wanted.
+    let least = Limits { stream_window: 0, connection_window: 0, bidi_streams: 0, uni_streams: 0, send_buffer: 1, max_window: 0 }
+    for (limits, bytes) in [(most, 100_000u64), (least, 0)] {
+        for retry in [RetryPolicy.WhenBusy, .Always, .Never] {
+            let config = ServerConfig {
+                limits, max_connections: 1, max_handshakes: 1, max_handshakes_per_address: 1, max_connections_per_address: .Some(1), max_growth: 0,
+                max_datagram: 0, retry, ..test_server_config()?
+            }
+            let n = new_net(move config)?
+            defer wipe_net(move n)
+            join(mut n, App { count: if bytes > 0 { 1 } else { 0 }, up: bytes, down: bytes }, limits, 0)?
+            assert run_net(mut no_chance(), mut n, 3000) == []
+        }
+    }
+}
+
 test "a config that no client could be served with is refused" {
-    let good = Limits {}
     assert server_fault(ServerConfig { identities: [], alpn: ["echo"] }) == .Some(.Tls(.NoIdentity))
     assert server_fault(ServerConfig { alpn: [], ..test_server_config()? }) == .Some(.Tls(.NoAlpn))
-    assert server_fault(ServerConfig { idle_timeout: std.time.nanos(0), ..test_server_config()? }) == .Some(.Limits(.Invalid { id: 0x01 }))
-    assert server_fault(ServerConfig { limits: Limits { uni_streams: MAX_OPEN_STREAMS + 1, ..good }, ..test_server_config()? }) == .Some(.Limits(.Invalid { id: 0x09 }))
+    for (bad, limits) in bad_limits() { assert server_fault(ServerConfig { limits, ..test_server_config()? }) == .Some(.Limits(bad)) }
+    for ns in [-1i64, 0, 999_999] { assert server_fault(ServerConfig { idle_timeout: std.time.Duration { ns }, ..test_server_config()? }) == .Some(.Limits(.IdleTimeout)) }
 }
 
 /// What comes from a client that is never heard of again after its ClientHello, with `early` Handshake packets
 /// before the end of that, and what the server sends it.
-priv fn sent_after_early(early: u64) -> (u64, u64) fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, Unencodable } {
+priv fn sent_after_early(early: u64) -> (u64, u64) fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig, Unencodable } {
     let n = new_net(long_server_config()?)?
     defer wipe_net(move n)
     n.has_long_chain = true
@@ -906,10 +963,14 @@ test "a connection that can't build a packet leaves the datagrams of the next al
 /// How many datagrams follow when a server gets `first`, which claims to come from another server or from itself.
 /// Those take no clients if `is_full`.
 priv fn echoes(first: [u8], from_itself: bool, is_full: bool, retry: RetryPolicy) -> u64 fails { bquic.tls.PlanFailed, BadServerConfig } {
-    let a = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, retry, ..test_server_config()? })?
+    let a = new_net(ServerConfig { max_connections: 100, retry, ..test_server_config()? })?
     defer wipe_net(move a)
-    let b = new_net(ServerConfig { max_connections: if is_full { 0 } else { 100 }, retry, ..test_server_config()? })?
+    let b = new_net(ServerConfig { max_connections: 100, retry, ..test_server_config()? })?
     defer wipe_net(move b)
+    if is_full {
+        a.server.max_connections = 0
+        b.server.max_connections = 0
+    }
     // Whom a datagram is to, and what is in it.
     let air: Vec<(u64, Vec<u8>)> = [(0, first.to_vec())]
     let count: u64 = 0

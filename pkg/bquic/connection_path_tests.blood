@@ -76,7 +76,7 @@ priv fn response(data: Option<[u8; 8]>) -> Vec<u8> {
 
 /// A quiet connection on which the server has much to send.
 priv fn busy_net() -> TestNet
-    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = settled_net(test_server_config()?, App {})?
     for _ in 0..3 {
         let s = n.server.slots[0].connection[0].open(.Uni) ?? break

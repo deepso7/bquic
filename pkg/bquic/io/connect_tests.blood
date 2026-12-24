@@ -41,7 +41,11 @@ test "connect says what failed" {
         assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.NotFound("other.test")))
         std.sys.DnsTable.set_error("other.test", .TemporaryFailure("other.test"))
         assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.TemporaryFailure("other.test")))
-        assert connect_failure("example.test:4433", Config { alpn: [], ..usual_config()? }) == .Some(.BadConfig(.NoAlpn))
+        assert connect_failure("example.test:4433", Config { alpn: [], ..usual_config()? }) == .Some(.BadConfig(.Tls(.NoAlpn)))
+        let limits = bquic.Limits { send_buffer: 0 }
+        let refused = connect_failure("example.test:4433", Config { limits, ..usual_config()? })
+        assert refused == .Some(.BadConfig(.Limits(.SendBuffer)))
+        assert "${refused ?? Error.Gone}" == "the configuration can't be used: limits.send_buffer must be at least 1"
 
         // The system has no roots here, and nothing is trusted without them.
         let start = now_ms()

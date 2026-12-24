@@ -16,9 +16,9 @@ namespace bquic
 @derive(Copy, Eq, Show)
 pub struct Limits {
     /// How many bytes the peer may send on a stream before the application has read them. At most
-    /// this much arrives per round trip, so it grows if that is what limits a transfer.
+    /// this much arrives per round trip, so it grows if that is what limits a transfer. Less than 2^62.
     pub stream_window: u64 = 1_048_576
-    /// The same for all streams together. It grows too.
+    /// The same for all streams together. It grows too, and must be less than 2^62.
     pub connection_window: u64 = 4_194_304
     /// How many bidirectional streams of the peer's may be open at once, up to 65,536.
     pub bidi_streams: u64 = 100

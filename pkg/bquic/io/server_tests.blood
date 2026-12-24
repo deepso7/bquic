@@ -318,6 +318,9 @@ test "shutdown gives up on a client that doesn't answer, and lets nobody in mean
 test "a server that can't start says why" {
     provide { Real } { provide { CertificateClock } {
         assert server_refusal(v4(), bquic.ServerConfig { identities: [], alpn: ["echo"] }) == .Some(.BadServerConfig(.Tls(.NoIdentity)))
+        let refused = server_refusal(v4(), bquic.ServerConfig { max_handshakes: 0, ..server_config()? })
+        assert refused == .Some(.BadServerConfig(.Limits(.MaxHandshakes)))
+        assert "${refused ?? Error.Gone}" == "the configuration can't be used: max_handshakes must be at least 1"
         let server = local_server()?
         defer server.close()
         let taken = server.address()

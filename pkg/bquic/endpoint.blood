@@ -139,8 +139,8 @@ pub linear struct Endpoint {
 ///
 /// `seed` must be 32 bytes from a cryptographic random source, never used again.
 pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } {
-    let ServerConfig { identities, alpn, idle_timeout, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, max_growth } = config
-    let checked: Result<bquic.tls.TransportParameters, bquic.tls.ParameterError> = try own_parameters(limits, idle_timeout)
+    let checked: Result<bquic.tls.TransportParameters, BadLimit> = try server_parameters(config)
+    let ServerConfig { identities, alpn, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, max_growth, .. } = config
     // This also wipes the private keys if it fails.
     let shared = bquic.tls.ServerConfig { identities, alpn }.share() catch { fault => fail .Tls(fault) }
     let parameters = match move checked {
@@ -180,12 +180,21 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
 }
 
 /// A `ServerConfig` that no server can use.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum BadServerConfig {
     /// Something about the certificates or protocols.
     Tls { fault: bquic.tls.BadServerConfig }
-    /// `limits` or `idle_timeout` can't be told to a client, with the ID of the transport parameter.
-    Limits { fault: bquic.tls.ParameterError }
+    /// A limit or timeout.
+    Limits { fault: BadLimit }
+}
+
+impl std.Show for BadServerConfig {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Tls(fault) => s.push("$fault")
+            .Limits(fault) => s.push("$fault")
+        }
+    }
 }
 
 /// The next event, and the connection it is about, or `.None` if nothing more has happened. Connections

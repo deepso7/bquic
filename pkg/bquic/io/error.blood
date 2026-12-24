@@ -27,7 +27,7 @@ pub enum Error {
     /// an IP address.
     BadAddress { address: str }
     /// No connection can be made with this `Config`.
-    BadConfig { error: bquic.tls.BadConfig }
+    BadConfig { error: bquic.BadClientConfig }
     /// No client can be served with this `bquic.ServerConfig`.
     BadServerConfig { error: bquic.BadServerConfig }
     /// The host's name wasn't resolved.

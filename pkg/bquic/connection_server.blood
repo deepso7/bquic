@@ -29,7 +29,7 @@ pub struct ServerConfig {
     /// How long nothing may arrive before a connection ends, at least 1 ms. The client can shorten it, and
     /// it is never less than three probe timeouts (RFC 9000 section 10.1).
     pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
-    /// How long a client has to complete the handshake.
+    /// How long a client has to complete the handshake, more than 0.
     pub handshake_timeout: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
     /// What each client may send and open.
     pub limits: Limits = Limits {}
@@ -37,7 +37,7 @@ pub struct ServerConfig {
     /// may split datagrams, whatever this says.
     pub max_datagram: u64 = 1452
     /// The most connections at once, counting those that have ended until late packets are dealt with.
-    /// More clients are refused.
+    /// More clients are refused. This and the limits below must be at least 1.
     pub max_connections: u64 = 10_000
     /// The most of them that may still be in the handshake. While there are as many, first packets of new
     /// clients are ignored, and they try again.
@@ -65,7 +65,7 @@ pub struct ServerConfig {
     /// have many addresses. For each there are the two limits above.
     pub retry: RetryPolicy = .WhenBusy
     /// How much all connections together may hold beyond what `limits` start them with, as their windows and
-    /// send buffers grow. When it is used up, the others keep the size they have.
+    /// send buffers grow. When it is used up, the others keep the size they have, and with 0 all do.
     pub max_growth: u64 = 268_435_456
 }
 
@@ -88,7 +88,7 @@ priv struct ServerSecrets {
 /// A connection for a client that is yet to be heard. Hand it the datagram that `first` is from: if there
 /// was a good Initial in it, `is_begun`.
 ///
-/// `parameters` are from `own_parameters`.
+/// `parameters` are from `server_parameters`.
 priv fn server_connection(
     config: bquic.tls.SharedServerConfig,
     parameters: bquic.tls.TransportParameters,

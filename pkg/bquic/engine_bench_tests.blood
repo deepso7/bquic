@@ -17,7 +17,7 @@ priv linear struct BenchLink {
 priv const BENCH_LIMITS: Limits = Limits { stream_window: 4_194_304, connection_window: 16_777_216, bidi_streams: 65_536 }
 
 /// Connects `clients` clients.
-priv fn bench_link(clients: u64, limits: Limits) -> BenchLink fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn bench_link(clients: u64, limits: Limits) -> BenchLink fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(ServerConfig { limits, max_connections: 100_000, max_handshakes: 100_000, max_handshakes_per_address: 100_000, ..test_server_config()? })?
     for _ in 0..clients {
         join(mut n, App {}, limits, 0) catch { error => {
@@ -197,7 +197,7 @@ priv fn swap_requests(mut l: BenchLink, k: u64, count: u64) -> bool {
 
 /// What sixteen datagrams take to build and to have acknowledged, or to read.
 priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
-    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, StreamLimit, Closed, StreamStopped, Unencodable } {
+    fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig, StreamLimit, Closed, StreamStopped, Unencodable } {
     let l = bench_link(1, BENCH_LIMITS)?
     defer wipe_link(move l)
     let data: [u8; 24_000] = [3; 24_000]
@@ -261,7 +261,7 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
 }
 
 /// `len` bytes on a new stream each time.
-priv fn bulk_bench(mut b: std.perf.Bencher, is_upload: bool, len: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn bulk_bench(mut b: std.perf.Bencher, is_upload: bool, len: u64) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let l = bench_link(1, BENCH_LIMITS)?
     defer wipe_link(move l)
     let data: [u8; 65_536] = [3; 65_536]
@@ -274,7 +274,7 @@ priv fn bulk_bench(mut b: std.perf.Bencher, is_upload: bool, len: u64) -> u64 fa
 
 /// Requests, `at_once` at a time, from one of `clients` clients after the other, each of which has `open`
 /// more streams that do nothing.
-priv fn request_bench(mut b: std.perf.Bencher, clients: u64, open: u64, at_once: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn request_bench(mut b: std.perf.Bencher, clients: u64, open: u64, at_once: u64) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let l = bench_link(clients, BENCH_LIMITS)?
     defer wipe_link(move l)
     open_idle(mut l, open)
@@ -311,7 +311,7 @@ priv fn open_idle(mut l: BenchLink, count: u64) {
 
 /// A PING there and an ACK back, while `open` streams do nothing. If they are `waiting`, the server has
 /// something to send on each, and no credit.
-priv fn ping_bench(mut b: std.perf.Bencher, open: u64, waiting: bool) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn ping_bench(mut b: std.perf.Bencher, open: u64, waiting: bool) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let l = bench_link(1, BENCH_LIMITS)?
     defer wipe_link(move l)
     open_idle(mut l, open)
@@ -335,7 +335,7 @@ priv fn ping_bench(mut b: std.perf.Bencher, open: u64, waiting: bool) -> u64 fai
 }
 
 /// A connection from the first datagram until both sides are done with the handshake.
-priv fn handshake_bench(mut b: std.perf.Bencher) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn handshake_bench(mut b: std.perf.Bencher) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let l = bench_link(0, BENCH_LIMITS)?
     defer wipe_link(move l)
     let made: u64 = 0
@@ -378,10 +378,11 @@ priv enum FirstFate {
 
 /// First packets of as many clients, each from an address of its own, and what a server does with them that has
 /// connections from `others` more.
-priv fn first_packet_bench(mut b: std.perf.Bencher, fate: FirstFate, count: u64, others: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn first_packet_bench(mut b: std.perf.Bencher, fate: FirstFate, count: u64, others: u64) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let retry: RetryPolicy = if fate is .Accepted | .Ignored { .Never } else { .Always }
-    let n = new_net(ServerConfig { retry, max_handshakes: if fate is .Ignored { 0 } else { 100_000 }, ..test_server_config()? })?
+    let n = new_net(ServerConfig { retry, max_handshakes: 100_000, ..test_server_config()? })?
     defer wipe_net(move n)
+    if fate is .Ignored { n.server.max_handshakes = 0 }
     for k in 0..others { n.server.crowds.insert(origin_of(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(k.to_u32()), 1)), Crowd { proven: 1 }) }
     let sealed = Batch.new()
     for k in 0..count {

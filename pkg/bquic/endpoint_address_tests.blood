@@ -78,7 +78,7 @@ test "one address is an IPv4 host or the /64 of an IPv6 one, whatever the port" 
 test "an address gets as many handshakes as it may have, without a token and then with one" {
     // Of six places for all.
     for retry in [RetryPolicy.WhenBusy, .Always, .Never] {
-        for (most, unproven, proven) in [(0u64, 0u64, 0u64), (1, 0, 1), (2, 1, 1), (3, 1, 2), (7, 1, 6), (16, 2, 14), (100, 12, 88), (std.u64.MAX, 1u64 << 60, 1u64 << 63)] {
+        for (most, unproven, proven) in [(1u64, 0u64, 1u64), (2, 1, 1), (3, 1, 2), (7, 1, 6), (16, 2, 14), (100, 12, 88), (std.u64.MAX, 1u64 << 60, 1u64 << 63)] {
             let n = new_net(ServerConfig { max_handshakes: 6, ..limited(retry, most)? })?
             defer wipe_net(move n)
             let without = pour(mut n, 0, host(1, 1000), false)
@@ -94,8 +94,8 @@ test "an address gets as many handshakes as it may have, without a token and the
             }
             assert without == want_without && with == want_with
             assert n.server.turned_away_count() == (if with == proven { 10 - with } else { 0 }) && is_sound(mut n)
-            // Someone else gets in, unless all places are taken or nobody may have one.
-            assert (start(mut n, 20, host(2, 1000), true) is .LetIn) == (without + with < 6 && most > 0)
+            // Someone else gets in, unless all places are taken.
+            assert (start(mut n, 20, host(2, 1000), true) is .LetIn) == (without + with < 6)
         }
     }
 }
@@ -109,10 +109,6 @@ test "both limits together, and those who are refused have shown where they are"
     for i in 0..2 { settle_connection(mut n.server, i) }
     assert [start(mut n, 2, at, true), start(mut n, 3, at, true), start(mut n, 4, at, false)] == [.LetIn, .Refused, .SentRetry]
     assert start(mut n, 5, host(2, 1000), false) == .LetIn && n.server.turned_away_count() == 2 && is_sound(mut n)
-    // Three that can't be had by anyone.
-    let none = new_net(ServerConfig { max_connections_per_address: .Some(0), ..limited(.WhenBusy, 2)? })?
-    defer wipe_net(move none)
-    assert start(mut none, 0, at, false) == .SentRetry && start(mut none, 0, at, true) == .Refused && none.server.connection_count() == 0
 }
 
 test "clients who start together can't get past the limit for connections" {
@@ -213,7 +209,7 @@ test "an address that was sent a Retry, or sent only noise, leaves nothing" {
 /// How long the slowest of six clients took to connect, one every half second, in ms. Meanwhile one machine asks
 /// for tokens as fast as it can and starts a handshake with each, of which there can be 20. `.None` if any
 /// didn't get in within five seconds.
-priv fn slowest_beside_a_hog(retry: RetryPolicy, for_each: u64) -> Option<u64> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn slowest_beside_a_hog(retry: RetryPolicy, for_each: u64) -> Option<u64> fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(ServerConfig { max_handshakes_per_address: for_each, ..retry_config(retry, 20)? })?
     defer wipe_net(move n)
     let t = no_chance()
@@ -264,7 +260,7 @@ test "one machine that takes all it can get doesn't keep others waiting" {
 
 /// How long a client takes to connect whose address someone else forges, a hundred times and then again all the
 /// while, in ms. `.None` if it doesn't in a second.
-priv fn victim_waits(move config: ServerConfig, others: u64) -> Option<u64> fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn victim_waits(move config: ServerConfig, others: u64) -> Option<u64> fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(move config)?
     defer wipe_net(move n)
     let t = no_chance()
@@ -305,7 +301,7 @@ test "whoever forges an address costs its owner a round trip, and no more" {
 
 /// How many of 64 clients that start at once behind one address are connected within 200 ms, which is five round
 /// trips. With `is_forged`, someone else keeps up as many handshakes in its name as the server allows.
-priv fn prompt_of_crowd(is_forged: bool) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+priv fn prompt_of_crowd(is_forged: bool) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = new_net(limited(.WhenBusy, 64)?)?
     defer wipe_net(move n)
     let t = no_chance()

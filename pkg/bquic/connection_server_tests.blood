@@ -611,11 +611,11 @@ priv struct Outcome {
 }
 
 /// A client whose seed is the same every time.
-priv fn test_client(idle_ms: i64) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn test_client(idle_ms: i64) -> Connection fails { bquic.tls.PlanFailed, BadClientConfig } {
     limited_client(idle_ms, Limits {})?
 }
 
-priv fn limited_client(idle_ms: i64, limits: Limits) -> Connection fails { bquic.tls.PlanFailed, bquic.tls.BadConfig } {
+priv fn limited_client(idle_ms: i64, limits: Limits) -> Connection fails { bquic.tls.PlanFailed, BadClientConfig } {
     let name = tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {}
     let config = ClientConfig {
         server_name: name, roots: bquic.tls.trusted_roots()?, alpn: ["echo"], idle_timeout: std.time.millis(idle_ms), limits,

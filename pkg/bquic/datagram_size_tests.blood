@@ -3,7 +3,7 @@ namespace bquic
 
 /// A quiet connection over a path that carries datagrams of `limit` bytes, whose client may send `most`.
 priv fn sized_net(limit: u64, most: u64) -> TestNet
-    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let n = settled_net(test_server_config()?, App {})?
     n.weather.limit = limit
     n.guests[0].c.sizes = new_search(most)
@@ -165,7 +165,7 @@ test "random loss seldom keeps datagrams small" {
 }
 
 priv fn size_after_loss(mut t: std.Tape, percent: u64, limit: u64) -> u64
-    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, StreamLimit, Closed, StreamStopped } {
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig, StreamLimit, Closed, StreamStopped } {
     let n = sized_net(limit, 1452)?
     defer wipe_net(move n)
     n.weather.drop = percent
@@ -366,7 +366,7 @@ test "a client answers a PATH_CHALLENGE in 1200 bytes, however large its datagra
 /// A client with a full window that has just come to have room for 1200 bytes, but not for a probe, and is due
 /// to send one.
 priv fn short_of_room() -> Pair needs { std.test.Asserts }
-    fails { NotFound, bquic.tls.PlanFailed, bquic.tls.BadConfig, StreamLimit, Closed, StreamStopped, ServerBroken, FrameError, TransportError } {
+    fails { NotFound, bquic.tls.PlanFailed, BadClientConfig, StreamLimit, Closed, StreamStopped, ServerBroken, FrameError, TransportError } {
     let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
     errdefer wipe_pair(move p)
     let s = p.client.open(.Uni)?

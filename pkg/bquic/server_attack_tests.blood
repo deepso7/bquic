@@ -232,7 +232,7 @@ priv fn misuse_names(mut t: std.Tape, mut a: Attack) {
 }
 
 priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
-    fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig, Unencodable } {
+    fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig, Unencodable } {
     // With a long chain the server has more to say than it may.
     let is_long = t.bool()
     let config = if is_long { long_server_config()? } else { test_server_config()? }

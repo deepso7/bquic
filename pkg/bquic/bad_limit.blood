@@ -1,0 +1,71 @@
+/// Limits and timeouts that can't work. They are refused before there is any connection, since a server would
+/// otherwise start, and then turn every client away without a word.
+namespace bquic
+
+/// Which field of a `ClientConfig` or `ServerConfig` can't have the value it has. Its text says why.
+@derive(Copy, Eq)
+pub enum BadLimit {
+    IdleTimeout
+    HandshakeTimeout
+    StreamWindow
+    ConnectionWindow
+    BidiStreams
+    UniStreams
+    SendBuffer
+    MaxConnections
+    MaxHandshakes
+    MaxHandshakesPerAddress
+    MaxConnectionsPerAddress
+}
+
+impl std.Show for BadLimit {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .IdleTimeout => s.push("idle_timeout must be at least 1 ms")
+            .HandshakeTimeout => s.push("handshake_timeout must be more than 0")
+            .StreamWindow => s.push("limits.stream_window must be less than 2^62")
+            .ConnectionWindow => s.push("limits.connection_window must be less than 2^62")
+            .BidiStreams => s.push("limits.bidi_streams must be at most $MAX_OPEN_STREAMS")
+            .UniStreams => s.push("limits.uni_streams must be at most $MAX_OPEN_STREAMS")
+            .SendBuffer => s.push("limits.send_buffer must be at least 1")
+            .MaxConnections => s.push("max_connections must be at least 1")
+            .MaxHandshakes => s.push("max_handshakes must be at least 1")
+            .MaxHandshakesPerAddress => s.push("max_handshakes_per_address must be at least 1")
+            .MaxConnectionsPerAddress => s.push("max_connections_per_address must be at least 1, or .None")
+        }
+    }
+}
+
+/// The transport parameters of either side, but for the connection IDs. The other side accepts them.
+priv fn own_parameters(limits: Limits, idle_timeout: std.time.Duration) -> bquic.tls.TransportParameters fails { BadLimit } {
+    let idle_ms = idle_timeout.ns / 1_000_000
+    // Zero would mean that there is no timeout, and an unanswered connection would never end.
+    if idle_ms <= 0 { fail .IdleTimeout }
+    // What a varint holds (RFC 9000 section 16).
+    if limits.stream_window > MAX_VARINT { fail .StreamWindow }
+    if limits.connection_window > MAX_VARINT { fail .ConnectionWindow }
+    if limits.bidi_streams > MAX_OPEN_STREAMS { fail .BidiStreams }
+    if limits.uni_streams > MAX_OPEN_STREAMS { fail .UniStreams }
+    // Nothing could ever be written.
+    if limits.send_buffer == 0 { fail .SendBuffer }
+    bquic.tls.TransportParameters {
+        max_idle_timeout_ms: idle_ms.to_u64(),
+        initial_max_data: limits.connection_window,
+        initial_max_stream_data_bidi_local: limits.stream_window,
+        initial_max_stream_data_bidi_remote: limits.stream_window,
+        initial_max_stream_data_uni: limits.stream_window,
+        initial_max_streams_bidi: limits.bidi_streams,
+        initial_max_streams_uni: limits.uni_streams,
+        initial_source_connection_id: ConnectionId { bytes: [0; 20], len: 0 },
+    }
+}
+
+/// `own_parameters` of a server, whose other limits have to let at least one client in.
+priv fn server_parameters(config: ServerConfig) -> bquic.tls.TransportParameters fails { BadLimit } {
+    if config.handshake_timeout.ns <= 0 { fail .HandshakeTimeout }
+    if config.max_connections == 0 { fail .MaxConnections }
+    if config.max_handshakes == 0 { fail .MaxHandshakes }
+    if config.max_handshakes_per_address == 0 { fail .MaxHandshakesPerAddress }
+    if config.max_connections_per_address == .Some(0) { fail .MaxConnectionsPerAddress }
+    own_parameters(config.limits, config.idle_timeout)?
+}
