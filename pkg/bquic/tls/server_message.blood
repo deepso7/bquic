@@ -147,37 +147,43 @@ priv struct GroupChoice { priv group: tls.Group, priv share: Option<Reader> }
 /// Chooses our favourite group among those the client has a share for, and failing that among those
 /// it supports (RFC 8446 section 4.2.8). After a retry for `retried`, that must be the only share.
 priv fn choose_group(msg: [u8], hello: ClientHello, retried: Option<tls.Group>) -> GroupChoice fails { HandshakeError } {
-    let shares: [Option<Reader>; 2] = [.None; 2]
     let list = hello.shares
     // Shares come in the order of supported_groups, at most one for each.
     let groups = hello.groups
     let count: u64 = 0
     while left(list) > 0 {
         let code = take_u16(mut list, msg)?
-        let share = take_vec(mut list, msg, 2)?
-        if left(share) == 0 { fail broken(.Decode) }
+        if left(take_vec(mut list, msg, 2)?) == 0 { fail broken(.Decode) }
         loop {
             if left(groups) == 0 { fail broken(.IllegalParameter) }
             if take_u16(mut groups, msg)? == code { break }
         }
         count += 1
-        for i in 0..tls.GROUPS.len() {
-            if tls.GROUPS[i].code() == code { keep(mut shares[i], share)? }
-        }
     }
-    if retried is .Some(asked) {
-        for i in 0..tls.GROUPS.len() {
-            if tls.GROUPS[i] == asked && shares[i] is .Some(_) && count == 1 { return GroupChoice { group: asked, share: shares[i] } }
-        }
-        fail broken(.IllegalParameter)
+    let choice: Option<GroupChoice> = .None
+    for group in GROUPS {
+        let share = share_for(msg, hello.shares, group)?
+        let is_wanted = if retried is .Some(asked) { group == asked && count == 1 } else { choice is .None }
+        if share is .Some(_) && is_wanted { choice = .Some(GroupChoice { group, share }) }
     }
-    for i in 0..tls.GROUPS.len() {
-        if shares[i] is .Some(_) { return GroupChoice { group: tls.GROUPS[i], share: shares[i] } }
-    }
-    for group in tls.GROUPS {
+    if choice is .Some(chosen) { return chosen }
+    if retried is .Some(_) { fail broken(.IllegalParameter) }
+    for group in GROUPS {
         if has_code(msg, hello.groups, group.code()) { return GroupChoice { group, share: .None } }
     }
     fail broken(.NoCommonGroup)
+}
+
+/// The share for `group` in a list of KeyShareEntry, which may have one (RFC 8446 section 4.2.8).
+priv fn share_for(msg: [u8], shares: Reader, group: tls.Group) -> Option<Reader> fails { HandshakeError } {
+    let found: Option<Reader> = .None
+    let rest = shares
+    while left(rest) > 0 {
+        let code = take_u16(mut rest, msg)?
+        let share = take_vec(mut rest, msg, 2)?
+        if code == group.code() { keep(mut found, share)? }
+    }
+    found
 }
 
 /// Hashes what a second ClientHello must repeat (RFC 8446 section 4.1.2): everything but the key

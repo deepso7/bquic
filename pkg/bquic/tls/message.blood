@@ -223,7 +223,7 @@ priv fn push_extensions(parts: HelloParts, group: tls.Group, share: [u8], cookie
     close_len(mut out, versions, 2)
     let groups = open_extension(mut out, EXT_SUPPORTED_GROUPS)
     let group_list = open_len(mut out, 2)
-    for g in tls.GROUPS { out.push_u16_be(g.code()) }
+    for g in GROUPS { out.push_u16_be(g.code()) }
     close_len(mut out, group_list, 2)
     close_len(mut out, groups, 2)
     let signatures = open_extension(mut out, EXT_SIGNATURE_ALGORITHMS)

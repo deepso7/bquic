@@ -154,10 +154,19 @@ priv fn check_failed(mut h: ClientHandshake, error: HandshakeError) needs { std.
 
 test "every suite and group completes with the server's secrets" {
     for suite in tls.SUITES {
-        for group in tls.GROUPS {
+        for group in GROUPS {
             check_success(Script { suite, group, ..usual_script()? }, 0)?
         }
     }
+}
+
+test "a group we don't have is refused, wherever it comes from" {
+    assert known_group(0x18) is .None && known_group(0x11ec) is .None
+    for group in GROUPS { assert known_group(group.code()) == .Some(group) }
+    let schedule = tls.KeySchedule.early(.Sha256)
+    defer schedule.wipe()
+    let entered: Result<(), HandshakeError> = try enter_handshake(mut schedule, SEED, .Secp384r1, Vec.filled(97, 4u8))
+    assert entered is .Err(error) && error == .Protocol(.InternalError)
 }
 
 test "a cookie is sent back, with and without a new group" {
