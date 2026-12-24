@@ -32,6 +32,13 @@ priv fn connect_failure(address: str, move config: Config) -> Option<Error>
     }
 }
 
+test "an error of the system's says what it was about, if that is known" {
+    let error = std.sys.io_of(std.os.EADDRINUSE, "127.0.0.1:4433")
+    assert "${Error.Io(error.clone())}" == "127.0.0.1:4433: ${error.kind}"
+    let error = std.sys.io_of(std.os.EADDRINUSE, "")
+    assert "${Error.Io(error.clone())}" == "${error.kind}"
+}
+
 test "connect says what failed" {
     provide { Simulation } { provide { ClientSide } {
         begin_simulation()
