@@ -364,6 +364,49 @@ priv fn handshake_bench(mut b: std.perf.Bencher) -> u64 fails { bquic.tls.PlanFa
     made
 }
 
+/// What becomes of a client's first packet, in the benchmark below.
+@derive(Copy)
+priv enum FirstFate {
+    /// There is room, and it gets the first flight.
+    Accepted
+    /// All places are taken, and it isn't answered.
+    Ignored
+    /// It is answered with a Retry, whether it has no token or one that isn't ours but looks like it.
+    Retried
+    Mistaken
+}
+
+/// First packets of as many clients, each from an address of its own, and what a server does with them.
+priv fn first_packet_bench(mut b: std.perf.Bencher, fate: FirstFate, count: u64) -> u64 fails { bquic.tls.PlanFailed, bquic.tls.BadConfig, BadServerConfig } {
+    let retry: RetryPolicy = if fate is .Accepted | .Ignored { .Never } else { .Always }
+    let n = new_net(ServerConfig { retry, max_handshakes: if fate is .Ignored { 0 } else { 100_000 }, ..test_server_config()? })?
+    defer wipe_net(move n)
+    let sealed = Batch.new()
+    for k in 0..count {
+        let hello = if fate is .Mistaken { first_packet(Vec.filled(RETRY_ID_LEN, k.to_u8()), Vec.filled(TOKEN_LEN, 7u8)) } else { first_datagrams(k, 0)?[0].clone() }
+        sealed.items.push(Datagram { at: sealed.bytes.len(), len: hello.len(), peer: client_address(k) })
+        sealed.bytes.push_bytes(hello)
+    }
+    let wire = Batch.new()
+    let out = Batch.new()
+    let answers: u64 = 0
+    while b.step() {
+        wire.bytes.clear()
+        wire.bytes.push_bytes(sealed.bytes)
+        wire.items.clear()
+        for d in sealed.items { wire.items.push(d) }
+        n.server.receive(mut wire, at_ms(0))
+        answers = 0
+        while n.server.transmit(mut out, at_ms(0)) {
+            answers += out.items.len()
+            n.server.sent(mut out, out.items.len(), at_ms(0))
+        }
+        for i in 0..n.server.slots.len() { if !n.server.slots[i].connection.is_empty() { remove_connection(mut n.server, i) } }
+    }
+    // Something to tell one fate from another by.
+    if fate is .Ignored && answers == 0 { count } else { answers }
+}
+
 /// Sixteen datagrams.
 pub fn bench_engine_send_x16(mut b: std.perf.Bencher) -> u64 { one_way_bench(mut b, false) ?? 0 }
 pub fn bench_engine_receive_x16(mut b: std.perf.Bencher) -> u64 { one_way_bench(mut b, true) ?? 0 }
@@ -371,6 +414,11 @@ pub fn bench_engine_receive_x16(mut b: std.perf.Bencher) -> u64 { one_way_bench(
 pub fn bench_engine_download_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mut b, false, 1_000_000) ?? 0 }
 pub fn bench_engine_upload_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mut b, true, 1_000_000) ?? 0 }
 pub fn bench_engine_handshake(mut b: std.perf.Bencher) -> u64 { handshake_bench(mut b) ?? 0 }
+/// Sixteen first packets, each of which costs a server what it says.
+pub fn bench_engine_first_accepted_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Accepted, 16) ?? 0 }
+pub fn bench_engine_first_ignored_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Ignored, 16) ?? 0 }
+pub fn bench_engine_first_retried_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Retried, 16) ?? 0 }
+pub fn bench_engine_first_bad_token_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Mistaken, 16) ?? 0 }
 pub fn bench_engine_request_x1(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 1) ?? 0 }
 pub fn bench_engine_request_x100(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 100) ?? 0 }
 pub fn bench_engine_request_1000_clients(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1000, 0, 1) ?? 0 }
@@ -391,6 +439,10 @@ test "the engine's benchmarks do what they say" {
     assert tries({ mut b => bench_engine_download_1mb(mut b) }) == 1_000_000
     assert tries({ mut b => bench_engine_upload_1mb(mut b) }) == 1_000_000
     assert tries({ mut b => bench_engine_handshake(mut b) }) > 1
+    assert tries({ mut b => bench_engine_first_accepted_x16(mut b) }) >= 16
+    assert tries({ mut b => bench_engine_first_ignored_x16(mut b) }) == 16
+    assert tries({ mut b => bench_engine_first_retried_x16(mut b) }) == 16
+    assert tries({ mut b => bench_engine_first_bad_token_x16(mut b) }) == 16
     assert tries({ mut b => bench_engine_request_x1(mut b) }) == 1
     assert tries({ mut b => bench_engine_request_x100(mut b) }) == 100
     assert tries({ mut b => request_bench(mut b, 20, 100, 1) ?? 0 }) == 1
