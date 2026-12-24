@@ -136,21 +136,22 @@ priv fn run(address: str, root: str, task: str, count: u64)
     })?
     defer c.close()
     let data = block()
+    let buf = std.bytes.Bytes.with_capacity(BLOCK)
     let echo = std.bytes.Bytes.new()
     echo.push_byte('e')
     echo.push_bytes(data.view_of()[..100])
-    request(mut c, echo, 0, data, 101)?
+    request(mut c, echo, 0, data, 101, mut buf)?
     let head = std.bytes.Bytes.new()
     let started = std.sys.Clock.now()
     if task == "download" {
         head.push_byte('d')
         head.push_u64_be(count)
-        request(mut c, head, 0, data, count)?
+        request(mut c, head, 0, data, count, mut buf)?
     } else if task == "upload" {
         head.push_byte('u')
-        request(mut c, head, count, data, 8)?
+        request(mut c, head, count, data, 8, mut buf)?
     } else if task == "many" {
-        for _ in 0..count { request(mut c, echo, 0, data, 101)? }
+        for _ in 0..count { request(mut c, echo, 0, data, 101, mut buf)? }
     } else {
         fail .Usage
     }
@@ -160,9 +161,8 @@ priv fn run(address: str, root: str, task: str, count: u64)
 }
 
 /// Sends `head` and `body` more bytes on a new stream, and counts what comes back.
-priv fn request(mut c: bquic.io.Client, head: [u8], body: u64, data: [u8], reply: u64)
+priv fn request(mut c: bquic.io.Client, head: [u8], body: u64, data: [u8], reply: u64, mut buf: std.bytes.Bytes)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
-    let buf = std.bytes.Bytes.new()
     let s = c.open(.Bidi)?
     let sent = c.write(s, head)?
     if sent < head.len() { fail .Ended }
