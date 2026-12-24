@@ -180,9 +180,9 @@ priv layer FaultyNet: std.sys.Net needs { std.sys.Net, Peer } {
         if bytes.len() > Peer.longest() { fail std.sys.io_of(std.os.EMSGSIZE, "") }
         std.sys.Net.send(fd, bytes)?
     }
-    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         if Peer.take_error(false) is .Some(code) { fail std.sys.io_of(code, "") }
-        std.sys.Net.recv_from(fd, mut into, max)?
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
     }
     ..
 }
