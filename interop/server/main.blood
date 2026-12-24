@@ -34,10 +34,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         provide { bquic.io.Native } { serve(args[0], args[1], args[2], updates, if retries { .Always } else { .WhenBusy })? }
         0
     } catch {
-        bquic.io.Error.Io(e) => complain("${e.path}: ${e.kind}")
         std.sys.IoError { path, kind } => complain("$path: $kind")
         std.Malformed { .. } => complain("the address isn't one")
-        _ => complain("the server can't start")
+        tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { .. } => complain("the certificate or its key can't be used")
+        // What `bquic.io` says.
+        e => complain("$e")
     }
 }
 

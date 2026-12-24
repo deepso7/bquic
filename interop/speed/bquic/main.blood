@@ -40,8 +40,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         Failed.WrongReply => complain("a wrong reply")
         std.Malformed { .. } => complain("the address isn't one")
         std.sys.IoError { path, kind } => complain("$path: $kind")
-        bquic.io.Error.Timeout => complain("too slow")
-        _ => complain("the connection or the certificate failed")
+        tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { .. } => complain("the certificate or its key can't be used")
+        // What `bquic.io` says.
+        e => complain("$e")
     }
 }
 
