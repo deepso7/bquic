@@ -1,4 +1,4 @@
-# A QUIC server built on quinn, to test `bquic` against.
+# A QUIC server and a client built on quinn, to test `bquic` against.
 [package]
 name = "quinn-server"
 version = "0.0.0"
