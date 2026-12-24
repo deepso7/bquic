@@ -311,7 +311,7 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
     // Without a length, which only the last frame of a packet can do without.
     let header = 1 + varint_field_len(stream.id) + (if start > 0 { varint_field_len(start) } else { 0 })
     let max = room - c.work.frames.len() - header
-    let is_new = c.streams.slots[i].send.data.again.is_empty()
+    let is_new = c.streams.slots[i].send.data.again.count == 0
     if is_new { max = std.num.min<u64>(max, send_credit(c.streams)) }
     let range = take_to_send(mut c.streams.slots[i].send.data, max) ?? ByteRange { start, end: start }
     let len = range.end - range.start

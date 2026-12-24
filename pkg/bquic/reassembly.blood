@@ -16,8 +16,10 @@ priv struct Reassembly {
     pub limit: u64
     /// Starts at the first byte not read yet.
     priv ring: ByteRing = ByteRing {}
-    /// Everything received, including what was read.
-    priv have: Vec<ByteRange> = []
+    /// Everything up to here has come.
+    priv ready: u64 = 0
+    /// What came after that, behind gaps.
+    priv have: RangeSet = RangeSet {}
 }
 
 /// Takes in data, which may repeat or overlap what came before. It must end by 2^62 - 1, as
@@ -27,19 +29,16 @@ priv fn add_received_data(mut r: Reassembly, offset: u64, data: [u8]) fails { Re
     let start = std.num.max<u64>(offset, r.ring.start)
     if start >= end { return }
     if end - r.ring.start > r.limit { fail ReassemblyFull {} }
-    add_range(mut r.have, ByteRange { start, end })
+    if start > r.ready { add_range(mut r.have, ByteRange { start, end }) } else if end > r.ready { r.ready = take_joined(mut r.have, end) }
     // Without this, single bytes with gaps between them would take 16 times their size. Full
     // packets can't get near it, even if every other one is lost.
-    if r.have.len() > 64 + r.limit / 1024 { fail ReassemblyFull {} }
+    if r.have.count > 64 + r.limit / 1024 { fail ReassemblyFull {} }
     extend_ring(mut r.ring, end)
     write_ring(mut r.ring, start, data[start - offset..])
 }
 
 /// How many bytes can be read now.
-priv fn readable_len(r: Reassembly) -> u64 {
-    if r.have.is_empty() || r.have[0].start > r.ring.start { return 0 }
-    r.have[0].end - r.ring.start
-}
+priv fn readable_len(r: Reassembly) -> u64 { r.ready - r.ring.start }
 
 /// Moves up to `max` bytes, in order, to the end of `out`. Returns how many.
 priv fn read_in_order(mut r: Reassembly, mut out: std.bytes.Bytes, max: u64) -> u64 {

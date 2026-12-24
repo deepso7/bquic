@@ -1,6 +1,4 @@
 /// Sets of byte ranges, and a ring that holds the bytes. CRYPTO data and streams use them.
-///
-/// A set is a `Vec` of ranges, lowest first, that neither overlap nor touch.
 namespace bquic
 
 /// Bytes of a stream, from offset `start` up to but not including `end`.
@@ -10,38 +8,171 @@ priv struct ByteRange {
     pub end: u64
 }
 
+/// The most ranges in a chunk of a `RangeSet`.
+priv const CHUNK_RANGES: u64 = 128
+
+/// Ranges that neither overlap nor touch, lowest first. They are kept in chunks, so that a change moves few of
+/// the others: a peer can leave thousands of gaps, and then send something for the lowest again and again.
+priv struct RangeSet {
+    /// None is empty, unless it is the only one. Two neighbours hold more than half a chunk together.
+    priv chunks: Vec<Vec<ByteRange>> = []
+    /// How many ranges there are.
+    pub count: u64 = 0
+}
+
+/// Where a range is. `at` may be the length of the chunk: that is the start of the next one.
+@derive(Copy)
+priv struct RangePlace {
+    priv chunk: u64
+    priv at: u64
+}
+
+/// The range at a place, if it isn't the end.
+priv fn range_at(set: RangeSet, p: RangePlace) -> Option<ByteRange> {
+    if p.chunk >= set.chunks.len() { return .None }
+    if p.at < set.chunks[p.chunk].len() { return .Some(set.chunks[p.chunk][p.at]) }
+    if p.chunk + 1 < set.chunks.len() { .Some(set.chunks[p.chunk + 1][0]) } else { .None }
+}
+
+/// The place of the first range that ends at `offset` or later.
+priv fn find_range(set: RangeSet, offset: u64) -> RangePlace {
+    if set.count == 0 { return RangePlace { chunk: 0, at: 0 } }
+    // The first chunk whose last range does, or else the last one.
+    let from: u64 = 0
+    let to = set.chunks.len() - 1
+    while from < to {
+        let middle = (from + to) / 2
+        if set.chunks[middle][set.chunks[middle].len() - 1].end < offset { from = middle + 1 } else { to = middle }
+    }
+    let chunk = from
+    from = 0
+    to = set.chunks[chunk].len()
+    while from < to {
+        let middle = (from + to) / 2
+        if set.chunks[chunk][middle].end < offset { from = middle + 1 } else { to = middle }
+    }
+    RangePlace { chunk, at: from }
+}
+
+/// The lowest range that has a byte at `offset` or later.
+priv fn next_range(set: RangeSet, offset: u64) -> Option<ByteRange> {
+    if set.count == 0 { return .None }
+    range_at(set, find_range(set, offset + 1))
+}
+
 /// Adds the bytes of `r`.
-priv fn add_range(mut set: Vec<ByteRange>, r: ByteRange) {
+priv fn add_range(mut set: RangeSet, r: ByteRange) {
     if r.start >= r.end { return }
-    // It joins the ranges in `from..to`, which overlap or touch it.
-    let to = set.len()
-    while to > 0 && set[to - 1].start > r.end { to -= 1 }
-    let from = to
-    while from > 0 && set[from - 1].end >= r.start { from -= 1 }
-    if from == to {
-        set.insert_copy(from, r) ?? ()
+    // Mostly it just goes on where the last one ends.
+    if set.count > 0 {
+        let chunk = set.chunks.len() - 1
+        let last = set.chunks[chunk].len() - 1
+        if set.chunks[chunk][last].end == r.start {
+            set.chunks[chunk][last].end = r.end
+            return
+        }
+    }
+    let p = find_range(set, r.start)
+    let .Some(found) = range_at(set, p) else { return insert_range(mut set, p, r) }
+    if found.start > r.end { return insert_range(mut set, p, r) }
+    // They overlap or touch, and so may others after it.
+    let start = std.num.min<u64>(found.start, r.start)
+    if found.end >= r.end {
+        set.chunks[p.chunk][p.at].start = start
         return
     }
-    set[from] = ByteRange { start: std.num.min<u64>(set[from].start, r.start), end: std.num.max<u64>(set[to - 1].end, r.end) }
-    set.copy_within(from + 1, to, set.len() - to)
-    set.truncate(set.len() - (to - from - 1))
+    let after = RangePlace { chunk: p.chunk, at: p.at + 1 }
+    drop_ranges(mut set, after, r.end)
+    let end = r.end
+    if range_at(set, after) is .Some(next) && next.start <= r.end {
+        end = next.end
+        drop_ranges(mut set, after, end)
+    }
+    set.chunks[p.chunk][p.at] = ByteRange { start, end }
+    join_chunks(mut set, p.chunk)
 }
 
 /// Removes the bytes of `r`.
-priv fn remove_range(mut set: Vec<ByteRange>, r: ByteRange) {
-    if r.start >= r.end { return }
-    // It overlaps the ranges in `from..to`.
-    let to = set.len()
-    while to > 0 && set[to - 1].start >= r.end { to -= 1 }
-    let from = to
-    while from > 0 && set[from - 1].end > r.start { from -= 1 }
-    if from == to { return }
-    let below = ByteRange { start: set[from].start, end: r.start }
-    let above = ByteRange { start: r.end, end: set[to - 1].end }
-    set.copy_within(from, to, set.len() - to)
-    set.truncate(set.len() - (to - from))
-    if above.start < above.end { set.insert_copy(from, above) ?? () }
-    if below.start < below.end { set.insert_copy(from, below) ?? () }
+priv fn remove_range(mut set: RangeSet, r: ByteRange) {
+    if r.start >= r.end || set.count == 0 { return }
+    let p = find_range(set, r.start + 1)
+    let .Some(found) = range_at(set, p) else { return }
+    if found.start < r.start {
+        set.chunks[p.chunk][p.at].end = std.num.min<u64>(found.end, r.start)
+        p.at += 1
+        if found.end > r.end { return insert_range(mut set, p, ByteRange { start: r.end, end: found.end }) }
+    }
+    drop_ranges(mut set, p, r.end)
+    // Of the next one the start may have to go.
+    if range_at(set, p) is .Some(next) && next.start < r.end {
+        let q = if p.at < set.chunks[p.chunk].len() { p } else { RangePlace { chunk: p.chunk + 1, at: 0 } }
+        set.chunks[q.chunk][q.at].start = r.end
+    }
+    join_chunks(mut set, p.chunk)
+}
+
+/// Takes out what goes on from `end`, up to which everything is there, or lies below it. Returns the new end.
+priv fn take_joined(mut set: RangeSet, end: u64) -> u64 {
+    if set.count == 0 { return end }
+    remove_range(mut set, ByteRange { start: 0, end })
+    let .Some(next) = next_range(set, 0) else { return end }
+    if next.start > end { return end }
+    remove_range(mut set, next)
+    next.end
+}
+
+/// Puts a range that touches no other in its place.
+priv fn insert_range(mut set: RangeSet, place: RangePlace, r: ByteRange) {
+    let p = place
+    if set.chunks.is_empty() { set.chunks.push([]) }
+    if set.chunks[p.chunk].len() == CHUNK_RANGES {
+        let half = CHUNK_RANGES / 2
+        let upper = set.chunks[p.chunk].slice(half, CHUNK_RANGES)
+        set.chunks[p.chunk].truncate(half)
+        set.chunks.insert(p.chunk + 1, move upper) ?? ()
+        if p.at > half { p = RangePlace { chunk: p.chunk + 1, at: p.at - half } }
+    }
+    set.chunks[p.chunk].insert_copy(p.at, r) ?? ()
+    set.count += 1
+}
+
+/// Drops the ranges from `p` on that end by `end`. `join_chunks` must follow.
+priv fn drop_ranges(mut set: RangeSet, p: RangePlace, end: u64) {
+    if p.chunk >= set.chunks.len() { return }
+    drop_in_chunk(mut set, p, end)
+    // Only if nothing is left there can it go on in the next.
+    if set.chunks[p.chunk].len() > p.at { return }
+    let next = p.chunk + 1
+    while next < set.chunks.len() {
+        let len = set.chunks[next].len()
+        if set.chunks[next][len - 1].end > end { return drop_in_chunk(mut set, RangePlace { chunk: next, at: 0 }, end) }
+        set.count -= len
+        let _ = set.chunks.try_remove(next)
+    }
+}
+
+/// The same within one chunk.
+priv fn drop_in_chunk(mut set: RangeSet, p: RangePlace, end: u64) {
+    let len = set.chunks[p.chunk].len()
+    let to = p.at
+    while to < len && set.chunks[p.chunk][to].end <= end { to += 1 }
+    if to == p.at { return }
+    set.chunks[p.chunk].copy_within(p.at, to, len - to)
+    set.chunks[p.chunk].truncate(len - (to - p.at))
+    set.count -= to - p.at
+}
+
+/// Joins chunk `i` and the one after it with their neighbours, where two have become small or one is empty.
+priv fn join_chunks(mut set: RangeSet, i: u64) {
+    // The last pair first, since that leaves the others where they are.
+    for first in [i + 1, i, i.saturating_sub(1)] {
+        if first + 1 >= set.chunks.len() { continue }
+        let below = set.chunks[first].len()
+        let above = set.chunks[first + 1].len()
+        if below > 0 && above > 0 && below + above > CHUNK_RANGES / 2 { continue }
+        let .Some(upper) = set.chunks.try_remove(first + 1) else { continue }
+        set.chunks[first].append_copy(upper)
+    }
 }
 
 /// The smallest ring that is allocated.

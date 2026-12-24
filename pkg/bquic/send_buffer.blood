@@ -14,9 +14,9 @@ priv struct SendBuffer {
     /// Where new data must stop for now. Data can wait past it.
     pub limit: u64 = std.u64.MAX
     /// What to send again.
-    priv again: Vec<ByteRange> = []
+    priv again: RangeSet = RangeSet {}
     /// What was acknowledged after `ring.start`.
-    priv acked: Vec<ByteRange> = []
+    priv acked: RangeSet = RangeSet {}
 }
 
 /// Adds data to the end.
@@ -27,21 +27,20 @@ priv fn queue_data(mut b: SendBuffer, data: [u8]) {
 }
 
 /// Whether there is anything to send.
-priv fn has_data_to_send(b: SendBuffer) -> bool { !b.again.is_empty() || b.next < std.num.min<u64>(b.ring.end, b.limit) }
+priv fn has_data_to_send(b: SendBuffer) -> bool { b.again.count > 0 || b.next < std.num.min<u64>(b.ring.end, b.limit) }
 
 /// Where the next range to send starts.
-priv fn next_to_send(b: SendBuffer) -> u64 { if b.again.is_empty() { b.next } else { b.again[0].start } }
+priv fn next_to_send(b: SendBuffer) -> u64 { if next_range(b.again, 0) is .Some(r) { r.start } else { b.next } }
 
 /// Takes the next range to send, up to `max` bytes: first what must be sent again, then new data.
 /// `.None` if there is nothing to send or `max` is 0.
 priv fn take_to_send(mut b: SendBuffer, max: u64) -> Option<ByteRange> {
     if max == 0 || !has_data_to_send(b) { return .None }
-    if b.again.is_empty() {
+    let .Some(r) = next_range(b.again, 0) else {
         let start = b.next
         b.next += std.num.min<u64>(max, std.num.min<u64>(b.ring.end, b.limit) - start)
         return .Some(ByteRange { start, end: b.next })
     }
-    let r = b.again[0]
     if r.end - r.start > max { r.end = r.start + max }
     remove_range(mut b.again, r)
     .Some(r)
@@ -51,19 +50,19 @@ priv fn take_to_send(mut b: SendBuffer, max: u64) -> Option<ByteRange> {
 priv fn data_acked(mut b: SendBuffer, r: ByteRange) {
     remove_range(mut b.again, r)
     if r.start >= r.end || r.end <= b.ring.start { return }
-    add_range(mut b.acked, r)
-    if b.acked[0].start <= b.ring.start {
-        b.ring.start = b.acked[0].end
-        let _ = b.acked.try_remove(0)
-    }
+    if r.start > b.ring.start { return add_range(mut b.acked, r) }
+    // Mostly they come in order, and nothing was acknowledged behind this.
+    b.ring.start = take_joined(mut b.acked, r.end)
 }
 
 /// Queues whatever of `r` isn't acknowledged. `r` was sent, and is lost or goes into a probe.
 priv fn send_again(mut b: SendBuffer, r: ByteRange) {
     add_range(mut b.again, r)
     remove_range(mut b.again, ByteRange { start: 0, end: b.ring.start })
-    for a in b.acked {
-        if a.start < r.end && a.end > r.start { remove_range(mut b.again, a) }
+    let at = r.start
+    while next_range(b.acked, at) is .Some(a) && a.start < r.end {
+        remove_range(mut b.again, a)
+        at = a.end
     }
 }
 
