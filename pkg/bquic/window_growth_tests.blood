@@ -75,7 +75,7 @@ test "connections share what they may grow, and give it back" {
         least = std.num.min<u64>(least, n.server.growth_left)
     }
     assert is_settled(n) && n.faults == [] && least == 0
-    for k in 0..3 { n.guests[k].c.close(0, "", at_ms(n.ms)) }
+    for k in 0..3 { n.guests[k].c.disconnect(0, "", at_ms(n.ms)) }
     while n.server.connection_count() > 0 && step(mut no_chance(), mut n) { while n.server.event() is .Some(_) {} }
     assert n.server.connection_count() == 0 && n.server.growth_left == 150_000
 }

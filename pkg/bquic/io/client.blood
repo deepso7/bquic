@@ -39,31 +39,10 @@ namespace bquic.io
 /// `close`.
 pub linear struct Client {
     priv driver: Driver<bquic.Connection>
-    /// `Config.timeout`.
+    /// `ClientConfig.timeout`.
     priv timeout: std.time.Duration
     /// Whether the application is owed `StreamsAvailable`, by `dir_index`. `request` wants some for itself.
     priv refused: [bool; 2] = [false, false]
-}
-
-/// How a connection is doing.
-@derive(Copy, Eq, Show)
-pub struct Stats {
-    /// Datagrams that went out, or failed to, and that came in.
-    pub sent: u64
-    pub received: u64
-    /// Bytes that were sent and are neither acknowledged nor lost.
-    pub in_flight: u64
-    /// Whether the handshake is confirmed (RFC 9001 section 4.1.2).
-    pub confirmed: bool
-    /// How often both sides have changed to new keys.
-    pub key_updates: u64
-    /// The size of a full datagram, which grows once a probe has shown that the path carries more.
-    pub datagram_size: u64
-}
-
-priv fn stats_of(c: bquic.Connection) -> Stats {
-    let (sent, received) = c.datagrams()
-    Stats { sent, received, in_flight: c.in_flight(), confirmed: c.is_confirmed(), key_updates: c.key_updates(), datagram_size: c.datagram_size() }
 }
 
 priv fn on_client(stream: bquic.Stream) -> Stream { Stream { connection: bquic.ONLY_CONNECTION, stream } }
@@ -166,7 +145,7 @@ pub fn Client.stop(mut c: Client, s: Stream, code: u64) requires code <= bquic.M
 /// Gives up both directions: `reset` and `stop`.
 pub fn Client.abandon(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { c.driver.engine.abandon(s.stream, code) }
 
-/// The protocol that was agreed, one of `Config.alpn`.
+/// The protocol that was agreed, one of `ClientConfig.alpn`.
 pub fn Client.alpn(c: Client) -> str { if c.driver.engine.peer() is .Some(p) { p.alpn.clone() } else { "" } }
 
 /// What the handshake agreed and proved about the server.
@@ -179,7 +158,7 @@ pub fn Client.peer_address(c: Client) -> std.sys.SocketAddr { c.driver.engine.pe
 pub fn Client.tuning(c: Client) -> Tuning { c.driver.socket.tuning }
 
 /// How the connection is doing.
-pub fn Client.stats(c: Client) -> Stats { stats_of(c.driver.engine) }
+pub fn Client.stats(c: Client) -> bquic.Stats { c.driver.engine.stats() }
 
 /// Has the server acknowledge something, which puts off the idle timeout on both sides.
 pub fn Client.ping(mut c: Client) { c.driver.engine.ping() }
@@ -198,7 +177,7 @@ pub fn Client.waker(mut c: Client) -> std.sys.Waker fails { Error } {
 /// Closes the connection with a code and a reason of the application's. `next` then returns `Closed`.
 /// What wasn't delivered may be lost.
 pub fn Client.disconnect(mut c: Client, code: u64, reason: str) needs { std.sys.Net, std.sys.Clock } requires code <= bquic.MAX_VARINT {
-    c.driver.engine.close(code, reason, instant())
+    c.driver.engine.disconnect(code, reason, instant())
     let _ = send_batches(mut c.driver) ?? false
 }
 

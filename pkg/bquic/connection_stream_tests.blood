@@ -587,7 +587,7 @@ test "a server that opens, resets and blocks streams for ever takes no more memo
     assert !(p.client.phase is .Closing(_)) && p.client.streams.kinds[3].opened > 500
     assert p.client.streams.slots.len() <= 8 && event_count(p.client.events) == 0 && ready_stream(p.client.streams) is .None
     // As much as may be in flight.
-    assert p.client.in_flight() <= p.client.recovery.window.size && queue_len(p.client.recovery.spaces[2].packets) < 2000
+    assert p.client.stats().in_flight <= p.client.recovery.window.size && queue_len(p.client.recovery.spaces[2].packets) < 2000
 }
 
 test "limits are raised in steps, but at once for a server that has run out" {
@@ -661,7 +661,7 @@ test "a probe carries data even if as much as allowed is in flight" {
     // All of it is lost.
     p.client.transmit(mut batch, at_ms(1000))
     p.client.sent(mut batch, batch.items.len(), at_ms(1000))
-    assert p.client.in_flight() > p.client.recovery.window.size - BASE_DATAGRAM && !p.client.transmit(mut batch, at_ms(1001))
+    assert p.client.stats().in_flight > p.client.recovery.window.size - BASE_DATAGRAM && !p.client.transmit(mut batch, at_ms(1001))
     p.client.expire(p.client.deadline() ?? fail NotFound {})
     pass_on(mut p.client, mut p.server, 2000)?
     assert p.server.streams.all.len() == 1 && p.server.streams.all[0].got > 1000
@@ -796,7 +796,7 @@ test "until the handshake is confirmed, stream data leaves room for Handshake da
     let batch = Batch.new()
     assert c.transmit(mut batch, at_ms(40))
     c.sent(mut batch, batch.items.len(), at_ms(40))
-    assert !c.is_confirmed() && c.streams.sent > 5000 && c.in_flight() + 2 * BASE_DATAGRAM <= 10 * BASE_DATAGRAM
+    assert !c.stats().confirmed && c.streams.sent > 5000 && c.stats().in_flight + 2 * BASE_DATAGRAM <= 10 * BASE_DATAGRAM
 }
 
 test "a steady transfer allocates nothing once warm, and copies no data into packets" {
@@ -866,7 +866,7 @@ test "nothing is lost by closing once all is delivered" {
     pass_on(mut p.client, mut p.server, 1000)?
     acknowledge_all(mut p)?
     // Nothing is in flight, but the last three bytes wait for credit.
-    assert p.client.in_flight() == 0 && !p.client.is_all_delivered() && p.client.has_unsent(s)
+    assert p.client.stats().in_flight == 0 && !p.client.is_all_delivered() && p.client.has_unsent(s)
     tell_frames(mut p, [.MaxStreamData { stream: s, max: 8 }])?
     pass_on(mut p.client, mut p.server, 1000)?
     assert !p.client.has_unsent(s) && !p.client.is_all_delivered()

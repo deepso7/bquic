@@ -120,13 +120,13 @@ priv fn odd_turn(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestSe
         }
         c.sent(mut unsent, 0, now)
         let was_empty = unsent.items.is_empty()
-        let before = c.in_flight()
+        let before = c.stats().in_flight
         let any = c.transmit(mut unsent, now)
-        let added = c.in_flight() - std.num.min<u64>(before, c.in_flight())
+        let added = c.stats().in_flight - std.num.min<u64>(before, c.stats().in_flight)
         if added > c.recovery.window.size.saturating_sub(before) + 2 * c.recovery.window.datagram { blame(mut w, "more than the window allows") }
         if !any {
             if is_late(c, now) { blame(mut w, "a deadline in the past after a turn") }
-            let is_stuck = has_eliciting_to_send(c, 2) && c.in_flight() == 0 && pacing_deadline(c) is .None
+            let is_stuck = has_eliciting_to_send(c, 2) && c.stats().in_flight == 0 && pacing_deadline(c) is .None
             if is_stuck { blame(mut w, "something to send, but nothing to wait for") }
             break
         }
@@ -534,9 +534,9 @@ priv fn odd_rests(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestS
         odd_turn(mut t, mut w, mut c, mut s, mut f, mut unsent, ms, false)
         foe_acks(mut t, mut c, mut s, ms, true)?
         if !w.faults.is_empty() { return }
-        if c.in_flight() == 0 && !has_eliciting_to_send(c, 2) && unsent.items.is_empty() { return check_agreement(mut w, c, s, f, a) }
+        if c.stats().in_flight == 0 && !has_eliciting_to_send(c, 2) && unsent.items.is_empty() { return check_agreement(mut w, c, s, f, a) }
         // `transmit` comes first.
-        if has_eliciting_to_send(c, 2) && c.in_flight() == 0 && pacing_deadline(c) is .None { continue }
+        if has_eliciting_to_send(c, 2) && c.stats().in_flight == 0 && pacing_deadline(c) is .None { continue }
         if c.deadline() is .Some(at) { ms = std.num.max<u64>(ms, ms_until(at)) }
     }
     blame(mut w, "never comes to rest")
@@ -655,7 +655,7 @@ priv fn odd_ends(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestSe
         if !w.faults.is_empty() { return }
         let open: u64 = 0
         for kind in c.streams.kinds { open += open_count(kind) }
-        if open == 0 && c.in_flight() == 0 && !has_eliciting_to_send(c, 2) && unsent.items.is_empty() { return odd_judges(mut w, c, s, f, a) }
+        if open == 0 && c.stats().in_flight == 0 && !has_eliciting_to_send(c, 2) && unsent.items.is_empty() { return odd_judges(mut w, c, s, f, a) }
         ms += 5
         if round % 8 == 7 && c.deadline() is .Some(at) { ms = std.num.max<u64>(ms, std.num.min<u64>(ms_until(at), ms + 20_000)) }
     }
@@ -665,7 +665,7 @@ priv fn odd_ends(mut t: std.Tape, mut w: Watch, mut c: Connection, mut s: TestSe
 /// The application closes, but goes on as if it hadn't.
 priv fn odd_closes(mut t: std.Tape, mut w: Watch, mut c: Connection, f: Foe, mut a: OddApp, mut unsent: Batch, ms: u64) {
     while odd_event(mut t, mut w, mut a, mut c) is .Some(_) {}
-    c.close(1, "enough", at_ms(ms))
+    c.disconnect(1, "enough", at_ms(ms))
     if all_events(mut c) != [.Closed(.Local)] { blame(mut w, "closed otherwise") }
     for _ in 0..20 { odd_acts(mut t, mut w, mut a, mut c, f) }
     c.sent(mut unsent, 0, at_ms(ms))

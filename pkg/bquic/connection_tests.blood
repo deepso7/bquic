@@ -702,7 +702,7 @@ test "a PING reaches the server and is acknowledged" {
     p.client.ping()
     let .Some(done) = run_network(mut no_chance(), mut p.client, mut p.server, Weather { drop_nth: .Some(0) }, 1000) else { fail NotFound {} }
     assert [f.frame for f in p.server.frames] == [Frame.Ping]
-    assert p.client.in_flight() == 0 && done.events.is_empty()
+    assert p.client.stats().in_flight == 0 && done.events.is_empty()
 }
 
 /// What a Stateless Reset looks like.
@@ -747,7 +747,7 @@ test "nothing leaves once the server has closed, not even what was waiting" {
     assert batch.items.is_empty() && !p.client.transmit(mut batch, at_ms(1500))
     // Late packets change nothing, and it is over after three probe timeouts: the RTT is 40 ms.
     tell(mut p, 1501, b"\x01")?
-    p.client.close(1, "", at_ms(1501))
+    p.client.disconnect(1, "", at_ms(1501))
     assert !p.client.transmit(mut batch, at_ms(1501)) && p.client.event() is .None
     let .Some(until) = p.client.deadline() else { fail NotFound {} }
     assert until > at_ms(1500 + 3 * 65) && until < at_ms(1500 + 3 * 200)
@@ -804,7 +804,7 @@ test "closing replaces what was waiting, and answers late packets less and less"
     p.client.ping()
     let batch = Batch.new()
     assert p.client.transmit(mut batch, at_ms(1000))
-    p.client.close(7, "done", at_ms(1000))
+    p.client.disconnect(7, "done", at_ms(1000))
     p.client.sent(mut batch, 0, at_ms(1000))
     assert batch.items.is_empty()
     assert pass_on(mut p.client, mut p.server, 1000)?.len() == 1
@@ -827,7 +827,7 @@ test "closing replaces what was waiting, and answers late packets less and less"
 test "a close still waiting when the connection is over never leaves" {
     let p = confirmed_pair()?
     defer wipe_pair(move p)
-    p.client.close(7, "done", at_ms(1000))
+    p.client.disconnect(7, "done", at_ms(1000))
     let batch = Batch.new()
     assert p.client.transmit(mut batch, at_ms(1000))
     let .Some(end) = p.client.deadline() else { fail NotFound {} }
@@ -841,7 +841,7 @@ test "an application's close during the handshake says nothing about the applica
     // Before anything was sent there is nobody to tell.
     let c = test_client(30_000)?
     defer c.wipe()
-    c.close(7, "secret", at_ms(0))
+    c.disconnect(7, "secret", at_ms(0))
     assert c.event() == .Some(.Closed(.Local)) && !c.transmit(mut Batch.new(), at_ms(0)) && c.deadline() is .None
 
     // How much of the first flight has arrived, and where the close goes.
@@ -853,7 +853,7 @@ test "an application's close during the handshake says nothing about the applica
         defer wipe_server(move s)
         let flight = first_flight(mut c, mut s)?
         for n in 0..std.num.min<u64>(arrived, flight.len()) { c.receive(mut one_datagram(flight[n]), at_ms(40)) }
-        c.close(7, "secret", at_ms(40))
+        c.disconnect(7, "secret", at_ms(40))
         let sizes = pass_on(mut c, mut s, 40)?
         assert sizes.len() == 1 && (arrived > 0 || sizes[0] == 1200)
         assert [f.space for f in s.frames] == spaces

@@ -161,7 +161,7 @@ priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sy
 /// Serves a new client. Returns what that had in the end, and the size of the server's datagrams.
 priv fn exchange(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, SocketOptions } {
-    let address = to.with_port(server.address().port())
+    let address = to.with_port(server.local_address().port())
     let reached = Reached {}
     let size: u64 = 0
     scope {
@@ -226,7 +226,7 @@ test "every socket gets what this system has" {
             // The functions that programs call.
             let server = listen(at, server_config()?)?
             defer server.close()
-            let address = server.address()
+            let address = server.local_address()
             assert is_well_set(server.driver.socket, at.is_v4())
             let t = server.tuning()
             assert t.is_unsplit && t.receive_buffer >= receive && t.send_buffer >= send

@@ -1,8 +1,8 @@
 /// The client against the scripted server across a simulated network, where every datagram takes 20 ms.
 namespace bquic.io
 
-priv fn usual_config() -> Config fails { bquic.tls.PlanFailed } {
-    Config { alpn: ["echo"], roots: .Some(bquic.tls.trusted_roots()?), timeout: std.time.seconds(5) }
+priv fn usual_config() -> ClientConfig fails { bquic.tls.PlanFailed } {
+    ClientConfig { alpn: ["echo"], roots: .Some(bquic.tls.trusted_roots()?), timeout: std.time.seconds(5) }
 }
 
 /// A client of a server that does this.
@@ -48,7 +48,7 @@ test "a request gets its reply, and closing says goodbye" {
         // Nothing about the requests is left for the application.
         assert failure(try c.next_within(std.time.millis(200))) == .Some(.Timeout)
         let stats = c.stats()
-        assert stats.confirmed && stats.in_flight == 0 && stats.sent == Peer.seen().arrived
+        assert stats.confirmed && stats.in_flight == 0 && stats.datagrams_sent == Peer.seen().arrived
     } }
 }
 

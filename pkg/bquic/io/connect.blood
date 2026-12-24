@@ -2,7 +2,7 @@
 namespace bquic.io
 
 /// How to connect.
-pub struct Config {
+pub struct ClientConfig {
     /// Application protocols, most preferred first. There must be at least one.
     pub alpn: Vec<str>
     /// The certificates that the server's must lead to. `.None` takes the system's.
@@ -23,16 +23,16 @@ priv const HEAD_START_NS: u64 = 1_000_000_000
 
 /// Connects to `address`, such as `example.com:443`, `192.0.2.1:443` or `[2001:db8::1]:443`. It returns
 /// once the server has proved that it has a certificate for that name or IP address, from an issuer that
-/// `Config.roots` trusts.
+/// `ClientConfig.roots` trusts.
 ///
 /// If the name has several addresses, they are tried in turn, taking IPv6 and IPv4 alternately. One that
 /// refuses is dropped at once. One that doesn't answer gets a second, and once all had a turn, two, and
-/// so on until `Config.timeout`. The first server to answer decides: if its certificate is wrong, no
+/// so on until `ClientConfig.timeout`. The first server to answer decides: if its certificate is wrong, no
 /// other is asked.
 ///
 /// The system's resolver can't be interrupted, so a slow one can make this take longer than it should.
 /// `connect_addr` does without it.
-pub fn connect(address: str, move config: Config) -> Client
+pub fn connect(address: str, move config: ClientConfig) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
     let until = time_limit(config.timeout)
@@ -53,7 +53,7 @@ pub fn connect(address: str, move config: Config) -> Client
 
 /// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
 /// address.
-pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: Config) -> Client
+pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: ClientConfig) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
     let until = time_limit(config.timeout)
@@ -106,8 +106,8 @@ priv struct Plan {
     priv max_datagram: u64
 }
 
-priv fn new_plan(name: tls.ServerName, move config: Config) -> Plan needs { std.sys.TlsRoots } fails { Error } {
-    let Config { alpn, roots, timeout, idle_timeout, limits, max_datagram } = config
+priv fn new_plan(name: tls.ServerName, move config: ClientConfig) -> Plan needs { std.sys.TlsRoots } fails { Error } {
+    let ClientConfig { alpn, roots, timeout, idle_timeout, limits, max_datagram } = config
     let roots = match move roots {
         .Some(roots) => roots
         .None => tls.TrustStore.system() catch { error => fail .Roots(error) }
@@ -188,7 +188,7 @@ priv fn new_connection(address: std.sys.SocketAddr, plan: Plan, max_datagram: u6
         limits: plan.limits,
         max_datagram,
     }
-    bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadConfig(error) }
+    bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadClientConfig(error) }
 }
 
 /// Fills `seed` with bytes that nobody can guess.

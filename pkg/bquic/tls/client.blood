@@ -26,7 +26,7 @@ pub struct ClientConfig {
 
 /// A `ClientConfig` no ClientHello can carry.
 @derive(Copy, Eq, Show)
-pub enum BadConfig {
+pub enum BadClientConfig {
     /// `alpn` is empty.
     NoAlpn
     /// A protocol name isn't 1 to 255 bytes, or the list takes over 4096.
@@ -119,7 +119,7 @@ pub linear struct ClientHandshake {
 /// cryptographic random source, used for nothing else and never again. `now` is the wall-clock time
 /// to judge certificates at. A QUIC Retry changes nothing here: the connection sends the same
 /// ClientHello again (RFC 9000 section 17.2.5.3).
-pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> ClientHandshake fails { BadConfig } {
+pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> ClientHandshake fails { BadClientConfig } {
     check_config(config)?
     let ClientConfig { server_name, roots, alpn, transport_parameters } = config
     let encoded = std.bytes.Bytes.new()
@@ -164,7 +164,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     ClientHandshake { slot }
 }
 
-priv fn check_config(config: ClientConfig) fails { BadConfig } {
+priv fn check_config(config: ClientConfig) fails { BadClientConfig } {
     if config.alpn.is_empty() { fail .NoAlpn }
     if !alpn_fits(config.alpn) { fail .BadAlpn }
     if config.server_name is .Dns(name) {

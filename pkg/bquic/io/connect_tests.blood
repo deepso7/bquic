@@ -17,7 +17,7 @@ test "the families take turns, in the resolver's order" {
 }
 
 /// Tries to connect, checks that a failure leaves nothing behind, and returns it.
-priv fn connect_failure(address: str, move config: Config) -> Option<Error>
+priv fn connect_failure(address: str, move config: ClientConfig) -> Option<Error>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native, std.sim.NetCtrl, std.test.Asserts } {
     let made: Result<Client, Error> = try connect(address, move config)
     match move made {
@@ -48,15 +48,15 @@ test "connect says what failed" {
         assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.NotFound("other.test")))
         std.sys.DnsTable.set_error("other.test", .TemporaryFailure("other.test"))
         assert connect_failure("other.test:4433", usual_config()?) == .Some(.Dns(.TemporaryFailure("other.test")))
-        assert connect_failure("example.test:4433", Config { alpn: [], ..usual_config()? }) == .Some(.BadConfig(.Tls(.NoAlpn)))
+        assert connect_failure("example.test:4433", ClientConfig { alpn: [], ..usual_config()? }) == .Some(.BadClientConfig(.Tls(.NoAlpn)))
         let limits = bquic.Limits { send_buffer: 0 }
-        let refused = connect_failure("example.test:4433", Config { limits, ..usual_config()? })
-        assert refused == .Some(.BadConfig(.Limits(.SendBuffer)))
+        let refused = connect_failure("example.test:4433", ClientConfig { limits, ..usual_config()? })
+        assert refused == .Some(.BadClientConfig(.Limits(.SendBuffer)))
         assert "${refused ?? Error.Gone}" == "the configuration can't be used: limits.send_buffer must be at least 1"
 
         // The system has no roots here, and nothing is trusted without them.
         let start = now_ms()
-        assert connect_failure("example.test:4433", Config { alpn: ["echo"] }) is .Some(.Roots(_) | .Tls(_))
+        assert connect_failure("example.test:4433", ClientConfig { alpn: ["echo"] }) is .Some(.Roots(_) | .Tls(_))
 
         // It is itself, but not who we asked for.
         assert connect_failure("127.0.0.1:4433", usual_config()?) is .Some(.Tls(.Certificate { .. }))
@@ -164,7 +164,7 @@ test "an address that stays silent past the idle timeout isn't the end" {
         config.idle_timeout = std.time.seconds(1)
         connect("example.test:4433", move config)?.close()
         // With no other address, that is what went wrong.
-        assert connect_failure("example.test:4434", Config { idle_timeout: std.time.seconds(1), ..usual_config()? }) is .Some(.Timeout | .Closed(_))
+        assert connect_failure("example.test:4434", ClientConfig { idle_timeout: std.time.seconds(1), ..usual_config()? }) is .Some(.Timeout | .Closed(_))
     } }
 }
 

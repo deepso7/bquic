@@ -16,7 +16,7 @@ priv fn client_of(address: std.sys.SocketAddr) -> Client
 }
 
 /// `usual_config`, for tasks, which may fail with one type of error only.
-priv fn client_config() -> Config fails { Error } { usual_config() ?? fail .Cancelled }
+priv fn client_config() -> ClientConfig fails { Error } { usual_config() ?? fail .Cancelled }
 
 /// The echo server in PLAN.md. It stops after `clients` connections have ended.
 priv fn serve_echo(mut server: Server, clients: u64) -> Vec<bquic.CloseCause> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
@@ -70,7 +70,7 @@ test "clients have their data echoed, with IPv4 and IPv6" {
         for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
             let server = listen(address, server_config()?)?
             defer server.close()
-            let at = server.address()
+            let at = server.local_address()
             assert at.port() != 0 && at.ip() == address.ip()
             assert (std.sys.Net.local_port(server.driver.socket.fd) ?? 0) == at.port()
             scope {
@@ -127,7 +127,7 @@ test "a slow reader gets everything, and nobody waits for it" {
     provide { Real } { provide { CertificateClock } {
         let server = local_server()?
         defer server.close()
-        let at = server.address()
+        let at = server.local_address()
         scope {
             let slow = fork { read_slowly(at)? }
             let greedy = fork { ask_for_echoes(at, 3_000_000, 1)? }
@@ -164,18 +164,18 @@ test "what a server knows of a client, and how it closes a connection" {
     provide { Real } { provide { CertificateClock } {
         let server = local_server()?
         defer server.close()
-        let at = server.address()
+        let at = server.local_address()
         scope {
             let client = fork { stay(at)? }
             let first = soon(mut server)
             assert first is .Some(.Connected(_))
             let id = if first is .Some(.Connected(id)) { id } else { bquic.ONLY_CONNECTION }
-            assert server.alpn(id) == "echo" && server.connection_count() == 1
+            assert server.alpn(id) == .Some("echo") && server.connection_count() == 1
             let name: Option<str> = if server.peer(id) is .Some(p) { p.server_name.clone() } else { .None }
             assert name == .Some("example.test")
             let from = server.peer_address(id)
             assert from is .Some(a) && a.ip() == at.ip() && a != at
-            assert server.stats(id) is .Some(stats) && stats.confirmed && stats.sent > 0 && stats.received > 0
+            assert server.stats(id) is .Some(stats) && stats.confirmed && stats.datagrams_sent > 0 && stats.datagrams_received > 0
 
             let s = opened(mut server, id)
             assert s.connection() == id && s.initiator() is .Server && (server.write(s, b"news") ?? 0) == 4
@@ -191,7 +191,7 @@ test "what a server knows of a client, and how it closes a connection" {
             while server.connection_count() > 0 && now_ms() < give_up { let _ = server.next_within(std.time.millis(20)) ?? .None }
             assert server.connection_count() == 0
             assert failure(try server.open(id, .Uni)) == .Some(.Gone) && failure(try server.writable(s)) == .Some(.Gone)
-            assert server.alpn(id) == "" && server.stats(id) is .None && server.peer(id) is .None && server.peer_address(id) is .None
+            assert server.alpn(id) is .None && server.stats(id) is .None && server.peer(id) is .None && server.peer_address(id) is .None
             server.abandon(s, 1)
             server.disconnect(id, 1, "")
         }
@@ -241,7 +241,7 @@ test "cancelling a server's task ends its waits, and shutdown closes all the sam
     provide { Real } { provide { CertificateClock } {
         let server = local_server()?
         defer server.close()
-        let at = server.address()
+        let at = server.local_address()
         assert cancelled_server_call(mut server, false) == .Some(.Cancelled)
         scope {
             let client = fork { freeze(at, 400)? }
@@ -261,7 +261,7 @@ test "shutdown delivers what was written, refuses new clients, and ends the even
     provide { Real } { provide { CertificateClock } {
         let server = local_server()?
         defer server.close()
-        let at = server.address()
+        let at = server.local_address()
         scope {
             let client = fork { stay(at)? }
             let first = soon(mut server)
@@ -297,7 +297,7 @@ test "shutdown gives up on a client that doesn't answer, and lets nobody in mean
     provide { Real } { provide { CertificateClock } {
         let server = local_server()?
         defer server.close()
-        let at = server.address()
+        let at = server.local_address()
         scope {
             let client = fork { freeze(at, 600)? }
             let first = soon(mut server)
@@ -323,7 +323,7 @@ test "a server that can't start says why" {
         assert "${refused ?? Error.Gone}" == "the configuration can't be used: max_handshakes must be at least 1"
         let server = local_server()?
         defer server.close()
-        let taken = server.address()
+        let taken = server.local_address()
         assert server_refusal(taken, server_config()?) == .Some(.Io(std.sys.io_of(std.os.EADDRINUSE, taken.text())))
     } }
 }
@@ -361,7 +361,7 @@ test "a server gets over errors that are about one client, and a socket that is 
             provide { ServerFaults(code, 7, std.sync.Atomic.new(0)) } {
                 let server = local_server()?
                 defer server.close()
-                let at = server.address()
+                let at = server.local_address()
                 scope {
                     let client = fork { ask_for_echoes(at, 100_000, 1)? }
                     assert failure(try serve_echo(mut server, 1)) is .None
@@ -372,7 +372,7 @@ test "a server gets over errors that are about one client, and a socket that is 
         provide { ServerFaults(std.os.EBADF, 1, std.sync.Atomic.new(0)) } {
             let server = local_server()?
             defer server.close()
-            let at = server.address()
+            let at = server.local_address()
             scope {
                 let client = fork { ask_for_echoes(at, 100_000, 1)? }
                 assert failure(try serve_echo(mut server, 1)) is .Some(.Io(e)) && e.kind == std.sys.io_of(std.os.EBADF, "").kind
@@ -387,7 +387,7 @@ test "a server that wants every client to come back with a token serves them, an
         for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
             let server = listen(address, bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"], retry: .Always })?
             defer server.close()
-            let at = server.address()
+            let at = server.local_address()
             assert server.wants_retry() && server.retry_count() == 0
             scope {
                 let a = fork { ask_for_echoes(at, 50_000, 1)? }
@@ -406,7 +406,7 @@ test "a server with a limit for each address refuses one client too many, and co
         for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
             let server = listen(address, bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"], max_connections_per_address: .Some(1) })?
             defer server.close()
-            let at = server.address()
+            let at = server.local_address()
             scope {
                 let first = fork { stay(at)? }
                 let event = soon(mut server)

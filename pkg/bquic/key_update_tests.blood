@@ -31,9 +31,9 @@ test "we update when asked, once the server has acknowledged a packet with the c
     assert p.client.transmit(mut batch, at_ms(1000)) && p.client.updates.sealing == 0
     for d in 0..batch.items.len() { server_receive(mut p.server, datagram_bytes(batch, d), at_ms(1000))? }
     p.client.sent(mut batch, batch.items.len(), at_ms(1000))
-    assert p.client.key_updates() == 0 && p.server.opening == 0 && p.server.frames.any({ f => f.frame is .Ping })
+    assert p.client.stats().key_updates == 0 && p.server.opening == 0 && p.server.frames.any({ f => f.frame is .Ping })
     let ms = round_trip(mut p, 1000)?
-    assert p.client.key_updates() == 1 && p.server.opening == 1 && p.server.sealing == 1
+    assert p.client.stats().key_updates == 1 && p.server.opening == 1 && p.server.sealing == 1
 
     // The next has to wait for three probe timeouts from the ACK on, to the nanosecond.
     p.client.update_keys()
@@ -52,10 +52,10 @@ test "we update when asked, once the server has acknowledged a packet with the c
     for d in 0..batch.items.len() { server_receive(mut p.server, datagram_bytes(batch, d), due)? }
     p.client.sent(mut batch, batch.items.len(), due)
     ms = round_trip(mut p, ms_until(due))?
-    assert p.client.key_updates() == 2 && p.server.opening == 2
+    assert p.client.stats().key_updates == 2 && p.server.opening == 2
     // It was asked for once.
     round_trip(mut p, ms + 5000)?
-    assert p.client.key_updates() == 2
+    assert p.client.stats().key_updates == 2
 }
 
 test "we never start an update before the handshake is confirmed, but follow one" {
@@ -69,7 +69,7 @@ test "we never start an update before the handshake is confirmed, but follow one
     assert p.client.updates.sealing == 0
     server_update(mut p.server)?
     tell(mut p, ms, b"\x01")?
-    assert p.client.updates.sealing == 1 && p.client.key_updates() == 1
+    assert p.client.updates.sealing == 1 && p.client.stats().key_updates == 1
 }
 
 test "a key is replaced halfway to its limit" {
@@ -105,7 +105,7 @@ test "a client that only acknowledges asks for the ACK that lets it update" {
         let .Some(done) = run_network(mut no_chance(), mut p.client, mut p.server, Weather {}, ms) else { fail NotFound {} }
         ms = done.ms
     }
-    assert p.client.key_updates() == 1 && p.client.sealed[2] < 100
+    assert p.client.stats().key_updates == 1 && p.client.sealed[2] < 100
 }
 
 test "packets around the server's update arrive in any order" {
@@ -115,7 +115,7 @@ test "packets around the server's update arrive in any order" {
     // 2 is the first of the new keys, but 3 comes first. 0 and 1 have the old ones, 4 the new ones.
     for (number, generation) in [(n + 3, 1u64), (n + 1, 0), (n + 2, 1), (n + 4, 1), (n, 0)] {
         tell_in(mut p, 1000, generation, number, b"\x01")?
-        assert has_opened(p, number) && p.client.key_updates() == 1
+        assert has_opened(p, number) && p.client.stats().key_updates == 1
     }
     assert p.client.event() is .None && p.client.forged == 0
     // The answer has the new keys, and the server can read it.
@@ -152,11 +152,11 @@ test "both sides can update at once" {
     p.client.transmit(mut batch, at_ms(ms))
     server_update(mut p.server)?
     tell(mut p, ms, b"\x01")?
-    assert p.client.updates.sealing == 1 && p.client.key_updates() == 1
+    assert p.client.updates.sealing == 1 && p.client.stats().key_updates == 1
     for d in 0..batch.items.len() { server_receive(mut p.server, datagram_bytes(batch, d), at_ms(ms))? }
     p.client.sent(mut batch, batch.items.len(), at_ms(ms))
     round_trip(mut p, ms)?
-    assert p.client.key_updates() == 1 && p.server.opening == 1 && p.server.sealing == 1
+    assert p.client.stats().key_updates == 1 && p.server.opening == 1 && p.server.sealing == 1
 }
 
 test "a second update must wait for our ACK of the first" {
@@ -173,7 +173,7 @@ test "a second update must wait for our ACK of the first" {
         if answered { assert p.client.transmit(mut batch, at_ms(1000)) }
         tell_in(mut p, 1001, 2, n + 2, b"\x01")?
         assert p.client.event() == (if answered { .None } else { update_error() })
-        assert p.client.key_updates() == (if answered { 2 } else { 1 })
+        assert p.client.stats().key_updates == (if answered { 2 } else { 1 })
     }
 }
 
@@ -214,7 +214,7 @@ test "a packet with the wrong Key Phase bit changes nothing" {
             let bad = seal_alone(h, b"", p.server.generations[turn].seal, keys.seal_header, b"\x01")?
             let before = p.client.forged
             p.client.receive(mut one_datagram(bad), at_ms(1000))
-            assert p.client.forged == before + 1 && !has_opened(p, at) && p.client.key_updates() == turn
+            assert p.client.forged == before + 1 && !has_opened(p, at) && p.client.stats().key_updates == turn
         }
     }
     assert p.client.event() is .None

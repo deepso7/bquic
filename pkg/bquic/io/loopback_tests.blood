@@ -76,7 +76,7 @@ priv fn size_reached(socket: std.os.Fd, most: u64, least: u64) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error, std.sys.IoError, bquic.tls.PlanFailed } {
     let address = v4().with_port(std.sys.Net.local_port(socket)?)
-    let c = connect_addr(address, "example.test", Config { max_datagram: most, ..usual_config()? })?
+    let c = connect_addr(address, "example.test", ClientConfig { max_datagram: most, ..usual_config()? })?
     defer c.close()
     // Each stream has its own bytes.
     for i in 0..60 {

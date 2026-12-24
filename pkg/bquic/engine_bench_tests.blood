@@ -204,7 +204,7 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
     let data: [u8; 24_000] = [3; 24_000]
     if !upload(mut l, data, 20_000_000) { return 0 }
     // As much as fills sixteen datagrams.
-    let len = 16 * (l.n.guests[0].c.datagram_size() - 35)
+    let len = 16 * (l.n.guests[0].c.stats().datagram_size - 35)
     let s = l.n.guests[0].c.open(.Uni)?
     // The server knows of it, so that all is the same each time.
     l.n.guests[0].c.write(s, data[..1])?
@@ -345,9 +345,9 @@ priv fn handshake_bench(mut b: std.perf.Bencher) -> u64 fails { bquic.tls.PlanFa
         for _ in 0..10 {
             to_server(mut l, 0)
             to_clients(mut l)
-            if l.n.guests[0].c.is_confirmed() { break }
+            if l.n.guests[0].c.stats().confirmed { break }
         }
-        if l.n.guests[0].c.is_confirmed() { made += 1 }
+        if l.n.guests[0].c.stats().confirmed { made += 1 }
         // Both forget it at once.
         while l.n.server.event() is .Some(_) {}
         for i in 0..l.n.server.slots.len() { if !l.n.server.slots[i].connection.is_empty() { remove_connection(mut l.n.server, i) } }
