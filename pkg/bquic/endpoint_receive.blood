@@ -227,7 +227,7 @@ priv fn send_retry(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, 
 priv fn refuse_client(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, error: TransportError) {
     if e.loose.items.len() >= MAX_LOOSE { return }
     let at = e.loose.bytes.len()
-    let keys = initial_keys(.Server, p.dcid)
+    let keys = initial_sealing_keys(p.dcid)
     let writer = PacketWriter {}
     let h = PacketHeader { kind: .Initial, dcid: p.scid, scid: p.dcid, number: 0, number_len: 1 }
     let frames = std.bytes.Bytes.new()

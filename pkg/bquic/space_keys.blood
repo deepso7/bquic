@@ -70,6 +70,14 @@ priv fn wipe_first_keys(move f: FirstKeys) {
     end_header_key(move open_header)
 }
 
+/// A server's Initial keys, for one that only has something to say.
+priv fn initial_sealing_keys(dcid: bquic.tls.ConnectionId) -> SpaceKeys {
+    let secrets = initial_secrets(dcid.view_of())
+    let keys = sealing_keys(secrets.server)
+    wipe_initial_secrets(move secrets)
+    keys
+}
+
 /// Zeroes the keys, if there are any.
 priv fn wipe_keys(move keys: Option<SpaceKeys>) {
     match move keys {
