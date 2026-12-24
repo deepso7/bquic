@@ -70,11 +70,10 @@ priv fn seal_payload(
     mut out: std.bytes.Bytes,
 ) fails { SealError } {
     if number > MAX_VARINT { fail .BadPacketNumber }
-    seal_with(k.suite, k.body[0], number, header, a, b, c, mut out)?
+    seal_with(k.body[0], number, header, a, b, c, mut out)?
 }
 
 priv fn seal_with(
-    suite: tls.CipherSuite,
     body: PacketKeyBody,
     number: u64,
     header: [u8],
@@ -84,7 +83,7 @@ priv fn seal_with(
     mut out: std.bytes.Bytes,
 ) fails { SealError } {
     let nonce = packet_nonce(body.iv, number)
-    let sealed = if suite is .ChaCha20Poly1305Sha256 {
+    let sealed = if body.suite is .ChaCha20Poly1305Sha256 {
         (try std.crypto.chacha20_poly1305_seal_spans(body.chacha, nonce, header, a, b, c, mut out)).is_ok()
     } else {
         (try body.aes.seal_spans(nonce, header, a, b, c, mut out)).is_ok()
@@ -106,11 +105,10 @@ priv fn open_payload(
     mut out: std.bytes.Bytes,
 ) fails { OpenFailed } {
     if number > MAX_VARINT { fail OpenFailed {} }
-    open_with(k.suite, k.body[0], number, header, sealed, mut out)?
+    open_with(k.body[0], number, header, sealed, mut out)?
 }
 
 priv fn open_with(
-    suite: tls.CipherSuite,
     body: PacketKeyBody,
     number: u64,
     header: [u8],
@@ -118,7 +116,7 @@ priv fn open_with(
     mut out: std.bytes.Bytes,
 ) fails { OpenFailed } {
     let nonce = packet_nonce(body.iv, number)
-    let opened = if suite is .ChaCha20Poly1305Sha256 {
+    let opened = if body.suite is .ChaCha20Poly1305Sha256 {
         (try std.crypto.chacha20_poly1305_open(body.chacha, nonce, header, sealed, mut out)).is_ok()
     } else {
         (try body.aes.open(nonce, header, sealed, mut out)).is_ok()

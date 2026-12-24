@@ -116,7 +116,7 @@ priv fn seal_packet(
     let header_len = w.scratch.len()
     batch.bytes.push_bytes(w.scratch)
     // `std` has a fast ChaCha20-Poly1305 for one slice only: 830 ns for 1200 bytes, and 1330 in three.
-    let joins = key.suite is .ChaCha20Poly1305Sha256 && len > frames.len()
+    let joins = key.body[0].suite is .ChaCha20Poly1305Sha256 && len > frames.len()
     if pad > 0 || joins {
         w.scratch.resize(header_len + pad, 0)
         w.scratch.push_bytes(frames)
