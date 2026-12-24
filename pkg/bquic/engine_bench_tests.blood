@@ -82,7 +82,8 @@ priv fn to_clients(mut l: BenchLink) -> u64 {
                 mine.items.push(l.wire.items[d])
                 d += 1
             }
-            l.n.guests[port.to_u64() - 10_000].c.receive(mut mine, now)
+            // Not `receive`, which would leave nothing for the next client.
+            read_arrivals(mut l.n.guests[port.to_u64() - 10_000].c, mut mine, now)
         }
         std.mem.swap(mut mine.bytes, mut l.wire.bytes)
     }
@@ -227,9 +228,8 @@ priv fn one_way_bench(mut b: std.perf.Bencher, receives: bool) -> u64
         let seen = l.n.server.slots[slot].connection[0].seen[2].clone()
         let streams = l.n.server.slots[slot].connection[0].streams.clone()
         while b.step() {
-            l.wire.bytes.clear()
+            l.wire.clear()
             l.wire.bytes.push_bytes(sealed)
-            l.wire.items.clear()
             for d in items { l.wire.items.push(d) }
             l.n.server.slots[slot].connection[0].seen[2] = seen.clone()
             l.n.server.slots[slot].connection[0].streams = streams.clone()
@@ -387,16 +387,14 @@ priv fn first_packet_bench(mut b: std.perf.Bencher, fate: FirstFate, count: u64,
     let sealed = Batch.new()
     for k in 0..count {
         let hello = if fate is .Mistaken { first_packet(Vec.filled(RETRY_ID_LEN, k.to_u8()), Vec.filled(TOKEN_LEN, 7u8)) } else { first_datagrams(k, 0)?[0].clone() }
-        sealed.items.push(Datagram { at: sealed.bytes.len(), len: hello.len(), peer: host(k, 1000) })
-        sealed.bytes.push_bytes(hello)
+        sealed.push(hello, host(k, 1000))
     }
     let wire = Batch.new()
     let out = Batch.new()
     let answers: u64 = 0
     while b.step() {
-        wire.bytes.clear()
+        wire.clear()
         wire.bytes.push_bytes(sealed.bytes)
-        wire.items.clear()
         for d in sealed.items { wire.items.push(d) }
         n.server.receive(mut wire, at_ms(0))
         answers = 0

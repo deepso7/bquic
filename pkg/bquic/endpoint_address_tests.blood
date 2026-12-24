@@ -198,8 +198,7 @@ test "an address that was sent a Retry, or sent only noise, leaves nothing" {
     // A lot at once, so that all are there for a moment.
     let batch = Batch.new()
     for k in 0..60 {
-        batch.items.push(Datagram { at: batch.bytes.len(), len: 1200, peer: host(k % 7, 1000 + k) })
-        batch.bytes.push_bytes(hollow_initial(made_up(k), 1200)?)
+        batch.push(hollow_initial(made_up(k), 1200)?, host(k % 7, 1000 + k))
     }
     idle.server.receive(mut batch, at_ms(0))
     assert idle.server.connection_count() == 0 && idle.server.crowds.is_empty()

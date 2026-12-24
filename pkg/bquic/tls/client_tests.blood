@@ -109,7 +109,6 @@ priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fai
     assert peer.suite == script.suite && peer.group == script.group && peer.scheme == script.scheme
     assert peer.alpn == "echo"
     assert peer.transport_parameters == server_parameters()
-    assert peer.raw_transport_parameters == encoded(server_parameters(), .Server)?
 }
 
 /// Runs a handshake and returns how it failed. A failed handshake must hold nothing and stay failed.

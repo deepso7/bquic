@@ -105,8 +105,7 @@ test "packets that come before their keys are kept, whichever order they come in
         flight.insert(0, forge_packet(mut s, .Application, b"\x01")?) ?? ()
         let batch = Batch.new()
         for d in flight {
-            batch.items.push(Datagram { at: batch.bytes.len(), len: d.len(), peer: server_address() })
-            batch.bytes.push_bytes(d)
+            batch.push(d, server_address())
             if together { continue }
             c.receive(mut batch, at_ms(40))
             batch = Batch.new()

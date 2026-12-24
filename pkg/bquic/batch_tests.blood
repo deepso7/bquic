@@ -1,0 +1,38 @@
+namespace bquic
+
+test "datagrams come out of a batch as they went in, and it can be used again" {
+    let b = Batch.new()
+    for _ in 0..2 {
+        b.push(b"one", client_address(1))
+        b.push(b"", client_address(2))
+        b.push(b"three", client_address(3))
+        assert [d.peer for d in b.items] == [client_address(1), client_address(2), client_address(3)]
+        assert datagram_bytes(b, 0).eq(b"one") && datagram_bytes(b, 1).is_empty() && datagram_bytes(b, 2).eq(b"three")
+        b.clear()
+        assert b.items.is_empty() && b.bytes.is_empty()
+    }
+}
+
+test "what a client or a server has read is gone from the batch, whoever it was for" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let batch = Batch.new()
+    for k in 0..2 {
+        join(mut n, App {}, Limits {}, 0)?
+        let first = Batch.new()
+        n.guests[k].c.transmit(mut first, at_ms(0))
+        n.guests[k].c.sent(mut first, first.items.len(), at_ms(0))
+        for d in first_datagrams(k, 0)? { batch.push(d, n.guests[k].address) }
+    }
+    batch.push(b"nonsense", client_address(9))
+    n.server.receive(mut batch, at_ms(0))
+    // Both were read, though they share the batch.
+    assert batch.items.is_empty() && batch.bytes.is_empty() && n.server.connection_count() == 2
+
+    let answers = Batch.new()
+    assert n.server.transmit(mut answers, at_ms(0))
+    // As the network would have it.
+    for i in 0..answers.items.len() { answers.items[i].peer = server_address() }
+    n.guests[0].c.receive(mut answers, at_ms(0))
+    assert answers.items.is_empty() && answers.bytes.is_empty() && n.guests[0].c.peer_id is .Some(_)
+}

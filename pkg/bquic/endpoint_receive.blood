@@ -19,8 +19,8 @@ priv struct Arrived {
     priv datagram: u64
 }
 
-/// Takes in datagrams, wherever they came from. Header protection is removed in place, so `batch` is of
-/// no use afterwards.
+/// Takes in datagrams, wherever they came from. Header protection is removed in place, so what is left of the
+/// bytes is of no use, and `batch` is empty afterwards.
 pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant) {
     sweep(mut e)
     e.arrived.clear()
@@ -39,7 +39,7 @@ pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant
             k += 1
         }
         std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
-        e.slots[i].connection[0].receive(mut e.group, now)
+        read_arrivals(mut e.slots[i].connection[0], mut e.group, now)
         std.mem.swap(mut e.slots[i].connection[0].work, mut e.work)
         // There was nothing in it that only a client could have made.
         if !is_begun(e.slots[i].connection[0]) {
@@ -49,6 +49,7 @@ pub fn Endpoint.receive(mut e: Endpoint, mut batch: Batch, now: std.time.Instant
         note_touch(mut e, i)
     }
     std.mem.swap(mut e.group.bytes, mut batch.bytes)
+    batch.clear()
 }
 
 /// The slot of the connection that a datagram is for, which can be a new one. If it is for none, answers

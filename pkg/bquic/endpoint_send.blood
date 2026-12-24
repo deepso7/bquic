@@ -15,11 +15,10 @@ pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instan
     if !batch.items.is_empty() { return true }
     sweep(mut e)
     // Those of strangers first, which are few.
-    batch.bytes.clear()
+    batch.clear()
     batch.bytes.push_bytes(e.loose.bytes)
     for d in e.loose.items { batch.items.push(d) }
-    e.loose.bytes.clear()
-    e.loose.items.clear()
+    e.loose.clear()
     e.runs.clear()
     if !batch.items.is_empty() { e.runs.push(Run { of: .None, count: batch.items.len() }) }
 
