@@ -49,7 +49,7 @@ pub linear struct Server {
 pub fn listen(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, Native }
     fails { Error } {
-    provide { SocketOptions.System } { listen_with(address, move config)? }
+    provide { SystemOptions } { listen_with(address, move config)? }
 }
 
 priv fn listen_with(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
@@ -57,17 +57,35 @@ priv fn listen_with(address: std.sys.SocketAddr, move config: bquic.ServerConfig
     fails { Error } {
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
-    // `config` has to be used up in any case.
-    let is_seeded = try fill_seed(mut seed)
-    let wanted = config.max_datagram
-    let engine = bquic.Endpoint.new(move config, seed) catch { error => fail .BadServerConfig(error) }
-    errdefer engine.wipe()
-    is_seeded?
-    let socket = bind_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
-    engine.limit_datagrams(tune_socket(mut socket, address, wanted))
+    let socket = open_listener(address, mut seed) catch { error => {
+        wipe_identities(move config)
+        fail error
+    } }
+    // The engine has to know from the start how large a datagram may be.
+    config.max_datagram = tune_socket(mut socket, address, config.max_datagram)
+    // This wipes the private keys if it fails.
+    let engine = bquic.Endpoint.new(move config, seed) catch { error => {
+        close_socket(move socket)
+        fail .BadServerConfig(error)
+    } }
     add_batch_sockets(mut socket, address, engine.datagram_sizes())
     let port = std.sys.Net.local_port(socket.fd) ?? address.port()
     Server { driver: Driver { socket, engine }, address: address.with_port(port) }
+}
+
+/// All that can go wrong before the engine has the private keys.
+priv fn open_listener(address: std.sys.SocketAddr, mut seed: [u8; 32]) -> Socket needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    fill_seed(mut seed)?
+    bind_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
+}
+
+/// Zeroes the private keys of a configuration that nobody uses.
+priv fn wipe_identities(move config: bquic.ServerConfig) {
+    let bquic.ServerConfig { identities, .. } = config
+    for identity in move identities {
+        let tls.ServerIdentity { key, .. } = identity
+        key.wipe()
+    }
 }
 
 /// Waits for the next event. `.None` means that `shutdown` was called and all has been said.

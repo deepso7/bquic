@@ -218,7 +218,7 @@ priv fn tuning_of_client(address: std.sys.SocketAddr) -> Option<Tuning>
 }
 
 test "every socket gets what this system has" {
-    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+    provide { Real } { provide { SystemOptions, CertificateClock } {
         let plain = std.sys.bind_udp(v4())?
         defer std.sys.Net.close_quiet(move plain)
         let (receive, send) = (buffer_size(plain, std.os.SO_RCVBUF), buffer_size(plain, std.os.SO_SNDBUF))
@@ -250,7 +250,7 @@ test "every socket gets what this system has" {
 }
 
 test "a datagram that is too large for a link isn't sent in pieces" {
-    provide { Real } { provide { SocketOptions.System } {
+    provide { Real } { provide { SystemOptions } {
         let v6 = std.sys.SocketAddr.localhost_v6(0)
         // An IPv6 socket also has peers with IPv4 addresses.
         let mapped = std.sys.SocketAddr.parse("[::ffff:127.0.0.1]:0")?
@@ -273,7 +273,7 @@ priv fn send_long(fd: std.os.Fd, to: std.sys.SocketAddr) -> Result<u64, std.sys.
 }
 
 test "all arrives, over IPv4 and IPv6, in datagrams that grow" {
-    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+    provide { Real } { provide { SystemOptions, CertificateClock } {
         let v6 = std.sys.SocketAddr.localhost_v6(0)
         // Where the server listens, and where its client goes.
         for (at, to) in [(v4(), v4()), (v6, v6), (std.sys.SocketAddr.unspecified(0), v4()), (std.sys.SocketAddr.unspecified_v6(0), v6), (std.sys.SocketAddr.unspecified_v6(0), v4())] {
@@ -286,7 +286,7 @@ test "all arrives, over IPv4 and IPv6, in datagrams that grow" {
 }
 
 test "no datagram is over 1200 bytes where IP may split it, whatever the other side does" {
-    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+    provide { Real } { provide { SystemOptions, CertificateClock } {
         let batches = takes_batches()?
         for at in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
             // Neither side.
@@ -328,7 +328,7 @@ test "no datagram is over 1200 bytes where IP may split it, whatever the other s
 }
 
 test "on Linux an IPv6 socket is only as good as what it does with IPv4 peers" {
-    provide { Real } { provide { SocketOptions.System } {
+    provide { Real } { provide { SystemOptions } {
         provide { Refuses([LINUX_IP_MTU_DISCOVER]) } {
             let server = listen_at(std.sys.SocketAddr.unspecified_v6(0))?
             defer server.close()
@@ -345,7 +345,7 @@ priv layer SmallBatches: SocketOptions needs { SocketOptions } {
 }
 
 test "a socket for batches with less room for what arrives isn't used" {
-    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+    provide { Real } { provide { SystemOptions, CertificateClock } {
         let plain = std.sys.bind_udp(v4())?
         defer std.sys.Net.close_quiet(move plain)
         provide { SmallBatches } {
@@ -360,7 +360,7 @@ test "a socket for batches with less room for what arrives isn't used" {
 }
 
 test "a system that refuses everything has no say in whether it works" {
-    provide { Real } { provide { SocketOptions.System, CertificateClock } {
+    provide { Real } { provide { SystemOptions, CertificateClock } {
         let all: Vec<i32> = [std.os.SO_RCVBUF, std.os.SO_SNDBUF, std.os.SO_REUSEPORT, std.os.UDP_SEGMENT]
         for name in splitting_options() { all.push(name) }
         provide { Refuses(all) } {
@@ -374,7 +374,7 @@ test "a system that refuses everything has no say in whether it works" {
 }
 
 test "both sides send batches where the system can" {
-    provide { Real } { provide { Tally.Live(), SocketOptions.System } { provide { CertificateClock, CountSent } {
+    provide { Real } { provide { Tally.Live(), SystemOptions } { provide { CertificateClock, CountSent } {
         let server = listen_at(v4())?
         defer server.close()
         // If batches of the largest size broke, it would never last.
@@ -389,7 +389,7 @@ test "both sides send batches where the system can" {
 
 test "all arrives if the system turns out not to send batches" {
     for code in [std.os.EINVAL, std.os.EIO, std.os.EMSGSIZE, std.os.ENOBUFS] {
-        provide { Real } { provide { SocketOptions.System, CertificateClock, NoBatches(code) } {
+        provide { Real } { provide { SystemOptions, CertificateClock, NoBatches(code) } {
             let server = listen_at(v4())?
             defer server.close()
             assert exchange(mut server, v4()).0.is_right

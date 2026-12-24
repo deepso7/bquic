@@ -94,7 +94,7 @@ test "datagrams grow on this machine, and those it refuses to send do no harm" {
             let socket = server_socket(v4())?
             defer std.sys.Net.close_quiet(move socket)
             // As the server of a program would have it. Without that a few large datagrams fill it.
-            provide { SocketOptions.System } { request_buffer(socket, std.os.SO_RCVBUF) }
+            provide { SystemOptions } { request_buffer(socket, std.os.SO_RCVBUF) }
             scope {
                 let server = fork { serve_one(socket, bquic.RemotePlan {})? }
                 let size = size_reached(socket, most, least) ?? 0
