@@ -286,6 +286,70 @@ priv fn request_bench(mut b: std.perf.Bencher, clients: u64, open: u64, at_once:
     at_once
 }
 
+/// Clients that are busy in each millisecond of the benchmark below, one request each.
+priv const BUSY_CLIENTS: u64 = 64
+
+/// How many milliseconds later a client acknowledges the answer, if it has said nothing since: `max_ack_delay`.
+priv const ACK_WAIT_MS: u64 = 25
+
+/// Requests of 100 bytes and their answers, with `clients` connected. In each millisecond `BUSY_CLIENTS` of them send
+/// one, and those of `ACK_WAIT_MS` ago an ACK if it is due. All that the server gets comes in one batch, as from a
+/// busy socket, with no two datagrams after each other from the same client. Both ends together.
+priv fn crowd_bench(mut b: std.perf.Bencher, clients: u64) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
+    let l = bench_link(clients, BENCH_LIMITS)?
+    defer wipe_link(move l)
+    let data: [u8; 100] = [7; 100]
+    let arriving = Batch.new()
+    let answered: u64 = 0
+    let turn: u64 = 0
+    while b.step() {
+        l.n.ms += 1
+        let now = at_ms(l.n.ms)
+        for i in 0..BUSY_CLIENTS {
+            if turn >= ACK_WAIT_MS {
+                let late = busy_client(turn - ACK_WAIT_MS, i, clients)
+                if is_late(l.n.guests[late].c, now) { l.n.guests[late].c.expire(now) }
+                gather(mut l, late, mut arriving)
+            }
+        }
+        for i in 0..BUSY_CLIENTS {
+            let k = busy_client(turn, i, clients)
+            let s = l.n.guests[k].c.open(.Bidi) ?? return 0
+            l.n.guests[k].c.write(s, data) ?? return 0
+            l.n.guests[k].c.finish(s)
+            gather(mut l, k, mut arriving)
+        }
+        l.n.server.receive(mut arriving, now)
+        while l.n.server.event() is .Some((id, e)) {
+            if e is .Readable(s) { server_echoes(mut l.n.server, id, s, mut l.buf) }
+        }
+        if l.n.server.deadline() is .Some(at) && at <= now { l.n.server.expire(now) }
+        to_clients(mut l)
+        for i in 0..BUSY_CLIENTS {
+            let k = busy_client(turn, i, clients)
+            let got: u64 = 0
+            while l.n.guests[k].c.event() is .Some(e) {
+                if e is .Readable(s) && drain_stream(mut l.n.guests[k].c, s, mut l.buf, mut got) && got == 100 { answered += 1 }
+            }
+        }
+        turn += 1
+    }
+    // All were answered, each in its own millisecond.
+    if answered == turn * BUSY_CLIENTS { BUSY_CLIENTS } else { 0 }
+}
+
+/// The `i`th client to be busy in a turn. They come around in an order that has nothing to do with that of their slots.
+priv fn busy_client(turn: u64, i: u64, clients: u64) -> u64 { (turn * BUSY_CLIENTS + i) * 7919 % clients }
+
+/// Adds what client `k` has to send to `arriving`.
+priv fn gather(mut l: BenchLink, k: u64, mut arriving: Batch) {
+    let now = at_ms(l.n.ms)
+    while l.n.guests[k].c.transmit(mut l.out, now) {
+        for d in 0..l.out.items.len() { arriving.push(datagram_bytes(l.out, d), l.n.guests[k].address) }
+        l.n.guests[k].c.sent(mut l.out, l.out.items.len(), now)
+    }
+}
+
 /// Has the first client open streams, on each of which a byte arrives and nothing more.
 priv fn open_idle(mut l: BenchLink, count: u64) {
     let got: u64 = 0
@@ -424,6 +488,10 @@ pub fn bench_engine_first_bad_token_x16(mut b: std.perf.Bencher) -> u64 { first_
 pub fn bench_engine_request_x1(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 1) ?? 0 }
 pub fn bench_engine_request_x100(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 0, 100) ?? 0 }
 pub fn bench_engine_request_1000_clients(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1000, 0, 1) ?? 0 }
+/// 64 requests, from as many of the clients.
+pub fn bench_engine_crowd_of_100_x64(mut b: std.perf.Bencher) -> u64 { crowd_bench(mut b, 100) ?? 0 }
+pub fn bench_engine_crowd_of_1000_x64(mut b: std.perf.Bencher) -> u64 { crowd_bench(mut b, 1000) ?? 0 }
+pub fn bench_engine_crowd_of_10000_x64(mut b: std.perf.Bencher) -> u64 { crowd_bench(mut b, 10_000) ?? 0 }
 pub fn bench_engine_request_10000_idle_streams(mut b: std.perf.Bencher) -> u64 { request_bench(mut b, 1, 10_000, 1) ?? 0 }
 pub fn bench_engine_ping_1_idle_stream(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 1, false) ?? 0 }
 pub fn bench_engine_ping_10000_idle_streams(mut b: std.perf.Bencher) -> u64 { ping_bench(mut b, 10_000, false) ?? 0 }
@@ -449,6 +517,7 @@ test "the engine's benchmarks do what they say" {
     assert tries({ mut b => bench_engine_request_x1(mut b) }) == 1
     assert tries({ mut b => bench_engine_request_x100(mut b) }) == 100
     assert tries({ mut b => request_bench(mut b, 20, 100, 1) ?? 0 }) == 1
+    assert tries({ mut b => bench_engine_crowd_of_100_x64(mut b) }) == 64
     assert tries({ mut b => ping_bench(mut b, 100, false) ?? 0 }) > 3
     assert tries({ mut b => ping_bench(mut b, 100, true) ?? 0 }) > 3
 }
