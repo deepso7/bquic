@@ -17,17 +17,24 @@ pub struct BadSecretLength {
 /// The secret one side sends with at one encryption level (RFC 9001 section 5.1).
 pub linear struct TrafficSecret {
     priv suite: tls.CipherSuite
-    /// SHA-256 suites use the first 32 bytes.
-    priv bytes: std.crypto.Secret<[u8; 48]>
+    /// One, of which SHA-256 suites use the first 32 bytes. A `Vec` made for one takes a quarter of the room of
+    /// a `std.crypto.Secret`.
+    priv bytes: Vec<[u8; 48]>
+}
+
+/// Zeros on the heap, to be filled in there, so that no copy of a secret stays on the stack.
+priv fn blank_secret() -> Vec<[u8; 48]> {
+    let bytes: Vec<[u8; 48]> = Vec.with_capacity(1)
+    bytes.push([0; 48])
+    bytes
 }
 
 /// Takes a secret from the TLS key schedule. `secret` must be as long as the suite's hash: 32
 /// bytes, or 48 for AES-256-GCM. The caller still has to wipe its own copy.
 pub fn TrafficSecret.new(suite: tls.CipherSuite, secret: [u8]) -> TrafficSecret fails { BadSecretLength } {
     if secret.len() != suite.hash().len() { fail BadSecretLength { len: secret.len() } }
-    let bytes = std.crypto.Secret.init_with<[u8; 48]>([0; 48]) { mut slot =>
-        let _ = std.slice.copy_bytes(mut slot[..secret.len()], secret)
-    }
+    let bytes = blank_secret()
+    let _ = std.slice.copy_bytes(mut bytes[0][..secret.len()], secret)
     TrafficSecret { suite, bytes }
 }
 
@@ -37,25 +44,25 @@ pub fn TrafficSecret.suite(s: TrafficSecret) -> tls.CipherSuite { s.suite }
 /// The secret for the next key phase (RFC 9001 section 6.1). Derive a new packet key from it and
 /// keep the header key. Both secrets still have to be wiped.
 pub fn TrafficSecret.next(s: TrafficSecret) -> TrafficSecret {
-    let bytes = std.crypto.Secret.init_with<[u8; 48]>([0; 48]) { mut slot =>
-        bquic.expand_secret(s, "quic ku", mut slot[..s.suite.hash().len()])
-    }
+    let bytes = blank_secret()
+    bquic.expand_secret(s, "quic ku", mut bytes[0][..s.suite.hash().len()])
     TrafficSecret { suite: s.suite, bytes }
 }
 
 /// Both sides use AES-128-GCM for Initial packets (RFC 9001 section 5.2).
 priv fn initial_secret(initial: [u8; 32], label: str) -> TrafficSecret requires label.len() == 9 {
-    let bytes = std.crypto.Secret.init_with<[u8; 48]>([0; 48]) { mut slot =>
-        tls.hkdf_expand_label(.Sha256, initial, label, b"", mut slot[..32])
-    }
+    let bytes = blank_secret()
+    tls.hkdf_expand_label(.Sha256, initial, label, b"", mut bytes[0][..32])
     TrafficSecret { suite: .Aes128GcmSha256, bytes }
 }
 
 /// Zeroes the secret and frees it.
 pub fn TrafficSecret.wipe(move s: TrafficSecret) {
     let TrafficSecret { suite: _, bytes } = s
-    bytes.wipe()
+    zero_secret(mut bytes[0])
 }
+
+priv fn zero_secret(mut bytes: [u8; 48]) { std.mem.volatile_zero(mut bytes) }
 
 namespace bquic
 
@@ -75,7 +82,7 @@ priv linear struct InitialSecrets {
 /// replaces it.
 priv linear struct PacketKey {
     priv suite: tls.CipherSuite
-    /// One. A `Vec` made for one takes a quarter of the room of a `std.crypto.Secret`.
+    /// One, as in `bquic.tls.TrafficSecret`.
     priv body: Vec<PacketKeyBody>
 }
 
@@ -104,7 +111,7 @@ priv struct HeaderKeyBody {
 /// HKDF-Expand-Label with an empty context, filling `out` (RFC 9001 section 5.1).
 priv fn expand_secret(s: bquic.tls.TrafficSecret, label: str, mut out: [u8]) requires label.len() <= 16 && label.len() >= 1 && out.len() <= 48 {
     let hash = s.suite.hash()
-    tls.hkdf_expand_label(hash, s.bytes.expose_bytes()[..hash.len()], label, b"", mut out)
+    tls.hkdf_expand_label(hash, s.bytes[0][..hash.len()], label, b"", mut out)
 }
 
 /// The payload key and IV: labels "quic key" and "quic iv" (RFC 9001 section 5.1).

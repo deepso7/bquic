@@ -6,7 +6,7 @@ priv fn check_keys(s: bquic.tls.TrafficSecret, secret: str, key: str, iv: str, h
     needs { std.test.Asserts } {
     let suite = s.suite()
     let len = suite.aead().key_len()
-    assert std.enc.hex_str(s.bytes.expose_bytes()[..suite.hash().len()]) == secret
+    assert std.enc.hex_str(s.bytes[0][..suite.hash().len()]) == secret
     let raw: [u8; 32] = [0; 32]
     expand_secret(s, "quic key", mut raw[..len])
     assert std.enc.hex_str(raw[..len]) == key
@@ -24,7 +24,7 @@ priv fn check_keys(s: bquic.tls.TrafficSecret, secret: str, key: str, iv: str, h
     if !next.is_empty() {
         let after = s.next()
         assert after.suite() == suite
-        assert std.enc.hex_str(after.bytes.expose_bytes()[..suite.hash().len()]) == next
+        assert std.enc.hex_str(after.bytes[0][..suite.hash().len()]) == next
         after.wipe()
     }
 }
@@ -106,4 +106,13 @@ test "wiping a key clears every byte" {
         end_header_key(move header)
         s.wipe()
     }
+}
+
+namespace bquic.tls
+
+test "wiping a secret clears every byte" {
+    let s = TrafficSecret.new(.Aes256GcmSha384, [0xa5u8; 48])?
+    zero_secret(mut s.bytes[0])
+    assert s.bytes.len() == 1 && s.bytes[0].eq([0u8; 48])
+    s.wipe()
 }

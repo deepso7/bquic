@@ -64,8 +64,8 @@ priv fn check_secrets(move secrets: Option<LevelSecrets>, suite: tls.CipherSuite
         .Some(pair) => {
             let (ours, theirs) = pair.into_parts()
             assert ours.suite() == suite && theirs.suite() == suite
-            assert ours.bytes.expose_bytes()[..client.len()].eq(client)
-            assert theirs.bytes.expose_bytes()[..server.len()].eq(server)
+            assert ours.bytes[0][..client.len()].eq(client)
+            assert theirs.bytes[0][..server.len()].eq(server)
             ours.wipe()
             theirs.wipe()
         }
