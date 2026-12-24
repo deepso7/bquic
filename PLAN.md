@@ -294,6 +294,7 @@ An idle server connection takes 13 KB. Nothing is allocated for a packet once a 
   | 200 MB up | 665 | 876 | 817 |
   | 20 MB down, 40 ms, no loss but in full sockets | 14 | 31 | 12 |
 
+- **A client seals up to 64 datagrams** before the first goes out, as a server does. When it sealed all that the window allowed, uploads on Linux were 7% slower: 855 MB/s instead of 921, in another run than the table's.
 - **One datagram** takes Linux 530 ns to send with `sendto` and 420 with `sendmmsg` (blood#1132), but 140 in a batch of 16. To receive one takes 200 ns, 110 with `recvmmsg`, and 40 if it comes in one piece with others (UDP_GRO), which needs `recvmsg` and so `std.Unsafe`.
 - **Long paths.** Over 40 ms 20 MB come at 32 MB/s, and over 100 ms at 14, where windows of a fixed 1 MiB gave 16 and 6. Most of that time is slow start. Later streams start with a small window again, but the congestion window is large by then: in simulation, at 1 Gbit/s, the third 20 MB on a connection take 0.29 s over 40 ms and 0.60 s over 100. If the socket drops datagrams, that limits it instead.
 - **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 184 MB/s down and 421 up, and 160 and 340 with the socket as the system makes it. On Linux they take 0.4, 0.5 and 0.2 us.

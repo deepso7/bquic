@@ -15,14 +15,14 @@ priv const MIN_PACKET_ROOM: u64 = 128
 /// How many packets a key keeps back from its limit, for CONNECTION_CLOSE.
 priv const SEALS_KEPT_BACK: u64 = 128
 
-/// Adds the datagrams that can go out now to `batch`. Returns whether there is anything to send. Call it
-/// until it returns false.
+/// Adds datagrams that can go out now to `batch`, up to `BATCH_GOAL`, so that the first ones needn't wait until a
+/// whole window is sealed. Returns whether there is anything to send. Call it until it returns false.
 ///
 /// It adds nothing while `batch` still holds datagrams that `sent` hasn't been told about.
 pub fn Connection.transmit(mut c: Connection, mut batch: Batch, now: std.time.Instant) -> bool {
     if batch.items.is_empty() {
         batch.bytes.clear()
-        add_datagrams(mut c, mut batch, std.u64.MAX, now)
+        add_datagrams(mut c, mut batch, BATCH_GOAL, now)
     }
     !batch.items.is_empty()
 }
