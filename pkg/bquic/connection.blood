@@ -330,7 +330,7 @@ pub fn Connection.peer(c: Connection) -> Option<view bquic.tls.Peer> {
 
 /// What the client asked for and got, from `Connected` on. `.None` on a client.
 pub fn Connection.client_info(c: Connection) -> Option<view bquic.tls.ClientInfo> {
-    if c.connected && is_server(c) { c.handshake.server[0].client() } else { .None }
+    if c.connected && is_server(c) { c.handshake.done.get_view(0) } else { .None }
 }
 
 /// Where the peer is. A client that is behind a NAT can move (RFC 9000 section 9).

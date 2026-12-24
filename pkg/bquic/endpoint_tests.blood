@@ -496,6 +496,60 @@ test "what a client's last handshake packet may hold besides its Finished" {
     }
 }
 
+test "a client has nothing to say to TLS after the handshake, and what it said before stays" {
+    // KeyUpdate, a second Finished, and something that isn't TLS.
+    for payload in [b"\x18\x00\x00\x01\x00", b"\x14\x00\x00\x20\x00", b"\xff\xff\xff\xff\xff"] {
+        let n = settled_net(test_server_config()?, App {})?
+        defer wipe_net(move n)
+        // Nothing, and what has to wait for what is missing before it.
+        for (offset, len) in [(0u64, 0u64), (3, 2)] {
+            let early = forge_from_guest(mut n, 0, crypto_frame(offset, payload[offset..offset + len])?, 0)?
+            answer_to(mut n, early, client_address(0))
+            assert end_of_first(n) is .None
+        }
+        let first = forge_from_guest(mut n, 0, crypto_frame(0, payload[..3])?, 0)?
+        answer_to(mut n, first, client_address(0))
+        assert end_of_first(n) == .Some(.Tls(.Protocol(.UnexpectedMessage)))
+        assert connection_at(n.server, 0).client_info() is .Some(info) && info.alpn == "echo" && info.server_name == .Some("example.test")
+        // More of the same, once it is closing, and even when it is over.
+        let more = forge_from_guest(mut n, 0, crypto_frame(5, b"abc")?, 0)?
+        answer_to(mut n, more, client_address(0))
+        n.server.expire(at_ms(n.ms + 100_000))
+        assert connection_at(n.server, 0).phase is .Over && connection_at(n.server, 0).client_info() is .Some(_)
+    }
+}
+
+test "packets from the handshake change nothing when they come again after it" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    let old: Vec<Flying> = []
+    for _ in 0..10 {
+        act(mut no_chance(), mut n)
+        for f in n.air { old.push(f.clone()) }
+        if n.air.is_empty() || !step(mut no_chance(), mut n) { break }
+    }
+    pass_time(mut n, 100)
+    assert n.guests[0].c.stats().confirmed && old.any({ f => f.to_server }) && old.any({ f => !f.to_server })
+    while n.server.event() is .Some(_) {}
+    n.guests[0].events.clear()
+    let theirs = connection_at(n.server, 0).stats().datagrams_received
+    let ours = n.guests[0].c.stats().datagrams_received
+    for f in old {
+        if f.to_server { assert answer_to(mut n, f.bytes, client_address(0)).is_empty() } else { n.guests[0].c.receive(mut one_datagram(f.bytes), at_ms(n.ms)) }
+    }
+    let c = connection_at(n.server, 0)
+    let known = n.guests[0].c.stats()
+    assert c.phase is .Open && c.forged == 0 && c.client_info() is .Some(_)
+    assert n.guests[0].c.phase is .Open && n.guests[0].c.forged == 0 && n.guests[0].c.peer() is .Some(_)
+    assert c.stats().datagrams_received + known.datagrams_received == theirs + ours + old.len()
+    assert n.server.event() is .None && n.guests[0].c.event() is .None && n.server.connection_count() == 1
+    // And both go on.
+    n.guests[0].c.ping()
+    pass_time(mut n, 100)
+    assert bytes_in_flight(n.guests[0].c.recovery) == 0 && n.faults.is_empty()
+}
+
 /// What someone can tell of a long header.
 priv fn long_header(version: u32, first: u8, dcid: [u8], scid: [u8], len: u64) -> Vec<u8> fails { Unencodable } {
     let out = std.bytes.Bytes.new()
