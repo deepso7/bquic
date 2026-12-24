@@ -10,8 +10,12 @@ priv fn check_aes(key: str, plain: str, cipher: str) needs { std.test.Asserts } 
         let batch: [u8; 256] = [0; 256]
         for i in 0..256 { batch[i] = (i * 7 + slot).to_u8() }
         let _ = std.slice.copy_bytes(mut batch[16 * slot..16 * slot + 16], block)
-        aes_encrypt_blocks(round_keys, rounds, mut batch)
+        let before = batch
+        aes_encrypt_blocks(round_keys, rounds, mut batch, slot / 8 * 128)
         assert batch[16 * slot..16 * slot + 16].eq(want)
+        // The other eight are left alone.
+        let other = 128 - slot / 8 * 128
+        assert batch[other..other + 128].eq(before[other..other + 128])
     }
 }
 

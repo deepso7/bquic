@@ -41,6 +41,52 @@ test "a batch of 0 to 33 packets matches one at a time, and comes back" {
     }
 }
 
+/// The mask for a sample, from `std` instead of our own ciphers. AES-GCM encrypts zeros to the block
+/// cipher's output for the nonce and a counter that starts at 2 (SP 800-38D section 7.1), so an AES
+/// `sample` must end in 0, 0, 0, 2.
+priv fn std_mask(suite: tls.CipherSuite, key: [u8; 32], sample: [u8]) -> Vec<u8> fails { std.crypto.AeadError } {
+    if suite is .ChaCha20Poly1305Sha256 {
+        let nonce: [u8; 12] = [0; 12]
+        let _ = std.slice.copy_bytes(mut nonce, sample[4..16])
+        let stream: [u8; 64] = [0; 64]
+        std.crypto.chacha20_block(key, std.bytes.load_u32_le(sample, 0), nonce, mut stream)
+        return std.slice.to_vec(stream[..5])
+    }
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key[..suite.aead().key_len()], sample[..12], b"", b"\x00\x00\x00\x00\x00", mut sealed)?
+    std.slice.to_vec(sealed.view_of()[..5])
+}
+
+test "batches of 0 to 17 packets get the masks std's ciphers make" {
+    for suite in tls.SUITES {
+        let s = sample_secret(suite)?
+        defer s.wipe()
+        let raw: [u8; 32] = [0; 32]
+        expand_secret(s, "quic hp", mut raw[..suite.aead().key_len()])
+        let key = s.header_key()
+        defer key.wipe()
+        for count in 0..18 {
+            let spans: Vec<PacketSpan> = []
+            let plain = fake_packets(count, mut spans)
+            let len = plain.len()
+            for p in spans {
+                let end = p.number_at + SAMPLE_SKIP + SAMPLE_LEN
+                let counter: [u8] = if suite is .ChaCha20Poly1305Sha256 { b"\xff\xff\xff\xff" } else { b"\x00\x00\x00\x02" }
+                let at = if suite is .ChaCha20Poly1305Sha256 { end - SAMPLE_LEN } else { end - 4 }
+                let _ = std.slice.copy_bytes(mut plain.slice_mut(at, at + 4), counter)
+            }
+            let want = plain.clone()
+            for p in spans {
+                let at = p.number_at + SAMPLE_SKIP
+                let mask = std_mask(suite, raw, plain.view_of()[at..at + SAMPLE_LEN])?
+                let _ = apply_mask(mut want.slice_mut(0, len), p, mask, false)
+            }
+            key.protect(mut plain.slice_mut(0, len), spans)?
+            assert plain.view_of().eq(want)
+        }
+    }
+}
+
 test "a packet too short to sample is skipped and its neighbours still work" {
     for suite in tls.SUITES {
         let s = sample_secret(suite)?

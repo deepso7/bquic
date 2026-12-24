@@ -1,7 +1,6 @@
 /// Header protection (RFC 9001 section 5.4), for one packet or many under the same key.
 ///
-/// Software AES encrypts sixteen blocks for the price of one, so pass every packet at hand in one
-/// call.
+/// Software AES encrypts eight blocks for the price of one, so pass every packet at hand in one call.
 namespace bquic
 
 /// How much ciphertext header protection samples (RFC 9001 section 5.4.2).
@@ -50,7 +49,7 @@ priv fn fill_masks(k: HeaderKey, mut blocks: [u8; 256], count: u64) requires cou
     if k.suite is .ChaCha20Poly1305Sha256 {
         for i in 0..count { chacha20_mask(k.body[0].chacha, mut blocks[16 * i..16 * i + 16]) }
     } else {
-        aes_encrypt_blocks(k.body[0].round_keys, k.body[0].rounds, mut blocks)
+        for i in 0..(count + 7) / 8 { aes_encrypt_blocks(k.body[0].round_keys, k.body[0].rounds, mut blocks, 128 * i) }
     }
 }
 
