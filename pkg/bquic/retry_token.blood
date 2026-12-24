@@ -61,7 +61,7 @@ priv fn address_bytes(a: std.sys.SocketAddr) -> [u8; 22] {
 
 /// The token for a client at `from` whose first Initial went to `original`. It has to come back with the
 /// connection ID `retry_id`, which must be new. `.None` can't happen.
-priv fn seal_token(secret: [u8; 32], retry_id: bquic.tls.ConnectionId, original: bquic.tls.ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<std.bytes.Bytes> {
+priv fn seal_token(secret: [u8; 32], retry_id: bquic.tls.ConnectionId, original: bquic.tls.ConnectionId, from: std.sys.SocketAddr, now: std.time.Instant) -> Option<[u8; 67]> {
     let body: [u8; 51] = [0; 51]
     std.bytes.store_u64_be_slice(mut body, 0, now.ns)
     let _ = std.slice.copy_bytes(mut body[TOKEN_ADDRESS_AT..TOKEN_ID_AT], address_bytes(from))
@@ -70,8 +70,8 @@ priv fn seal_token(secret: [u8; 32], retry_id: bquic.tls.ConnectionId, original:
     let key: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut key)
     std.crypto.hmac_sha256_into(secret, retry_id.view_of(), mut key)
-    let out = std.bytes.Bytes.with_capacity(TOKEN_LEN)
-    let sealed = try std.crypto.chacha20_poly1305_seal(key, TOKEN_NONCE, b"", body, mut out)
+    let out: [u8; 67] = [0; 67]
+    let sealed = try std.crypto.chacha20_poly1305_seal_into(key, TOKEN_NONCE, b"", body, mut out)
     if sealed.is_ok() { .Some(out) } else { .None }
 }
 

@@ -75,6 +75,8 @@ priv struct EndpointKeys {
     priv resets: [u8; 32] = [0; 32]
     /// For the tokens in Retry packets (RFC 9000 section 8.1.4).
     priv retries: [u8; 32] = [0; 32]
+    /// For the tags of Retry packets, which everybody knows (RFC 9001 section 5.8).
+    priv retry_tags: std.crypto.AesGcmKey = expand_retry_key()
 }
 
 /// A run of datagrams in a batch.

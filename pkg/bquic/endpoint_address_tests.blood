@@ -26,7 +26,7 @@ priv fn start(mut n: TestNet, k: u64, from: std.sys.SocketAddr, has_token: bool)
         let long: [u8; 16] = [0x5a; 16]
         std.bytes.store_u64_be_slice(mut long, 8, k)
         dcid = id_of(long)
-        token = seal_token(n.server.keys.retries, dcid, id_of(made_up(k)), from, at_ms(n.ms)) ?? token
+        if seal_token(n.server.keys.retries, dcid, id_of(made_up(k)), from, at_ms(n.ms)) is .Some(sealed) { token.push_bytes(sealed) }
     }
     let said = answer_to(mut n, first_packet(dcid.view_of(), token), from)
     if n.server.connection_count() > before { return .LetIn }

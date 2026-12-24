@@ -223,7 +223,7 @@ priv fn first_datagram(mut c: Connection, ms: u64) -> Vec<u8> {
 priv fn retry_for(c: Connection, scid: bquic.tls.ConnectionId, token: [u8], flip: u8) -> Batch fails { Unencodable, NotFound } {
     let out = std.bytes.Bytes.new()
     write_retry(mut out, c.local_id, scid, token)?
-    let tag = retry_tag(c.original_id.view_of(), out) ?? fail NotFound {}
+    let tag = retry_tag(expand_retry_key(), c.original_id.view_of(), out, mut std.bytes.Bytes.new()) ?? fail NotFound {}
     tag[15] = tag[15] ^ flip
     out.push_bytes(tag)
     one_datagram(out)

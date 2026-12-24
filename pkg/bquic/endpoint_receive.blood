@@ -104,8 +104,10 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, token: [u8], len: u64
     let claim = open_token(e.keys.retries, token, p.dcid, from, now)
     let is_proven = claim is .Some(c) && c.is_good
     let origin = origin_of(from)
-    let there = crowd_at(e, origin)
-    if !is_proven && (e.wants_retry() || is_proof_due(e, there)) {
+    // In a flood of forged addresses nearly all are sent a Retry whatever their address has.
+    let asks_everyone = e.wants_retry()
+    let there = if !is_proven && asks_everyone { Crowd {} } else { crowd_at(e, origin) }
+    if !is_proven && (asks_everyone || is_proof_due(e, there)) {
         // A client takes one Retry and no more (RFC 9000 section 17.2.5.2). So all that is left for one whose
         // token is too old, or whose address has changed, is to start again (section 8.1.2).
         if claim is .Some(_) { refuse_client(mut e, p, from, .InvalidToken) } else { send_retry(mut e, p, from, now) }
@@ -182,7 +184,7 @@ priv fn send_retry(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, 
     let .Some(token) = seal_token(e.keys.retries, id, p.dcid, to, now) else { return }
     let at = e.loose.bytes.len()
     write_retry(mut e.loose.bytes, p.scid, id, token) ?? return
-    let .Some(tag) = retry_tag(p.dcid.view_of(), e.loose.bytes.view_of()[at..]) else {
+    let .Some(tag) = retry_tag(e.keys.retry_tags, p.dcid.view_of(), e.loose.bytes.view_of()[at..], mut e.lent.work.frames) else {
         e.loose.bytes.truncate(at)
         return
     }

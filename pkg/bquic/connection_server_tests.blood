@@ -342,7 +342,7 @@ priv fn greet_client(mut s: TestServer, p: ProtectedPacket, token: [u8]) -> bool
     if s.script.retry_token.is_empty() { return true }
     let out = std.bytes.Bytes.new()
     write_retry(mut out, p.scid, id_of(RETRY_ID), s.script.retry_token) ?? fail ServerBroken {}
-    out.push_bytes(retry_tag(p.dcid.view_of(), out) ?? fail ServerBroken {})
+    out.push_bytes(retry_tag(expand_retry_key(), p.dcid.view_of(), out, mut std.bytes.Bytes.new()) ?? fail ServerBroken {})
     s.loose.push(out.view_of().to_vec())
     false
 }
