@@ -213,6 +213,8 @@ In the second row the server still learns both connection IDs from the token, wh
 
 **Replays.** The connection ID in a token is also the route to the connection that it started. So copies go there, and a token stands for one connection at a time. When that is over, it can start another from the same address until the 30 seconds are up, which is no more than asking for a new one gives.
 
+**Late copies.** Since nothing is kept of a client that was sent a Retry, a copy of its first packet can still start a connection, if it comes just after the server stopped asking for tokens. The client gets in with its token all the same, but the other connection has a place until `handshake_timeout`.
+
 **What it doesn't protect from:**
 
 - Attackers with addresses of their own. Each token gets a place, and there is no limit per address, so one machine can fill them all. That needs a firewall, or a limit in front of the server.
