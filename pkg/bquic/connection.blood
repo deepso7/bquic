@@ -38,9 +38,9 @@ pub struct ClientConfig {
     /// What the server may send and open.
     pub limits: Limits = Limits {}
     /// The largest datagram to send, once a probe has shown that the path carries it and if the server takes
-    /// it (RFC 9000 section 14). This is what fits in 1500 bytes. Allow more only where every network on the
-    /// way carries more, such as 8952 for jumbo frames: without `bquic.io.tune` IP may split datagrams, so a
-    /// probe that is too large can arrive in pieces. 1200 or less means never to try.
+    /// it (RFC 9000 section 14). This is what fits in 1500 bytes. More, such as 8952 for jumbo frames, only helps
+    /// where every network on the way carries it. 1200 or less means never to try, which is the only right choice
+    /// for a driver whose datagrams IP may split: a probe that is too large would arrive in pieces.
     pub max_datagram: u64 = 1452
 }
 

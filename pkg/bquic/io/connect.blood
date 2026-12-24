@@ -13,7 +13,8 @@ pub struct Config {
     pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
     /// What the server may send and open.
     pub limits: bquic.Limits = bquic.Limits {}
-    /// The largest datagram to send. See `bquic.ClientConfig.max_datagram`.
+    /// The largest datagram to send. See `bquic.ClientConfig.max_datagram`. If the system may split datagrams, it
+    /// is 1200 whatever this says: see `Client.tuning`.
     pub max_datagram: u64 = 1452
 }
 
