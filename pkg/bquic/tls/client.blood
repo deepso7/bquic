@@ -141,7 +141,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
         hello,
         roots,
         seed: [0; 32],
-        group: tls.GROUPS[0],
+        group: GROUPS[0],
         suite: .None,
         retried: false,
         hellos: std.bytes.Bytes.new(),
@@ -363,7 +363,7 @@ priv fn on_retry_request(mut st: State, hello: ServerHello, msg: [u8]) fails { H
         let r = body
         let code = take_u16(mut r, msg)?
         finish(r)?
-        let .Some(group) = tls.Group.from_code(code) else { fail broken(.IllegalParameter) }
+        let .Some(group) = known_group(code) else { fail broken(.IllegalParameter) }
         if group == st.group { fail broken(.IllegalParameter) }
         st.group = group
     }
