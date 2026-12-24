@@ -700,6 +700,49 @@ test "nothing leaves once the server has closed, not even what was waiting" {
     assert p.client.deadline() is .None
 }
 
+/// A CONNECTION_CLOSE frame from the application, or from QUIC itself.
+priv fn close_frame(is_application: bool, reason: [u8]) -> Vec<u8> fails { Unencodable } {
+    let out = std.bytes.Bytes.new()
+    let all = Chunk { at: 0, len: reason.len() }
+    let frame: Frame = if is_application { .ApplicationClose { code: 7, reason: all } } else { .Close { error: .InternalError, frame_type: 0, reason: all } }
+    write_frame(mut out, frame, reason)?
+    out.into_vec()
+}
+
+priv fn text_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(text)
+    out
+}
+
+test "only the start of the peer's reason is kept, and no half of a character" {
+    let long: Vec<u8> = Vec.filled(1000, 'a')
+    // Characters of 2, 3 and 4 bytes that start on the last byte there is room for, and one that just fits.
+    let cases: Vec<(Vec<u8>, str)> = [
+        (long.clone(), "a".repeat(256)),
+        (Vec.filled(256, 'a'), "a".repeat(256)),
+        (text_bytes("${"a".repeat(255)}é and more"), "a".repeat(255)),
+        (text_bytes("${"a".repeat(255)}€ and more"), "a".repeat(255)),
+        (text_bytes("${"a".repeat(253)}🩸 and more"), "a".repeat(253)),
+        (text_bytes("${"a".repeat(252)}🩸 and more"), "${"a".repeat(252)}🩸"),
+        // It isn't text at all.
+        (Vec.filled(1000, 0x80u8), "\u{fffd}".repeat(253)),
+    ]
+    for (reason, want) in cases {
+        for is_application in [false, true] {
+            let p = confirmed_pair()?
+            defer wipe_pair(move p)
+            tell(mut p, 1000, close_frame(is_application, reason)?)?
+            let cause: CloseCause = if is_application {
+                .Application { code: 7, reason: want.clone() }
+            } else {
+                .Transport { error: .InternalError, reason: want.clone(), by_peer: true }
+            }
+            assert p.client.event() == .Some(.Closed(cause))
+        }
+    }
+}
+
 test "closing replaces what was waiting, and answers late packets less and less" {
     let p = confirmed_pair()?
     defer wipe_pair(move p)

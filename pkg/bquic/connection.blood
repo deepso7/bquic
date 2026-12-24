@@ -49,7 +49,8 @@ pub struct ClientConfig {
 pub enum CloseCause {
     /// We called `close`.
     Local
-    /// The peer's application closed it, with a code of its own.
+    /// The peer's application closed it, with a code of its own. Of the reason, here and below, the first 256
+    /// bytes are kept.
     Application { code: u64, reason: str }
     /// QUIC closed it. `by_peer` is false if the peer broke a rule and we closed.
     Transport { error: TransportError, reason: str, by_peer: bool }
