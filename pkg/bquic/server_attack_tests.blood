@@ -23,6 +23,8 @@ priv linear struct Attack {
     priv copies: Vec<Vec<u8>> = []
     /// Packets that the attacker sends later.
     priv held: Vec<Vec<u8>> = []
+    /// Tokens that were sent to the attacker.
+    priv tokens: Vec<SentRetry> = []
     /// What reaches the server together.
     priv arriving: Batch
     /// The newest client of the attacker. Client 0 is the honest one.
@@ -39,6 +41,8 @@ priv fn victim_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localh
 
 /// Where the attacker does receive.
 priv fn own_address(k: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((20_000 + k).to_u16()) }
+
+priv fn is_own(a: std.sys.SocketAddr) -> bool { a.port() >= 20_000 && a.port() < 20_003 }
 
 priv fn any_address(mut t: std.Tape, a: Attack) -> std.sys.SocketAddr {
     if a.is_narrow { return if t.bool() { own_address(0) } else { victim_address(0) } }
@@ -102,6 +106,11 @@ priv fn server_turn_among(mut t: std.Tape, mut a: Attack) {
             let bytes = datagram_bytes(a.n.unsent, d).to_vec()
             for v in mut a.victims { if v.address == to { v.to_client += bytes.len() } }
             keep_copy(mut a, bytes)
+            // What the attacker gets to see.
+            if is_own(to) && next_packet(bytes, mut PacketWalk { short_id_len: LOCAL_ID_LEN }) is .Some(.Retry { scid, token, .. }) {
+                if a.tokens.len() >= 20 { a.tokens.drop_front(10) }
+                a.tokens.push(SentRetry { to, id: scid, token: chunk_bytes(bytes, token).to_vec(), ms: a.n.ms })
+            }
             if !happens(mut t, a.n.weather.drop) { a.n.air.push(Flying { at: a.n.ms + 20 + t.pick(a.n.weather.jitter_ms + 1), client: 0, to_server: false, address: to, bytes }) }
         }
         a.n.server.sent(mut a.n.unsent, count, now)
@@ -202,7 +211,7 @@ priv fn misuse_names(mut t: std.Tape, mut a: Attack) {
     if a.known.is_empty() { return }
     let k = a.known[t.pick(a.known.len())]
     let s = Stream { id: t.pick(12) }
-    let is_honest = k.original == a.n.guests[0].c.original_id
+    let is_honest = k.original == asked_id(a.n.guests[0].c)
     let now = at_ms(a.n.ms)
     let buf = std.bytes.Bytes.new()
     let _ = a.n.server.with(k.id) { mut c =>
@@ -228,6 +237,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
     let config = if is_long { long_server_config()? } else { test_server_config()? }
     config.max_connections = 3 + t.pick(8)
     config.max_handshakes = 2 + t.pick(4)
+    config.retry = draw_policy(mut t)
     config.handshake_timeout = std.time.seconds(10)
     let a = Attack { n: new_net(move config)?, victims: [Ledger { address: victim_address(0) }, Ledger { address: victim_address(1) }], arriving: Batch.new() }
     defer wipe_attack(move a)
@@ -251,7 +261,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
         if far is .Some(bytes) { send_from(mut t, mut a, own_address(0), bytes) }
     }
     for i in 0..steps {
-        let action = if a.is_narrow { [0u64, 5, 7, 7, 9, 9, 16, 18][t.pick(8)] } else { t.pick(24) }
+        let action = if a.is_narrow { [0u64, 5, 7, 7, 9, 9, 16, 18][t.pick(8)] } else { t.pick(26) }
         if (allowed >> action) & 1 == 0 { action = 0 }
         t.show("action", action)
         let k = a.crook
@@ -333,6 +343,17 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
             }
             22 => a.n.guests[0].c.update_keys()
             23 => { a.n.weather = Weather { drop: t.pick(20), duplicate: t.pick(20), damage: t.pick(10), block: t.pick(20), jitter_ms: t.pick(100) } }
+            24 => {
+                // Asks for a token at an address of its own.
+                let from = own_address(t.pick(3))
+                send_from(mut t, mut a, from, first_packet(t.bytes(8), b""))
+            }
+            25 => if a.tokens.len() > 0 {
+                // And uses it there or elsewhere, which only helps it there.
+                let r = a.tokens[t.pick(a.tokens.len())].clone()
+                let from = any_address(mut t, a)
+                send_from(mut t, mut a, from, first_packet(r.id.view_of(), r.token))
+            }
             _ => go_on(mut t, mut a, 1000)
         }
         if t.pick(3) == 2 { server_acts(mut t, mut a) }
