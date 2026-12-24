@@ -223,7 +223,7 @@ priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
         seal_packet(mut c.work.writer, mut batch, h, b"", keys.seal, c.work.frames, b"", b"", .Some(c.path.address))?
     }
     c.sealed[2] += 1
-    c.path.sent += batch.bytes.len() - start
+    note_departure(mut c.path, batch.bytes.len() - start)
     packet_built(mut c.recovery, .Application, .SizeProbe, batch.bytes.len() - start, [.SizeProbe { number: h.number, size }], true)
 }
 

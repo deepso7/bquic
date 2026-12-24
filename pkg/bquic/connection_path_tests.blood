@@ -85,6 +85,26 @@ priv fn busy_net() -> TestNet
     n
 }
 
+test "bytes are only counted for an address until it is validated" {
+    let p = Path { address: client_address(0) }
+    note_arrival(mut p, 1200)
+    note_departure(mut p, 100)
+    assert p.received == 1200 && p.sent == 100 && path_room(p) == 3500
+    // No count can overflow.
+    for _ in 0..2 {
+        note_arrival(mut p, std.u64.MAX)
+        note_departure(mut p, std.u64.MAX)
+    }
+    assert path_room(p) == 0
+    // A client takes its server's address for granted, and a server has seen the client answer.
+    let n = busy_net()?
+    defer wipe_net(move n)
+    let before = host_side(n, 0).path
+    pass_time(mut n, 500)
+    assert before.received > 0 && host_side(n, 0).path.received == before.received && host_side(n, 0).path.sent == before.sent
+    assert n.guests[0].c.path.received == 0 && n.guests[0].c.path.sent == 0
+}
+
 test "a client whose NAT gives it another port or host goes on as before" {
     for other_host in [false, true] {
         let n = new_net(test_server_config()?)?

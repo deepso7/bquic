@@ -11,12 +11,19 @@ priv struct Path {
     pub address: std.sys.SocketAddr
     /// Whether the peer was seen to receive there. A client takes this for granted.
     pub validated: bool = false
-    /// The size of the datagrams from and to it, which only counts until it is validated.
+    /// How many bytes came from there and went there. Nobody asks once it is validated, so then they stay as
+    /// they are.
     pub received: u64 = 0
     pub sent: u64 = 0
     /// The number of the first 1-RTT packet that could go there, if the peer moved.
     pub first: u64 = 0
 }
+
+/// Counts a datagram of `len` bytes that came from there.
+priv fn note_arrival(mut p: Path, len: u64) { if !p.validated { p.received = p.received.saturating_add(len) } }
+
+/// Counts one that goes there.
+priv fn note_departure(mut p: Path, len: u64) { if !p.validated { p.sent = p.sent.saturating_add(len) } }
 
 /// How many bytes may be sent there.
 priv fn path_room(p: Path) -> u64 {

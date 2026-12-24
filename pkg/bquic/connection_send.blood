@@ -342,7 +342,7 @@ priv fn seal_frames(mut c: Connection, mut batch: Batch, h: PacketHeader, room: 
         seal_packet(mut c.work.writer, mut batch, h, initial_token(c.token, s), keys.seal, c.work.frames, a, b, to)?
     }
     c.sealed[s] += 1
-    if last { c.path.sent += batch.bytes.len() - datagram_at }
+    if last { note_departure(mut c.path, batch.bytes.len() - datagram_at) }
     if s == 2 { for frame in c.work.sent_frames { if frame is .Ack(largest) { ack_written(mut c.updates, largest) } } }
     // Without padding this much of the datagram would be left.
     let padded = batch.bytes.len() - datagram_at > limit - (room - c.work.frames.len() - tail_len)
