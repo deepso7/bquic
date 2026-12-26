@@ -1,4 +1,9 @@
-# bquic
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/bquic-dark.svg">
+    <img alt="bquic" src="assets/logo/bquic-light.svg" width="320">
+  </picture>
+</h1>
 
 QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/blood): a sans-I/O engine and a small UDP driver.
 
