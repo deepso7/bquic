@@ -9,7 +9,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 1. **Sans-I/O.** Engine functions have `needs {}`: no sockets, clock or randomness. Time and a seed are arguments, so a run can be replayed exactly.
 2. **Easy to use.** A client is a few lines, and the obvious code is correct under backpressure. Certificates are always verified by default, and ALPN is required.
 3. **Fast.** Batched packets, no heap allocation per packet once warm, and stream data encrypted straight from its buffer.
-4. **Small.** One way to do each thing. No C code: `bquic.io` calls two functions of the C library, and the rest none.
+4. **Small.** One way to do each thing. No C code: `bquic.io` calls four functions of the C library, and the rest none.
 
 **Not in v1:** 0-RTT, resumption, client certificates, active migration, NEW_TOKEN, datagrams, HTTP/3, QUIC v2, Windows. See [Later](#later).
 
@@ -19,7 +19,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 |---|---|---|
 | `bquic` | `Connection`, `Endpoint`, streams, recovery, packets | nothing |
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
-| `bquic.io` | `Client` and `Server` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` to open a socket |
+| `bquic.io` | `Client` and `Server` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` for four C functions |
 
 `bquic` and `bquic.tls` are namespaces of one package. In Blood `priv` hides an item from other namespaces, also of the same package, but not from its own file. So the few functions that one keeps from everybody but the other are passed on by a file with a part in both, such as `keys.blood`.
 
@@ -30,7 +30,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 ### Client
 
 ```blood
-let c = provide { bquic.io.Native } { bquic.io.connect("example.com:443", .{ alpn: ["echo"] })? }
+let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
 defer c.close()
 let reply = c.request("hello", 65536)?
 ```
@@ -45,13 +45,13 @@ let reply = c.request("hello", 65536)?
 - If the peer asks us to stop sending, it stops and keeps reading, since a full reply may still be coming.
 - A reply over the limit fails with `TooLarge`. On any failure both halves are abandoned.
 
-For anything else, use streams and events, which work the same on client and server.
+For anything else, use streams and events, which work the same on client and server. All of this, and the server's part too, goes inside `provide { bquic.io.Native }` in `main`: see [Runs](#runs).
 
 ### Server
 
 ```blood
 let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-let server = provide { bquic.io.Native } { bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })? }
+let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
 defer server.close()
 
 let buf = std.bytes.Bytes.new()
@@ -169,12 +169,23 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 - **A send that fails for one peer,** such as an unreachable host, counts as sent and is treated as lost in the network. The usual timers then back off, instead of retrying in a loop, and other peers carry on. Errors in our own socket are different: they fail the client or server. While a client has never had an answer, "refused" and "unreachable" fail the attempt to connect, as they would with TCP. A datagram that the system refuses as too large is lost in the same way, which is what a size probe needs. An oversized incoming datagram is dropped.
 - **What the driver can see** without taking events: `close_cause`, and `has_unsent` and `is_all_delivered` for `request` and `shutdown`.
 - **Windows** start at 1 MiB for a stream and 4 MiB for a connection, and the buffer for sending on a stream at 1 MiB. A window doubles when all of it is read in less than two round trips, counting the shortest seen, so that a queue which the window itself causes doesn't make it grow. The clock starts when the first data comes, not when it is read, or a slow application would look like a fast path. A send buffer grows to twice what may be in flight, and shrinks when it is empty. `Limits.max_window`, 8 MiB, ends this for a stream, and one and a half times that for a connection. A peer can bring about growth by acknowledging late, so all connections of a server share `ServerConfig.max_growth`, 256 MiB. Without any of that left, they work as at the start.
-- **The socket** is tuned before anything is sent: large buffers, Don't Fragment, and more sockets for batches on Linux. `std` can't set those options, so `bquic.io` has an `extern service` of its own, `Native`, with `setsockopt` and `getsockopt`. Only `listen`, `connect` and `connect_addr` need it. Whoever depends on `bquic.io` has to write `allow_ffi: true`, and `provide { bquic.io.Native }` in `main`. It was a package of its own once, `bquic.io.tune`, so that nobody had to. But then the call is easy to forget, and without it datagrams can't safely grow. Nothing here fails: `tuning` says what was granted. Linux can allow smaller buffers than it gives by itself, and then asking makes them smaller for good. So a throwaway socket asks first, one for all those of a client or server, since the limits are the same for each.
+- **The socket** is tuned before anything is sent: large buffers, Don't Fragment, and on Linux runs and more sockets for batches. `std` can't set those options, so `bquic.io` has an `extern service` of its own, `Native`, with `setsockopt` and `getsockopt`, and two functions for [runs](#runs). Whatever opens a socket or waits for one needs it. Whoever depends on `bquic.io` has to write `allow_ffi: true`, and `provide { bquic.io.Native }` in `main`, around all that it does with a client or server. It was a package of its own once, `bquic.io.tune`, so that nobody had to. But then the call is easy to forget, and without it datagrams can't safely grow. Nothing here fails: `tuning` says what was granted. Linux can allow smaller buffers than it gives by itself, and then asking makes them smaller for good. So a throwaway socket asks first, one for all those of a client or server, since the limits are the same for each.
 - **Simulated networks** make up the numbers of their sockets, which the system may have given to files. `std.sys.Net.native_fd` knows which sockets are the system's, and options are only set on those. Others count as not splitting anything, so that datagrams grow there as on a real network.
 - **Batches.** Linux splits a long write into datagrams of a size that is set for the socket (UDP_SEGMENT). So `bquic.io` opens another socket on the same port for each size in use: 1200, 1232, 1452 and `max_datagram`. Everything else goes through the first one, which has no such size, because one would harm it: longer datagrams would be split, Linux before 6.14 refuses even short ones to a peer whose link is smaller than the size, unless that was fixed later as in Debian's 6.1 and 6.12, and 6.1 and 6.8 refuse all of them on a device that can't compute checksums. If a batch is refused, its datagrams go out one by one, and the driver remembers the last 16 peers and sizes for which that was so. Linux gives what arrives to one of the sockets, so all are read. So with the default `max_datagram` a client on Linux has four sockets, and with a larger one five. The poller takes one more file descriptor, and another once there is a waker or a wait inside a `scope`. A server takes as many, however many clients it has. If the process has no more to give, the client does with fewer.
 - **Datagram size.** It starts at 1200 bytes, and grows to what the path carries, the peer takes and `max_datagram` allows, which is 1452 unless it is set. See [Datagram size](#datagram-size).
 - **Fairness.** The driver reads until the socket is empty or it hits a per-turn limit, then sends.
 - `Connection` is `linear`, because the TLS key types in `pkg/tls` are. Hash keys come from the seed through `SecureMap.with_key`.
+
+## Runs
+
+Linux can hand over datagrams that came from one sender, one after the other, as one piece (UDP_GRO). `bquic.io` calls that a run. All its datagrams have the same size but for the last, which may be shorter. Only `recvmsg` says which size that is, in a control message, and `std` has no such call. The code is in [run.blood](pkg/bquic/io/run.blood).
+
+- **What Blood can't check.** `recvmsg` takes the addresses of its buffers in a struct. `std.Unsafe`, which can turn a slice into an address, is refused to every dependency from outside, so whoever uses `bquic.io` couldn't build it. But C's `memset` returns the address it was given, and with a length of 0 it does nothing else. So `Native` has that too, as `address_of`. The addresses of two buffers are taken right before the call, each goes with the length of its slice, and none is kept. That these are right is up to `receive_run`, and it is the only place where memory is at stake.
+- **What a peer can do.** It chooses what is in a datagram, how long it is and when it comes. The size of a run comes from the system, which puts no more than 128 datagrams or 64 KB in one. Still nothing traps if it makes no sense: without a size, or with one that is larger than the run, it is one datagram, and that fails to decrypt. A run or a control message that was cut off is dropped whole, like datagrams lost on the way.
+- **Addresses.** All datagrams of a run have the same sender, or the system wouldn't have put them together. Each is listed with it, so the engine sees no difference.
+- **Memory.** A client or server has one buffer of 64 KB for this. From there datagrams are copied to those of the turn, because making room for 64 KB there would mean to fill it with zeros each time. A turn ends after 64 calls, or as soon as it has 64 datagrams, so it takes up to 127 more than before.
+- **ACKs** go out once per turn, as before (RFC 9000 section 13.2.2).
+- **If the system refuses,** which it does before Linux 5.0 and on macOS, or if `recvmsg` doesn't work, such as under a filter for system calls, datagrams come one at a time through `std.sys.Net`. That is tried once, before the first real datagram, and is the same for all sockets of a client or server. `Tuning.runs` tells.
 
 ## Datagram size
 
@@ -302,8 +313,8 @@ An idle server connection takes 10 KB, and 10.7 after a small request. Nothing i
 
 - **A client seals up to 64 datagrams** before the first goes out, as a server does. When it sealed all that the window allowed, uploads on Linux were 7% slower: 855 MB/s instead of 921, in another run than the table's.
 - **Many clients.** With 300 that ask as fast as they are answered, over loopback on Linux, a server answers 209,000 requests of 100 bytes in a second: `crowd` in `interop/speed`. Each takes 4.8 us of CPU time, and its one thread is always busy, so one core is the limit. quinn's server answers 190,000 with 2.1 cores. The application gets up to 64 events before the socket has its turn: with 16 it was 192,000. After 16 a turn ends once it has taken 1 ms, so that answers don't wait for a slow application. The engine's part grows with the number of clients, since less and less of what it needs is in the CPU's caches: 1.8 us with 100, 2.9 with 1000 and 5.8 with 10,000, of which the timers take no more than 0.1.
-- **One datagram** takes Linux 530 ns to send with `sendto` and 420 with `sendmmsg` (blood#1132), but 140 in a batch of 16. To receive one takes 200 ns, 110 with `recvmmsg`, and 40 if it comes in one piece with others (UDP_GRO), which needs `recvmsg`. `std` has no call for that. Its `std.Unsafe` is no way out: Blood refuses it to every dependency from outside.
-- **What an upload costs a server** is above all the system call for each datagram. msquic's client sends on one stream over loopback, and our thread is always busy. Time for each datagram of 1452 bytes, on Linux:
+- **One datagram** takes Linux 530 ns to send with `sendto` and 420 with `sendmmsg` (blood#1132), but 140 in a batch of 16. To receive one takes 200 ns, 110 with `recvmmsg`, and 40 if it comes in one [run](#runs) with others.
+- **What an upload costs a server** without [runs](#runs) is above all the system call for each datagram. msquic's client sends on one stream over loopback, and our thread is always busy. Time for each datagram of 1452 bytes, on Linux:
 
   | | Xeon 6975P-C | M2 Pro, in a virtual machine |
   |---|---|---|
@@ -317,6 +328,14 @@ An idle server connection takes 10 KB, and 10.7 after a small request. Nothing i
   | The rest: building ACKs, polling, the application | 15, 1% | 10, 1% |
   | All | 1270 | 840 |
 
+- **Runs** make that 800 ns on the Xeon and 675 on the M2 Pro, of which receiving takes 105 and 65. With one physical core and msquic's client, in Gbit/s:
+
+  | One stream up | One call for each datagram | Runs | msquic |
+  |---|---|---|---|
+  | Xeon 6975P-C | 8.0 | 13.4 | 13.8 |
+  | M2 Pro, in a virtual machine | 12.4 | 15.0 | 15.3 |
+
+  Small requests are as fast as before. A download is 1% slower on the Xeon and not on the M2 Pro: ACKs mostly come alone, and `recvmsg` takes a little longer than `recvfrom`. Reading straight into the datagrams of the turn, without the copy, gained nothing. What is left is mostly AES-GCM, a third of the time.
 - **Long paths.** Over 40 ms 20 MB come at 32 MB/s, and over 100 ms at 14, where windows of a fixed 1 MiB gave 16 and 6. Most of that time is slow start. Later streams start with a small window again, but the congestion window is large by then: in simulation, at 1 Gbit/s, the third 20 MB on a connection take 0.29 s over 40 ms and 0.60 s over 100. If the socket drops datagrams, that limits it instead.
 - **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 184 MB/s down and 421 up, and 160 and 340 with the socket as the system makes it. On Linux they take 0.4, 0.5 and 0.2 us.
 - **A client doesn't ask who sent a datagram,** since its sockets are connected. With `recv_upto` instead of `recv_from` Linux takes 142 ns for a short one, not 178, and a client needs 6% less CPU time for a download.

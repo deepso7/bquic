@@ -32,7 +32,7 @@ priv const HEAD_START_NS: u64 = 1_000_000_000
 /// `ClientConfig.roots` trusts.
 ///
 /// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
-/// `provide { bquic.io.Native } { bquic.io.connect(..)? }`.
+/// `provide { bquic.io.Native } { ask()? }`, where `ask` connects and does the rest.
 ///
 /// If the name has several addresses, they are tried in turn, taking IPv6 and IPv4 alternately. One that
 /// refuses is dropped at once. One that doesn't answer gets a second, and once all had a turn, two, and

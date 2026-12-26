@@ -23,9 +23,11 @@ namespace app
 pub fn main()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
     fails { bquic.io.Error, std.sys.IoError } {
-    let c = provide { bquic.io.Native } { bquic.io.connect("example.com:443", .{ alpn: ["echo"] })? }
-    defer c.close()
-    std.sys.Stdio.write_out(c.request("hello", 65536)?)?
+    provide { bquic.io.Native } {
+        let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
+        defer c.close()
+        std.sys.Stdio.write_out(c.request("hello", 65536)?)?
+    }
 }
 ```
 
@@ -35,7 +37,7 @@ This opens a connection, checks the server's certificate against the system's ro
 
 ```blood
 let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-let server = provide { bquic.io.Native } { bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })? }
+let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
 defer server.close()
 
 let buf = std.bytes.Bytes.new()
@@ -47,7 +49,7 @@ while server.next()? is .Some(e) {
 }
 ```
 
-This serves any number of clients from one task. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write. It has no answer for a stream that only the client can write to, so `uni_streams` is 0. [examples/server](examples/server/main.blood) is the whole program. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be.
+This serves any number of clients from one task, inside `provide { bquic.io.Native }` as above. `chain` and `key` are the contents of PEM files, `address` is a `std.sys.SocketAddr`, and `echo` is a dozen lines of yours that read and write. It has no answer for a stream that only the client can write to, so `uni_streams` is 0. [examples/server](examples/server/main.blood) is the whole program. The top of [server.blood](pkg/bquic/io/server.blood) says what to know about events, and `bquic.ServerConfig` what can be set, such as how many clients there may be.
 
 ### Trying the examples
 
@@ -73,9 +75,9 @@ What is left needs something in front, such as a firewall:
 
 ### The socket
 
-`listen` and `connect` get the most out of the socket: large buffers, no splitting of datagrams by IP and, on Linux, many datagrams in one system call. There a download over loopback is twice as fast with that. What the system refuses is done without, and `tuning`, on both a client and a server, says what it granted. For larger buffers than Linux allows, raise `net.core.rmem_max` and `net.core.wmem_max`.
+`listen` and `connect` get the most out of the socket: large buffers, no splitting of datagrams by IP and, on Linux, many datagrams in one system call. There a download over loopback is twice as fast with that, and an upload up to 1.7 times. What the system refuses is done without, and `tuning`, on both a client and a server, says what it granted. For larger buffers than Linux allows, raise `net.core.rmem_max` and `net.core.wmem_max`.
 
-`std` can't set those options. So `bquic.io` calls two functions of the C library, `setsockopt` and `getsockopt`, and Blood wants `main` to agree to that with `provide { bquic.io.Native }`. Only `listen`, `connect` and `connect_addr` need it. A function that calls them for `main` has `needs { bquic.io.Native }`. There is no C code.
+`std` can't do all of that. So `bquic.io` calls four functions of the C library, `setsockopt`, `getsockopt`, `recvmsg` and `memset`, and Blood wants `main` to agree to that with `provide { bquic.io.Native }`. Whatever opens a socket or waits for one needs it, such as `listen`, `connect`, `next` and `request`. A function that calls them for `main` has `needs { bquic.io.Native }`. [PLAN.md](PLAN.md#runs) says what the last two are for. There is no C code.
 
 In tests it is the same, also on a simulated network such as `std.sim.NetEnv`: the system is never asked about sockets that aren't its own.
 
@@ -103,7 +105,7 @@ grants: [
 ]
 ```
 
-Then run `blood pkg lock`. The first `caps` are your own package's: the four that `bquic.io` needs, and what you use yourself, here `.Stdio` to print. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. `allow_ffi` is for the two C functions behind `bquic.io.Native`. To name `tls.TrustStore`, for `ClientConfig.roots`, or `tls.ServerIdentity`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and leave out the grant for it. Workspaces keep `grants` in `workspace.blood`.
+Then run `blood pkg lock`. The first `caps` are your own package's: the four that `bquic.io` needs, and what you use yourself, here `.Stdio` to print. `.Net` is for sockets and DNS, `.Clock` for timers and to judge certificates by, `.Random` for keys, and `.Fs` only for the system's root certificates. `allow_ffi` is for the four C functions behind `bquic.io.Native`. To name `tls.TrustStore`, for `ClientConfig.roots`, or `tls.ServerIdentity`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and leave out the grant for it. Workspaces keep `grants` in `workspace.blood`.
 
 The engine alone needs no network and no `allow_ffi`. Its `path` is `pkg/bquic`, and `.Fs` is there only because `tls` declares it:
 

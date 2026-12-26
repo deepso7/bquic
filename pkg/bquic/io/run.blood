@@ -55,8 +55,8 @@ priv struct Run {
     priv sender: Option<std.sys.SocketAddr>
 }
 
-/// Reads a run into `data`, and what the system says about it into `notes`. It waits for nothing. A run that didn't fit, or whose size is missing, fails with EMSGSIZE, like a datagram that is too
-/// long.
+/// Reads a run into `data`, and what the system says about it into `notes`. It waits for nothing. A run that didn't
+/// fit, or what was said about it, fails with EMSGSIZE, like a datagram that is too long.
 priv fn receive_run(fd: std.os.Fd, mut data: [u8], mut notes: [u8], asks_sender: bool, flags: i32) -> Run needs { Native } fails { std.os.Errno }
     requires notes.len() == CONTROL_AT + CONTROL_LEN {
     let none = std.ffi.CSize.from_u64(0)
