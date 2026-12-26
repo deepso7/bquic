@@ -1,5 +1,5 @@
-// Usage: `speed-go server ADDRESS CERT.PEM KEY.PEM`, or `speed-go client ADDRESS ROOT.PEM TASK COUNT`, both
-// on quic-go. Also `speed-go relay`, see relay.go, and `speed-go certificates FOLDER`.
+// Usage: `speed-go server|perf ADDRESS CERT.PEM KEY.PEM`, or `speed-go client ADDRESS ROOT.PEM TASK COUNT`, all
+// on quic-go. The clients of `perf` are msquic's `secnetperf`. Also `speed-go relay`, see relay.go, and `speed-go certificates FOLDER`.
 package main
 
 import (
@@ -21,10 +21,12 @@ var block = make([]byte, 65536)
 
 func main() {
 	args := os.Args[1:]
-	err := errors.New("usage: speed-go server | client | relay | certificates")
+	err := errors.New("usage: speed-go server | perf | client | relay | certificates")
 	switch {
 	case len(args) == 4 && args[0] == "server":
-		err = serve(args[1], args[2], args[3])
+		err = serve(args[1], args[2], args[3], "speed", work)
+	case len(args) == 4 && args[0] == "perf":
+		err = serve(args[1], args[2], args[3], "perf", respond)
 	case len(args) == 5 && args[0] == "client":
 		err = run(args[1], args[2], args[3], args[4])
 	case len(args) > 1 && args[0] == "relay":
@@ -38,12 +40,12 @@ func main() {
 	}
 }
 
-func serve(address, cert, key string) error {
+func serve(address, cert, key, protocol string, work func(*quic.Stream)) error {
 	identity, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
 		return err
 	}
-	listener, err := quic.ListenAddr(address, &tls.Config{Certificates: []tls.Certificate{identity}, NextProtos: []string{"speed"}}, nil)
+	listener, err := quic.ListenAddr(address, &tls.Config{Certificates: []tls.Certificate{identity}, NextProtos: []string{protocol}}, nil)
 	if err != nil {
 		return err
 	}
@@ -89,6 +91,18 @@ func work(stream *quic.Stream) {
 				return
 			}
 		}
+	}
+}
+
+// The first 8 bytes say how much to send back, once the client has sent the rest.
+func respond(stream *quic.Stream) {
+	defer stream.Close()
+	var size [8]byte
+	if _, err := io.ReadFull(stream, size[:]); err != nil {
+		return
+	}
+	if _, err := io.Copy(io.Discard, stream); err == nil {
+		write(stream, binary.BigEndian.Uint64(size[:]))
 	}
 }
 

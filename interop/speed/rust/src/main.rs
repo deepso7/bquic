@@ -1,6 +1,6 @@
-//! Usage: `speed-rust quinn|s2n server ADDRESS CERT.PEM KEY.PEM`, or `speed-rust quinn|s2n client ADDRESS
+//! Usage: `speed-rust quinn|s2n server|perf ADDRESS CERT.PEM KEY.PEM`, or `speed-rust quinn|s2n client ADDRESS
 //! ROOT.PEM TASK COUNT`. `interop/speed/README.md` has the tasks. Both libraries share the code that does them, but
-//! for `crowd`, which only quinn does.
+//! for `crowd`, which only quinn does. The clients of `perf` are msquic's `secnetperf`.
 
 use std::{
     error::Error,
@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use bytes::Bytes;
 use quinn::rustls::{
     self, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -33,17 +34,42 @@ const CONNECTING: usize = 5;
 /// The sending half of a stream. `shutdown` is no use, as in s2n-quic it waits for the peer.
 trait Sender: AsyncWrite + Unpin {
     fn end(&mut self) -> Outcome;
+    /// Writes without a copy.
+    async fn give(&mut self, data: Bytes) -> Outcome;
+}
+
+/// The receiving half, for reads without a copy.
+trait Receiver {
+    async fn take(&mut self) -> Outcome<Option<Bytes>>;
 }
 
 impl Sender for quinn::SendStream {
     fn end(&mut self) -> Outcome {
         Ok(self.finish()?)
     }
+    async fn give(&mut self, data: Bytes) -> Outcome {
+        Ok(self.write_chunk(data).await?)
+    }
+}
+
+impl Receiver for quinn::RecvStream {
+    async fn take(&mut self) -> Outcome<Option<Bytes>> {
+        Ok(self.read_chunk(usize::MAX, true).await?.map(|chunk| chunk.bytes))
+    }
 }
 
 impl Sender for s2n_quic::stream::SendStream {
     fn end(&mut self) -> Outcome {
         Ok(self.finish()?)
+    }
+    async fn give(&mut self, data: Bytes) -> Outcome {
+        Ok(self.send(data).await?)
+    }
+}
+
+impl Receiver for s2n_quic::stream::ReceiveStream {
+    async fn take(&mut self) -> Outcome<Option<Bytes>> {
+        Ok(self.receive().await?)
     }
 }
 
@@ -69,8 +95,8 @@ impl Open for s2n_quic::Connection {
 async fn main() -> Outcome {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["quinn", "server", address, cert, key] => serve_quinn(address.parse()?, cert, key).await,
-        ["s2n", "server", address, cert, key] => serve_s2n(address.parse()?, cert, key).await,
+        ["quinn", task @ ("server" | "perf"), address, cert, key] => serve_quinn(address.parse()?, cert, key, task == "perf").await,
+        ["s2n", task @ ("server" | "perf"), address, cert, key] => serve_s2n(address.parse()?, cert, key, task == "perf").await,
         ["quinn", "client", address, root, "crowd", count] => crowd(address.parse()?, root, count.parse()?),
         ["quinn", "client", address, root, task, count] => {
             let (endpoint, mut connection) = connect_quinn(address.parse()?, quinn_config(root)?).await?;
@@ -88,7 +114,7 @@ async fn main() -> Outcome {
             connection.close(0u32.into());
             Ok(())
         }
-        _ => Err("usage: speed-rust quinn|s2n server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many|crowd COUNT".into()),
+        _ => Err("usage: speed-rust quinn|s2n server|perf ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many|crowd COUNT".into()),
     }
 }
 
@@ -192,12 +218,12 @@ fn any_port(peer: SocketAddr) -> SocketAddr {
     (ip, 0).into()
 }
 
-async fn serve_quinn(address: SocketAddr, cert: &str, key: &str) -> Outcome {
+async fn serve_quinn(address: SocketAddr, cert: &str, key: &str, perf: bool) -> Outcome {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from_pem_file(cert)?], PrivateKeyDer::from_pem_file(key)?)?;
-    tls.alpn_protocols = vec![b"speed".to_vec()];
+    tls.alpn_protocols = vec![if perf { b"perf".to_vec() } else { b"speed".to_vec() }];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let endpoint = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), address)?;
     println!("listening");
@@ -206,7 +232,11 @@ async fn serve_quinn(address: SocketAddr, cert: &str, key: &str) -> Outcome {
             let connection = incoming.await?;
             loop {
                 let (send, recv) = connection.accept_bi().await?;
-                tokio::spawn(work(send, recv));
+                if perf {
+                    tokio::spawn(respond(send, recv));
+                } else {
+                    tokio::spawn(work(send, recv));
+                }
             }
             #[allow(unreachable_code)]
             Outcome::Ok(())
@@ -215,14 +245,22 @@ async fn serve_quinn(address: SocketAddr, cert: &str, key: &str) -> Outcome {
     Ok(())
 }
 
-async fn serve_s2n(address: SocketAddr, cert: &str, key: &str) -> Outcome {
-    let mut server = s2n_quic::Server::builder().with_tls((Path::new(cert), Path::new(key)))?.with_io(address)?.start()?;
+async fn serve_s2n(address: SocketAddr, cert: &str, key: &str, perf: bool) -> Outcome {
+    let tls = s2n_quic::provider::tls::default::Server::builder()
+        .with_certificate(Path::new(cert), Path::new(key))?
+        .with_application_protocols([if perf { "perf" } else { "h3" }].iter())?
+        .build()?;
+    let mut server = s2n_quic::Server::builder().with_tls(tls)?.with_io(address)?.start()?;
     println!("listening");
     while let Some(mut connection) = server.accept().await {
         tokio::spawn(async move {
             while let Ok(Some(stream)) = connection.accept_bidirectional_stream().await {
                 let (recv, send) = stream.split();
-                tokio::spawn(work(send, recv));
+                if perf {
+                    tokio::spawn(respond(send, recv));
+                } else {
+                    tokio::spawn(work(send, recv));
+                }
             }
         });
     }
@@ -252,6 +290,23 @@ async fn work(mut send: impl Sender, mut recv: impl AsyncRead + Unpin) -> Outcom
                 }
             }
         }
+    }
+    send.end()
+}
+
+/// The first 8 bytes say how much to send back, once the client has sent the rest.
+async fn respond(mut send: impl Sender, mut recv: impl Receiver) -> Outcome {
+    let (mut size, mut got) = ([0; 8], 0);
+    while let Some(chunk) = recv.take().await? {
+        let len = chunk.len().min(8 - got);
+        size[got..got + len].copy_from_slice(&chunk[..len]);
+        got += len;
+    }
+    let mut left = u64::from_be_bytes(size);
+    while left > 0 {
+        let len = left.min(BLOCK.len() as u64);
+        send.give(Bytes::from_static(&BLOCK[..len as usize])).await?;
+        left -= len;
     }
     send.end()
 }
