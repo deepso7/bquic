@@ -1,0 +1,161 @@
+/// Receiving many datagrams in one call, on Linux.
+///
+/// With UDP_GRO the system hands over datagrams that came from one sender, one after the other, as one piece: a
+/// **run**. All have the same size but for the last, which may be shorter. That size is in a control message, which
+/// only `recvmsg` returns, and `recvmsg` takes the addresses of its buffers in a struct.
+///
+/// Blood can't check such addresses. So each is taken from a slice right before the call, goes with the length of that
+/// slice, and isn't kept. Nothing moves or frees the two buffers in between. What the system wrote is then read as
+/// ordinary bytes of them, and nothing in it is trusted to be there, or to fit.
+namespace bquic.io
+
+/// C's `struct msghdr` on 64-bit Linux. Musl has two fields that are half as long, with zeros after them.
+@repr(C) @derive(Copy)
+priv struct MessageHeader {
+    priv name: u64
+    priv name_len: u32
+    priv pad: u32 = 0
+    /// Where an `iovec` is, and that it is one.
+    priv pieces: u64
+    priv piece_count: u64 = 1
+    priv control: u64
+    priv control_len: u64
+    priv flags: i32 = 0
+    priv tail: i32 = 0
+}
+
+/// `Socket.notes`: an `iovec`, the sender's address and control messages, at `NAME_AT` and `CONTROL_AT`.
+priv fn new_notes() -> Vec<u8> { Vec.filled(CONTROL_AT + CONTROL_LEN, 0u8) }
+
+priv const NAME_AT: u64 = 16
+/// A `sockaddr_in6`, the longer of the two there can be, takes 28 bytes.
+priv const NAME_LEN: u64 = 32
+priv const CONTROL_AT: u64 = 48
+/// The one message we ask for takes 24 bytes.
+priv const CONTROL_LEN: u64 = 64
+
+/// The start of a `cmsghdr`: its length, which counts these 16 bytes too, level and type.
+priv const CONTROL_HEADER_LEN: u64 = 16
+
+// Linux's numbers, which `std` doesn't have all of.
+priv const LINUX_AF_INET: u16 = 2
+priv const LINUX_AF_INET6: u16 = 10
+priv const MSG_PEEK: i32 = 0x02
+priv const MSG_CTRUNC: i32 = 0x08
+priv const MSG_TRUNC: i32 = 0x20
+priv const MSG_DONTWAIT: i32 = 0x40
+
+/// What was read in one call.
+@derive(Copy, Eq, Show)
+priv struct Run {
+    priv len: u64
+    /// The size of its datagrams, or 0 if it is only one.
+    priv size: u64
+    /// `.None` if nobody asked.
+    priv sender: Option<std.sys.SocketAddr>
+}
+
+/// Reads a run into `data`, and what the system says about it into `notes`. It waits for nothing. A run that didn't fit, or whose size is missing, fails with EMSGSIZE, like a datagram that is too
+/// long.
+priv fn receive_run(fd: std.os.Fd, mut data: [u8], mut notes: [u8], asks_sender: bool, flags: i32) -> Run needs { Native } fails { std.os.Errno }
+    requires notes.len() == CONTROL_AT + CONTROL_LEN {
+    let none = std.ffi.CSize.from_u64(0)
+    let len = data.len()
+    // Not one for each part of `notes`, since these calls take 1% of a server's time if it gets a lot of small datagrams.
+    let notes_at = Native.address_of(mut notes, 0, none).raw()
+    std.bytes.store_u64_le_slice(mut notes, 0, Native.address_of(mut data, 0, none).raw())
+    std.bytes.store_u64_le_slice(mut notes, 8, len)
+    let m = MessageHeader {
+        name: if asks_sender { notes_at + NAME_AT } else { 0 }
+        name_len: if asks_sender { NAME_LEN.to_u32() } else { 0 }
+        pieces: notes_at
+        control: notes_at + CONTROL_AT
+        control_len: CONTROL_LEN
+    }
+    let start = m
+    let got: i64 = 0
+    loop {
+        m = start
+        let result: Result<i64, std.os.Errno> = try Native.recvmsg(fd.borrow().raw_fd(), mut m, flags | MSG_DONTWAIT)
+        match result {
+            .Ok(n) => {
+                got = n
+                break
+            }
+            .Err(e) => if e.code != std.os.EINTR { fail e }
+        }
+    }
+    if got < 0 || got.to_u64() > len { fail std.os.Errno { code: std.os.EIO } }
+    if m.flags & (MSG_TRUNC | MSG_CTRUNC) != 0 { fail std.os.Errno { code: std.os.EMSGSIZE } }
+    let sender: Option<std.sys.SocketAddr> = .None
+    if asks_sender {
+        sender = read_sender(notes[NAME_AT..NAME_AT + std.num.min<u64>(m.name_len.to_u64(), NAME_LEN)])
+        if sender is .None { fail std.os.Errno { code: std.os.EAFNOSUPPORT } }
+    }
+    Run { len: got.to_u64(), size: run_size(notes[CONTROL_AT..CONTROL_AT + std.num.min<u64>(m.control_len, CONTROL_LEN)]), sender }
+}
+
+/// The size of the datagrams in a run, from its control messages. 0 if they don't say, as for a datagram that came alone.
+priv fn run_size(control: [u8]) -> u64 {
+    let rest = control
+    while rest.len() >= CONTROL_HEADER_LEN {
+        let len = std.bytes.load_u64_le(rest, 0)
+        if len < CONTROL_HEADER_LEN || len > rest.len() { return 0 }
+        let is_size = std.bytes.load_u32_le(rest, 8) == std.os.IPPROTO_UDP.to_u32() && std.bytes.load_u32_le(rest, 12) == std.os.UDP_GRO.to_u32()
+        if is_size && len >= CONTROL_HEADER_LEN + 4 { return std.bytes.load_u32_le(rest, 16).to_u64() }
+        // The next one starts at a multiple of 8.
+        rest = rest[std.num.min<u64>((len + 7) / 8 * 8, rest.len())..]
+    }
+    0
+}
+
+/// Reads a `sockaddr_in` or `sockaddr_in6`, as Linux lays them out.
+priv fn read_sender(name: [u8]) -> Option<std.sys.SocketAddr> {
+    if name.len() < 16 { return .None }
+    let family = std.bytes.load_u16_le(name, 0)
+    let port = std.bytes.load_u16_be(name, 2)
+    if family == LINUX_AF_INET { return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(name, 4)), port)) }
+    if family != LINUX_AF_INET6 || name.len() < 28 { return .None }
+    let ip: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut ip, name[8..24])
+    .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(ip), port, std.bytes.load_u32_le(name, 24)))
+}
+
+/// Lists the datagrams of a run whose `len` bytes start at `at`, each with the address of their sender.
+priv fn list_run(mut out: Vec<bquic.Datagram>, at: u64, len: u64, size: u64, peer: std.sys.SocketAddr) {
+    let step = if size == 0 { len } else { size }
+    let done: u64 = 0
+    loop {
+        let next = std.num.min<u64>(step, len - done)
+        out.push(bquic.Datagram { at: at + done, len: next, peer })
+        done += next
+        // An empty datagram is one too.
+        if done == len { break }
+    }
+}
+
+/// Asks the system for runs, on all sockets there are. It has to say so for each, and `recvmsg` has to work, or all stay
+/// as they were: what comes in as a run can't be read in another way.
+priv fn ask_for_runs(mut s: Socket) needs { std.sys.Net, SocketOptions, Native } {
+    if std.os.UDP_GRO == 0 || std.sys.Net.native_fd(s.fd) is .None { return }
+    let works = gives_runs(s.fd) && s.outlets.view_linear().all({ o => gives_runs(o.fd) })
+    if !works {
+        let _ = SocketOptions.set(s.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 0)
+        for o in s.outlets.view_linear() { let _ = SocketOptions.set(o.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 0) }
+    }
+    s.tuning.runs = works
+    s.run = if works { Vec.filled(MAX_RECEIVED, 0u8) } else { [] }
+    s.notes = if works { new_notes() } else { [] }
+}
+
+/// Asks for runs on one socket, and tries `recvmsg` without taking anything: a filter for system calls may forbid it.
+priv fn gives_runs(fd: std.os.Fd) -> bool needs { SocketOptions, Native } {
+    if !SocketOptions.set(fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 1) { return false }
+    let byte = [0u8]
+    let notes = new_notes()
+    let tried: Result<Run, std.os.Errno> = try receive_run(fd, mut byte, mut notes, true, MSG_PEEK)
+    match tried {
+        .Ok(_) => true
+        .Err(e) => e.code == std.os.EAGAIN || e.code == std.os.ECONNREFUSED || e.code == std.os.EMSGSIZE
+    }
+}

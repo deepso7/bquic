@@ -24,7 +24,7 @@ priv fn let_pass(ms: u64) needs { std.sim.ClockCtrl, Peer } {
 
 /// Closes the client, and checks that nothing is left of it, that the server has no complaints, and which
 /// codes and reasons the server was told.
-priv fn check_end(move c: Client, closes: Vec<(u64, str)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, Peer, std.test.Asserts } {
+priv fn check_end(move c: Client, closes: Vec<(u64, str)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, Peer, std.test.Asserts, Native } {
     c.close()
     assert std.sim.NetCtrl.open_socket_count() == 1 && std.sim.NetCtrl.live_pollers() == []
     let_pass(30)

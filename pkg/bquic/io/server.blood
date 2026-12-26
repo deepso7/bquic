@@ -56,7 +56,7 @@ pub fn listen(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> S
 }
 
 priv fn listen_with(address: std.sys.SocketAddr, move config: bquic.ServerConfig) -> Server
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions, Native }
     fails { Error } {
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
@@ -72,6 +72,7 @@ priv fn listen_with(address: std.sys.SocketAddr, move config: bquic.ServerConfig
         fail .BadServerConfig(error)
     } }
     add_batch_sockets(mut socket, address, engine.datagram_sizes())
+    ask_for_runs(mut socket)
     let port = std.sys.Net.local_port(socket.fd) ?? address.port()
     Server { driver: Driver { socket, engine }, address: address.with_port(port) }
 }
@@ -94,17 +95,17 @@ priv fn wipe_identities(move config: bquic.ServerConfig) {
 /// Waits for the next event. `.None` means that `shutdown` was called and all has been said.
 ///
 /// Clients take turns, so one that keeps the server busy doesn't hold up the others.
-pub fn Server.next(mut v: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Server.next(mut v: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     server_next_by(mut v, .None)?
 }
 
 /// `next`, but fails with `Timeout` once `limit` has passed. With no time at all it still looks at what
 /// has arrived.
-pub fn Server.next_within(mut v: Server, limit: std.time.Duration) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Server.next_within(mut v: Server, limit: std.time.Duration) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     server_next_by(mut v, .Some(time_limit(limit)))?
 }
 
-priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let had_turn = false
     loop {
         keep_pace(mut v.driver, mut had_turn)?
@@ -268,7 +269,7 @@ pub fn Server.waker(mut v: Server) -> std.sys.Waker fails { Error } { new_waker(
 /// their connections with code 0. That happens in any case, but after a failure something may be lost.
 ///
 /// After this `next` returns what events are left, and then `.None`. `close` must still follow.
-pub fn Server.shutdown(mut v: Server, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Server.shutdown(mut v: Server, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let until = time_limit(limit)
     v.driver.engine.stop_accepting(instant())
     defer close_connections(mut v)

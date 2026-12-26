@@ -20,9 +20,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, 
             config.roots = .Some(tls.TrustStore.from_pem(pem) catch { e => return complain("${args[2]}: $e") })
         }
 
-        let c = provide { bquic.io.Native } { bquic.io.connect(args[0], config)? }
-        defer c.close()
-        let reply = c.request(args[1], 65_536)?
+        let reply = provide { bquic.io.Native } { ask(args[0], move config, args[1])? }
 
         std.sys.Stdio.write_out(reply)?
         std.sys.Stdio.write_out("\n")?
@@ -31,6 +29,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, 
         std.sys.IoError { path, kind } => complain("$path: $kind")
         e => complain("$e")
     }
+}
+
+/// Has a server echo `text`.
+priv fn ask(address: str, move config: bquic.io.ClientConfig, text: str) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    let c = bquic.io.connect(address, move config)?
+    defer c.close()
+    c.request(text, 65_536)?
 }
 
 priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {

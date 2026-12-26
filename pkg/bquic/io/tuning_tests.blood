@@ -69,6 +69,13 @@ priv fn can_batch() -> bool needs { std.sys.Net, std.sys.Clock, SocketOptions } 
     false
 }
 
+/// Whether this system gives runs to a socket that asks for them.
+priv fn gives_runs_here() -> bool needs { std.sys.Net, SocketOptions, Native } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(v4())?
+    defer std.sys.Net.close_quiet(move fd)
+    std.os.UDP_GRO != 0 && gives_runs(fd)
+}
+
 /// How many batches were sent, and the longest datagram outside of one.
 @derive(Copy)
 priv struct Counts {
@@ -116,12 +123,12 @@ priv layer CountSent: std.sys.Net needs { std.sys.Net, Tally, SocketOptions } {
 
 /// `listen` and `connect_addr`, with the options that a test provides.
 priv fn listen_at(address: std.sys.SocketAddr) -> Server
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions } fails { Error, bquic.tls.PlanFailed } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions, Native } fails { Error, bquic.tls.PlanFailed } {
     listen_with(address, server_config()?)?
 }
 
 priv fn connect_at(address: std.sys.SocketAddr) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions, Native } fails { Error } {
     let name = tls.ServerName.parse("example.test") ?? fail .Cancelled
     connect_any([address], new_plan(name, client_config()?)?, time_limit(std.time.seconds(20)))?
 }
@@ -136,7 +143,7 @@ priv struct Reached {
 
 /// Has 3 MB echoed.
 priv fn ask(address: std.sys.SocketAddr) -> Reached
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions, Native } fails { Error } {
     let c = connect_at(address)?
     defer leave(move c)
     let data = bquic.remote_bytes(0, 0, 3_000_000)
@@ -145,7 +152,7 @@ priv fn ask(address: std.sys.SocketAddr) -> Reached
 }
 
 /// Serves one client. Returns the largest size its connection had, seen from the server.
-priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let size: u64 = 0
     let buf = std.bytes.Bytes.new()
     while server.next_within(std.time.seconds(20))? is .Some(e) {
@@ -163,7 +170,7 @@ priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sy
 
 /// Serves a new client. Returns what that had in the end, and the size of the server's datagrams.
 priv fn exchange(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SocketOptions } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SocketOptions, Native } {
     let address = to.with_port(server.local_address().port())
     let reached = Reached {}
     let size: u64 = 0
@@ -177,7 +184,7 @@ priv fn exchange(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
 
 /// `exchange` until datagrams have grown on both sides. On a busy machine the only probe for a size can get lost.
 priv fn exchange_until_grown(mut server: Server, to: std.sys.SocketAddr) -> (Reached, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SocketOptions } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SocketOptions, Native } {
     let last = exchange(mut server, to)
     for _ in 0..8 {
         if !last.0.is_right || (last.0.size == LONGEST && last.1 == LONGEST) { break }
@@ -238,7 +245,7 @@ test "every socket gets what this system has" {
             assert t.receive_buffer == std.num.max<u64>(largest.receive_buffer, receive) && t.send_buffer == std.num.max<u64>(largest.send_buffer, send)
             // macOS always allows more than it gives by itself. Whether Linux does is up to its settings.
             if std.os.target() is .MacOs { assert t.receive_buffer > receive && t.send_buffer > send }
-            assert t.batches == takes_batches()? && server.driver.socket.outlets.len_linear() == (if t.batches { 3 } else { 0 })
+            assert t.runs == gives_runs_here()? && t.batches == takes_batches()? && server.driver.socket.outlets.len_linear() == (if t.batches { 3 } else { 0 })
             // Nobody else gets onto the port, even by the same means.
             let other = std.sys.Net.socket(address.family(), .Datagram)?
             defer std.sys.Net.close_quiet(move other)
@@ -410,13 +417,13 @@ test "a socket for batches with less room for what arrives isn't used" {
 
 test "a system that refuses everything has no say in whether it works" {
     provide { Real } { provide { SystemOptions, CertificateClock } {
-        let all: Vec<i32> = [std.os.SO_RCVBUF, std.os.SO_SNDBUF, std.os.SO_REUSEPORT, std.os.UDP_SEGMENT]
+        let all: Vec<i32> = [std.os.SO_RCVBUF, std.os.SO_SNDBUF, std.os.SO_REUSEPORT, std.os.UDP_SEGMENT, std.os.UDP_GRO]
         for name in splitting_options() { all.push(name) }
         provide { Refuses(all) } {
             let server = listen_at(v4())?
             defer server.close()
             let t = server.tuning()
-            assert !t.is_unsplit && !t.batches && t.receive_buffer == buffer_size(server.driver.socket.fd, std.os.SO_RCVBUF) && t.receive_buffer > 0
+            assert !t.is_unsplit && !t.batches && !t.runs && t.receive_buffer == buffer_size(server.driver.socket.fd, std.os.SO_RCVBUF) && t.receive_buffer > 0
             assert exchange(mut server, v4()).0.is_right
         }
     } }

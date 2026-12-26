@@ -1,0 +1,170 @@
+/// Runs: what the system may say about one, and that each datagram keeps its size, its bytes and its sender.
+namespace bquic.io
+
+/// A control message of Linux, with zeros up to where the next one starts.
+priv fn control_message(level: u32, kind: u32, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(16 + (data.len() + 7) / 8 * 8, 0u8)
+    std.bytes.store_u64_le_slice(mut out, 0, 16 + data.len())
+    std.bytes.store_u64_le_slice(mut out, 8, level.to_u64() | (kind.to_u64() << 32))
+    let _ = std.slice.copy_bytes(mut out[16..16 + data.len()], data)
+    out
+}
+
+priv fn size_message() -> Vec<u8> { control_message(17, std.os.UDP_GRO.to_u32(), b"\xac\x05\x00\x00") }
+
+test "the size of a run is found among other control messages" {
+    if std.os.UDP_GRO == 0 { return }
+    assert run_size(size_message()) == 1452 && run_size(b"") == 0
+    // The same type means something else at another level.
+    let other = control_message(1, std.os.UDP_GRO.to_u32(), b"\x01\x00\x00\x00\x02")
+    assert run_size(other) == 0
+    other.append_copy(size_message())
+    assert run_size(other) == 1452
+    // Without the zeros at the end.
+    assert run_size(size_message()[..20]) == 1452
+}
+
+test "a control message that is cut short or lies about its length says nothing, and never traps" {
+    let whole = control_message(1, 2, b"\x01\x00\x00\x00")
+    whole.append_copy(size_message())
+    // The last 4 bytes are only there to fill it up.
+    for len in 0..whole.len() - 4 { assert run_size(whole[..len]) == 0 }
+    for len in [0u64, 1, 15, 17, 19, 25, 48, 1 << 32, std.u64.MAX - 7, std.u64.MAX] {
+        for at in [0u64, 24] {
+            let bad = whole.clone()
+            std.bytes.store_u64_le_slice(mut bad, at, len)
+            assert run_size(bad) == 0 || (at == 0 && len == 17) || (at == 0 && len == 19)
+        }
+    }
+}
+
+test "a sender is read as std reads it, or not at all" {
+    let v4_name = b"\x02\x00\x11\x51\x7f\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert read_sender(v4_name) == .Some(std.sys.SocketAddr.localhost(4433))
+    let v6_name = b"\x0a\x00\x11\x51\x00\x00\x00\x00\xfe\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00"
+    let link_local = std.sys.SocketAddr.parse("[fe80::1]:4433")?
+    assert read_sender(v6_name) == .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 4433, 3))
+    assert read_sender(v6_name) != .Some(link_local)
+    for len in 0..16 { assert read_sender(v4_name[..len]) is .None }
+    for len in 0..28 { assert read_sender(v6_name[..len]) is .None }
+    // A Unix socket's, for one.
+    assert read_sender(b"\x01\x00\x11\x51\x7f\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00") is .None
+}
+
+/// The places and lengths of the datagrams in a run.
+priv fn listed(len: u64, size: u64) -> Vec<(u64, u64)> {
+    let out: Vec<bquic.Datagram> = []
+    list_run(mut out, 100, len, size, to_port(7))
+    let places: Vec<(u64, u64)> = []
+    for d in out { if d.peer == to_port(7) { places.push((d.at, d.len)) } }
+    places
+}
+
+test "a run is taken apart where its datagrams were joined" {
+    assert listed(2400, 1200) == [(100, 1200), (1300, 1200)]
+    assert listed(2450, 1200) == [(100, 1200), (1300, 1200), (2500, 50)]
+    // It came alone, or is all that there is of a longer size.
+    assert listed(1452, 0) == [(100, 1452)] && listed(50, 1200) == [(100, 50)] && listed(1200, 1200) == [(100, 1200)]
+    assert listed(0, 0) == [(100, 0)] && listed(0, 1200) == [(100, 0)]
+    assert listed(MAX_RECEIVED, 1).len() == MAX_RECEIVED && listed(5, 0xffff_ffff) == [(100, 5)]
+}
+
+/// The bytes of datagram `n` from a sender. They tell all of them apart.
+priv fn marked(sender: u64, n: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, (16 * sender + n).to_u8())
+    if len > 0 { out[len - 1] = 0xff }
+    out
+}
+
+/// Sends datagrams of `size` bytes in one call, `len` in all, or just one of `len` if `size` is 0. Adds them to `sent`.
+priv fn send_run(from: std.os.Fd, to: std.sys.SocketAddr, sender: u64, size: u64, len: u64, mut sent: Vec<Vec<u8>>)
+    needs { std.sys.Net, SocketOptions } fails { std.sys.IoError } {
+    let joined: Vec<u8> = []
+    loop {
+        let left = len - joined.len()
+        let d = marked(sender, sent.len(), if size == 0 { left } else { std.num.min<u64>(size, left) })
+        joined.append_copy(d)
+        sent.push(move d)
+        if joined.len() == len { break }
+    }
+    assert SocketOptions.set(from, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, size.to_i32())
+    let _ = std.sys.Net.send_to(from, to, joined)?
+}
+
+test "datagrams of a run keep their bytes, their sizes and their sender" {
+    provide { Real } { provide { SystemOptions } {
+        if !takes_batches()? || !gives_runs_here()? { return }
+        for at in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            let s = bind_socket(at)?
+            defer close_socket(move s)
+            ask_for_runs(mut s)
+            assert s.tuning.runs
+            let first = std.sys.bind_udp(at)?
+            defer std.sys.Net.close_quiet(move first)
+            let second = std.sys.bind_udp(at)?
+            defer std.sys.Net.close_quiet(move second)
+            let ports = [std.sys.Net.local_port(first)?, std.sys.Net.local_port(second)?]
+            let to = at.with_port(std.sys.Net.local_port(s.fd)?)
+            let sent: Vec<Vec<Vec<u8>>> = [[], []]
+            // Runs with a short end and without, single ones, an empty one, and the senders in between each other.
+            send_run(first, to, 0, 1200, 6050, mut sent[0])?
+            send_run(second, to, 1, 1452, 14_520, mut sent[1])?
+            send_run(first, to, 0, 0, 30, mut sent[0])?
+            send_run(second, to, 1, 0, 0, mut sent[1])?
+            send_run(second, to, 1, 100, 1000, mut sent[1])?
+            send_run(first, to, 0, 1200, 2400, mut sent[0])?
+            send_run(first, to, 0, 0, 1452, mut sent[0])?
+            let got: Vec<Vec<Vec<u8>>> = [[], []]
+            let largest_turn: u64 = 0
+            while got[0].len() + got[1].len() < sent[0].len() + sent[1].len() && wait_for_socket(mut s, .Some(5_000_000_000))?.readable && read_arrived(mut s)? {
+                largest_turn = std.num.max<u64>(largest_turn, s.arrived.items.len())
+                for d in s.arrived.items {
+                    assert d.peer.with_port(0) == at
+                    let sender: u64 = if d.peer.port() == ports[0] { 0 } else { 1 }
+                    assert d.peer.port() == ports[sender]
+                    got[sender].push(s.arrived.bytes.view_of()[d.at..d.at + d.len].to_vec())
+                }
+            }
+            assert got == sent
+            assert largest_turn == 6 + 10 + 1 + 1 + 10 + 2 + 1
+        }
+    } }
+}
+
+test "a run comes in one call, and one that doesn't fit is dropped whole" {
+    provide { Real } { provide { SystemOptions } {
+        if !takes_batches()? || !gives_runs_here()? { return }
+        let s = bind_socket(v4())?
+        defer close_socket(move s)
+        ask_for_runs(mut s)
+        let from = std.sys.bind_udp(v4())?
+        defer std.sys.Net.close_quiet(move from)
+        let to = v4().with_port(std.sys.Net.local_port(s.fd)?)
+        for _ in 0..2 { send_run(from, to, 0, 1200, 3000, mut [])? }
+        let sender = v4().with_port(std.sys.Net.local_port(from)?)
+        assert wait_for_socket(mut s, .Some(5_000_000_000))?.readable
+        let notes = new_notes()
+        let small: Vec<u8> = Vec.filled(2999, 0u8)
+        assert (try receive_run(s.fd, mut small, mut notes, true, 0)) is .Err(e) && e.code == std.os.EMSGSIZE
+        let room: Vec<u8> = Vec.filled(MAX_RECEIVED, 0u8)
+        assert (try receive_run(s.fd, mut room, mut notes, true, 0)) == .Ok(Run { len: 3000, size: 1200, sender: .Some(sender) })
+        // What the last one said about its size is gone.
+        assert (try receive_run(s.fd, mut room, mut notes, true, 0)) is .Err(e) && e.code == std.os.EAGAIN
+    } }
+}
+
+/// A system that only gives runs to the first few sockets that ask.
+priv layer FewRuns: SocketOptions needs { SocketOptions } {
+    fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool { !(name == std.os.UDP_GRO && value == 1 && segment(fd) > 0) && SocketOptions.set(fd, level, name, value) }
+    ..
+}
+
+test "either all sockets get runs or none does" {
+    provide { Real } { provide { SystemOptions, CertificateClock } { provide { FewRuns } {
+        let server = listen_at(v4())?
+        defer server.close()
+        assert server.tuning().runs == (gives_runs_here()? && !takes_batches()?)
+        if std.os.UDP_GRO != 0 && takes_batches()? { assert SocketOptions.get(server.driver.socket.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO) == 0 }
+        assert exchange(mut server, v4()).0.is_right
+    } } }
+}

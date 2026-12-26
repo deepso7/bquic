@@ -10,7 +10,7 @@ Package {
     name: "bquic.io"
     caps: [.Fs, .Net, .Clock, .Random]
     test_caps: [.Scheduler]
-    ffi: Ffi { symbols: ["getsockopt", "setsockopt"] }
+    ffi: Ffi { symbols: ["getsockopt", "memset", "recvmsg", "setsockopt"] }
     deps: [
         Dep { name: "bquic", caps: [.Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

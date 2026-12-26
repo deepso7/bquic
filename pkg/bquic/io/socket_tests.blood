@@ -94,7 +94,7 @@ priv fn send_six(mut s: Socket, port: u16) -> u64 needs { std.sys.Net } fails { 
 }
 
 /// The lengths of what arrived, if each datagram has the bytes it should.
-priv fn arrivals(mut to: Socket) -> Vec<u64> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn arrivals(mut to: Socket) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, Native } fails { std.sys.IoError } {
     let out: Vec<u64> = []
     while out.len() < 6 && wait_for_socket(mut to, .Some(200_000_000))?.readable && read_arrived(mut to)? {
         for d in to.arrived.items {
@@ -109,7 +109,7 @@ priv fn arrivals(mut to: Socket) -> Vec<u64> needs { std.sys.Net, std.sys.Poll }
 priv const SIX: [u64; 6] = [1200, 1200, 1200, 1200, 1200, 50]
 
 test "a batch arrives as the datagrams it was made of" {
-    provide { std.sys.Host } { provide { Splitter(1200, 0) } {
+    provide { std.sys.Host, Native } { provide { Splitter(1200, 0) } {
         let s = split_socket()?
         defer close_socket(move s)
         let to = bind_socket(to_port(0))?
@@ -123,7 +123,7 @@ test "datagrams go out one by one where the system won't have a batch" {
     // It is too large for the link, for old kernels and new ones, or the device can't do it. Those are remembered.
     // That the system is short of memory isn't.
     for (code, lasts) in [(std.os.EINVAL, true), (std.os.EMSGSIZE, true), (std.os.EIO, true), (std.os.ENOBUFS, false)] {
-        provide { std.sys.Host } { provide { Splitter(1200, code) } {
+        provide { std.sys.Host, Native } { provide { Splitter(1200, code) } {
             let s = split_socket()?
             defer close_socket(move s)
             let to = bind_socket(to_port(0))?
@@ -142,7 +142,7 @@ test "datagrams go out one by one where the system won't have a batch" {
 }
 
 test "no more peers are remembered than there is room for" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Native } {
         let s = split_socket()?
         defer close_socket(move s)
         for port in 1..100 { note_refusal(mut s, bquic.Datagram { at: 0, len: 1200, peer: to_port(port.to_u16()) }, .Invalid) }
@@ -153,7 +153,7 @@ test "no more peers are remembered than there is room for" {
 }
 
 test "when the socket for batches is full, that one is waited for" {
-    provide { std.sys.Host } { provide { Splitter(1200, std.os.EAGAIN) } {
+    provide { std.sys.Host, Native } { provide { Splitter(1200, std.os.EAGAIN) } {
         let s = split_socket()?
         defer close_socket(move s)
         assert send_six(mut s, 9)? == 0 && s.blocked == .Some(1)
@@ -168,7 +168,7 @@ test "when the socket for batches is full, that one is waited for" {
 }
 
 test "what arrives is read, whichever socket it comes in on" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Native } {
         let s = split_socket()?
         defer close_socket(move s)
         let from = std.sys.bind_udp(to_port(0))?
@@ -193,7 +193,7 @@ priv layer NoSenders: std.sys.Net needs { std.sys.Net } {
 }
 
 test "a client's socket keeps datagrams apart without asking who sent them" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Native } {
         for at in [to_port(0), std.sys.SocketAddr.localhost_v6(0)] {
             let server = std.sys.bind_udp(at)?
             defer std.sys.Net.close_quiet(move server)

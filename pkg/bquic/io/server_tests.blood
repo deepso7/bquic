@@ -19,7 +19,7 @@ priv fn client_of(address: std.sys.SocketAddr) -> Client
 priv fn client_config() -> ClientConfig fails { Error } { usual_config() ?? fail .Cancelled }
 
 /// The echo server in PLAN.md. It stops after `clients` connections have ended.
-priv fn serve_echo(mut server: Server, clients: u64) -> Vec<bquic.CloseCause> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn serve_echo(mut server: Server, clients: u64) -> Vec<bquic.CloseCause> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let ended: Vec<bquic.CloseCause> = []
     let buf = std.bytes.Bytes.new()
     while ended.len() < clients && server.next_within(std.time.seconds(20))? is .Some(e) {
@@ -49,7 +49,7 @@ priv fn echo(mut server: Server, s: Stream, mut buf: std.bytes.Bytes) fails { Er
 /// Closes a client, and answers late packets until the closing state ends (RFC 9000 section 10.2.1). The one
 /// datagram that says it closes can be lost, as when others have filled the server's buffer. Without another
 /// the server would believe in the client until its idle timeout.
-priv fn leave(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn leave(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } {
     defer c.close()
     c.disconnect(0, "")
     while c.driver.engine.wakes_at() is .Some(until) { wait_until(mut c.driver, until) ?? return }
@@ -153,12 +153,12 @@ priv fn stay(address: std.sys.SocketAddr) -> Option<bquic.CloseCause>
 }
 
 /// The next event, which must come soon.
-priv fn soon(mut server: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { server.next_within(std.time.seconds(10)) ?? .None }
+priv fn soon(mut server: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } { server.next_within(std.time.seconds(10)) ?? .None }
 
 /// The connection that an event says is there, or one that is no good.
 priv fn connected_id(e: Option<ServerEvent>) -> bquic.ConnId { if e is .Some(.Connected(id)) { id } else { bquic.no_connection() } }
 
-priv fn next_is_none(mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { (try server.next()) is .Ok(.None) }
+priv fn next_is_none(mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } { (try server.next()) is .Ok(.None) }
 
 /// A new stream, or one that is no good.
 priv fn opened(mut server: Server, id: bquic.ConnId) -> Stream { server.open(id, .Uni) ?? on_client(bquic.remote_stream(3)) }
@@ -230,7 +230,7 @@ test "a server waits no longer than it is told, and wakes when it is told" {
 }
 
 /// Calls something that waits, in a scope that is cancelled meanwhile.
-priv fn cancelled_server_call(mut server: Server, shuts: bool) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn cancelled_server_call(mut server: Server, shuts: bool) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Native } {
     let out: Option<Error> = .None
     scope {
         let token = std.tasks.scope_token()
