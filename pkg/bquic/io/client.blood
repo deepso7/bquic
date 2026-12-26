@@ -53,17 +53,17 @@ priv fn dir_index(dir: bquic.Dir) -> u64 { if dir is .Bidi { 0 } else { 1 } }
 priv fn own_stream(s: Stream) -> bquic.Stream fails { Error } { if s.connection is .None { s.stream } else { fail .Gone } }
 
 /// Waits for the next event. `.None` means that the connection has ended and `Closed` was handed out.
-pub fn Client.next(mut c: Client) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Client.next(mut c: Client) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     next_by(mut c, .None)?
 }
 
 /// `next`, but fails with `Timeout` once `limit` has passed. With no time at all it still looks at what
 /// has arrived.
-pub fn Client.next_within(mut c: Client, limit: std.time.Duration) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Client.next_within(mut c: Client, limit: std.time.Duration) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     next_by(mut c, .Some(time_limit(limit)))?
 }
 
-priv fn next_by(mut c: Client, until: Option<std.time.Instant>) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn next_by(mut c: Client, until: Option<std.time.Instant>) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let had_turn = false
     loop {
         keep_pace(mut c.driver, mut had_turn)?
@@ -186,7 +186,7 @@ pub fn Client.disconnect(mut c: Client, code: u64, reason: str) needs { std.sys.
 
 /// Waits until the server has acknowledged everything that was written, then closes the connection. It is
 /// closed in any case, but after a failure something may be lost. `close` must still follow.
-pub fn Client.shutdown(mut c: Client, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Client.shutdown(mut c: Client, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let until = time_limit(limit)
     defer c.disconnect(0, "")
     while !c.driver.engine.is_all_delivered() {

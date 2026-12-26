@@ -133,7 +133,7 @@ priv fn connect_first(move addresses: Vec<std.sys.SocketAddr>, move plan: Plan, 
 
 /// Tries the addresses in turn.
 priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: std.time.Instant) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions, Native }
     fails { Error } {
     let head_start = HEAD_START_NS
     let i: u64 = 0
@@ -161,10 +161,11 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
 
 /// Connects to a server that answers by `limit`, and is done by `until`.
 priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Instant, until: std.time.Instant) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions, Native }
     fails { Error } {
     let socket = open_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
     let most = tune_socket(mut socket, address, plan.config.max_datagram)
+    ask_for_runs(mut socket)
     let connection = new_connection(address, plan, most) catch { error => {
         close_socket(move socket)
         fail error
@@ -181,6 +182,7 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
     send_waiting(mut c.driver)?
     check_connecting(c)?
     add_batch_sockets(mut c.driver.socket, address, c.driver.engine.datagram_sizes())
+    ask_for_runs(mut c.driver.socket)
     c
 }
 

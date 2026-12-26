@@ -9,12 +9,12 @@ namespace bquic.io
 ///
 /// Events about other streams stay in line for `next`. If it fails, both directions are abandoned with
 /// code 0.
-pub fn Client.request(mut c: Client, data: [u8], limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Client.request(mut c: Client, data: [u8], limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     c.request_within(data, limit, c.timeout)?
 }
 
 /// `request`, but it may take as long as `timeout` says, and not as `ClientConfig.timeout` does.
-pub fn Client.request_within(mut c: Client, data: [u8], limit: u64, timeout: std.time.Duration) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Client.request_within(mut c: Client, data: [u8], limit: u64, timeout: std.time.Duration) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let until = time_limit(timeout)
     let s = open_by(mut c, until)?
     errdefer c.driver.engine.abandon(s, 0)
@@ -42,7 +42,7 @@ pub fn Client.request_within(mut c: Client, data: [u8], limit: u64, timeout: std
 }
 
 /// Opens a stream as soon as the server allows it.
-priv fn open_by(mut c: Client, until: std.time.Instant) -> bquic.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn open_by(mut c: Client, until: std.time.Instant) -> bquic.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     loop {
         // A stream that was opened too late would still count towards what the server allows.
         if instant() >= until { fail .Timeout }

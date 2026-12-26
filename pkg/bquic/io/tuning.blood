@@ -31,10 +31,14 @@ namespace bquic.io
 /// provide { bquic.io.Native } { serve()? }
 /// ```
 ///
-/// Only `listen`, `connect` and `connect_addr` need it, and only `bquic.io` can call what is in it.
+/// Whatever opens a socket or waits for one needs it, and only `bquic.io` can call what is in it.
 pub shareable extern service Native {
     priv fn setsockopt(fd: i32, level: i32, name: i32, value: std.os.SockOpt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
     priv fn getsockopt(fd: i32, level: i32, name: i32, mut value: std.os.SockOpt, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getsockopt";
+    /// See `receive_run`.
+    priv fn recvmsg(fd: i32, mut message: MessageHeader, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    /// C's `memset`, which returns where `bytes` are. With a `count` of 0 it does nothing else.
+    priv fn address_of(@ptr mut bytes: [u8], value: i32, count: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memset";
 }
 
 /// `Native` for integer options of a socket. Tests put something else in its place, which can't be done with an
@@ -72,6 +76,8 @@ pub struct Tuning {
     pub is_unsplit: bool = false
     /// Whether many datagrams can go out in one call. Only Linux does that.
     pub batches: bool = false
+    /// Whether many can come in in one call. Only Linux does that, from 5.0 on.
+    pub runs: bool = false
 }
 
 /// The buffers to ask for. On Linux that is room for about 3500 datagrams.

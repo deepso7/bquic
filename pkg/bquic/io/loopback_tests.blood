@@ -10,7 +10,7 @@ priv layer CertificateClock: std.sys.Clock needs { std.sys.Clock } {
 priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, Native }
 
 /// Serves one client until it closes, or for ten seconds. Returns what the client did wrong.
-priv fn serve_one(socket: std.os.Fd, plan: bquic.RemotePlan) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn serve_one(socket: std.os.Fd, plan: bquic.RemotePlan) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { std.sys.IoError } {
     let server = bquic.RemoteServer.new(plan)
     defer server.wipe()
     let poller = std.sys.Poll.open()?
@@ -140,7 +140,7 @@ priv fn cancel_soon(token: std.tasks.CancelToken) needs { std.sys.Clock, std.tas
 }
 
 /// Makes one of the calls that wait, in a scope that is cancelled meanwhile.
-priv fn cancelled_call(mut c: Client, call: u64) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn cancelled_call(mut c: Client, call: u64) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Native } {
     let out: Option<Error> = .None
     scope {
         let token = std.tasks.scope_token()

@@ -110,14 +110,14 @@ priv fn run(address_text: str, root: str, mode: str, bytes: u64)
 
 /// Lets a little time pass. No event is expected but the end.
 priv fn pause(mut c: bquic.io.Client, give_up: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
     if std.sys.Clock.now() > give_up { fail .TooSlow }
     let e = c.next_within(std.time.millis(5)) catch { bquic.io.Error.Timeout => return, _ => ? }
     if e is .None | .Some(.Closed(_)) { fail .Ended }
 }
 
 /// Has a PING acknowledged.
-priv fn ping(mut c: bquic.io.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+priv fn ping(mut c: bquic.io.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
     let give_up = std.sys.Clock.now() + LIMIT_NS
     c.ping()
     pause(mut c, give_up)?
@@ -140,7 +140,7 @@ priv fn reply_byte(t: Task, i: u64) -> u8 {
 }
 
 /// An echo in one call.
-priv fn request(mut c: bquic.io.Client, t: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+priv fn request(mut c: bquic.io.Client, t: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
     let data = std.bytes.Bytes.with_capacity(t.bytes + 1)
     for i in 0..t.bytes + 1 { data.push_byte(request_byte(t, i)) }
     let reply = c.request(data, data.len())?
@@ -148,7 +148,7 @@ priv fn request(mut c: bquic.io.Client, t: Task) needs { std.sys.Net, std.sys.Po
 }
 
 /// Writes and reads on one stream as events allow, until the reply is complete.
-priv fn work(mut c: bquic.io.Client, t: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed, bquic.io.Error } {
+priv fn work(mut c: bquic.io.Client, t: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
     let give_up = std.sys.Clock.now() + LIMIT_NS
     let request = if t.kind == 'd' { 9 } else { t.bytes + 1 }
     let reply = if t.kind == 'e' { t.bytes + 1 } else if t.kind == 'd' { t.bytes } else { 8 }

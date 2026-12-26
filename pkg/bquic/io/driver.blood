@@ -56,7 +56,7 @@ priv fn check_cancelled() fails { Error } { if std.tasks.scope_cancelled() { fai
 
 /// Sends, waits until there is something to do or `until`, and does it.
 priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time.Instant>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     try {
         d.handed_out = 0
         // Neither more to send nor the news that nobody is there can wait.
@@ -104,7 +104,7 @@ priv fn send_waiting<E: Engine + ?Discard>(mut d: Driver<E>) needs { std.sys.Net
 priv fn is_overdue<E: Engine + ?Discard>(d: Driver<E>) -> bool needs { std.sys.Clock } { d.engine.wakes_at() is .Some(at) && at <= instant() }
 
 /// `take_turn`, for calls that must be done by `until`.
-priv fn wait_until<E: Engine + ?Discard>(mut d: Driver<E>, until: std.time.Instant) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn wait_until<E: Engine + ?Discard>(mut d: Driver<E>, until: std.time.Instant) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     check_cancelled()?
     if instant() >= until { fail .Timeout }
     take_turn(mut d, .Some(until))?
@@ -119,7 +119,7 @@ priv fn is_turn_due(events: u64, since: std.time.Instant, now: std.time.Instant)
 
 /// For the loop that hands out events: call it before looking for one. However fast the application is
 /// given events, the peers have to be answered in time. `had_turn` is false at first.
-priv fn keep_pace<E: Engine + ?Discard>(mut d: Driver<E>, mut had_turn: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn keep_pace<E: Engine + ?Discard>(mut d: Driver<E>, mut had_turn: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     check_cancelled()?
     if had_turn || (!is_turn_due(d.handed_out, d.turn_ended, instant()) && !is_overdue(d)) { return }
     take_turn(mut d, .Some(instant()))?
@@ -128,7 +128,7 @@ priv fn keep_pace<E: Engine + ?Discard>(mut d: Driver<E>, mut had_turn: bool) ne
 
 /// And this if there was none. With no time at all it still looks at what has arrived.
 priv fn wait_for_more<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time.Instant>, mut had_turn: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     if had_turn && until is .Some(at) && instant() >= at { fail .Timeout }
     take_turn(mut d, until)?
     had_turn = true

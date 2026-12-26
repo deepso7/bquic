@@ -53,6 +53,9 @@ priv linear struct Socket {
     /// What has yet to go out. It holds something between turns only if the socket is `blocked`.
     priv unsent: bquic.Batch
     priv arrived: bquic.Batch
+    /// The last run that was read, and what the system said about it, if `tuning.runs`.
+    priv run: Vec<u8> = []
+    priv notes: Vec<u8> = []
     /// The socket that took no more the last time, if one did.
     priv blocked: Option<u64> = .None
     /// The one that the poller was asked to watch until it does.
@@ -257,12 +260,12 @@ priv fn wait_for_socket(mut s: Socket, timeout: Option<u64>) -> Woken needs { st
 }
 
 /// Reads what has arrived, up to a limit, into `arrived`. Returns whether there is any.
-priv fn read_arrived(mut s: Socket) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn read_arrived(mut s: Socket) -> bool needs { std.sys.Net, Native } fails { std.sys.IoError } {
     s.arrived.clear()
     let reads: u64 = 0
     for n in 0..s.readable.len() {
         let number = s.readable[n]
-        while reads < READS_PER_TURN {
+        while reads < READS_PER_TURN && s.arrived.items.len() < READS_PER_TURN {
             reads += 1
             if !read_one(mut s, number)? { break }
         }
@@ -270,10 +273,15 @@ priv fn read_arrived(mut s: Socket) -> bool needs { std.sys.Net } fails { std.sy
     !s.arrived.items.is_empty()
 }
 
-/// Reads a datagram from socket `number`. Returns false if there is none.
-priv fn read_one(mut s: Socket, number: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+/// Reads a datagram from socket `number`, or a run of them. Returns false if there is none.
+priv fn read_one(mut s: Socket, number: u64) -> bool needs { std.sys.Net, Native } fails { std.sys.IoError } {
     let at = s.arrived.bytes.len()
     try {
+        if s.tuning.runs {
+            read_run(s.fd, s.outlets, number, s.peer, mut s.run, mut s.notes, mut s.arrived)?
+            s.was_reached = true
+            return true
+        }
         let peer = recv_with(s.fd, s.outlets, number, s.peer, mut s.arrived.bytes)?
         s.was_reached = true
         s.arrived.items.push(bquic.Datagram { at, len: s.arrived.bytes.len() - at, peer })
@@ -285,6 +293,17 @@ priv fn read_one(mut s: Socket, number: u64) -> bool needs { std.sys.Net } fails
         }
     }
     true
+}
+
+/// `recv_with` for runs. The system may write up to `MAX_RECEIVED` bytes and mostly writes few, so they are copied to
+/// `out`: making room there would mean to fill all of it with zeros first.
+priv fn read_run(first: std.os.Fd, others: Vec<Outlet>, number: u64, peer: Option<std.sys.SocketAddr>, mut bytes: Vec<u8>, mut notes: Vec<u8>, mut out: bquic.Batch)
+    needs { Native } fails { std.sys.IoError } {
+    let outlets = others.view_linear()
+    let fd: view std.os.Fd = if number == 0 { first } else { outlets[number - 1].fd }
+    let run = receive_run(fd, mut bytes, mut notes, peer is .None, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    list_run(mut out.items, out.bytes.len(), run.len, run.size, peer ?? run.sender ?? fail std.sys.io_of(std.os.EAFNOSUPPORT, ""))
+    out.bytes.push_bytes(bytes[..run.len])
 }
 
 /// Adds a datagram to `out`, and returns who sent it. A connected socket only takes those of its `peer`, so the system

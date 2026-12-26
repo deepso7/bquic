@@ -23,19 +23,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     try {
         let address = std.sys.SocketAddr.parse(args[0])?
         let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?, [])?
-        // A stream that only the client can write to has no echo, so there are none.
-        let server = provide { bquic.io.Native } { bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })? }
-        defer server.close()
-        std.sys.Stdio.write_out("listening on ${server.local_address().text()}\n")?
-
-        let buf = std.bytes.Bytes.new()
-        while server.next()? is .Some(e) {
-            match e {
-                // If one stream fails, the others go on.
-                .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
-                _ => {}
-            }
-        }
+        provide { bquic.io.Native } { serve(address, move identity)? }
         0
     } catch {
         std.Malformed { .. } => complain("not an address and port: ${args[0]}")
@@ -47,6 +35,24 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => complain("the certificate or its key can't be used")
         // What `bquic.io` says.
         e => complain("$e")
+    }
+}
+
+/// Serves clients until something goes wrong with the socket.
+priv fn serve(address: std.sys.SocketAddr, move identity: tls.ServerIdentity)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native } fails { bquic.io.Error, std.sys.IoError } {
+    // A stream that only the client can write to has no echo, so there are none.
+    let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
+    defer server.close()
+    std.sys.Stdio.write_out("listening on ${server.local_address().text()}\n")?
+
+    let buf = std.bytes.Bytes.new()
+    while server.next()? is .Some(e) {
+        match e {
+            // If one stream fails, the others go on.
+            .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
+            _ => {}
+        }
     }
 }
 
