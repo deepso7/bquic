@@ -332,10 +332,10 @@ An idle server connection takes 10 KB, and 10.7 after a small request. Nothing i
 
   | One stream up | One call for each datagram | Runs | msquic |
   |---|---|---|---|
-  | Xeon 6975P-C | 8.0 | 13.4 | 13.8 |
+  | Xeon 6975P-C | 8.2 | 13.6 | 13.8 |
   | M2 Pro, in a virtual machine | 12.4 | 15.0 | 15.3 |
 
-  Small requests are as fast as before. A download is 1% slower on the Xeon and not on the M2 Pro: ACKs mostly come alone, and `recvmsg` takes a little longer than `recvfrom`. Reading straight into the datagrams of the turn, without the copy, gained nothing. What is left is mostly AES-GCM, a third of the time.
+  The Xeon pays for that elsewhere: a download is 3% slower, 40 requests at a time are 3%, and 400 at a time 2%. ACKs and requests mostly come alone, and `recvmsg` takes a little longer than `recvfrom`. Reading straight into the datagrams of the turn, without the copy, gained nothing. What is left is mostly AES-GCM, a third of the time.
 - **Long paths.** Over 40 ms 20 MB come at 32 MB/s, and over 100 ms at 14, where windows of a fixed 1 MiB gave 16 and 6. Most of that time is slow start. Later streams start with a small window again, but the congestion window is large by then: in simulation, at 1 Gbit/s, the third 20 MB on a connection take 0.29 s over 40 ms and 0.60 s over 100. If the socket drops datagrams, that limits it instead.
 - **On macOS system calls are nearly everything.** `send` takes 5 us, `send_to` 8 us and `recv_from` 2 us, so a server spends 80% of its time in `send_to`. Loopback gives 184 MB/s down and 421 up, and 160 and 340 with the socket as the system makes it. On Linux they take 0.4, 0.5 and 0.2 us.
 - **A client doesn't ask who sent a datagram,** since its sockets are connected. With `recv_upto` instead of `recv_from` Linux takes 142 ns for a short one, not 178, and a client needs 6% less CPU time for a download.
