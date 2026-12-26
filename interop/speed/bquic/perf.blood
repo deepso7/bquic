@@ -1,0 +1,65 @@
+/// The server for msquic's `secnetperf`, which speaks draft-banks-quic-performance.
+namespace bquic_speed
+
+/// A request that isn't done yet.
+@derive(Copy) priv struct Request {
+    /// How many bytes came. The first 8 say how much to send back.
+    got: u64 = 0
+    /// How much is still to be sent back, once the client has sent all.
+    left: u64 = 0
+    ended: bool = false
+}
+
+priv fn serve_perf(address: str, chain: str, key: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native }
+    fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
+    let at = std.sys.SocketAddr.parse(address)?
+    let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
+    let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["perf"] })?
+    defer server.close()
+    std.sys.Stdio.write_out("listening\n")?
+    let data = block()
+    let buf = std.bytes.Bytes.with_capacity(BLOCK)
+    // Most requests come and are answered in one go, and are never in here.
+    let waiting: Map<bquic.io.Stream, Request> = Map.new()
+    while server.next()? is .Some(e) {
+        match e {
+            .Readable(s) | .Writable(s) => {
+                let r = waiting.remove(s) ?? Request {}
+                let done = respond(mut server, s, mut r, data, mut buf) catch { _ => {
+                    server.abandon(s, 1)
+                    true
+                } }
+                if !done { waiting.insert(s, r) }
+            }
+            // `Stream.connection` would say whose they are, but is different in older commits.
+            .Closed { .. } => {
+                let gone: Vec<bquic.io.Stream> = Vec.new()
+                for s in waiting.keys_view() { if (try server.writable(s)).is_err() { gone.push(s) } }
+                for s in gone { waiting.remove(s) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads and then writes until the stream has or takes no more. Returns whether all is done.
+priv fn respond(mut server: bquic.io.Server, s: bquic.io.Stream, mut r: Request, data: [u8], mut buf: std.bytes.Bytes) -> bool fails { bquic.io.Error } {
+    while !r.ended {
+        buf.clear()
+        let read = server.read(s, mut buf, BLOCK)?
+        if read.len == 0 && !read.fin { return false }
+        if r.got < 8 {
+            for b in buf.view_of()[..std.num.min<u64>(8 - r.got, read.len)] { r.left = r.left * 256 + b.to_u64() }
+        }
+        r.got += read.len
+        r.ended = read.fin
+    }
+    while r.left > 0 {
+        let took = server.write(s, data[..std.num.min<u64>(r.left, BLOCK)])?
+        if took == 0 { return false }
+        r.left -= took
+    }
+    server.finish(s)
+    true
+}

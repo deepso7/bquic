@@ -1,4 +1,4 @@
-/// Usage: `bquic-speed server ADDRESS CERT.PEM KEY.PEM`, or `bquic-speed client ADDRESS ROOT.PEM
+/// Usage: `bquic-speed server|perf ADDRESS CERT.PEM KEY.PEM`, or `bquic-speed client ADDRESS ROOT.PEM
 /// TASK COUNT`. `interop/speed/README.md` has the tasks. Nothing that arrives is checked, only counted.
 namespace bquic_speed
 
@@ -26,6 +26,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     try {
         if args.len() == 4 && args[0] == "server" {
             provide { bquic.io.Native } { serve(args[1], args[2], args[3])? }
+        } else if args.len() == 4 && args[0] == "perf" {
+            provide { bquic.io.Native } { serve_perf(args[1], args[2], args[3])? }
         } else if args.len() == 5 && args[0] == "client" {
             let count = std.num.parse_u64(args[4]) ?? fail Failed.Usage
             provide { bquic.io.Native } { run(args[1], args[2], args[3], count)? }
@@ -34,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         }
         0
     } catch {
-        Failed.Usage => complain("usage: bquic-speed server ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT")
+        Failed.Usage => complain("usage: bquic-speed server|perf ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT")
         Failed.BadRoot => complain("the root certificate can't be used")
         Failed.Ended => complain("the connection ended")
         Failed.WrongReply => complain("a wrong reply")

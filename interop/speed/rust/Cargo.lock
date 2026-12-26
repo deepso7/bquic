@@ -976,6 +976,7 @@ dependencies = [
 name = "speed-rust"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "quinn",
  "s2n-quic",
  "tokio",
