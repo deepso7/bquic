@@ -116,7 +116,7 @@ grants: [Grant { via: ["bquic", "tls"], caps: [.Fs] }]
 
 ## Speed
 
-These numbers compare bquic (commit `1631634`) with msquic 2.6.5, quinn 0.11.12, s2n-quic 1.93.0, quic-go 0.67.0 and `secnetperf`'s own TCP + TLS 1.3 server. Every server ran against the same client, `secnetperf` from msquic, over loopback on one machine with no real network in between. The server had one physical core and the client the other three (AWS EC2 c8i-flex.2xlarge, Intel Xeon 6975P-C, 4 physical cores, Linux 7.0). Values are medians of 9 two-second rounds on 26 December 2026. Requests send 512 bytes and get 4000 back. Higher is better, except for response time and CPU time.
+These numbers compare bquic (commit `28c501a`) with msquic 2.6.5, quinn 0.11.12, s2n-quic 1.93.0, quic-go 0.67.0 and `secnetperf`'s own TCP + TLS 1.3 server. Every server ran against the same client, `secnetperf` from msquic, over loopback on one machine with no real network in between. The server had one physical core and the client the other three (AWS EC2 c8i-flex.2xlarge, Intel Xeon 6975P-C, 4 physical cores, Linux 7.0). Values are medians of 9 two-second rounds on 26 December 2026. Requests send 512 bytes and get 4000 back. Higher is better, except for response time and CPU time.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="interop/speed/perf-dark.svg">
@@ -125,16 +125,16 @@ These numbers compare bquic (commit `1631634`) with msquic 2.6.5, quinn 0.11.12,
 
 | | bquic | msquic | quinn | s2n-quic | quic-go | TCP + TLS 1.3 |
 |---|---|---|---|---|---|---|
-| Download, one stream, Gbit/s | 11.0 | 13.0 | 7.8 | 12.0 | 8.5 | 27.3 |
-| Upload, one stream, Gbit/s | 8.2 | 13.8 | 13.6 | 12.9 | 7.5 | 28.5 |
+| Download, one stream, Gbit/s | 10.6 | 13.0 | 7.8 | 12.0 | 8.5 | 27.3 |
+| Upload, one stream, Gbit/s | 13.6 | 13.8 | 13.6 | 12.9 | 7.5 | 28.5 |
 | New connections, thousand/s | 7.5 | 4.8 | 6.0 | 6.8 | 5.7 | 1.2 |
-| Requests, 40 at a time, thousand/s | 129 | 81 | 159 | 129 | 52 | 116 |
-| Requests, 400 at a time, thousand/s | 189 | 279 | 260 | 216 | 103 | 253 |
+| Requests, 40 at a time, thousand/s | 126 | 81 | 159 | 129 | 52 | 116 |
+| Requests, 400 at a time, thousand/s | 186 | 279 | 260 | 216 | 103 | 253 |
 | One request, lower is better, µs, median | 63 | 69 | 70 | 67 | 79 | 89 |
-| CPU time for each of 40 at a time, µs | 7.7 | 24.5 | 12.1 | 13.5 | 37.6 | 16.6 |
+| CPU time for each of 40 at a time, µs | 7.9 | 24.5 | 12.1 | 13.5 | 37.6 | 16.6 |
 
-- Ahead: most new connections (7.5 thousand/s), shortest median response time for one request at a time (63 microseconds) and least server CPU time per request in the 40-at-a-time test (7.7 microseconds).
-- Behind: slower than msquic and s2n-quic on one-stream downloads (11.0 Gbit/s), and behind all but quic-go on one-stream uploads (8.2 Gbit/s) and 400 requests at a time (189 thousand/s). At 40 at a time quinn answers more (159 thousand/s against 129).
+- Ahead or level: most new connections (7.5 thousand/s), shortest median response time for one request at a time (63 microseconds) and least server CPU time per request in the 40-at-a-time test (7.9 microseconds). One-stream uploads (13.6 Gbit/s) are level with msquic (13.8) and quinn (13.6).
+- Behind: slower than msquic (13.0) and s2n-quic (12.0) on one-stream downloads (10.6 Gbit/s), and behind all but quic-go on 400 requests at a time (186 thousand/s). At 40 at a time, bquic answers 126 thousand/s, behind quinn (159) and slightly behind s2n-quic (129).
 
 A separate test on the same machine downloads 20 MB over a simulated path without packet loss, with each library using its own client (median of 15 rounds, MB/s). Here quic-go is fastest and bquic is close behind ngtcp2.
 
@@ -143,7 +143,7 @@ A separate test on the same machine downloads 20 MB over a simulated path withou
 | 40 ms | 34.5 | 18.8 | 28.2 | 40.1 | 36.1 |
 | 100 ms | 14.1 | 8.2 | 13.4 | 17.9 | 14.8 |
 
-Keep in mind that bquic's server runs on one thread, so a second core hardly helps. With two cores and 400 requests at a time, bquic answers 194 thousand/s and msquic 436 thousand/s. Over loopback, TCP sends 64 kB packets and the kernel does much of the work, so its transfer speed there says little about a real network.
+Keep in mind that bquic's server runs on one thread, so a second core hardly helps. With two cores and 400 requests at a time, bquic answers 192 thousand/s and msquic 436 thousand/s. Over loopback, TCP sends 64 kB packets and the kernel does much of the work, so its transfer speed there says little about a real network.
 
 Repeat the first test (needs `uv` and Docker):
 
