@@ -1,4 +1,4 @@
-"""Draws the chart of the README from what `run.py --json FILE perf` wrote: `python3 chart.py FILE NAME`.
+"""Draws the chart of the README from what `run.py --linux --cores 1 --json FILE perf` wrote: `python3 chart.py FILE NAME`.
 
 It shows the commit or checkout NAME, such as `bquic@1631634`, as bquic, with a server on one core. It writes
 `perf-light.svg` and `perf-dark.svg` to this folder, and prints the medians as a table.
