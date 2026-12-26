@@ -73,4 +73,4 @@ With `--json FILE` the results of every round are also written to a file, with t
 
 ## The files
 
-`bquic/`, `ngtcp2/`, `go/` and `rust/` are the programs, and `go/` has the relay. `run.py` builds and compares, and `measure.py` runs one round. CI doesn't run any of this.
+`bquic/`, `ngtcp2/`, `go/` and `rust/` are the programs, and `go/` has the relay. `run.py` builds and compares, and `measure.py` runs one round. `chart.py` draws the chart of the main README from what `--json` wrote. CI doesn't run any of this.
