@@ -1,10 +1,12 @@
 /// A QUIC client.
 ///
 /// ```blood
-/// let c = provide { bquic.io.Native } { bquic.io.connect("example.com:443", .{ alpn: ["echo"] })? }
+/// let c = bquic.io.connect("example.com:443", .{ alpn: ["echo"] })?
 /// defer c.close()
 /// let reply = c.request("hello", 65536)?
 /// ```
+///
+/// `main` puts `provide { bquic.io.Native }` around this.
 ///
 /// For anything but a request and its reply, use streams and events. Data only moves while a call
 /// waits: `next`, `next_within`, `request` or `shutdown`. So come back to `next` after each event.

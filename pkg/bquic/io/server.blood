@@ -2,7 +2,7 @@
 ///
 /// ```blood
 /// let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-/// let server = provide { bquic.io.Native } { bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })? }
+/// let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
 /// defer server.close()
 /// while server.next()? is .Some(e) {
 ///     match e {
@@ -11,6 +11,8 @@
 ///     }
 /// }
 /// ```
+///
+/// `main` puts `provide { bquic.io.Native }` around this.
 ///
 /// One task serves every client, and it is idle only in `next`: data moves while that waits, and in
 /// `shutdown`. So do a little for each event and come back. Handlers read and write until neither gets any
@@ -45,7 +47,7 @@ pub linear struct Server {
 /// address of this machine. With port 0 the system picks one, which `Server.local_address` tells.
 ///
 /// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
-/// `provide { bquic.io.Native } { bquic.io.listen(..)? }`.
+/// `provide { bquic.io.Native } { serve()? }`, where `serve` listens and waits for events.
 ///
 /// If the machine has several addresses, listen on the one that clients use. Otherwise the system chooses
 /// where replies come from, and clients ignore those from another address than they asked.
