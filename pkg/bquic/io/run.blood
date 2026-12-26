@@ -134,28 +134,28 @@ priv fn list_run(mut out: Vec<bquic.Datagram>, at: u64, len: u64, size: u64, pee
     }
 }
 
-/// Asks the system for runs, on all sockets there are. It has to say so for each, and `recvmsg` has to work, or all stay
-/// as they were: what comes in as a run can't be read in another way.
+/// Asks the system for runs, on all sockets there are. Call it again once there are more. If the first one gets them,
+/// all are read with `recvmsg` from then on. That also reads single datagrams, so it does no harm if another gets none.
+/// Nothing is ever turned off again: what has come in as a run by then couldn't be read in another way.
 priv fn ask_for_runs(mut s: Socket) needs { std.sys.Net, SocketOptions, Native } {
-    if std.os.UDP_GRO == 0 || std.sys.Net.native_fd(s.fd) is .None { return }
-    let works = gives_runs(s.fd) && s.outlets.view_linear().all({ o => gives_runs(o.fd) })
-    if !works {
-        let _ = SocketOptions.set(s.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 0)
-        for o in s.outlets.view_linear() { let _ = SocketOptions.set(o.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 0) }
+    if !s.tuning.runs {
+        if std.os.UDP_GRO == 0 || std.sys.Net.native_fd(s.fd) is .None || !gives_runs(s.fd) { return }
+        s.tuning.runs = true
+        s.run = Vec.filled(MAX_RECEIVED, 0u8)
+        s.notes = new_notes()
     }
-    s.tuning.runs = works
-    s.run = if works { Vec.filled(MAX_RECEIVED, 0u8) } else { [] }
-    s.notes = if works { new_notes() } else { [] }
+    for o in s.outlets.view_linear() { let _ = SocketOptions.set(o.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 1) }
 }
 
-/// Asks for runs on one socket, and tries `recvmsg` without taking anything: a filter for system calls may forbid it.
+/// Asks for runs on one socket. Before that it tries `recvmsg`, without taking anything: a filter for system calls may
+/// refuse it. One that kills the program instead, as systemd's does by default, has to allow it.
 priv fn gives_runs(fd: std.os.Fd) -> bool needs { SocketOptions, Native } {
-    if !SocketOptions.set(fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 1) { return false }
     let byte = [0u8]
     let notes = new_notes()
     let tried: Result<Run, std.os.Errno> = try receive_run(fd, mut byte, mut notes, true, MSG_PEEK)
-    match tried {
+    let works = match tried {
         .Ok(_) => true
         .Err(e) => e.code == std.os.EAGAIN || e.code == std.os.ECONNREFUSED || e.code == std.os.EMSGSIZE
     }
+    works && SocketOptions.set(fd, std.os.IPPROTO_UDP, std.os.UDP_GRO, 1)
 }

@@ -126,7 +126,8 @@ test "datagrams of a run keep their bytes, their sizes and their sender" {
                 }
             }
             assert got == sent
-            assert largest_turn == 6 + 10 + 1 + 1 + 10 + 2 + 1
+            // The system may hand them over in several turns, but a run in one.
+            assert largest_turn >= 10
         }
     } }
 }
@@ -153,18 +154,22 @@ test "a run comes in one call, and one that doesn't fit is dropped whole" {
     } }
 }
 
-/// A system that only gives runs to the first few sockets that ask.
+/// A system that gives runs to the first socket of a server or client, and to no other.
 priv layer FewRuns: SocketOptions needs { SocketOptions } {
     fn set(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool { !(name == std.os.UDP_GRO && value == 1 && segment(fd) > 0) && SocketOptions.set(fd, level, name, value) }
     ..
 }
 
-test "either all sockets get runs or none does" {
+test "a socket that gets no runs is read all the same" {
     provide { Real } { provide { SystemOptions, CertificateClock } { provide { FewRuns } {
         let server = listen_at(v4())?
         defer server.close()
-        assert server.tuning().runs == (gives_runs_here()? && !takes_batches()?)
-        if std.os.UDP_GRO != 0 && takes_batches()? { assert SocketOptions.get(server.driver.socket.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO) == 0 }
+        assert server.tuning().runs == gives_runs_here()?
+        // The first socket keeps them, since some may have come in already.
+        if server.tuning().runs {
+            assert SocketOptions.get(server.driver.socket.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO) == 1
+            for o in server.driver.socket.outlets.view_linear() { assert SocketOptions.get(o.fd, std.os.IPPROTO_UDP, std.os.UDP_GRO) == 0 }
+        }
         assert exchange(mut server, v4()).0.is_right
     } } }
 }

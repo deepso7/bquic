@@ -185,7 +185,7 @@ Linux can hand over datagrams that came from one sender, one after the other, as
 - **Addresses.** All datagrams of a run have the same sender, or the system wouldn't have put them together. Each is listed with it, so the engine sees no difference.
 - **Memory.** A client or server has one buffer of 64 KB for this. From there datagrams are copied to those of the turn, because making room for 64 KB there would mean to fill it with zeros each time. A turn ends after 64 calls, or as soon as it has 64 datagrams, so it takes up to 127 more than before.
 - **ACKs** go out once per turn, as before (RFC 9000 section 13.2.2).
-- **If the system refuses,** which it does before Linux 5.0 and on macOS, or if `recvmsg` doesn't work, such as under a filter for system calls, datagrams come one at a time through `std.sys.Net`. That is tried once, before the first real datagram, and is the same for all sockets of a client or server. `Tuning.runs` tells.
+- **If the system refuses,** which it does before Linux 5.0 and on macOS, or if `recvmsg` fails, such as under a filter for system calls, datagrams come one at a time through `std.sys.Net`. That is tried once, before the first socket is asked for runs. From then on all sockets of a client or server are read with `recvmsg`, also one that gives no runs. `Tuning.runs` tells. A filter that kills the program for a call it doesn't know, as systemd's does by default, has to allow `recvmsg`. In systemd's groups it is beside `recvfrom`, in `@network-io`.
 
 ## Datagram size
 
