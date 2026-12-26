@@ -1,0 +1,41 @@
+diff --git a/src/perf/lib/PerfClient.cpp b/src/perf/lib/PerfClient.cpp
+index 7d2c4d1..0204b95 100644
+--- a/src/perf/lib/PerfClient.cpp
++++ b/src/perf/lib/PerfClient.cpp
+@@ -363,2 +363,6 @@ PerfClient::Wait(
+ 
++    WriteOutput("Counts: %llu connected, %llu ended, %llu streams of %llu\n",
++        (unsigned long long)GetConnectedConnections(), (unsigned long long)GetConnectionsCompleted(),
++        (unsigned long long)GetStreamsCompleted(), (unsigned long long)GetStreamsStarted());
++    fflush(stdout);
+     Running = false;
+diff --git a/src/perf/lib/PerfServer.cpp b/src/perf/lib/PerfServer.cpp
+index 05f6ddc..ff90b1d 100644
+--- a/src/perf/lib/PerfServer.cpp
++++ b/src/perf/lib/PerfServer.cpp
+@@ -32,2 +32,6 @@ PerfServer::Init(
+     TryGetValue(argc, argv, "stats", &PrintStats);
++    uint16_t RetryMemory;
++    if (TryGetValue(argc, argv, "retrymemory", &RetryMemory)) {
++        MsQuicGlobalSettings().SetRetryMemoryLimit(RetryMemory).Set();
++    }
+ 
+diff --git a/src/platform/selfsign_openssl.c b/src/platform/selfsign_openssl.c
+index c5aa401..6f8d7d8 100644
+--- a/src/platform/selfsign_openssl.c
++++ b/src/platform/selfsign_openssl.c
+@@ -143,3 +143,4 @@ GenerateX509Cert(
+ 
+-    Ret = EVP_PKEY_keygen(EcKeyCtx, &PKey);
++    PKey = EVP_EC_gen("P-256");
++    Ret = PKey != NULL;
+     if (Ret != 1) {
+diff --git a/src/platform/tls_openssl.c b/src/platform/tls_openssl.c
+index ad28dc1..e198185 100644
+--- a/src/platform/tls_openssl.c
++++ b/src/platform/tls_openssl.c
+@@ -768,3 +768,3 @@ const size_t OpenSslFilePrefixLength = sizeof("..\\..\\..\\..\\..\\..\\submodule
+ //
+-#define CXPLAT_TLS_DEFAULT_SSL_CIPHERS    "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
++#define CXPLAT_TLS_DEFAULT_SSL_CIPHERS    "TLS_AES_128_GCM_SHA256"
+ 
