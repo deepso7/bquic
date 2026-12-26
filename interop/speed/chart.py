@@ -59,9 +59,14 @@ def draw(medians: list[list[float]], names: list[str], c: dict[str, str]) -> str
 
 def main() -> None:
     file, ours = sys.argv[1:]
-    cases = {c["case"]: c["libraries"] for c in json.loads(pathlib.Path(file).read_text())["cases"] if c["server_cores"] == 1}
+    cases = {c["case"]: c["libraries"] for c in json.loads(pathlib.Path(file).read_text())["cases"] if c.get("server_cores") == 1}
     servers = [(ours, "bquic"), *SERVERS]
-    medians = [[statistics.median(get(r) for r in cases[case][key] if "error" not in r) for key, _ in servers] for case, _, _, get in [*PANELS, CPU]]
+    medians = []
+    for case, _, _, get in [*PANELS, CPU]:
+        runs = {name: [r for r in cases[case][key] if "error" not in r] for key, name in servers}
+        if failed := [name for name, good in runs.items() if not good]:
+            sys.exit(f"No round of {case} worked for {', '.join(failed)}, so there is nothing to draw.")
+        medians.append([statistics.median(map(get, good)) for good in runs.values()])
     names = [name for _, name in servers]
     for mode, colors in COLORS.items():
         (HERE / f"perf-{mode}.svg").write_text(draw(medians, names, colors))
