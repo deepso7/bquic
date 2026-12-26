@@ -76,7 +76,8 @@ pub struct Tuning {
     pub is_unsplit: bool = false
     /// Whether many datagrams can go out in one call. Only Linux does that.
     pub batches: bool = false
-    /// Whether many can come in in one call. Only Linux does that, from 5.0 on.
+    /// Whether many can come in in one call. Only Linux does that, from 5.0 on. A filter for system calls has to allow
+    /// `recvmsg`.
     pub runs: bool = false
 }
 
