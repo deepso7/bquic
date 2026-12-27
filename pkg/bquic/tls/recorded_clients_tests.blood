@@ -54,7 +54,7 @@ priv fn recorded_server(config: SharedServerConfig) -> ServerHandshake fails { P
         max_idle_timeout_ms: 60_000,
         initial_max_data: 1_048_576,
         initial_max_streams_bidi: 128,
-    }, SEED, NOW_AT)?
+    }, SEED)?
 }
 
 priv fn check_recorded_client(r: RecordedClient, signer: Signer, suite: tls.CipherSuite, group: tls.Group, alpn: str)
@@ -66,15 +66,15 @@ priv fn check_recorded_client(r: RecordedClient, signer: Signer, suite: tls.Ciph
     let h = recorded_server(config)?
     defer h.wipe()
     if !r.first.is_empty() {
-        h.receive(.Initial, std.enc.hex_decode_vec(r.first)?)?
+        h.receive(.Initial, std.enc.hex_decode_vec(r.first)?, NOW_AT)?
         // Our request is still waiting to be taken, which must not matter.
         assert h.client() is .None
     }
-    h.receive(.Initial, std.enc.hex_decode_vec(r.hello)?)?
+    h.receive(.Initial, std.enc.hex_decode_vec(r.hello)?, NOW_AT)?
     let (client, server) = pair_bytes(h.take_handshake_secrets())
     assert std.enc.hex_str(client) == r.client_handshake && std.enc.hex_str(server) == r.server_handshake
     assert std.enc.hex_str(secret_bytes(h.take_send_secret())) == r.server_one_rtt
-    h.receive(.Handshake, std.enc.hex_decode_vec(r.finished)?)?
+    h.receive(.Handshake, std.enc.hex_decode_vec(r.finished)?, NOW_AT)?
     assert std.enc.hex_str(secret_bytes(h.take_receive_secret())) == r.client_one_rtt
     let .Some(info) = h.client() else { assert false; return }
     assert info.suite == suite && info.group == group && info.alpn == alpn && info.server_name == .Some(NAME)

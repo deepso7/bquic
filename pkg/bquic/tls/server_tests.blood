@@ -35,7 +35,7 @@ priv fn server_with(signer: Signer) -> SharedServerConfig fails { SetupFailed } 
 }
 
 priv fn start_server(c: SharedServerConfig) -> ServerHandshake fails { SetupFailed } {
-    try { ServerHandshake.new(c, server_parameters_of(9000), [9; 32], NOW_AT)? } catch { _ => fail SetupFailed {} }
+    try { ServerHandshake.new(c, server_parameters_of(9000), [9; 32])? } catch { _ => fail SetupFailed {} }
 }
 
 priv fn server_output(mut h: ServerHandshake, level: Level) -> Vec<u8> {
@@ -47,7 +47,7 @@ priv fn server_output(mut h: ServerHandshake, level: Level) -> Vec<u8> {
 /// How the server's `receive` fails, if it does.
 priv fn server_received(mut h: ServerHandshake, level: Level, bytes: [u8]) -> Option<HandshakeError> {
     try {
-        h.receive(level, bytes)?
+        h.receive(level, bytes, NOW_AT)?
         Option<HandshakeError>.None
     } catch {
         error => .Some(error)
@@ -55,12 +55,12 @@ priv fn server_received(mut h: ServerHandshake, level: Level, bytes: [u8]) -> Op
 }
 
 /// Passes `bytes` to the server in pieces of `chunk` bytes, or whole when it's 0.
-priv fn feed_server(mut h: ServerHandshake, level: Level, bytes: [u8], chunk: u64) fails { HandshakeError } {
-    if chunk == 0 { return h.receive(level, bytes)? }
+priv fn feed_server(mut h: ServerHandshake, level: Level, bytes: [u8], chunk: u64, now: std.time.Instant = NOW_AT) fails { HandshakeError } {
+    if chunk == 0 { return h.receive(level, bytes, now)? }
     let at: u64 = 0
     while at < bytes.len() {
         let end = std.num.min(at + chunk, bytes.len())
-        h.receive(level, bytes[at..end])?
+        h.receive(level, bytes[at..end], now)?
         at = end
     }
 }
@@ -189,7 +189,7 @@ priv fn check_exchange(signer: Signer, scheme: tls.SigScheme, offer: Offer, chun
     let last = finished.len() - 1
     feed_server(mut server, .Handshake, finished.view_of()[..last], chunk)?
     assert secret_bytes(server.take_receive_secret()).is_empty() && !server.is_complete()
-    server.receive(.Handshake, finished.view_of()[last..])?
+    server.receive(.Handshake, finished.view_of()[last..], NOW_AT)?
     assert server.is_complete() && server.level() == .OneRtt
     assert secret_bytes(server.take_receive_secret()) == one_rtt.0
     check_nothing_to_take(mut server)
@@ -244,7 +244,7 @@ priv fn usual_client(config: SharedServerConfig) -> ClientSide fails { BadClient
     let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW, NOW_AT)?
     defer client.wipe()
     let hello = output(mut client, .Initial)
-    server.receive(.Initial, hello)?
+    server.receive(.Initial, hello, NOW_AT)?
     client.receive(.Initial, server_output(mut server, .Initial), NOW_AT)?
     client.receive(.Handshake, server_output(mut server, .Handshake), NOW_AT)?
     ClientSide { hello, finished: output(mut client, .Handshake) }
@@ -257,12 +257,12 @@ test "the client's CRYPTO bytes split at every boundary" {
     for cut in 0..=said.hello.len() {
         let h = start_server(config)?
         defer h.wipe()
-        h.receive(.Initial, said.hello.view_of()[..cut])?
+        h.receive(.Initial, said.hello.view_of()[..cut], NOW_AT)?
         assert (h.client() is .Some(_)) == (cut == said.hello.len())
-        h.receive(.Initial, said.hello.view_of()[cut..])?
+        h.receive(.Initial, said.hello.view_of()[cut..], NOW_AT)?
         let part = cut % (said.finished.len() + 1)
-        h.receive(.Handshake, said.finished.view_of()[..part])?
-        h.receive(.Handshake, said.finished.view_of()[part..])?
+        h.receive(.Handshake, said.finished.view_of()[..part], NOW_AT)?
+        h.receive(.Handshake, said.finished.view_of()[part..], NOW_AT)?
         assert h.is_complete()
     }
 }
@@ -296,7 +296,7 @@ test "what may follow a ClientHello" {
     for (level, bytes, error, code) in cases {
         let h = start_server(config)?
         defer h.wipe()
-        h.receive(.Initial, said.hello)?
+        h.receive(.Initial, said.hello, NOW_AT)?
         assert server_received(mut h, level, bytes) == .Some(error)
         assert error.transport_error().code() == code
         check_server_failed(mut h, error)
@@ -305,8 +305,8 @@ test "what may follow a ClientHello" {
     for ty in [24u8, NEW_SESSION_TICKET, FINISHED, CLIENT_HELLO] {
         let h = start_server(config)?
         defer h.wipe()
-        h.receive(.Initial, said.hello)?
-        h.receive(.Handshake, said.finished)?
+        h.receive(.Initial, said.hello, NOW_AT)?
+        h.receive(.Handshake, said.finished, NOW_AT)?
         assert server_received(mut h, .OneRtt, [ty]) == .Some(.Protocol(.UnexpectedMessage))
         // Nothing secret is left, but the client is who it was.
         check_nothing_to_take(mut h)
@@ -366,7 +366,7 @@ test "our transport parameters are checked before the handshake starts" {
     let config = server_with(.Ed25519)?
     defer config.release()
     let without = TransportParameters { initial_source_connection_id: cid([]) }
-    let made = try ServerHandshake.new(config, without, SEED, NOW_AT)
+    let made = try ServerHandshake.new(config, without, SEED)
     let fault: Option<ParameterError> = match move made {
         .Ok(h) => {
             h.wipe()
