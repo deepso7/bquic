@@ -88,6 +88,9 @@ pub fn Connection.datagram_sizes(c: Connection) -> Vec<u64> { usual_sizes(c.size
 /// `Connection.datagram_sizes`. A client that takes less than `ServerConfig.max_datagram` can have another.
 pub fn Endpoint.datagram_sizes(e: Endpoint) -> Vec<u64> { usual_sizes(new_search(e.max_datagram).most) }
 
+/// The same for a part that isn't started yet.
+pub fn EndpointPart.datagram_sizes(p: EndpointPart) -> Vec<u64> { usual_sizes(new_search(p.max_datagram).most) }
+
 /// What to try once a probe of `lost` bytes was lost.
 priv fn smaller_size(lost: u64) -> u64 {
     if lost > ETHERNET_DATAGRAM { return std.num.max<u64>(lost / 4 * 3, ETHERNET_DATAGRAM) }

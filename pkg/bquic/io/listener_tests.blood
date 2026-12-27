@@ -1,0 +1,259 @@
+/// Servers on several cores, with real clients over loopback. Where there is only one core all of this holds too, but
+/// only Linux has more.
+namespace bquic.io
+
+/// A server's part of the echo service, until it is stopped. Returns how many clients it had.
+priv fn serve_core(l: Listener) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+    let server = l.server()?
+    defer server.close()
+    let clients: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while server.next_within(std.time.seconds(30))? is .Some(e) {
+        match e {
+            .Connected(_) => clients += 1
+            .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { e => server.abandon(s, if e is .StreamStopped(code) { code } else { 1 }) }
+            // Nobody has a `Waker`, so this would be a wake of ours.
+            .Wake => fail .Gone
+            _ => {}
+        }
+    }
+    clients
+}
+
+/// Starts a server and closes it at once.
+priv fn close_core(l: Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { l.server()?.close() }
+
+/// `count` clients, one after another. Returns how many had everything echoed.
+priv fn ask_as_many(address: std.sys.SocketAddr, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } {
+    let good: u64 = 0
+    for _ in 0..count { if ask_for_echoes(address, 20_000, 2) ?? false { good += 1 } }
+    good
+}
+
+/// Serves `per_task` clients in each of six tasks on all cores but the first `closed`. Returns how many clients were
+/// happy, and how many each server had, or `.None` if it failed.
+priv fn serve_clients(l: Listener, closed: u64, per_task: u64) -> (u64, Vec<Option<u64>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, Native } {
+    let good: u64 = 0
+    let served: Vec<Option<u64>> = []
+    for _ in 0..closed { close_core(l) ?? () }
+    scope {
+        let servers: Vec<std.tasks.Task<u64, Error>> = Vec.new_linear()
+        for _ in closed..l.cores() { servers.push_linear(fork { serve_core(l)? }) }
+        let clients: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..6 { clients.push_linear(fork { ask_as_many(l.local_address(), per_task) }) }
+        clients.drain_with { move t => good += t.join_ok() }
+        l.stop(std.time.seconds(5))
+        servers.drain_with { move t => served.push(t.join().ok()) }
+    }
+    (good, served)
+}
+
+test "all cores serve clients on one port, until another thread stops them" {
+    provide { Real } { provide { CertificateClock } {
+        for address in [v4(), std.sys.SocketAddr.localhost_v6(0)] {
+            let l = Listener.new(address, server_config()?, 4)?
+            defer l.close()
+            assert l.local_address().port() != 0 && l.local_address().ip() == address.ip()
+            assert l.cores() == (if std.os.target() is .Linux { 4 } else { 1 })
+            let (good, served) = serve_clients(l, 0, 5)
+            assert good == 30 && !served.contains(.None)
+            let total: u64 = 0
+            for one in served { total += one ?? 0 }
+            assert total == 30
+            // That one has all of them by chance happens once in 4^29 times.
+            assert l.cores() == 1 || !served.contains(.Some(30))
+        }
+    } }
+}
+
+test "if a server is closed, the others get all new clients" {
+    provide { Real } { provide { CertificateClock } {
+        let l = Listener.new(v4(), server_config()?, 3)?
+        defer l.close()
+        if l.cores() == 1 { return }
+        let (good, served) = serve_clients(l, 1, 4)
+        assert good == 24 && served.len() == 2 && !served.contains(.None)
+    } }
+}
+
+/// Gives a client another port, as a NAT may.
+priv fn move_away(mut c: Client) needs { std.sys.Net, std.sys.Poll, Native } fails { Error } {
+    let next = open_socket(c.peer_address()) catch { e => fail .Io(e) }
+    close_socket(std.mem.replace(mut c.driver.socket, move next))
+}
+
+/// Moves again and again, with an echo of 100 kB each time. Returns how often that went well.
+priv fn wander(address: std.sys.SocketAddr, times: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
+    let c = client_of(address)?
+    defer leave(move c)
+    let data = bquic.remote_bytes(0, 0, 100_000)
+    c.request(data, data.len())?
+    for done in 0..times {
+        move_away(mut c)?
+        let reply: Option<std.bytes.Bytes> = try c.request(data, data.len())
+        if !(reply is .Some(r) && r.view_of().eq(data)) { return done }
+    }
+    times
+}
+
+test "a client whose address changes keeps its connection, whichever core that leads to" {
+    provide { Real } { provide { CertificateClock } {
+        let l = Listener.new(v4(), server_config()?, 2)?
+        defer l.close()
+        scope {
+            let servers: Vec<std.tasks.Task<u64, Error>> = Vec.new_linear()
+            for _ in 0..l.cores() { servers.push_linear(fork { serve_core(l)? }) }
+            let a = fork { wander(l.local_address(), 10)? }
+            let b = fork { wander(l.local_address(), 10)? }
+            // Half of these addresses lead to the other core.
+            let (a, b) = (a.join().ok(), b.join().ok())
+            l.stop(std.time.seconds(5))
+            let clients: u64 = 0
+            servers.drain_with { move t => clients += t.join().ok() ?? 100 }
+            assert a == .Some(10) && b == .Some(10) && clients == 2
+        }
+    } }
+}
+
+test "limits are for all cores together" {
+    provide { Real } { provide { CertificateClock } {
+        let l = Listener.new(v4(), bquic.ServerConfig { max_connections_per_address: .Some(5), ..server_config()? }, 4)?
+        defer l.close()
+        scope {
+            let servers: Vec<std.tasks.Task<u64, Error>> = Vec.new_linear()
+            for _ in 0..l.cores() { servers.push_linear(fork { serve_core(l)? }) }
+            // They stay until all have tried.
+            let clients: Vec<Client> = Vec.new_linear()
+            for _ in 0..10 {
+                let made: Result<Client, Error> = try client_of(l.local_address())
+                if move made is .Ok(c) {
+                    // One that is refused learns that a little after it has connected.
+                    if (try c.request(b"hello", 5)).is_ok() { clients.push_linear(move c) } else { c.close() }
+                }
+            }
+            let count = clients.len_linear()
+            clients.drain_with { move c => leave(move c) }
+            l.stop(std.time.seconds(5))
+            servers.drain_with { move t => assert t.join().is_ok() }
+            assert count == 5
+        }
+    } }
+}
+
+/// Stays until the server closes the connection, or for a while without ever answering.
+priv fn visit(address: std.sys.SocketAddr, frozen: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
+    if frozen { freeze(address, 800)? } else { let _ = stay(address)? }
+}
+
+test "stop delivers what was written, waits no longer than it is told, and lets an application wake its server" {
+    provide { Real } { provide { CertificateClock } {
+        for frozen in [false, true] {
+            let l = Listener.new(v4(), server_config()?, 1)?
+            defer l.close()
+            let server = l.server()?
+            defer server.close()
+            assert l.cores() == 1 && server.local_address() == l.local_address()
+            assert (try close_core(l)) is .Err(.NoCoreLeft)
+            let waker = server.waker()?
+            defer waker.release()
+            waker.wake()
+            assert soon(mut server) == .Some(.Wake) && failure(try server.next_within(std.time.millis(1))) == .Some(.Timeout)
+            let at = l.local_address()
+            scope {
+                let client = fork { visit(at, frozen)? }
+                let first = soon(mut server)
+                let id = connected_id(first)
+                let s = opened(mut server, id)
+                assert (server.write(s, bquic.remote_bytes(3, 0, 500_000)) ?? 0) == 500_000
+                server.finish(s)
+                let start = now_ms()
+                l.stop(if frozen { std.time.millis(200) } else { std.time.seconds(10) })
+                if frozen { assert failure(try server.next_within(std.time.millis(20))) == .Some(.Timeout) }
+                waker.wake()
+                assert soon(mut server) == .Some(.Wake)
+                let last = soon(mut server)
+                let took = now_ms() - start
+                assert last == .Some(.Closed { connection: id, cause: .Local }) && next_is_none(mut server) && next_is_none(mut server)
+                assert if frozen { took >= 200 && took < 600 } else { took < 5000 }
+                let _ = client.join()
+            }
+        }
+        // One that starts later ends too.
+        let l = Listener.new(v4(), server_config()?, 1)?
+        defer l.close()
+        l.stop(std.time.seconds(0))
+        let server = l.server()?
+        defer server.close()
+        assert next_is_none(mut server)
+    } }
+}
+
+/// Why there is no such listener. If there is one, it is closed without starting anything.
+priv fn listener_refusal(address: std.sys.SocketAddr, move config: bquic.ServerConfig, cores: u64) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Native } {
+    match move (try Listener.new(address, move config, cores)) {
+        .Ok(l) => {
+            l.close()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn usual_refusal(address: std.sys.SocketAddr) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Random, Native } {
+    listener_refusal(address, server_config() ?? return .Some(.Cancelled), 3)
+}
+
+/// The same for a server on one core.
+priv fn single_refusal(address: std.sys.SocketAddr) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } {
+    server_refusal(address, server_config() ?? return .Some(.Cancelled))
+}
+
+test "nobody gets a port that is in use, and a listener that was closed leaves it free" {
+    provide { Real } {
+        assert listener_refusal(v4(), server_config()?, 0) == .Some(.BadServerConfig(.Cores))
+        assert listener_refusal(v4(), bquic.ServerConfig { identities: [], alpn: ["echo"] }, 3) == .Some(.BadServerConfig(.Tls(.NoIdentity)))
+        let l = Listener.new(v4(), server_config()?, 3)?
+        let taken = l.local_address()
+        let in_use: Option<Error> = .Some(.Io(std.sys.io_of(std.os.EADDRINUSE, taken.text())))
+        let second = usual_refusal(taken)
+        let single = single_refusal(taken)
+        close_core(l) ?? ()
+        l.close()
+        assert second == in_use && single == in_use
+        assert usual_refusal(taken) is .None
+        let server = listen(taken, server_config()?)?
+        defer server.close()
+        assert usual_refusal(taken) == in_use
+    }
+}
+
+test "an inbox takes no more than its limits, and nothing if nobody looks" {
+    let long = bquic.Batch.new()
+    long.push(Vec.filled(60_000, 0u8), v4())
+    let short = bquic.Batch.new()
+    short.push(b"x", v4())
+    let b = bquic.Batch.new()
+    for _ in 0..100 { add_datagrams(mut b, long) }
+    assert b.items.len() == 17 && !add_datagrams(mut b, long)
+    // There is still room for a short one, until there are too many.
+    for _ in 0..2000 { add_datagrams(mut b, short) }
+    assert b.items.len() == MAX_HANDED && b.bytes.len() <= MAX_HANDED_BYTES && !add_datagrams(mut b, short)
+
+    provide { Real } {
+        let poller = std.sys.Poll.open()?
+        defer close_poller(mut poller)
+        let core = new_core(poller.waker(std.sys.WAKE_TOKEN)?)
+        let cores = Cores { all: Vec.new_linear(), stop_at: std.sync.Atomic.new(0) }
+        cores.all.push_linear(move core)
+        let shared = std.sync.Shared.new(move cores)
+        defer release_cores(move shared)
+        let inbox = bquic.Batch.new()
+        shared.with { c => fill_inbox(c, 0, short) }
+        shared.with { c => swap_inbox(c, 0, mut inbox) }
+        assert inbox.items.is_empty()
+    }
+}

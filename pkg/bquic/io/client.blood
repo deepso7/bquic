@@ -174,7 +174,7 @@ pub fn Client.update_keys(mut c: Client) { c.driver.engine.update_keys() }
 /// with `share`, or lend it to those in a scope. Each must be released.
 ///
 /// `wake` doesn't interrupt `request` and `shutdown`: the event comes after them.
-pub fn Client.waker(mut c: Client) -> std.sys.Waker fails { Error } {
+pub fn Client.waker(mut c: Client) -> Waker fails { Error } {
     new_waker(mut c.driver)?
 }
 
@@ -204,7 +204,8 @@ pub fn Client.shutdown(mut c: Client, limit: std.time.Duration) needs { std.sys.
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     c.disconnect(0, "")
     let Client { driver, .. } = c
-    let Driver { socket, engine, .. } = driver
+    let Driver { socket, engine, members, .. } = driver
+    members.drain_with { move m => leave_cores(move m) }
     engine.wipe()
     close_socket(move socket)
 }

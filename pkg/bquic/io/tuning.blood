@@ -121,24 +121,31 @@ priv fn set_options(fd: std.os.Fd, is_v4: bool, largest: Tuning) -> Tuning needs
 }
 
 /// Adds a socket for batches of each of `sizes`, on the same port, as far as the system lets us. `address` is as in
-/// `tune_socket`, which comes first.
+/// `tune_socket`, which comes first. After that nobody else can join the port.
 priv fn add_batch_sockets(mut s: Socket, address: std.sys.SocketAddr, sizes: [u64]) needs { std.sys.Net, std.sys.Poll, SocketOptions } {
-    if std.sys.Net.native_fd(s.fd) is .None { return }
-    let port = std.sys.Net.local_port(s.fd) ?? 0
-    // The system lets another socket onto the port only while all that are there say so, and only one of the same user.
-    if std.os.UDP_SEGMENT == 0 || port == 0 || !SocketOptions.set(s.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1) { return }
-    // A client's IP address follows from the peer's, as it did for the first socket.
-    let own = if s.peer is .None { address } else if address.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
-    for size in sizes {
-        let made: Result<std.os.Fd, std.sys.IoError> = try batch_socket(own.with_port(port), s.peer, size, s.tuning)
-        match move made {
-            .Ok(fd) => add_outlet(mut s, move fd, size)
-            .Err(_) => break
-        }
-    }
+    if std.os.UDP_SEGMENT == 0 || !share_port(s.fd) { return }
+    for size in sizes { if !add_batch_socket(mut s, address, size) { break } }
     for o in s.outlets.view_linear() { let _ = SocketOptions.set(o.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 0) }
     let _ = SocketOptions.set(s.fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 0)
+}
+
+/// Lets other sockets onto the port of this one, if the system can. It only does so while all that are there say so, and
+/// only for those of the same user, which have to say so too.
+priv fn share_port(fd: std.os.Fd) -> bool needs { std.sys.Net, SocketOptions } {
+    std.sys.Net.native_fd(fd) is .Some(_) && SocketOptions.set(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)
+}
+
+/// Adds a socket for batches of `size`. All that are on the port must share it. Returns whether that worked.
+priv fn add_batch_socket(mut s: Socket, address: std.sys.SocketAddr, size: u64) -> bool needs { std.sys.Net, std.sys.Poll, SocketOptions } {
+    let port = std.sys.Net.local_port(s.fd) ?? 0
+    if port == 0 { return false }
+    // A client's IP address follows from the peer's, as it did for the first socket.
+    let own = if s.peer is .None { address } else if address.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let made: Result<std.os.Fd, std.sys.IoError> = try batch_socket(own.with_port(port), s.peer, size, s.tuning)
+    let before = s.outlets.len_linear()
+    if move made is .Ok(fd) { add_outlet(mut s, move fd, size) }
     s.tuning.batches = s.outlets.len_linear() > 0
+    s.outlets.len_linear() > before
 }
 
 /// A socket at `address` whose writes the system splits into datagrams of `size` bytes. It is no use if it got less

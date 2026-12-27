@@ -1,0 +1,32 @@
+/// How other tasks interrupt a client or a server that waits.
+namespace bquic.io
+
+/// Interrupts `next`, which then returns `Wake`. `Client.waker` and `Server.waker` make one. It can be used from any
+/// thread. The compiler refuses to drop one: `release` it.
+pub struct Waker {
+    priv waker: std.sys.Waker
+    /// One or none: the servers of a `Listener`, which wake each other too, and which of them this is for.
+    priv cores: Vec<std.sync.Shared<Cores>>
+    priv core: u64 = 0
+}
+
+/// Has `next` return `Wake`, once for any number of calls until then. It never waits, and does nothing if the client
+/// or server is closed.
+pub fn Waker.wake(w: Waker) {
+    let core = w.core
+    for cores in w.cores.view_linear() { let _ = cores.with { c => swap_asked(c, core, true) } }
+    w.waker.wake()
+}
+
+/// Another handle, for another task.
+pub fn Waker.share(w: Waker) -> Waker {
+    let cores: Vec<std.sync.Shared<Cores>> = Vec.new_linear()
+    for one in w.cores.view_linear() { cores.push_linear(one.share()) }
+    Waker { waker: w.waker.share(), cores, core: w.core }
+}
+
+pub fn Waker.release(move w: Waker) {
+    let Waker { waker, cores, .. } = w
+    waker.release()
+    cores.drain_with { move one => release_cores(move one) }
+}

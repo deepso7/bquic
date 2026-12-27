@@ -24,6 +24,7 @@ impl Engine for Recorder {
     }
     fn wakes_at(_x: Self) -> Option<std.time.Instant> { .None }
     fn run_timers(mut _x: Self, _now: std.time.Instant) {}
+    fn stray(mut _x: Self, mut _batch: bquic.Batch) -> Option<u64> { .None }
 }
 
 /// A system whose sockets take nothing more.
@@ -36,7 +37,8 @@ test "an engine looks through what waits before it goes out, and has nothing to 
     provide { std.sys.Host } {
         let d = Driver { socket: bind_socket(to_port(0))?, engine: Recorder { left: 2, to: to_port(9) } }
         defer {
-            let Driver { socket, .. } = d
+            let Driver { socket, members, .. } = d
+            members.drain_with { move m => leave_cores(move m) }
             close_socket(move socket)
         }
         assert !send_batches(mut d)? && d.engine.told == [1, 1]
