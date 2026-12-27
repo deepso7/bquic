@@ -17,6 +17,8 @@ pub enum HandshakeError {
     BadTicket
     /// A ClientHello with a session ID, which asks for a mode QUIC forbids (RFC 9001 section 8.4).
     CompatibilityMode
+    /// A client came with a ticket of this server, but doesn't know the secret that goes with it (RFC 8446 section 4.2.11).
+    BadBinder
 }
 
 impl std.Show for HandshakeError {
@@ -31,6 +33,7 @@ impl std.Show for HandshakeError {
             .WrongLevel => s.push("data at the wrong encryption level")
             .BadTicket => s.push("a session ticket that QUIC forbids")
             .CompatibilityMode => s.push("a session ID, which QUIC forbids")
+            .BadBinder => s.push("a session ticket without its secret")
         }
     }
 }
@@ -40,6 +43,8 @@ pub fn HandshakeError.alert(e: HandshakeError) -> Option<tls.Alert> {
     match e {
         .Protocol(rule) => .Some(rule.alert())
         .Certificate { fault, .. } => .Some(fault.alert())
+        // As for a wrong Finished, which a binder is like (RFC 8446 section 6.2).
+        .BadBinder => .Some(.DecryptError)
         .TransportParameters(_) | .WrongLevel | .BadTicket | .CompatibilityMode => .None
     }
 }

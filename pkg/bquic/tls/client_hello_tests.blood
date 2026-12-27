@@ -207,10 +207,13 @@ test "server_name" {
     }
 }
 
+/// Offers a ticket that nobody gave out.
+priv fn stray_ticket() -> Vec<u8> { join([b"\x00\x07\x00\x01t\x00\x00\x00\x00\x00\x21\x20", Vec.filled(32, 0u8)]) }
+
 test "what we don't support is ignored" {
     let usual = usual_draft()?
     let modes = with(usual, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x01")
-    let resuming = with(with(modes, EXT_EARLY_DATA, b""), EXT_PRE_SHARED_KEY, b"\x00\x07\x00\x01t\x00\x00\x00\x00\x00\x21\x20")
+    let resuming = with(with(modes, EXT_EARLY_DATA, b""), EXT_PRE_SHARED_KEY, stray_ticket())
     check_welcome(resuming)?
     // post_handshake_auth, client_certificate_type and padding.
     check_welcome(with(with(with(usual, 49, b""), 19, b"\x01\x00"), EXT_PADDING, [0u8; 900]))?
@@ -259,7 +262,7 @@ test "a second ClientHello changes only what it may" {
         answered.clone(),
         with(answered, EXT_PADDING, b"\x00\x00"),
         with(answered, EXT_ENCRYPTED_CLIENT_HELLO, b"two"),
-        with(answered, EXT_PRE_SHARED_KEY, b"\x00\x07\x00\x01t\x00\x00\x00\x00\x00\x21\x20"),
+        with(answered, EXT_PRE_SHARED_KEY, stray_ticket()),
     ]
     for second in welcome { assert verdict(config, [write_draft(first), write_draft(second)])? is .Met { .. } }
     let refused: Vec<Draft> = [
@@ -322,7 +325,7 @@ test "several identities are chosen by name" {
         let h = start_server(config)?
         defer h.wipe()
         h.receive(.Initial, write_draft(with(draft, EXT_SERVER_NAME, host_name(name))))?
-        assert h.client() is .Some(c) && c.scheme == scheme
+        assert h.client() is .Some(c) && c.scheme == .Some(scheme)
         // An empty server_name says the name was used (RFC 6066 section 3).
         assert server_output(mut h, .Handshake).view_of()[6..10].eq(b"\x00\x00\x00\x00")
     }

@@ -21,11 +21,17 @@ priv const EXT_SERVER_NAME: u16 = 0
 priv const EXT_SUPPORTED_GROUPS: u16 = 10
 priv const EXT_SIGNATURE_ALGORITHMS: u16 = 13
 priv const EXT_ALPN: u16 = 16
+priv const EXT_PRE_SHARED_KEY: u16 = 41
 priv const EXT_EARLY_DATA: u16 = 42
 priv const EXT_SUPPORTED_VERSIONS: u16 = 43
 priv const EXT_COOKIE: u16 = 44
+priv const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45
 priv const EXT_KEY_SHARE: u16 = 51
 priv const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x39
+
+/// The way to resume that also takes a key exchange, and the only one we use: psk_dhe_ke (RFC 8446 section 4.2.9).
+/// Without one, whoever learns the secret of a ticket could read what was sent.
+priv const PSK_WITH_EXCHANGE: u8 = 1
 
 priv const LEGACY_VERSION: u16 = 0x0303
 priv const TLS13: u16 = 0x0304
@@ -116,7 +122,7 @@ priv fn check_unique(mut types: Vec<u16>) fails { HandshakeError } {
 priv fn misplaced(ty: u16, sent_name: bool) -> HandshakeError {
     match ty {
         EXT_SUPPORTED_GROUPS | EXT_SIGNATURE_ALGORITHMS | EXT_ALPN | EXT_SUPPORTED_VERSIONS
-        | EXT_COOKIE | EXT_KEY_SHARE | EXT_QUIC_TRANSPORT_PARAMETERS => broken(.IllegalParameter)
+        | EXT_COOKIE | EXT_PSK_KEY_EXCHANGE_MODES | EXT_KEY_SHARE | EXT_QUIC_TRANSPORT_PARAMETERS => broken(.IllegalParameter)
         EXT_SERVER_NAME if sent_name => broken(.IllegalParameter)
         _ => broken(.UnsupportedExtension)
     }
@@ -176,6 +182,17 @@ priv fn open_extension(mut out: std.bytes.Bytes, ty: u16) -> u64 {
     open_len(mut out, 2)
 }
 
+/// What a ClientHello says of the ticket it offers.
+priv struct OfferedTicket {
+    priv ticket: Vec<u8>
+    priv hidden_age: u32
+    priv binder_len: u64
+}
+
+/// How long the list of binders is that ends a ClientHello with one ticket. The binder leaves it out (RFC 8446 section
+/// 4.2.11.2).
+priv fn binders_len(binder_len: u64) -> u64 { 3 + binder_len }
+
 /// What a ClientHello says. A second one after a HelloRetryRequest changes only the share and the
 /// cookie (RFC 8446 section 4.1.2).
 priv struct HelloParts {
@@ -187,8 +204,9 @@ priv struct HelloParts {
 }
 
 /// Appends a ClientHello (RFC 8446 section 4.1.2) with one key share. Its session ID is empty,
-/// since QUIC has no middlebox compatibility mode (RFC 9001 section 8.4).
-priv fn push_client_hello(parts: HelloParts, group: tls.Group, share: [u8], cookie: [u8], mut out: std.bytes.Bytes) {
+/// since QUIC has no middlebox compatibility mode (RFC 9001 section 8.4). If it offers a ticket, it ends with zeros where the
+/// binder has to go.
+priv fn push_client_hello(parts: HelloParts, group: tls.Group, share: [u8], cookie: [u8], offer: Option<OfferedTicket>, mut out: std.bytes.Bytes) {
     out.push_byte(CLIENT_HELLO)
     let body = open_len(mut out, 3)
     out.push_u16_be(LEGACY_VERSION)
@@ -201,6 +219,7 @@ priv fn push_client_hello(parts: HelloParts, group: tls.Group, share: [u8], cook
     out.push_bytes([1, 0])
     let extensions = open_len(mut out, 2)
     push_extensions(parts, group, share, cookie, mut out)
+    if offer is .Some(o) { push_offer(o, mut out) }
     close_len(mut out, extensions, 2)
     close_len(mut out, body, 3)
 }
@@ -232,6 +251,10 @@ priv fn push_extensions(parts: HelloParts, group: tls.Group, share: [u8], cookie
     for code in tls.SIG_CERT_ONLY { out.push_u16_be(code) }
     close_len(mut out, schemes, 2)
     close_len(mut out, signatures, 2)
+    // Also asks for tickets, which servers don't send without it.
+    let modes = open_extension(mut out, EXT_PSK_KEY_EXCHANGE_MODES)
+    out.push_bytes([1, PSK_WITH_EXCHANGE])
+    close_len(mut out, modes, 2)
     let key_share = open_extension(mut out, EXT_KEY_SHARE)
     let shares = open_len(mut out, 2)
     out.push_u16_be(group.code())
@@ -251,6 +274,23 @@ priv fn push_extensions(parts: HelloParts, group: tls.Group, share: [u8], cookie
         close_len(mut out, held, 2)
         close_len(mut out, ext, 2)
     }
+}
+
+/// Appends the extension that offers a ticket, which must be the last (RFC 8446 section 4.2.11).
+priv fn push_offer(o: OfferedTicket, mut out: std.bytes.Bytes) {
+    let ext = open_extension(mut out, EXT_PRE_SHARED_KEY)
+    let tickets = open_len(mut out, 2)
+    let ticket = open_len(mut out, 2)
+    out.push_bytes(o.ticket)
+    close_len(mut out, ticket, 2)
+    out.push_u32_be(o.hidden_age)
+    close_len(mut out, tickets, 2)
+    let binders = open_len(mut out, 2)
+    let binder = open_len(mut out, 1)
+    for _ in 0..o.binder_len { out.push_byte(0) }
+    close_len(mut out, binder, 1)
+    close_len(mut out, binders, 2)
+    close_len(mut out, ext, 2)
 }
 
 /// Appends the ALPN extension (RFC 7301 section 3.1). `alpn_fits` has checked the names.
@@ -291,10 +331,12 @@ priv struct ServerHello {
     priv key_share: Option<Reader>
     /// Only a HelloRetryRequest has one.
     priv cookie: Option<Reader>
+    /// Whether the server takes the ticket.
+    priv is_resumed: bool
 }
 
 /// Reads a ServerHello or HelloRetryRequest and makes the checks they share.
-priv fn read_server_hello(msg: [u8], sent_name: bool) -> ServerHello fails { HandshakeError } {
+priv fn read_server_hello(msg: [u8], sent_name: bool, sent_ticket: bool) -> ServerHello fails { HandshakeError } {
     let r = body_of(msg)
     let version = take_u16(mut r, msg)?
     let random_at = take(mut r, 32)?
@@ -311,6 +353,7 @@ priv fn read_server_hello(msg: [u8], sent_name: bool) -> ServerHello fails { Han
     let versions: Option<Reader> = .None
     let key_share: Option<Reader> = .None
     let cookie: Option<Reader> = .None
+    let ticket: Option<Reader> = .None
     let stray: Option<HandshakeError> = .None
     while left(extensions) > 0 {
         let ty = take_u16(mut extensions, msg)?
@@ -319,6 +362,7 @@ priv fn read_server_hello(msg: [u8], sent_name: bool) -> ServerHello fails { Han
             EXT_SUPPORTED_VERSIONS => keep(mut versions, body)?
             EXT_KEY_SHARE => keep(mut key_share, body)?
             EXT_COOKIE if retry => keep(mut cookie, body)?
+            EXT_PRE_SHARED_KEY if sent_ticket && !retry => keep(mut ticket, body)?
             _ => if stray is .None { stray = .Some(misplaced(ty, sent_name)) }
         }
     }
@@ -331,7 +375,13 @@ priv fn read_server_hello(msg: [u8], sent_name: bool) -> ServerHello fails { Han
     // The echo of our empty session ID (RFC 9001 section 8.4).
     if left(session_id) != 0 || compression != 0 { fail broken(.IllegalParameter) }
     let .Some(suite) = tls.CipherSuite.from_code(suite_code) else { fail broken(.IllegalParameter) }
-    ServerHello { retry, suite, key_share, cookie }
+    // We offer one, which is number 0 (RFC 8446 section 4.2.11).
+    if ticket is .Some(chosen) {
+        let index = take_u16(mut chosen, msg)?
+        finish(chosen)?
+        if index != 0 { fail broken(.IllegalParameter) }
+    }
+    ServerHello { retry, suite, key_share, cookie, is_resumed: ticket is .Some(_) }
 }
 
 /// Reads ServerHello's key_share and returns the server's public key (RFC 8446 section 4.2.8).
@@ -499,27 +549,42 @@ priv fn certificate_verify_input(transcript_hash: [u8]) -> std.bytes.Bytes {
 /// is `secret`, over the messages in `transcript`.
 priv fn push_finished(transcript: tls.Sha2, secret: [u8], mut out: std.bytes.Bytes)
     requires secret.len() == transcript.alg().len() {
-    let hash = transcript.alg()
-    let len = hash.len()
+    let len = transcript.alg().len()
     let digest: [u8; 64] = [0; 64]
     transcript.finish_into(mut digest[..len])
+    out.push_byte(FINISHED)
+    out.push_u24_be(len.to_u32())
+    push_finished_mac(transcript.alg(), secret, digest[..len], mut out)
+}
+
+/// Appends the MAC of a Finished message, over messages with the hash `digest`.
+priv fn push_finished_mac(hash: tls.HashAlg, secret: [u8], digest: [u8], mut out: std.bytes.Bytes)
+    requires secret.len() == hash.len() && digest.len() == hash.len() {
+    let len = hash.len()
     let key: [u8; 64] = [0; 64]
     tls.hkdf_expand_label(hash, secret, "finished", b"", mut key[..len])
     let mac: [u8; 64] = [0; 64]
-    tls.hmac_into(hash, key[..len], digest[..len], mut mac[..len])
+    tls.hmac_into(hash, key[..len], digest, mut mac[..len])
     std.mem.volatile_zero(mut key)
-    out.push_byte(FINISHED)
-    out.push_u24_be(len.to_u32())
     out.push_bytes(mac[..len])
     std.mem.volatile_zero(mut mac)
 }
 
-/// Checks a NewSessionTicket (RFC 8446 section 4.6.1), which we never use.
-priv fn read_ticket(msg: [u8]) fails { HandshakeError } {
+/// What a NewSessionTicket says (RFC 8446 section 4.6.1).
+@derive(Copy)
+priv struct NewTicket {
+    /// In seconds.
+    priv lifetime: u32
+    priv age_add: u32
+    priv nonce: Reader
+    priv ticket: Reader
+}
+
+priv fn read_ticket(msg: [u8]) -> NewTicket fails { HandshakeError } {
     let r = body_of(msg)
-    // Lifetime and age_add.
-    let _ = take(mut r, 8)?
-    let _ = take_vec(mut r, msg, 1)?
+    let lifetime = take_uint(mut r, msg, 4)?.to_u32()
+    let age_add = take_uint(mut r, msg, 4)?.to_u32()
+    let nonce = take_vec(mut r, msg, 1)?
     let ticket = take_vec(mut r, msg, 2)?
     let extensions = take_vec(mut r, msg, 2)?
     finish(r)?
@@ -538,4 +603,5 @@ priv fn read_ticket(msg: [u8]) fails { HandshakeError } {
         }
     }
     check_unique(mut types)?
+    NewTicket { lifetime, age_add, nonce, ticket }
 }

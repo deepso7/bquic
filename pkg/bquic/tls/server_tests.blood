@@ -35,7 +35,7 @@ priv fn server_with(signer: Signer) -> SharedServerConfig fails { SetupFailed } 
 }
 
 priv fn start_server(c: SharedServerConfig) -> ServerHandshake fails { SetupFailed } {
-    try { ServerHandshake.new(c, server_parameters_of(9000), [9; 32])? } catch { _ => fail SetupFailed {} }
+    try { ServerHandshake.new(c, server_parameters_of(9000), [9; 32], NOW_AT)? } catch { _ => fail SetupFailed {} }
 }
 
 priv fn server_output(mut h: ServerHandshake, level: Level) -> Vec<u8> {
@@ -160,7 +160,7 @@ priv fn check_exchange(signer: Signer, scheme: tls.SigScheme, offer: Offer, chun
     let server = start_server(config)?
     defer server.wipe()
     let roots = if signer is .Leaf { trusting(root_certificate("root")?)? } else { trusting(server_chain(signer)?)? }
-    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW)?
+    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW, NOW_AT)?
     defer client.wipe()
 
     feed_server(mut server, .Initial, offered_hello(mut client, offer), chunk)?
@@ -196,11 +196,11 @@ priv fn check_exchange(signer: Signer, scheme: tls.SigScheme, offer: Offer, chun
 
     let group: tls.Group = if offer.retry { .Secp256r1 } else { offer.share }
     let .Some(info) = server.client() else { assert false; return }
-    assert info.suite == offer.suite && info.group == group && info.scheme == scheme && info.alpn == "echo"
+    assert info.suite == offer.suite && info.group == group && info.scheme == .Some(scheme) && !info.resumed && info.alpn == "echo"
     assert info.server_name == .Some(NAME)
     assert info.transport_parameters == usual_config()?.transport_parameters
     let .Some(peer) = client.peer() else { assert false; return }
-    assert peer.suite == offer.suite && peer.group == group && peer.scheme == scheme && peer.alpn == "echo"
+    assert peer.suite == offer.suite && peer.group == group && peer.scheme == .Some(scheme) && !peer.resumed && peer.alpn == "echo"
     assert peer.transport_parameters == server_parameters_of(9000)
 }
 
@@ -241,12 +241,12 @@ priv fn usual_client(config: SharedServerConfig) -> ClientSide fails { BadClient
     let server = start_server(config)?
     defer server.wipe()
     let roots = trusting(server_chain(.Ed25519)?)?
-    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW)?
+    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW, NOW_AT)?
     defer client.wipe()
     let hello = output(mut client, .Initial)
     server.receive(.Initial, hello)?
-    client.receive(.Initial, server_output(mut server, .Initial))?
-    client.receive(.Handshake, server_output(mut server, .Handshake))?
+    client.receive(.Initial, server_output(mut server, .Initial), NOW_AT)?
+    client.receive(.Handshake, server_output(mut server, .Handshake), NOW_AT)?
     ClientSide { hello, finished: output(mut client, .Handshake) }
 }
 
@@ -366,7 +366,7 @@ test "our transport parameters are checked before the handshake starts" {
     let config = server_with(.Ed25519)?
     defer config.release()
     let without = TransportParameters { initial_source_connection_id: cid([]) }
-    let made = try ServerHandshake.new(config, without, SEED)
+    let made = try ServerHandshake.new(config, without, SEED, NOW_AT)
     let fault: Option<ParameterError> = match move made {
         .Ok(h) => {
             h.wipe()

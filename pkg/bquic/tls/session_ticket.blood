@@ -1,0 +1,148 @@
+/// The tickets that a server gives out, with which a client can come back without certificates (RFC 8446 section 4.6.1).
+/// The server keeps nothing of them.
+///
+/// | Bytes | What |
+/// |---|---|
+/// | 16 | Random, and in clear |
+/// | 8 | When the client was last shown our certificate, in nanoseconds of the endpoint's clock |
+/// | 1, 48 | Length of the secret, and the secret followed by zeros |
+/// | 32 | `ticket_binding`: a hash of what must be the same again |
+/// | 16 | The tag of ChaCha20-Poly1305 |
+///
+/// **Keys.** Each ticket has one of its own, made from `Tickets.secret` and the random bytes, so there are no nonces to keep
+/// apart, and no key is used too often. `Tickets.secret` stays the same as long as the server runs. To change it would
+/// protect nothing: whoever can read it from memory finds the private keys of the certificates beside it, and connections
+/// that were resumed have keys from a new key exchange, so what was recorded of them stays secret.
+///
+/// **Time.** A client that comes back gets a new ticket, but not a new time. So once in `Tickets.lifetime` it has to see the
+/// certificate.
+namespace bquic.tls
+
+/// How a server makes tickets.
+@derive(Copy)
+pub struct Tickets {
+    /// 32 bytes from a cryptographic random source. Servers with the same take each other's tickets, if they also have
+    /// the same clock.
+    pub secret: [u8; 32]
+    /// How long a client can come back after it was shown a certificate: more than 0, and at most `MAX_TICKET_LIFETIME`.
+    pub lifetime: std.time.Duration
+}
+
+impl std.Show for Tickets { fn show(x: Self, mut s: str) { s.push("Tickets { lifetime: ${x.lifetime}, .. }") } }
+
+/// The longest that a ticket can be good for (RFC 8446 section 4.6.1).
+pub const MAX_TICKET_LIFETIME: std.time.Duration = std.time.Duration { ns: 604_800_000_000_000 }
+
+/// Where the parts of an open ticket start.
+priv const TICKET_SECRET_LEN_AT: u64 = 8
+priv const TICKET_SECRET_AT: u64 = 9
+priv const TICKET_BINDING_AT: u64 = 57
+priv const TICKET_BODY_LEN: u64 = 89
+
+priv const TICKET_ID_LEN: u64 = 16
+/// The length of every ticket of ours.
+priv const TICKET_LEN: u64 = TICKET_ID_LEN + TICKET_BODY_LEN + 16
+
+/// Each key seals one ticket (RFC 8439 section 2.8).
+priv const TICKET_NONCE: [u8; 12] = [0; 12]
+
+/// How many of the tickets in a ClientHello are looked at. Clients send one, or a few.
+priv const MAX_TICKETS_TRIED: u64 = 4
+
+/// A hash of what a connection shares with those resumed from it: the identity that the server chose, the name that the
+/// client asked for, and the protocol. The rest is agreed anew each time.
+priv fn ticket_binding(choice: Choice, server_name: Option<str>) -> [u8; 32] {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(choice.certificate_hash)
+    if server_name is .Some(name) {
+        bytes.push_byte(1)
+        bytes.push_u16_be(name.len().to_u16())
+        bytes.push_str(name)
+    } else {
+        bytes.push_byte(0)
+    }
+    bytes.push_str(choice.alpn)
+    std.crypto.sha256(bytes)
+}
+
+/// Appends a ticket for `secret`, which is `hash.len()` bytes long. `id` must be random and new. False if the server makes
+/// none.
+priv fn seal_ticket(c: SharedServerConfig, id: [u8], proven: std.time.Instant, hash: tls.HashAlg, secret: [u8; 48], binding: [u8; 32], mut out: std.bytes.Bytes) -> bool
+    requires id.len() == TICKET_ID_LEN {
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    if !ticket_key(c, id, mut key) { return false }
+    let body: [u8; 89] = [0; 89]
+    defer std.mem.volatile_zero(mut body)
+    std.bytes.store_u64_be_slice(mut body, 0, proven.ns)
+    let len = hash.len()
+    body[TICKET_SECRET_LEN_AT] = len.to_u8()
+    let _ = std.slice.copy_bytes(mut body[TICKET_SECRET_AT..TICKET_SECRET_AT + len], secret[..len])
+    let _ = std.slice.copy_bytes(mut body[TICKET_BINDING_AT..], binding)
+    let sealed: [u8; 105] = [0; 105]
+    let done = try std.crypto.chacha20_poly1305_seal_into(key, TICKET_NONCE, b"", body, mut sealed)
+    if done.is_err() { return false }
+    out.push_bytes(id)
+    out.push_bytes(sealed)
+    true
+}
+
+/// Opens a ticket into `body`. False if this server didn't make it, whatever else it may be.
+priv fn open_ticket(c: SharedServerConfig, ticket: [u8], mut body: [u8; 89]) -> bool {
+    if ticket.len() != TICKET_LEN { return false }
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    if !ticket_key(c, ticket[..TICKET_ID_LEN], mut key) { return false }
+    let opened = try std.crypto.chacha20_poly1305_open_into(key, TICKET_NONCE, b"", ticket[TICKET_ID_LEN..], mut body)
+    opened.is_ok()
+}
+
+/// How long after `proven` a ticket is still good at `now`. Parts of a server that read their clocks at the same time can
+/// be a little ahead of each other.
+priv fn time_left(lifetime: std.time.Duration, proven: std.time.Instant, now: std.time.Instant) -> u64 {
+    lifetime.ns.to_u64().saturating_sub(now.ns.saturating_sub(proven.ns))
+}
+
+/// What a client that comes back with one of our tickets has shown.
+@derive(Copy)
+priv struct Resumed {
+    /// Which of the tickets it offered.
+    priv index: u16
+    /// When it was last shown a certificate.
+    priv proven: std.time.Instant
+}
+
+/// Starts `schedule` with the secret of the first ticket that is ours, in time and about the same as `binding`. If there is
+/// none, it starts without, and the handshake is a full one. A ticket whose secret the client doesn't know ends the
+/// connection (RFC 8446 section 4.2.11).
+///
+/// `before` is what the transcript has before `msg`, the ClientHello.
+priv fn begin_with_ticket(c: SharedServerConfig, mut schedule: Schedule, before: [u8], msg: [u8], offer: Option<TicketOffer>, hash: tls.HashAlg, binding: [u8; 32], now: std.time.Instant) -> Option<Resumed> fails { HandshakeError } {
+    begin_schedule(mut schedule, hash, b"")
+    let .Some(offered) = offer else { return .None }
+    let .Some(lifetime) = ticket_lifetime(c) else { return .None }
+    let body: [u8; 89] = [0; 89]
+    defer std.mem.volatile_zero(mut body)
+    let tickets = offered.tickets
+    let binders = offered.binders
+    for index in 0..MAX_TICKETS_TRIED {
+        if left(tickets) == 0 { return .None }
+        let ticket = take_vec(mut tickets, msg, 2)?
+        // Its age, which only matters for early data (RFC 8446 section 4.2.11.1).
+        let _ = take(mut tickets, 4)?
+        let binder = take_vec(mut binders, msg, 1)?
+        if !open_ticket(c, msg[ticket.at..ticket.end], mut body) { continue }
+        let proven = std.time.Instant { ns: std.bytes.load_u64_be(body, 0) }
+        let len = body[TICKET_SECRET_LEN_AT].to_u64()
+        if len != hash.len() || time_left(lifetime, proven, now) == 0 { continue }
+        if !std.crypto.ct_eq_fixed(body[TICKET_BINDING_AT..], binding) { continue }
+        begin_schedule(mut schedule, hash, body[TICKET_SECRET_AT..TICKET_SECRET_AT + len])
+        let want = std.bytes.Bytes.with_capacity(48)
+        push_binder(schedule, before, msg[..offered.hello_end], mut want)
+        let matches = std.crypto.ct_eq(want, msg[binder.at..binder.end])
+        want.zeroize()
+        if !matches { fail .BadBinder }
+        return .Some(Resumed { index: index.to_u16(), proven })
+    }
+    .None
+}

@@ -155,6 +155,11 @@ pub fn Client.alpn(c: Client) -> str { if c.driver.engine.peer() is .Some(p) { p
 /// What the handshake agreed and proved about the server.
 pub fn Client.peer(c: Client) -> Option<view bquic.tls.Peer> { c.driver.engine.peer() }
 
+/// Takes a session to give to the next `connect` to this server, which then needs no certificates: see
+/// `bquic.tls.Session`. It is `.None` until the server has sent one, about a round trip after `connect`, which any call
+/// that waits receives.
+pub fn Client.take_session(mut c: Client) -> Option<bquic.tls.Session> { c.driver.engine.take_session() }
+
 /// The server's address.
 pub fn Client.peer_address(c: Client) -> std.sys.SocketAddr { c.driver.engine.peer_address() }
 

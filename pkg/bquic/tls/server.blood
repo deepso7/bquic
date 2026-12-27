@@ -9,8 +9,9 @@
 ///    is answered. The server may send 1-RTT packets from here on.
 /// 3. `take_receive_secret()`, once the client's Finished is verified and the handshake complete.
 ///
-/// Once it's complete, keep passing it 1-RTT CRYPTO bytes, and `wipe` it with the connection. It
-/// sends no session tickets, and never asks for a client certificate.
+/// Then `take_output(.OneRtt, ..)` has a session ticket, if the client wants one and `ServerConfig.tickets` is set. Once
+/// it's complete, keep passing it 1-RTT CRYPTO bytes, and `wipe` it with the connection. It never asks for a client
+/// certificate.
 ///
 /// Adapted from `pkg/tls/handshake/server.blood` in Blood. See THIRD-PARTY-NOTICES.md.
 namespace bquic.tls
@@ -22,8 +23,10 @@ namespace bquic.tls
 pub struct ClientInfo {
     pub suite: tls.CipherSuite
     pub group: tls.Group
-    /// How we signed the handshake.
-    pub scheme: tls.SigScheme
+    /// Whether it came back with a ticket, so that we sent no certificates.
+    pub resumed: bool
+    /// How we signed the handshake. `.None` if it was resumed.
+    pub scheme: Option<tls.SigScheme>
     /// The host the client asked for, in lowercase. `.None` if it named none, or an IP address.
     pub server_name: Option<str>
     pub alpn: str
@@ -54,6 +57,8 @@ priv linear struct ServerState {
     priv phase: ServerPhase
     /// Given up once it has signed, so that a long connection doesn't keep private keys around.
     priv config: Option<SharedServerConfig>
+    /// When the handshake began, for tickets.
+    priv now: std.time.Instant
     /// Ours, encoded.
     priv transport_parameters: std.bytes.Bytes
     /// All our randomness. Wiped once the ClientHello is answered.
@@ -66,6 +71,8 @@ priv linear struct ServerState {
     priv inbox: std.bytes.Bytes
     priv initial_output: std.bytes.Bytes
     priv handshake_output: std.bytes.Bytes
+    /// A NewSessionTicket. Not to be sent before the client's Finished is verified.
+    priv ticket_output: std.bytes.Bytes
     priv handshake_secrets: Option<LevelSecrets>
     priv send_secret: Option<TrafficSecret>
     /// Not to be taken before the handshake is complete.
@@ -85,14 +92,15 @@ pub linear struct ServerHandshake {
 /// they're complete before any TLS is read. They're refused if a client would have to.
 ///
 /// `config` stays the caller's. `seed` must be 32 bytes from a cryptographic random source, used for
-/// nothing else and never again.
-pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: TransportParameters, seed: [u8; 32]) -> ServerHandshake fails { ParameterError } {
+/// nothing else and never again. `now` is on the clock that all handshakes with this `config` go by: tickets have it.
+pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: TransportParameters, seed: [u8; 32], now: std.time.Instant) -> ServerHandshake fails { ParameterError } {
     let encoded = std.bytes.Bytes.new()
     transport_parameters.encode(.Server, mut encoded)?
     let slot: Vec<ServerState> = Vec.with_capacity(1)
     slot.push_linear(ServerState {
         phase: .ClientHello,
         config: .Some(config.share()),
+        now,
         transport_parameters: encoded,
         seed: [0; 32],
         retry: .None,
@@ -101,6 +109,7 @@ pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: Tra
         inbox: std.bytes.Bytes.new(),
         initial_output: std.bytes.Bytes.new(),
         handshake_output: std.bytes.Bytes.new(),
+        ticket_output: std.bytes.Bytes.new(),
         handshake_secrets: .None,
         send_secret: .None,
         receive_secret: .None,
@@ -140,8 +149,8 @@ pub fn ServerHandshake.take_output(mut h: ServerHandshake, level: Level, mut out
     match level {
         .Initial => move_bytes(mut h.slot[0].initial_output, mut out)
         .Handshake => move_bytes(mut h.slot[0].handshake_output, mut out)
-        // Only session tickets would go here.
-        .OneRtt => {}
+        // The client proves with its Finished that it knows the keys, and so should a ticket need no less.
+        .OneRtt => if h.is_complete() { move_bytes(mut h.slot[0].ticket_output, mut out) }
     }
 }
 
@@ -186,6 +195,7 @@ priv fn wipe_server_state(mut st: ServerState) {
     st.finished.zeroize()
     st.initial_output.clear()
     st.handshake_output.clear()
+    st.ticket_output.clear()
     end_config(std.mem.replace(mut st.config, .None))
     set_secrets(mut st.handshake_secrets, .None)
     end_secret(std.mem.replace(mut st.send_secret, .None))
@@ -265,11 +275,12 @@ priv fn on_client_hello(mut st: ServerState, msg: [u8]) fails { HandshakeError }
         choose(config, msg, hello, server_name)?
     }
     let .Some(share) = key_share.share else { return send_retry_request(mut st, msg, hello, suite, key_share.group)? }
-    send_flight(mut st, msg, suite, key_share.group, msg[share.at..share.end], choice)?
+    let resumed = send_flight(mut st, msg, hello, suite, key_share.group, msg[share.at..share.end], choice, server_name)?
     st.client = .Some(ClientInfo {
         suite,
         group: key_share.group,
-        scheme: choice.scheme,
+        resumed,
+        scheme: if resumed { .None } else { .Some(choice.scheme) },
         server_name,
         alpn: choice.alpn.clone(),
         transport_parameters,
@@ -290,18 +301,28 @@ priv fn send_retry_request(mut st: ServerState, msg: [u8], hello: ClientHello, s
     let messages = std.bytes.Bytes.new()
     push_message_hash(suite.hash(), msg, mut messages)
     let start = messages.len()
-    push_server_hello(suite, RETRY_RANDOM, group, b"", mut messages)
+    push_server_hello(suite, RETRY_RANDOM, group, b"", .None, mut messages)
     st.initial_output.push_bytes(messages.view_of()[start..])
     st.retry = .Some(Retry { group, fingerprint: hello_fingerprint(msg, hello)?, messages })
 }
 
-/// Queues ServerHello to Finished and derives every secret there will be.
-priv fn send_flight(mut st: ServerState, msg: [u8], suite: tls.CipherSuite, group: tls.Group, share: [u8], choice: Choice) fails { HandshakeError } {
+/// Queues ServerHello to Finished and derives every secret there will be. True if the client came back with a ticket.
+priv fn send_flight(mut st: ServerState, msg: [u8], hello: ClientHello, suite: tls.CipherSuite, group: tls.Group, share: [u8], choice: Choice, server_name: Option<str>) -> bool fails { HandshakeError } {
     let len = suite.hash().len()
-    let schedule = tls.KeySchedule.early(suite.hash())
-    defer schedule.wipe()
+    let schedule = Schedule { hash: suite.hash() }
+    defer wipe_schedule(move schedule)
     // Runs first: `wipe` takes the schedule by value, which can leave a copy of what it held.
-    defer schedule.zeroize()
+    defer zero_schedule(mut schedule)
+    let binding = ticket_binding(choice, server_name)
+    let resumed = {
+        let .Some(config) = st.config else { fail broken(.InternalError) }
+        let offer: Option<TicketOffer> = if hello.takes_tickets { hello.offer } else { .None }
+        if st.retry is .Some(retry) {
+            begin_with_ticket(config, mut schedule, retry.messages, msg, offer, suite.hash(), binding, st.now)?
+        } else {
+            begin_with_ticket(config, mut schedule, b"", msg, offer, suite.hash(), binding, st.now)?
+        }
+    }
     enter_handshake(mut schedule, st.seed, group, share)?
     let transcript = tls.Sha2.new(suite.hash())
     defer transcript.wipe()
@@ -314,7 +335,8 @@ priv fn send_flight(mut st: ServerState, msg: [u8], suite: tls.CipherSuite, grou
     push_public_key(st.seed, group, mut public)
     // Our HelloRetryRequest may still be waiting to be taken.
     let hello_at = st.initial_output.len()
-    push_server_hello(suite, random, group, public, mut st.initial_output)
+    let index: Option<u16> = if resumed is .Some(r) { .Some(r.index) } else { .None }
+    push_server_hello(suite, random, group, public, index, mut st.initial_output)
     transcript.update(st.initial_output.view_of()[hello_at..])
 
     let client: [u8; 48] = [0; 48]
@@ -330,24 +352,51 @@ priv fn send_flight(mut st: ServerState, msg: [u8], suite: tls.CipherSuite, grou
     let salt: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut salt)
     expand_seed(st.seed, "signature", mut salt)
+    let ticket_seed: [u8; 32] = [0; 32]
+    expand_seed(st.seed, "ticket", mut ticket_seed)
     // The seed's last use.
     std.mem.volatile_zero(mut st.seed)
-    {
+    if resumed is .None {
         let .Some(config) = st.config else { fail broken(.InternalError) }
         push_proof(config, choice, salt, mut transcript, mut st.handshake_output)?
     }
-    end_config(std.mem.replace(mut st.config, .None))
     let finished_at = st.handshake_output.len()
     push_finished(transcript, server[..len], mut st.handshake_output)
     transcript.update(st.handshake_output.view_of()[finished_at..])
     // All it covers is settled now, so work it out while the secret is at hand.
     push_finished(transcript, client[..len], mut st.finished)
 
-    schedule.enter_master()
+    enter_master(mut schedule)
     derive_pair(schedule, transcript, "c ap traffic", "s ap traffic", mut client, mut server)
     let LevelSecrets { client: receive, server: send } = level_secrets(suite, client, server)?
     end_secret(std.mem.replace(mut st.receive_secret, .Some(move receive)))
     end_secret(std.mem.replace(mut st.send_secret, .Some(move send)))
+    if hello.takes_tickets {
+        transcript.update(st.finished)
+        let proven = if resumed is .Some(r) { r.proven } else { st.now }
+        prepare_ticket(mut st, schedule, transcript, ticket_seed, proven, binding)?
+    }
+    end_config(std.mem.replace(mut st.config, .None))
+    resumed is .Some(_)
+}
+
+/// Makes the NewSessionTicket to send once the client's Finished is verified, which `transcript` has already. `proven` is
+/// when the client was last shown a certificate. `seed` isn't secret: the ticket has it.
+priv fn prepare_ticket(mut st: ServerState, schedule: Schedule, transcript: tls.Sha2, seed: [u8; 32], proven: std.time.Instant, binding: [u8; 32]) fails { HandshakeError } {
+    let .Some(config) = st.config else { fail broken(.InternalError) }
+    let .Some(lifetime) = ticket_lifetime(config) else { return }
+    let seconds = time_left(lifetime, proven, st.now) / 1_000_000_000
+    if seconds == 0 { return }
+    let hash = transcript.alg()
+    let resumption: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut resumption)
+    derive_resumption(schedule, transcript, mut resumption)
+    let secret: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut secret)
+    derive_ticket_secret(hash, resumption, TICKET_NAME, mut secret)
+    let ticket = std.bytes.Bytes.with_capacity(TICKET_LEN)
+    if !seal_ticket(config, seed[..TICKET_ID_LEN], proven, hash, secret, binding, mut ticket) { return }
+    push_ticket(seconds.to_u32(), seed[TICKET_ID_LEN..TICKET_ID_LEN + 4], ticket, mut st.ticket_output)
 }
 
 /// Checks the client's Finished (RFC 8446 section 4.4.4).

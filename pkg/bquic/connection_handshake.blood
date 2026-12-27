@@ -51,11 +51,11 @@ priv fn finish_as_server(mut h: Handshake) {
 priv fn is_finished(h: Handshake) -> bool { h.client.is_empty_linear() && h.server.is_empty_linear() }
 
 /// Hands TLS the next CRYPTO data of `level`.
-priv fn tell_tls(mut h: Handshake, level: bquic.tls.Level, bytes: [u8]) fails { bquic.tls.HandshakeError } {
+priv fn tell_tls(mut h: Handshake, level: bquic.tls.Level, bytes: [u8], now: std.time.Instant) fails { bquic.tls.HandshakeError } {
     // A client has nothing to say after its Finished: we ask for nothing, and QUIC has no KeyUpdate of TLS's (RFC
     // 9001 section 6).
     if is_finished(h) { fail .Protocol(.UnexpectedMessage) }
-    if h.client.is_empty_linear() { h.server[0].receive(level, bytes)? } else { h.client[0].receive(level, bytes)? }
+    if h.client.is_empty_linear() { h.server[0].receive(level, bytes)? } else { h.client[0].receive(level, bytes, now)? }
 }
 
 /// The level that TLS reads now.
@@ -93,7 +93,7 @@ priv fn take_crypto(mut c: Connection, space: Space, offset: u64, data: [u8]) fa
     }
     let ready = std.bytes.Bytes.new()
     if read_in_order(mut c.input[s], mut ready, std.u64.MAX) == 0 { return }
-    tell_tls(mut c.handshake, crypto_level(space), ready)?
+    tell_tls(mut c.handshake, crypto_level(space), ready, c.clock)?
     // Nor may TLS leave anything behind when it goes on, which here waits for what is missing before it.
     if is_level_over(c, s) && c.input[s].ring.end > c.input[s].ring.start { fail FrameError { error: .ProtocolViolation, frame_type: 0x06 } }
     if is_server(c) { continue_as_server(mut c)? } else { continue_as_client(mut c)? }
@@ -162,6 +162,8 @@ priv fn complete_as_server(mut c: Connection, move secret: bquic.tls.TrafficSecr
         .None => {}
     }
     complete_updates(mut c.updates, move secret)
+    // A session ticket.
+    queue_crypto(mut c, .Application)
     finish_as_server(mut c.handshake)
     c.keys_came = true
     c.connected = true

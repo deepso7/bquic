@@ -22,7 +22,7 @@ priv fn damage(mut t: std.Tape, bytes: [u8]) -> Vec<u8> {
 
 /// Runs a client against these bytes, split at random. True if it completed.
 priv fn completes(mut t: std.Tape, hello: [u8], flight: [u8]) -> bool fails { BadClientConfig, SetupFailed } {
-    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
     defer h.wipe()
     let cut = t.pick(flight.len() + 1)
     if received(mut h, .Initial, hello) is .Some(_) { return false }
@@ -55,11 +55,11 @@ test "readers survive damaged messages" {
         match t.pick(6) {
             0 => {
                 let msg = damaged_body(mut t, hello)
-                if (try read_server_hello(msg, true)) is .Ok(said) { let _ = try read_share(msg, said.key_share, .X25519) }
+                if (try read_server_hello(msg, true, true)) is .Ok(said) { let _ = try read_share(msg, said.key_share, .X25519) }
             }
             1 => {
                 let msg = damaged_body(mut t, retry)
-                if (try read_server_hello(msg, true)) is .Ok(said) && said.cookie is .Some(body) { let _ = try read_cookie(msg, body) }
+                if (try read_server_hello(msg, true, true)) is .Ok(said) && said.cookie is .Some(body) { let _ = try read_cookie(msg, body) }
             }
             2 => { let _ = try read_encrypted_extensions(damaged_body(mut t, served.flight.view_of()[at[0]..at[1]]), offered, true) }
             3 => { let _ = try read_certificates(damaged_body(mut t, served.flight.view_of()[at[1]..at[2]])) }
@@ -89,7 +89,7 @@ test "a server that signs damaged extensions or certificates never makes the cli
 
 /// Whether a handshake with this server completes. Fails only if the test's own setup does.
 priv fn finishes(script: Script) -> bool fails { BadClientConfig, SetupFailed } {
-    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
     defer h.wipe()
     let served = serve(script, b"", output(mut h, .Initial))?
     if received(mut h, .Initial, served.hello) is .Some(_) { return false }

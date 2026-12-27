@@ -54,7 +54,7 @@ priv fn recorded_server(config: SharedServerConfig) -> ServerHandshake fails { P
         max_idle_timeout_ms: 60_000,
         initial_max_data: 1_048_576,
         initial_max_streams_bidi: 128,
-    }, SEED)?
+    }, SEED, NOW_AT)?
 }
 
 priv fn check_recorded_client(r: RecordedClient, signer: Signer, suite: tls.CipherSuite, group: tls.Group, alpn: str)

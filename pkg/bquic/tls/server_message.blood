@@ -5,10 +5,18 @@ namespace bquic.tls
 
 /// More of ExtensionType (RFC 8446 section 4.2).
 priv const EXT_PADDING: u16 = 21
-priv const EXT_PRE_SHARED_KEY: u16 = 41
-priv const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45
 /// Encrypted Client Hello (RFC 9849), which we don't support and only ignore.
 priv const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d
+
+/// The tickets in a ClientHello (RFC 8446 section 4.2.11), and as many binders.
+@derive(Copy)
+priv struct TicketOffer {
+    /// Each a ticket and its hidden age.
+    priv tickets: Reader
+    priv binders: Reader
+    /// Where the list of binders starts, with its length. The binders cover all that is before.
+    priv hello_end: u64
+}
 
 /// What a ClientHello says (RFC 8446 section 4.1.2), as ranges of the message.
 priv struct ClientHello {
@@ -23,12 +31,15 @@ priv struct ClientHello {
     priv transport_parameters: Reader
     /// The body of server_name.
     priv server_name: Option<Reader>
+    priv offer: Option<TicketOffer>
+    /// Whether it wants to resume with a key exchange, the only way we do. If not, tickets are no use to it.
+    priv takes_tickets: bool
     /// Every extension.
     priv extensions: Reader
 }
 
 /// Reads a ClientHello. What QUIC and TLS 1.3 need must be there, and what we don't use is ignored:
-/// resumption, early data, and any extension, suite or group we don't know.
+/// early data, and any extension, suite or group we don't know.
 priv fn read_client_hello(msg: [u8], retried: bool) -> ClientHello fails { HandshakeError } {
     let r = body_of(msg)
     let version = take_u16(mut r, msg)?
@@ -48,6 +59,8 @@ priv fn read_client_hello(msg: [u8], retried: bool) -> ClientHello fails { Hands
     let alpn: Option<Reader> = .None
     let transport: Option<Reader> = .None
     let server_name: Option<Reader> = .None
+    let offer: Option<Reader> = .None
+    let modes: Option<Reader> = .None
     let types: Vec<u16> = []
     let rest = extensions
     while left(rest) > 0 {
@@ -68,10 +81,11 @@ priv fn read_client_hello(msg: [u8], retried: bool) -> ClientHello fails { Hands
             EXT_EARLY_DATA if retried => fail broken(.IllegalParameter)
             // It must come last (RFC 8446 section 4.2.11).
             EXT_PRE_SHARED_KEY if left(rest) > 0 => fail broken(.IllegalParameter)
+            EXT_PRE_SHARED_KEY => offer = .Some(body)
+            EXT_PSK_KEY_EXCHANGE_MODES => modes = .Some(body)
             _ => {}
         }
     }
-    let resumes = types.contains(EXT_PRE_SHARED_KEY) && !types.contains(EXT_PSK_KEY_EXCHANGE_MODES)
     check_unique(mut types)?
 
     // Judge the version first: an older client may lack everything else.
@@ -83,7 +97,7 @@ priv fn read_client_hello(msg: [u8], retried: bool) -> ClientHello fails { Hands
     let .Some(signature_list) = signatures else { fail broken(.MissingExtension) }
     let .Some(share_body) = key_share else { fail broken(.MissingExtension) }
     // Resumption needs a mode (RFC 8446 section 4.2.9), even if we won't resume.
-    if resumes { fail broken(.MissingExtension) }
+    if offer is .Some(_) && modes is .None { fail broken(.MissingExtension) }
     let .Some(transport_parameters) = transport else { fail broken(.MissingExtension) }
     // RFC 9001 section 8.1.
     let .Some(alpn_body) = alpn else { fail broken(.NoApplicationProtocol) }
@@ -92,7 +106,43 @@ priv fn read_client_hello(msg: [u8], retried: bool) -> ClientHello fails { Hands
     ClientHello {
         suites, groups: group_list, signatures: signature_list, shares, alpn: read_alpn_offer(msg, alpn_body)?,
         transport_parameters, server_name, extensions,
+        offer: if offer is .Some(body) { .Some(read_offer(msg, body)?) } else { .None },
+        takes_tickets: if modes is .Some(body) { read_modes(msg, body)? } else { false },
     }
+}
+
+/// Whether the client resumes with a key exchange (RFC 8446 section 4.2.9).
+priv fn read_modes(msg: [u8], body: Reader) -> bool fails { HandshakeError } {
+    let r = body
+    let list = take_vec(mut r, msg, 1)?
+    finish(r)?
+    if left(list) == 0 { fail broken(.Decode) }
+    for i in list.at..list.end { if msg[i] == PSK_WITH_EXCHANGE { return true } }
+    false
+}
+
+/// Checks the form of all tickets and binders, also those we won't look at.
+priv fn read_offer(msg: [u8], body: Reader) -> TicketOffer fails { HandshakeError } {
+    let r = body
+    let tickets = take_vec(mut r, msg, 2)?
+    let hello_end = r.at
+    let binders = take_vec(mut r, msg, 2)?
+    finish(r)?
+    if left(tickets) == 0 || left(binders) == 0 { fail broken(.Decode) }
+    let (ticket_count, binder_count): (u64, u64) = (0, 0)
+    let rest = tickets
+    while left(rest) > 0 {
+        if left(take_vec(mut rest, msg, 2)?) == 0 { fail broken(.Decode) }
+        let _ = take(mut rest, 4)?
+        ticket_count += 1
+    }
+    rest = binders
+    while left(rest) > 0 {
+        if left(take_vec(mut rest, msg, 1)?) < 32 { fail broken(.Decode) }
+        binder_count += 1
+    }
+    if ticket_count != binder_count { fail broken(.IllegalParameter) }
+    TicketOffer { tickets, binders, hello_end }
 }
 
 /// Whether a list of 16-bit codes has `code`.
@@ -210,8 +260,8 @@ priv fn hello_fingerprint(msg: [u8], hello: ClientHello) -> [u8; 32] fails { Han
 }
 
 /// Appends a ServerHello, or a HelloRetryRequest when `share` is empty (RFC 8446 sections 4.1.3 and
-/// 4.1.4).
-priv fn push_server_hello(suite: tls.CipherSuite, random: [u8; 32], group: tls.Group, share: [u8], mut out: std.bytes.Bytes) {
+/// 4.1.4). `ticket` says which of the client's we take.
+priv fn push_server_hello(suite: tls.CipherSuite, random: [u8; 32], group: tls.Group, share: [u8], ticket: Option<u16>, mut out: std.bytes.Bytes) {
     out.push_byte(SERVER_HELLO)
     let body = open_len(mut out, 3)
     out.push_u16_be(LEGACY_VERSION)
@@ -232,6 +282,11 @@ priv fn push_server_hello(suite: tls.CipherSuite, random: [u8; 32], group: tls.G
         close_len(mut out, key, 2)
     }
     close_len(mut out, key_share, 2)
+    if ticket is .Some(index) {
+        let chosen = open_extension(mut out, EXT_PRE_SHARED_KEY)
+        out.push_u16_be(index)
+        close_len(mut out, chosen, 2)
+    }
     close_len(mut out, extensions, 2)
     close_len(mut out, body, 3)
 }
@@ -280,5 +335,23 @@ priv fn push_certificate_verify(scheme: tls.SigScheme, signature: [u8], mut out:
     let signed = open_len(mut out, 2)
     out.push_bytes(signature)
     close_len(mut out, signed, 2)
+    close_len(mut out, body, 3)
+}
+
+/// The name of the only ticket on a connection. It has to differ from the others there (RFC 8446 section 4.6.1).
+priv const TICKET_NAME: [u8; 1] = [0]
+
+/// Appends a NewSessionTicket (RFC 8446 section 4.6.1). It has no extension, so it isn't good for early data.
+priv fn push_ticket(seconds: u32, age_add: [u8], ticket: [u8], mut out: std.bytes.Bytes) requires age_add.len() == 4 {
+    out.push_byte(NEW_SESSION_TICKET)
+    let body = open_len(mut out, 3)
+    out.push_u32_be(seconds)
+    out.push_bytes(age_add)
+    out.push_byte(TICKET_NAME.len().to_u8())
+    out.push_bytes(TICKET_NAME)
+    let bytes = open_len(mut out, 2)
+    out.push_bytes(ticket)
+    close_len(mut out, bytes, 2)
+    out.push_u16_be(0)
     close_len(mut out, body, 3)
 }

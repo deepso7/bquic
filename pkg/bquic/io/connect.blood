@@ -41,9 +41,15 @@ priv const HEAD_START_NS: u64 = 1_000_000_000
 ///
 /// The system's resolver can't be interrupted, so a slow one can make this take longer than it should.
 /// `connect_addr` does without it.
-pub fn connect(address: str, move config: ClientConfig) -> Client
+///
+/// `session`, from `Client.take_session` of an earlier connection to the same server, saves both sides work: see
+/// `bquic.tls.Session`. It is used up in any case, and `bquic.tls.Peer.resumed` tells whether the server took it. If several
+/// addresses are tried, each is offered it until one answers.
+pub fn connect(address: str, move config: ClientConfig, move session: Option<bquic.tls.Session> = .None) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
+    let held: Option<bquic.tls.Session> = move session
+    defer drop_session(move held)
     let until = time_limit(config.timeout)
     let (host, port) = split_address(address) ?? fail .BadAddress(address.clone())
     let name = tls.ServerName.parse(host) ?? fail .BadAddress(address.clone())
@@ -57,18 +63,27 @@ pub fn connect(address: str, move config: ClientConfig) -> Client
         addresses = alternate_families(std.sys.SocketAddr.from_dns(found, port) ?? fail .Dns(.NotFound(host.clone())))
         if addresses.is_empty() { fail .Dns(.NotFound(host)) }
     }
-    connect_first(move addresses, move plan, until)?
+    connect_first(move addresses, move plan, mut held, until)?
 }
 
 /// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
 /// address. `main` has to provide `bquic.io.Native`, as for `connect`.
-pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: ClientConfig) -> Client
+pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: ClientConfig, move session: Option<bquic.tls.Session> = .None) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
+    let held: Option<bquic.tls.Session> = move session
+    defer drop_session(move held)
     let until = time_limit(config.timeout)
     let server_name = tls.ServerName.parse(name) ?? fail .BadAddress(name.clone())
     let plan = new_plan(move server_name, move config)?
-    connect_first([address], move plan, until)?
+    connect_first([address], move plan, mut held, until)?
+}
+
+priv fn drop_session(move session: Option<bquic.tls.Session>) {
+    match move session {
+        .Some(s) => s.wipe()
+        .None => {}
+    }
 }
 
 /// Splits `host:port`, and takes the brackets off an IPv6 address.
@@ -122,17 +137,17 @@ priv fn new_plan(move server_name: tls.ServerName, move config: ClientConfig) ->
 }
 
 /// What is left to do once the addresses are known.
-priv fn connect_first(move addresses: Vec<std.sys.SocketAddr>, move plan: Plan, until: std.time.Instant) -> Client
+priv fn connect_first(move addresses: Vec<std.sys.SocketAddr>, move plan: Plan, mut session: Option<bquic.tls.Session>, until: std.time.Instant) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
     // Nobody can stop the resolver when time is up.
     if instant() >= until { fail .Timeout }
     if plan.wants_roots { plan.config.roots = tls.TrustStore.system() catch { error => fail .Roots(error) } }
-    provide { SystemOptions } { connect_any(move addresses, plan, until)? }
+    provide { SystemOptions } { connect_any(move addresses, plan, mut session, until)? }
 }
 
 /// Tries the addresses in turn.
-priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: std.time.Instant) -> Client
+priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, mut session: Option<bquic.tls.Session>, until: std.time.Instant) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions, Native }
     fails { Error } {
     let head_start = HEAD_START_NS
@@ -141,7 +156,7 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
         // The last one left gets all the time there is.
         let limit = until
         if addresses.len() > 1 { limit = std.num.min<std.time.Instant>(until, time_limit(std.time.nanos(head_start))) }
-        try { return connect_one(addresses[i], plan, limit, until)? } catch {
+        try { return connect_one(addresses[i], plan, mut session, limit, until)? } catch {
             Error.Io(error) => {
                 let _ = addresses.try_remove(i)
                 if addresses.is_empty() { fail .Io(error.clone()) }
@@ -160,18 +175,18 @@ priv fn connect_any(move addresses: Vec<std.sys.SocketAddr>, plan: Plan, until: 
 }
 
 /// Connects to a server that answers by `limit`, and is done by `until`.
-priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Instant, until: std.time.Instant) -> Client
+priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, mut session: Option<bquic.tls.Session>, limit: std.time.Instant, until: std.time.Instant) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SocketOptions, Native }
     fails { Error } {
     let socket = open_socket(address) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: address.text() }) }
     let most = tune_socket(mut socket, address, plan.config.max_datagram)
     ask_for_runs(mut socket)
-    let connection = new_connection(address, plan, most) catch { error => {
+    let connection = new_connection(address, plan, mut session, most) catch { error => {
         close_socket(move socket)
         fail error
     } }
     let c = Client { driver: Driver { socket, engine: move connection }, timeout: plan.timeout }
-    errdefer c.close()
+    errdefer give_up(move c, mut session)
     while c.driver.engine.peer() is .None {
         check_connecting(c)?
         if c.driver.socket.unreachable is .Some(kind) { fail .Io(std.sys.IoError { kind, path: address.text() }) }
@@ -186,6 +201,12 @@ priv fn connect_one(address: std.sys.SocketAddr, plan: Plan, limit: std.time.Ins
     c
 }
 
+/// Closes a connection that came to nothing. If nobody answered, `session` is there again for the next address.
+priv fn give_up(move c: Client, mut session: Option<bquic.tls.Session>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    drop_session(std.mem.replace(mut session, c.driver.engine.take_back_session()))
+    c.close()
+}
+
 /// Fails if the connection has ended before anyone could use it.
 priv fn check_connecting(c: Client) fails { Error } {
     match c.driver.engine.close_cause() {
@@ -197,12 +218,12 @@ priv fn check_connecting(c: Client) fails { Error } {
     }
 }
 
-priv fn new_connection(address: std.sys.SocketAddr, plan: Plan, max_datagram: u64) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn new_connection(address: std.sys.SocketAddr, plan: Plan, mut session: Option<bquic.tls.Session>, max_datagram: u64) -> bquic.Connection needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
     fill_seed(mut seed)?
     let config = bquic.ClientConfig { max_datagram, ..plan.config.clone() }
-    bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall()) catch { error => fail .BadClientConfig(error) }
+    bquic.Connection.client(move config, address, seed, instant(), std.sys.Clock.wall(), std.mem.replace(mut session, .None)) catch { error => fail .BadClientConfig(error) }
 }
 
 /// Fills `seed` with bytes that nobody can guess.

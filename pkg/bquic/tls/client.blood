@@ -7,7 +7,8 @@
 /// 2. `take_output(.Initial, ..)` and `take_output(.Handshake, ..)`: CRYPTO bytes to send.
 /// 3. `peer()`, once the handshake is complete.
 ///
-/// Once it's complete, keep passing it 1-RTT CRYPTO bytes, and `wipe` it with the connection.
+/// Once it's complete, keep passing it 1-RTT CRYPTO bytes, and `wipe` it with the connection. They bring tickets, with which
+/// `take_session` makes a `Session` for the next connection to the server.
 ///
 /// Adapted from `pkg/tls/handshake.blood`, `pkg/tls/handshake/client.blood` and
 /// `pkg/tls/handshake/wire.blood` in Blood. See THIRD-PARTY-NOTICES.md.
@@ -56,11 +57,14 @@ impl std.Show for BadClientConfig {
 pub struct Peer {
     pub suite: tls.CipherSuite
     pub group: tls.Group
-    /// How the server signed the handshake.
-    pub scheme: tls.SigScheme
+    /// Whether the server took our `Session` instead of sending its certificates.
+    pub resumed: bool
+    /// How the server signed the handshake. `.None` if it was resumed.
+    pub scheme: Option<tls.SigScheme>
     pub alpn: str
     pub transport_parameters: TransportParameters
-    /// Certificates in the verified chain, below its anchor.
+    /// Certificates in the verified chain, below its anchor. A resumed connection has those of the session, which were
+    /// checked again.
     pub chain_len: u8
     /// When the server's certificate expires, in Unix seconds.
     pub not_after: i64
@@ -92,6 +96,11 @@ priv struct Leaf {
 priv linear struct State {
     priv phase: Phase
     priv now: std.time.Timestamp
+    /// When the last bytes came, for tickets.
+    priv at: std.time.Instant
+    /// Offered until ServerHello. Then `leaf` is there from the start.
+    priv offer: Option<Session>
+    priv is_resumed: bool
     priv hello: HelloParts
     priv roots: tls.TrustStore
     /// All our randomness. Wiped once the key exchange is done.
@@ -106,7 +115,7 @@ priv linear struct State {
     /// Every message, from ServerHello on.
     priv transcript: tls.Sha2
     /// At the Master Secret from ServerHello on.
-    priv schedule: tls.KeySchedule
+    priv schedule: Schedule
     /// Handshake traffic secrets, which key the Finished messages. SHA-256 uses the first 32 bytes.
     priv client_secret: [u8; 48]
     priv server_secret: [u8; 48]
@@ -122,6 +131,14 @@ priv linear struct State {
     priv handshake_output: std.bytes.Bytes
     priv handshake_secrets: Option<LevelSecrets>
     priv one_rtt_secrets: Option<LevelSecrets>
+    /// What tickets are made from, once the handshake is complete.
+    priv resumption: [u8; 48]
+    /// The server's Certificate message, or empty if it's too long to keep.
+    priv certificate: Vec<u8>
+    /// When the server signed with it.
+    priv signed_at: std.time.Timestamp
+    /// The newest is the last.
+    priv tickets: Vec<HeldTicket>
 }
 
 /// A client handshake in progress or complete. The compiler refuses to copy or drop one: `wipe`
@@ -135,7 +152,12 @@ pub linear struct ClientHandshake {
 /// cryptographic random source, used for nothing else and never again. `now` is the wall-clock time
 /// to judge certificates at. A QUIC Retry changes nothing here: the connection sends the same
 /// ClientHello again (RFC 9000 section 17.2.5.3).
-pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> ClientHandshake fails { BadClientConfig } {
+///
+/// `at` is the same moment on the clock that `receive` goes by. `session` is offered to the server if it's good for this
+/// connection, and makes no difference if not. It is wiped with the rest.
+pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, at: std.time.Instant, move session: Option<Session> = .None) -> ClientHandshake fails { BadClientConfig } {
+    let offer: Option<Session> = move session
+    errdefer end_session(move offer)
     check_names(config.server_name, config.alpn)?
     let ClientConfig { server_name, roots, alpn, transport_parameters } = config
     let encoded = std.bytes.Bytes.new()
@@ -146,11 +168,16 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     }
     let random: [u8; 32] = [0; 32]
     expand_seed(seed, "client random", mut random)
-    let hello = HelloParts { random, server_name, alpn, transport_parameters: move encoded }
+    let hello = HelloParts { random, server_name: server_name.clone(), alpn, transport_parameters: move encoded }
+    let leaf: Option<Leaf> = if offer is .Some(s) { check_session(s, server_name, roots, hello.alpn, now, at) } else { .None }
+    if leaf is .None { end_session(std.mem.replace(mut offer, .None)) }
     let slot: Vec<State> = Vec.with_capacity(1)
     slot.push_linear(State {
         phase: .ServerHello,
         now,
+        at,
+        offer: move offer,
+        is_resumed: false,
         hello,
         roots,
         seed: [0; 32],
@@ -159,11 +186,11 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
         retried: false,
         hellos: std.bytes.Bytes.new(),
         transcript: tls.Sha2.new(.Sha256),
-        schedule: tls.KeySchedule.early(.Sha256),
+        schedule: Schedule { hash: .Sha256 },
         client_secret: [0; 48],
         server_secret: [0; 48],
         certificate_requested: false,
-        leaf: .None,
+        leaf,
         alpn: "",
         transport_parameters: .None,
         scheme: .None,
@@ -173,6 +200,10 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
         handshake_output: std.bytes.Bytes.new(),
         handshake_secrets: .None,
         one_rtt_secrets: .None,
+        resumption: [0; 48],
+        certificate: [],
+        signed_at: now,
+        tickets: Vec.new_linear(),
     })
     // Filled in on the heap, so that no copy stays on the stack.
     let _ = std.slice.copy_bytes(mut slot[0].seed, seed)
@@ -193,12 +224,13 @@ priv fn check_names(server_name: tls.ServerName, alpn: Vec<str>) fails { BadClie
 
 /// Gives the handshake the next CRYPTO bytes from the server at `level`, in order and without
 /// repeats, split anywhere (RFC 9001 section 4.1.3). Bytes that arrive for a later level must wait
-/// until the handshake gets there, which `level()` tells.
+/// until the handshake gets there, which `level()` tells. `at` is when they came.
 ///
 /// On failure every secret in here is wiped, including any not yet taken, and the connection must
 /// close with the error's `transport_error`. Later calls fail the same way. `peer` stays if the handshake
 /// was complete before this call.
-pub fn ClientHandshake.receive(mut h: ClientHandshake, level: Level, bytes: [u8]) fails { HandshakeError } {
+pub fn ClientHandshake.receive(mut h: ClientHandshake, level: Level, bytes: [u8], at: std.time.Instant) fails { HandshakeError } {
+    h.slot[0].at = at
     if h.slot[0].phase is .Failed(error) { fail error }
     let was_complete = h.is_complete()
     try {
@@ -247,6 +279,23 @@ pub fn ClientHandshake.peer(h: ClientHandshake) -> Option<view Peer> {
     if h.slot[0].peer is .Some(peer) { .Some(peer) } else { .None }
 }
 
+/// Takes a session to connect to this server with later: from the newest ticket first, and `.None` when none are left.
+/// Servers send them after the handshake, if at all.
+pub fn ClientHandshake.take_session(mut h: ClientHandshake) -> Option<Session> { state_session(mut h.slot[0]) }
+
+/// Takes back the session that was offered, to offer it elsewhere. It is `.None` if there was none, if it wasn't good for this
+/// connection, or once the server has answered. If the server still accepts it, the handshake fails, and if not it goes on.
+pub fn ClientHandshake.take_back_session(mut h: ClientHandshake) -> Option<Session> { std.mem.replace(mut h.slot[0].offer, .None) }
+
+priv fn state_session(mut st: State) -> Option<Session> {
+    let .Some(peer) = st.peer else { return .None }
+    let server = ProvenServer { name: st.hello.server_name.clone(), alpn: peer.alpn.clone(), hash: peer.suite.hash(), certificate: st.certificate.clone(), signed_at: st.signed_at }
+    match move (try st.tickets.pop_linear()) {
+        .Ok(ticket) => .Some(Session { ticket: move ticket, server })
+        .Err(_) => .None
+    }
+}
+
 /// Zeroes every secret and frees the handshake, finished or not.
 pub fn ClientHandshake.wipe(move h: ClientHandshake) {
     wipe_state(mut h.slot[0])
@@ -261,6 +310,8 @@ priv fn wipe_state(mut st: State) {
     st.handshake_output.clear()
     set_secrets(mut st.handshake_secrets, .None)
     set_secrets(mut st.one_rtt_secrets, .None)
+    std.mem.volatile_zero(mut st.resumption)
+    std.mem.replace(mut st.tickets, Vec.new_linear()).drain_with { move ticket => wipe_ticket(move ticket) }
 }
 
 /// Zeroes everything only the handshake itself needs.
@@ -268,17 +319,20 @@ priv fn wipe_handshake_secrets(mut st: State) {
     std.mem.volatile_zero(mut st.seed)
     std.mem.volatile_zero(mut st.client_secret)
     std.mem.volatile_zero(mut st.server_secret)
-    st.schedule.zeroize()
+    zero_schedule(mut st.schedule)
     st.transcript.zeroize()
+    end_session(std.mem.replace(mut st.offer, .None))
 }
 
 /// Consumes the linear parts of a state `wipe_state` has zeroed.
 priv fn end_state(move st: State) {
-    let State { transcript, schedule, handshake_secrets, one_rtt_secrets, .. } = st
+    let State { transcript, schedule, handshake_secrets, one_rtt_secrets, offer, tickets, .. } = st
     transcript.wipe()
-    schedule.wipe()
+    wipe_schedule(move schedule)
     end_secrets(move handshake_secrets)
     end_secrets(move one_rtt_secrets)
+    end_session(move offer)
+    tickets.drain_with { move ticket => wipe_ticket(move ticket) }
 }
 
 priv fn reading_level(phase: Phase) -> Level {
@@ -330,22 +384,36 @@ priv fn read_message(mut st: State, msg: [u8]) fails { HandshakeError } {
         }
         .CertificateVerify => on_certificate_verify(mut st, msg)?
         .Finished => on_finished(mut st, msg)?
-        .Complete => read_ticket(msg)?
+        .Complete => {
+            let .Some(suite) = st.suite else { fail broken(.InternalError) }
+            if st.certificate.is_empty() { let _ = read_ticket(msg)? } else { hold_ticket(mut st.tickets, msg, suite.hash(), st.resumption, st.at)? }
+        }
         .Failed(error) => fail error
     }
 }
 
-/// Queues a ClientHello for the state's group and adds it to the hellos.
+/// Queues a ClientHello for the state's group and adds it to the hellos. The schedule is left ready for the ticket it offers.
 priv fn send_client_hello(mut st: State, cookie: [u8]) {
     let share = std.bytes.Bytes.with_capacity(65)
     push_public_key(st.seed, st.group, mut share)
     let start = st.hellos.len()
-    push_client_hello(st.hello, st.group, share, cookie, mut st.hellos)
+    if st.offer is .Some(session) {
+        let binder_len = session.server.hash.len()
+        let ticket = OfferedTicket { ticket: session.ticket.bytes.clone(), hidden_age: hidden_age(session.ticket, st.at), binder_len }
+        push_client_hello(st.hello, st.group, share, cookie, .Some(ticket), mut st.hellos)
+        begin_schedule(mut st.schedule, session.server.hash, session.ticket.secret[0][..binder_len])
+        let end = st.hellos.len()
+        let binder = std.bytes.Bytes.with_capacity(48)
+        push_binder(st.schedule, st.hellos.view_of()[..start], st.hellos.view_of()[start..end - binders_len(binder_len)], mut binder)
+        let _ = std.slice.copy_bytes(mut st.hellos.slice_mut(end - binder_len, end), binder)
+    } else {
+        push_client_hello(st.hello, st.group, share, cookie, .None, mut st.hellos)
+    }
     st.initial_output.push_bytes(st.hellos.view_of()[start..])
 }
 
 priv fn on_server_hello(mut st: State, msg: [u8]) fails { HandshakeError } {
-    let hello = read_server_hello(msg, st.hello.server_name is .Dns(_))?
+    let hello = read_server_hello(msg, st.hello.server_name is .Dns(_), st.offer is .Some(_))?
     if hello.retry { return on_retry_request(mut st, hello, msg)? }
     // A server that sent a retry keeps to the suite it chose there (RFC 8446 section 4.1.4).
     if st.suite is .Some(chosen) && chosen != hello.suite { fail broken(.IllegalParameter) }
@@ -355,18 +423,35 @@ priv fn on_server_hello(mut st: State, msg: [u8]) fails { HandshakeError } {
     let hash = hello.suite.hash()
     if hash != st.transcript.alg() {
         std.mem.replace(mut st.transcript, tls.Sha2.new(hash)).wipe()
-        std.mem.replace(mut st.schedule, tls.KeySchedule.early(hash)).wipe()
     }
+    take_answer(mut st, hello.is_resumed, hash)?
     let hellos = std.mem.replace(mut st.hellos, std.bytes.Bytes.new())
     st.transcript.update(hellos)
     enter_handshake(mut st.schedule, st.seed, st.group, share)?
     // The seed's last use.
     std.mem.volatile_zero(mut st.seed)
     derive_pair(st.schedule, st.transcript, "c hs traffic", "s hs traffic", mut st.client_secret, mut st.server_secret)
-    st.schedule.enter_master()
+    enter_master(mut st.schedule)
     let pair = level_secrets(hello.suite, st.client_secret, st.server_secret)?
     set_secrets(mut st.handshake_secrets, .Some(move pair))
     st.phase = .EncryptedExtensions
+}
+
+/// Goes on with the ticket we offered, or without.
+priv fn take_answer(mut st: State, is_resumed: bool, hash: tls.HashAlg) fails { HandshakeError } {
+    if is_resumed {
+        let .Some(session) = st.offer else { fail broken(.InternalError) }
+        // RFC 8446 section 4.2.11.
+        if session.server.hash != hash { fail broken(.IllegalParameter) }
+        st.certificate = session.server.certificate.clone()
+        st.signed_at = session.server.signed_at
+        st.is_resumed = true
+    } else {
+        // It was checked for the session.
+        st.leaf = .None
+        begin_schedule(mut st.schedule, hash, b"")
+    }
+    end_session(std.mem.replace(mut st.offer, .None))
 }
 
 /// Answers a HelloRetryRequest with a second ClientHello (RFC 8446 section 4.1.4).
@@ -389,6 +474,9 @@ priv fn on_retry_request(mut st: State, hello: ServerHello, msg: [u8]) fails { H
     let first = std.mem.replace(mut st.hellos, std.bytes.Bytes.new())
     push_message_hash(hello.suite.hash(), first, mut st.hellos)
     st.hellos.push_bytes(msg)
+    // A ticket goes with one hash (RFC 8446 section 4.1.4).
+    let still_fits = if st.offer is .Some(session) { session.server.hash == hello.suite.hash() } else { true }
+    if !still_fits { end_session(std.mem.replace(mut st.offer, .None)) }
     send_client_hello(mut st, cookie)
 }
 
@@ -403,28 +491,33 @@ priv fn on_encrypted_extensions(mut st: State, msg: [u8]) fails { HandshakeError
     st.transport_parameters = .Some(move decoded)
     st.alpn = st.hello.alpn[said.alpn].clone()
     st.transcript.update(msg)
-    st.phase = .Certificate
+    // A server that resumes proves itself with its Finished, and sends no certificates (RFC 8446 section 2.2).
+    st.phase = if st.is_resumed { .Finished } else { .Certificate }
 }
 
-/// Checks the server's certificate chain, name and validity (RFC 8446 section 4.4.2, RFC 5280
-/// section 6).
 priv fn on_certificate(mut st: State, msg: [u8]) fails { HandshakeError } {
+    st.leaf = .Some(check_certificates(msg, st.roots, st.hello.server_name, st.now)?)
+    if msg.len() <= MAX_KEPT_CERTIFICATE { st.certificate = msg.to_vec() }
+    st.transcript.update(msg)
+    st.phase = .CertificateVerify
+}
+
+/// Checks the certificate chain, name and validity in a Certificate message (RFC 8446 section 4.4.2, RFC 5280 section 6).
+priv fn check_certificates(msg: [u8], roots: tls.TrustStore, name: tls.ServerName, now: std.time.Timestamp) -> Leaf fails { HandshakeError } {
     let certificates = read_certificates(msg)?
     let verified = try {
-        tls.verify_server_chain(st.roots, msg, certificates, st.hello.server_name, st.now)?
+        tls.verify_server_chain(roots, msg, certificates, name, now)?
     } catch {
         tls.CertRejected { fault, depth } => fail .Certificate { fault, depth }
     }
     let first = certificates[0]
     let der = msg[first.off.to_u64()..first.off.to_u64() + first.len.to_u64()]
-    st.leaf = .Some(Leaf {
+    Leaf {
         der: std.slice.to_vec(der),
         key: verified.leaf.key,
         chain_len: verified.chain_len,
         not_after: verified.leaf.not_after,
-    })
-    st.transcript.update(msg)
-    st.phase = .CertificateVerify
+    }
 }
 
 priv fn on_certificate_verify(mut st: State, msg: [u8]) fails { HandshakeError } {
@@ -463,7 +556,10 @@ priv fn on_finished(mut st: State, msg: [u8]) fails { HandshakeError } {
         st.handshake_output.push_bytes(declined)
         st.transcript.update(declined)
     }
+    let finished_at = st.handshake_output.len()
     push_finished(st.transcript, st.client_secret[..len], mut st.handshake_output)
+    st.transcript.update(st.handshake_output.view_of()[finished_at..])
+    derive_resumption(st.schedule, st.transcript, mut st.resumption)
     wipe_handshake_secrets(mut st)
     finish_peer(mut st, suite)?
     // The connection keeps the handshake for its tickets, not its roots.
@@ -475,11 +571,12 @@ priv fn on_finished(mut st: State, msg: [u8]) fails { HandshakeError } {
 priv fn finish_peer(mut st: State, suite: tls.CipherSuite) fails { HandshakeError } {
     let leaf = std.mem.replace(mut st.leaf, .None) ?? fail broken(.InternalError)
     let transport_parameters = std.mem.replace(mut st.transport_parameters, .None) ?? fail broken(.InternalError)
-    let .Some(scheme) = st.scheme else { fail broken(.InternalError) }
+    if st.scheme is .None && !st.is_resumed { fail broken(.InternalError) }
     st.peer = .Some(Peer {
         suite,
         group: st.group,
-        scheme,
+        resumed: st.is_resumed,
+        scheme: st.scheme,
         alpn: std.mem.replace(mut st.alpn, ""),
         transport_parameters,
         chain_len: leaf.chain_len,

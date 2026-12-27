@@ -11,7 +11,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 3. **Fast.** Batched packets, no heap allocation per packet once warm, and stream data encrypted straight from its buffer.
 4. **Small.** One way to do each thing. No C code: `bquic.io` calls four functions of the C library, and the rest none.
 
-**Not in v1:** 0-RTT, resumption, client certificates, active migration, NEW_TOKEN, datagrams, HTTP/3, QUIC v2, Windows. See [Later](#later).
+**Not in v1:** 0-RTT, client certificates, active migration, NEW_TOKEN, datagrams, HTTP/3, QUIC v2, Windows. See [Later](#later).
 
 ## Layers
 
@@ -195,7 +195,7 @@ Each handler has a `Server` of its own. Under it is `bquic.io.Listener`, which m
 - **Its own package.** Whatever `needs { std.tasks.Tasks }` needs `.Scheduler` too once it is installed, though not within a workspace. In `bquic.io` every client would have to grant that. An installed package can only declare names that start with its own, so `bquic.serve` isn't possible.
 - **One ends all.** Nobody answers the clients of a core whose handler is gone. So when one returns or fails, the others are stopped and have a second to deliver, unless `stop` was called before: then its limit holds. The first failure comes out, or else what the first handler returned.
 - **Errors.** Blood lets no callback's own `fails` out of a `fork`, and a type parameter can't be in `fails`. So a handler returns `Result<T, bquic.io.Error>`, and an application's error is its `T`.
-- **One server, several parts.** `Endpoint.split` makes the engines, so limits hold for all together, and any part takes another's Retry tokens. A connection stays on its core.
+- **One server, several parts.** `Endpoint.split` makes the engines, so limits hold for all together, and any part takes another's Retry tokens and session tickets. A connection stays on its core.
 - **Who gets a client.** Linux picks one of the sockets with SO_REUSEPORT by a hash of the addresses. Each socket that joins or leaves changes that, so all are opened in `Listener.new`, those for batches too. What arrived before the last was there is dropped: a handshake that began at one part couldn't go on at another, and the client tries again.
 - **Moved clients.** Their datagrams reach any core. That one puts them into the inbox of the right one, and wakes it. An inbox holds 1024 datagrams and 1 MiB, and what comes on top is lost. It is locked only while they are copied, or to swap it for an empty one. Only a wake makes a server look, so without such datagrams there is no lock and no atomic, and with `listen` nothing but a check whether there are other cores.
 - **The port.** The first socket is bound without SO_REUSEPORT, so a port that someone has is refused, also if it is a second copy of the same server. Only then is the option set. It has to stay on, or Linux gives everything to one socket. So a program of the same user that sets it too can join, and gets a share of the clients. `listen`, and a `Listener` with one core, turn it off again.
@@ -318,7 +318,7 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 | of which AES-GCM, and header protection | 240 to 270, 30 ns |
 | The same with ChaCha20: build a packet | 1025 ns |
 | 1 MB from one engine to another, both ends | 0.89 ms |
-| A handshake, both ends | 276 us |
+| A handshake, both ends: full / [resumed](#resumption) | 276 / 201 us |
 | A client's first packet, on the server: answered in full / with a Retry / with a Retry, after a wrong token / with a refusal / ignored | 73 / 0.66 / 1.0 / 1.9 / 0.06 us |
 | A packet that only looks like a client's first | 2.0 us |
 | A request of 100 bytes and its answer, both ends: alone / each of 100 at once | 4.3 / 1.0 us |
@@ -327,7 +327,7 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 An idle server connection takes 10 KB, and 10.7 after a small request. Nothing is allocated for a packet once a connection is warm.
 
 - **What is left:** 5.1 KB for `Connection` itself, 1.8 for four packet keys, and 0.4 each for the header keys, the table of keys, and what the client is. The rest is a handful of small buffers. A fifth of it all is rounding: Blood's allocator rounds up to sizes such as 384, 512 and 768 bytes, and that of macOS again.
-- **What goes with the handshake:** Initial and Handshake keys and all that was sent, received or still to be said at those levels, as soon as RFC 9001 section 4.9 allows, and TLS once it is complete. A client keeps its TLS, for the tickets it has to read.
+- **What goes with the handshake:** Initial and Handshake keys and all that was sent, received or still to be said at those levels, as soon as RFC 9001 section 4.9 allows, and TLS once it is complete. A client keeps its TLS, for the tickets it has to read, and the server's certificates, for the [session](#resumption) made from one.
 - **What stays, though it could go:** the arrays for the Initial and Handshake spaces, 1.1 KB of `Connection`. They are empty, but everything finds its space by index, and an index that a late packet could make wrong would trap. And the next key to seal with, 0.4 KB. Making it only when a key update needs it takes 0.6 us, as long as reading a packet, so anyone could see when keys change (RFC 9001 section 9.5).
 - **How to measure it:** ask the allocator what is in use before and after wiping an endpoint with 1000 connections. `malloc_zone_statistics` tells on macOS.
 
@@ -426,9 +426,27 @@ What didn't help: pacing at twice the window per RTT in slow start instead of 5/
 
 We depend on `pkg/tls` for its public parts: key schedule, hashes, certificate checks, identities and signing. The handshake is our own, `bquic.tls`, with message code adapted from `pkg/tls` under its MIT license. `pkg/tls` can't be used directly: it only speaks TLS records, keeps traffic secrets private and rejects the transport parameters extension.
 
-What differs in QUIC: the legacy session ID is empty, there is no ChangeCipherSpec, a TLS KeyUpdate is an error, session tickets are ignored, and the handshake fails if no ALPN is agreed.
+What differs in QUIC: the legacy session ID is empty, there is no ChangeCipherSpec, a TLS KeyUpdate is an error, session tickets can't allow early data, and the handshake fails if no ALPN is agreed.
 
 If Blood gets a QUIC mode in `pkg/tls` and a public AES block, our copies can go.
+
+## Resumption
+
+A client that comes back can do without the server's certificates and signature (RFC 8446 section 2.2). It passes what `take_session` gave it to the next `connect`:
+
+```blood
+let c = bquic.io.connect(address, move config, move session)?
+```
+
+It saves most of the server's first flight and some CPU time, but no round trip. With a P-256 certificate TLS takes a server 39 us instead of 63: what is left is mostly the key exchange. A server gives out tickets by default, since nothing gets weaker: there is always a new key exchange (`psk_dhe_ke`), so a stolen ticket secret opens no recorded connection, and without early data there is nothing to replay. `ServerConfig.ticket_lifetime` is a day, at most 7, and 0 turns it off. `resumed` in `Peer` and `ClientInfo` tells how a connection came about. The code is in [session_ticket.blood](pkg/bquic/tls/session_ticket.blood) and [session.blood](pkg/bquic/tls/session.blood).
+
+- **A ticket holds all there is to know,** sealed with ChaCha20-Poly1305 and a key of its own, which comes from the endpoint's seed and 16 random bytes in the ticket. So a server stores nothing, and the parts of a split one take each other's. After a restart the seed is another, and clients get full handshakes. An application can't set the key: a ticket's age goes by the monotonic clock, which says nothing on another machine or after a reboot, and a key that outlives the process would have to be stored and changed.
+- **What it is bound to:** the hash of the cipher suite, the certificates the server would send now, the name the client asked for, and the protocol. If any of it differs, or the ticket is too old, damaged or somebody else's, the handshake is a full one. Only a wrong binder on a ticket that fits ends the connection, as RFC 8446 section 4.2.11 wants. It is compared in constant time, before any other key is made.
+- **Its time counts from the last full handshake.** Each resumed connection brings a new ticket but not more time. Otherwise a client could go on for ever without seeing a new certificate.
+- **The ticket key isn't changed** while a server runs. Whoever could read it from memory would find the certificate's private key there too, and recorded connections are safe because of the key exchange. Early data would change that.
+- **A client trusts nothing it wouldn't trust now.** A session keeps the server's certificates, and they are checked again for the name, against the roots and at the time of the new connection. If that fails, or the protocol isn't wanted any more, or the last signature is over 7 days old, the session isn't offered.
+- **Used once.** `Session` is `linear` and `connect` takes it, so an observer can't link two connections by their ticket (RFC 8446 section C.4). If there are several addresses to try, each is offered it until one answers. It can't be written to a file, which would leave the secret there.
+- **Limits.** A client keeps the last 4 tickets of up to 2048 bytes, and certificates of up to 16 KiB. A server sends one ticket of 121 bytes, once the client's Finished is verified, and looks at the first 4 a client offers.
 
 ## Milestones
 
@@ -443,7 +461,7 @@ If Blood gets a QUIC mode in `pkg/tls` and a public AES block, our copies can go
 
 ## Later
 
-In rough order: datagrams, HTTP/3, the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
+In rough order: datagrams, 0-RTT on top of [resumption](#resumption), HTTP/3, the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
 
 HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
 

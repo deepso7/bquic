@@ -4,6 +4,8 @@ namespace bquic.tls
 
 priv const NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000 * 1_000_000_000 }
 priv const YEAR_NS: i64 = 365 * 86_400 * 1_000_000_000
+/// The same on the clock that tickets go by.
+priv const NOW_AT: std.time.Instant = std.time.Instant { ns: 5_000_000_000_000_000 }
 priv const SEED: [u8; 32] = [7; 32]
 priv const ROOT_KEY: [u8; 32] = [1; 32]
 priv const LEAF_KEY: [u8; 32] = [2; 32]

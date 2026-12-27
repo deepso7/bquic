@@ -1,0 +1,131 @@
+/// Clients that come back, over the network of `endpoint_net_tests`. `tls/session_tests` has the rules for tickets.
+namespace bquic
+
+/// An application that has a little echoed.
+priv fn short_app() -> App { App { count: 1, up: 3000, down: 3000 } }
+
+/// The session of client `k`, and `.None` if the server sent no ticket.
+priv fn session_of(mut n: TestNet, k: u64) -> Option<bquic.tls.Session> { n.guests[k].c.take_session() }
+
+/// A session from a first connection to `n`, whose clocks go on.
+priv fn earn_session(mut n: TestNet) -> Option<bquic.tls.Session> needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig } {
+    let k = join(mut n, short_app(), Limits {}, 0)?
+    assert run_net(mut no_chance(), mut n, 3000) == []
+    assert !is_resumed(n, k)
+    session_of(mut n, k)
+}
+
+/// Whether client `k` was resumed. Both sides say the same.
+priv fn is_resumed(n: TestNet, k: u64) -> bool needs { std.test.Asserts } {
+    let resumed = n.guests[k].c.peer() is .Some(p) && p.resumed
+    let id = n.host.connected[n.host.connected.len() - 1]
+    assert n.server.connection(id) is .Some(c) && c.client_info() is .Some(client) && client.resumed == resumed && (client.scheme is .None) == resumed
+    resumed
+}
+
+/// Brings `session` to `n`, and has it used up. True if that was of use, and there is another.
+priv fn comes_back(mut t: std.Tape, mut n: TestNet, move session: Option<bquic.tls.Session>, extra: u64) -> bool needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig } {
+    let k = join(mut n, short_app(), Limits {}, extra, move session)?
+    assert run_net(mut t, mut n, 3000) == []
+    let next = session_of(mut n, k)
+    defer drop_session(move next)
+    is_resumed(n, k) && next is .Some(_)
+}
+
+test "a client that comes back is resumed, whichever datagram is lost" {
+    let lost: u64 = 0
+    for nth in 0..30u64 {
+        // The same seed each time, so the same tickets.
+        let n = new_net(test_server_config()?)?
+        defer wipe_net(move n)
+        let session = earn_session(mut n)?
+        let before = n.sent
+        n.weather.drop_nth = .Some(before + nth)
+        assert comes_back(mut no_chance(), mut n, move session, 0)?
+        if n.sent > before + nth { lost += 1 }
+    }
+    // The others had nothing to lose.
+    assert lost > 5 && lost < 30
+}
+
+test "a client that comes back in bad weather" {
+    verify.property(seed: 9301, trials: 40) { mut t =>
+        let done: Option<bool> = try stormy_return(mut t)
+        done == .Some(true)
+    }
+}
+
+priv fn stormy_return(mut t: std.Tape) -> bool needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
+    let retry: RetryPolicy = if t.draw<bool>() { .Always } else { .WhenBusy }
+    let n = new_net(ServerConfig { retry, ..test_server_config()? })?
+    defer wipe_net(move n)
+    let session = earn_session(mut n)?
+    n.weather = Weather { drop: 8, duplicate: 8, damage: 4, jitter_ms: 40, ..n.weather }
+    comes_back(mut t, mut n, move session, t.pick(12))?
+}
+
+test "a ClientHello that takes two datagrams, and a Retry" {
+    for retry in [RetryPolicy.Never, .Always] {
+        let n = new_net(ServerConfig { retry, ..test_server_config()? })?
+        defer wipe_net(move n)
+        let session = earn_session(mut n)?
+        assert comes_back(mut no_chance(), mut n, move session, 14)?
+        // One for the first connection, and one for each datagram of the second.
+        assert n.server.retry_count() == (if retry is .Always { 3 } else { 0 })
+    }
+}
+
+test "any part of a server takes the tickets of another" {
+    let first = net_of_part(test_server_config()?, 0, 3)?
+    defer wipe_net(move first)
+    let last = net_of_part(test_server_config()?, 2, 3)?
+    defer wipe_net(move last)
+    let session = earn_session(mut first)?
+    assert comes_back(mut no_chance(), mut last, move session, 0)?
+}
+
+test "a server that was started again, or gives no tickets, sends its certificates" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let again = TestNet { server: Endpoint.new(test_server_config()?, [6; 32])?, others: Vec.new_linear(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth: n.max_growth }
+    defer wipe_net(move again)
+    let session = earn_session(mut n)?
+    assert !comes_back(mut no_chance(), mut again, move session, 0)?
+
+    let without = new_net(ServerConfig { ticket_lifetime: std.time.seconds(0), ..test_server_config()? })?
+    defer wipe_net(move without)
+    let none = earn_session(mut without)?
+    defer drop_session(move none)
+    assert none is .None
+    let session = earn_session(mut n)?
+    let k = join(mut without, short_app(), Limits {}, 0, move session)?
+    assert run_net(mut no_chance(), mut without, 3000) == [] && !is_resumed(without, k)
+}
+
+test "a server's ticket goes by its lifetime" {
+    let n = new_net(ServerConfig { ticket_lifetime: std.time.seconds(100), ..test_server_config()? })?
+    defer wipe_net(move n)
+    let session = earn_session(mut n)?
+    n.ms += 90_000
+    assert comes_back(mut no_chance(), mut n, move session, 0)?
+    let other = earn_session(mut n)?
+    n.ms += 100_000
+    assert !comes_back(mut no_chance(), mut n, move other, 0)?
+}
+
+test "ticket lifetimes over 7 days or below 0 are refused" {
+    let day_ns: i64 = 86_400_000_000_000
+    for ns in [-1i64, 7 * day_ns + 1] {
+        let made: Result<Endpoint, BadServerConfig> = try Endpoint.new(ServerConfig { ticket_lifetime: std.time.Duration { ns }, ..test_server_config()? }, [5; 32])
+        let fault: Option<BadServerConfig> = match move made {
+            .Ok(e) => {
+                e.wipe()
+                .None
+            }
+            .Err(f) => .Some(f)
+        }
+        assert fault == .Some(.Limits(.TicketLifetime))
+    }
+    let longest = new_net(ServerConfig { ticket_lifetime: std.time.Duration { ns: 7 * day_ns }, ..test_server_config()? })?
+    wipe_net(move longest)
+}
