@@ -492,7 +492,8 @@ test "a large window goes out in batches, and the pacer counts them as one" {
         counts.push(batch.items.len())
         p.client.sent(mut batch, batch.items.len(), at_ms(1000))
     }
-    assert counts == [64, 64, 22]
+    // As many as fit in 64 KB each time.
+    assert counts == [54, 54, 42]
     assert p.client.deadline() is .Some(at) && at > at_ms(1000) && at < at_ms(1100)
 }
 
