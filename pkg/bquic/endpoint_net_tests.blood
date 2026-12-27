@@ -89,6 +89,10 @@ priv struct HostStream {
 
 priv linear struct TestNet {
     pub server: Endpoint
+    /// Other parts of the server. What comes from `detours` reaches the first, and gets to `server` as a stray.
+    pub others: Vec<Endpoint>
+    pub detours: Vec<std.sys.SocketAddr> = []
+    pub strays: u64 = 0
     pub host: Host = Host {}
     pub guests: Vec<Guest>
     pub unsent: Batch
@@ -125,12 +129,13 @@ priv fn long_server_config() -> ServerConfig fails { bquic.tls.PlanFailed } {
 
 priv fn new_net(move config: ServerConfig) -> TestNet fails { BadServerConfig } {
     let max_growth = config.max_growth
-    TestNet { server: Endpoint.new(move config, [5; 32])?, guests: Vec.new_linear(), unsent: Batch.new(), max_growth }
+    TestNet { server: Endpoint.new(move config, [5; 32])?, others: Vec.new_linear(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth }
 }
 
 priv fn wipe_net(move n: TestNet) {
-    let TestNet { server, guests, .. } = n
+    let TestNet { server, others, guests, .. } = n
     server.wipe()
+    others.drain_with { move e => e.wipe() }
     guests.drain_with { move g =>
         let Guest { c, .. } = g
         c.wipe()
@@ -217,13 +222,21 @@ priv fn bears_token(n: TestNet, from: std.sys.SocketAddr, bytes: [u8]) -> bool {
 priv fn arrive(mut n: TestNet, datagrams: Vec<Flying>) {
     if datagrams.is_empty() { return }
     let batch = Batch.new()
+    let elsewhere = Batch.new()
     for d in datagrams {
         let l = ledger(mut n, d.address)
         n.ledgers[l].to_server += d.bytes.len()
         if has_handshake_packet(d.bytes) || bears_token(n, d.address, d.bytes) { n.ledgers[l].proven = true }
-        batch.push(d.bytes, d.address)
+        if n.detours.contains(d.address) { elsewhere.push(d.bytes, d.address) } else { batch.push(d.bytes, d.address) }
     }
     n.server.receive(mut batch, at_ms(n.ms))
+    if elsewhere.items.is_empty() { return }
+    n.others[0].receive(mut elsewhere, at_ms(n.ms))
+    while n.others[0].stray(mut batch) is .Some(core) {
+        if core != n.server.core { n.faults.push("a stray for part $core") }
+        n.strays += batch.items.len()
+        n.server.receive(mut batch, at_ms(n.ms))
+    }
 }
 
 /// A turn of a client's driver.

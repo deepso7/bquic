@@ -1,0 +1,167 @@
+/// Tests of a server of several parts, some of whose datagrams reach the wrong one.
+namespace bquic
+
+/// The parts of the server that this seed makes, started.
+priv fn seeded_parts(cores: u64, seed: [u8; 32]) -> Vec<Endpoint> fails { bquic.tls.PlanFailed, BadServerConfig } {
+    let parts = Endpoint.split(test_server_config()?, seed, cores)?
+    let started: Vec<Endpoint> = Vec.new_linear()
+    parts.drain_with { move p => started.push_linear(p.start()) }
+    started
+}
+
+priv fn parts_of(cores: u64) -> Vec<Endpoint> fails { bquic.tls.PlanFailed, BadServerConfig } { seeded_parts(cores, [5; 32])? }
+
+priv fn wipe_all(move parts: Vec<Endpoint>) { parts.drain_with { move e => e.wipe() } }
+
+/// A network whose server is part 0 of two.
+priv fn split_net() -> TestNet fails { bquic.tls.PlanFailed, BadServerConfig } {
+    let n = new_net(test_server_config()?)?
+    let parts = parts_of(2) catch { fault => {
+        wipe_net(move n)
+        fail fault
+    } }
+    parts.drain_with { move e =>
+        if e.core == 0 { std.mem.replace(mut n.server, move e).wipe() } else { n.others.push_linear(move e) }
+    }
+    n
+}
+
+/// A 1-RTT packet that nobody can open, addressed to `id`.
+priv fn noise_for(id: bquic.tls.ConnectionId, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, 0x41u8)
+    for i in 0..id.len() { out[1 + i] = id.view_of()[i] }
+    out
+}
+
+/// How many datagrams a part has to send.
+priv fn answers(mut e: Endpoint) -> u64 {
+    let batch = Batch.new()
+    if e.transmit(mut batch, at_ms(0)) { batch.items.len() } else { 0 }
+}
+
+test "a connection ID tells all parts which of them made it, and nobody else" {
+    let parts = parts_of(MAX_CORES)?
+    defer wipe_all(move parts)
+    for maker in [0u64, 1, 2, 200, 255] {
+        let seen: Set<u8> = Set.new()
+        for _ in 0..200 {
+            let id = make_id(mut parts[maker])
+            assert id.len() == LOCAL_ID_LEN
+            for reader in [0u64, 1, 255] { assert other_core(parts[reader], id) == (if reader == maker { .None } else { .Some(maker) }) }
+            seen.insert(id.view_of()[0])
+        }
+        // Of 200 random bytes about 139 are different.
+        assert seen.len() > 110
+    }
+    // Another server can't read them.
+    let others = seeded_parts(MAX_CORES, [6; 32])?
+    defer wipe_all(move others)
+    let right: u64 = 0
+    for _ in 0..200 { if other_core(others[0], make_id(mut parts[3])) == .Some(3) { right += 1 } }
+    assert right < 10
+}
+
+test "an ID of its own, or of no part, is answered with a Stateless Reset, and one of another part is kept for it" {
+    let parts = parts_of(3)?
+    defer wipe_all(move parts)
+    let from = client_address(1)
+    let batch = Batch.new()
+    for (maker, first) in [(0u64, 0u8), (1, 0), (2, 0), (0, 0x80)] {
+        let id = make_id(mut parts[maker])
+        let packet = noise_for(id, 100)
+        // Part 128 doesn't exist.
+        packet[1] = packet[1] ^ first
+        batch.push(packet, from)
+        parts[0].receive(mut batch, at_ms(0))
+        let is_kept = maker != 0
+        assert answers(mut parts[0]) == (if is_kept { 0 } else { 1 })
+        assert parts[0].stray(mut batch) == (if is_kept { .Some(maker) } else { .None })
+        if is_kept {
+            assert batch.items.len() == 1 && batch.items[0].peer == from && datagram_bytes(batch, 0).eq(packet)
+            // Its maker doesn't know the connection, and says so instead of handing it on.
+            parts[maker].receive(mut batch, at_ms(0))
+            assert answers(mut parts[maker]) == 1 && parts[maker].stray(mut batch) is .None
+        }
+        assert parts[0].stray(mut batch) is .None
+        batch.clear()
+    }
+}
+
+test "strays come out by part, each in the order it came" {
+    let parts = parts_of(4)?
+    defer wipe_all(move parts)
+    let batch = Batch.new()
+    let makers = [2u64, 1, 2, 3, 1, 2]
+    for i in 0..makers.len() { batch.push(noise_for(make_id(mut parts[makers[i]]), 50 + i), client_address(i)) }
+    parts[0].receive(mut batch, at_ms(0))
+    let expected: [(u64, Vec<u64>); 3] = [(2, [0, 2, 5]), (1, [1, 4]), (3, [3])]
+    for (maker, places) in expected {
+        assert parts[0].stray(mut batch) == .Some(maker) && batch.items.len() == places.len()
+        for i in 0..places.len() { assert batch.items[i].len == 50 + places[i] && batch.items[i].peer == client_address(places[i]) }
+    }
+    assert parts[0].stray(mut batch) is .None && batch.items.is_empty() && parts[0].strays.bytes.is_empty()
+}
+
+test "a flood of strays doesn't pile up" {
+    let parts = parts_of(2)?
+    defer wipe_all(move parts)
+    let id = make_id(mut parts[1])
+    for (len, most) in [(30u64, MAX_STRAYS), (60_000, MAX_STRAY_BYTES / 60_000)] {
+        let batch = Batch.new()
+        for _ in 0..500 { batch.push(noise_for(id, len), client_address(0)) }
+        parts[0].receive(mut batch, at_ms(0))
+        assert parts[0].stray(mut batch) == .Some(1) && batch.items.len() == most
+        assert parts[0].stray(mut batch) is .None && answers(mut parts[0]) == 0
+    }
+}
+
+test "a client whose new address leads to another part keeps its connection" {
+    for other_host in [false, true] {
+        let n = split_net()?
+        defer wipe_net(move n)
+        n.host.opens = 2
+        n.host.len = 200_000
+        join(mut n, App { count: 3, up: 300_000, down: 300_000, served: 2 }, Limits {}, 0)?
+        let t = no_chance()
+        while n.ms < 200 { step(mut t, mut n) }
+        assert !is_settled(n) && n.guests[0].c.stats().confirmed
+        let to = new_address(other_host)
+        n.guests[0].address = to
+        n.detours.push(to)
+        let l = ledger(mut n, to)
+        let moved_at = n.ms
+        while !host_side(n, 0).path.validated || n.ms == moved_at { step(mut t, mut n) }
+        // As fast as if it had come to the right part.
+        assert n.ms <= moved_at + 120
+        n.ledgers[l].proven = true
+        assert run_net(mut t, mut n, 5000) == []
+        assert host_side(n, 0).peer_address() == to && host_side(n, 0).validation is .None
+        // The other part knows nothing of it, and said nothing.
+        assert n.strays > 100 && n.others[0].connection_count() == 0 && answers(mut n.others[0]) == 0
+    }
+}
+
+test "a client whose server forgot it learns so through another part" {
+    let n = split_net()?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    assert run_net(mut no_chance(), mut n, 3000) == []
+    pass_time(mut n, 100)
+    // As after a restart with the same seed.
+    let started = parts_of(2)?
+    started.drain_with { move e => if e.core == 0 { std.mem.replace(mut n.server, move e).wipe() } else { e.wipe() } }
+    n.guests[0].address = client_address(77)
+    n.detours.push(client_address(77))
+    n.guests[0].c.ping()
+    pass_time(mut n, 200)
+    assert n.strays > 0 && n.guests[0].events == [.Connected, .Closed(.StatelessReset)]
+}
+
+test "a server on its own has no strays, whatever arrives" {
+    let e = Endpoint.new(test_server_config()?, [5; 32])?
+    defer e.wipe()
+    let batch = Batch.new()
+    for i in 0..MAX_LOOSE / 2 { batch.push(Vec.filled(100, 0x40 | i.to_u8()), client_address(0)) }
+    e.receive(mut batch, at_ms(0))
+    assert e.stray(mut batch) is .None && answers(mut e) == MAX_LOOSE / 2
+}

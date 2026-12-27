@@ -81,7 +81,7 @@ priv fn find_receiver(mut e: Endpoint, batch: Batch, d: u64, now: std.time.Insta
     if e.routes.get_cloned(p.dcid) is .Some(slot) { return .Some(slot) }
     match p.kind {
         .OneRtt => {
-            send_reset(mut e, from, p.dcid, bytes.len())
+            if other_core(e, p.dcid) is .Some(core) { keep_stray(mut e, core, bytes, from) } else { send_reset(mut e, from, p.dcid, bytes.len()) }
             .None
         }
         .Initial => accept_client(mut e, p, bytes, from, now)
@@ -176,10 +176,13 @@ priv fn holds_initial(mut e: Endpoint, datagram: [u8], from: std.sys.SocketAddr,
     false
 }
 
-/// A connection ID that no other connection has.
+/// A connection ID that no other connection has. If the server has other parts, it says that this one made it, so
+/// theirs are different.
 priv fn make_id(mut e: Endpoint) -> bquic.tls.ConnectionId {
     loop {
-        let id = connection_id(make_secret(mut e)[..LOCAL_ID_LEN])
+        let secret = make_secret(mut e)
+        if e.cores > 1 { secret[0] = mask_core(e.keys.cores, e.core.to_u8(), secret[1..LOCAL_ID_LEN]) }
+        let id = connection_id(secret[..LOCAL_ID_LEN])
         if !e.routes.contains(id) { return id }
     }
 }

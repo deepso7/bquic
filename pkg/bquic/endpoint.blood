@@ -30,9 +30,14 @@
 ///   nothing.
 /// - Have each of those send three times what it received, and then nothing.
 /// - Have up to `MAX_LOOSE` short answers wait to be sent, none longer than what it answers.
+/// - On a server that runs on several cores, have datagrams go from one part to another. A made-up connection ID
+///   does that with a chance of one in 256 for each other part, and one that it got from a connection of its own
+///   always, from an address that leads elsewhere. That takes two copies and a hash for each, and never more than
+///   `MAX_STRAYS` datagrams or `MAX_STRAY_BYTES` at a time. More are dropped, and with them perhaps those of
+///   clients whose address has changed, who send them again.
 ///
-/// The work is split up by file: `endpoint_receive`, `endpoint_send` and `endpoint_address`, which counts what
-/// each address has.
+/// The work is split up by file: `endpoint_receive`, `endpoint_send`, `endpoint_stray`, which is about servers of
+/// several parts, and `endpoint_address`, which counts what each address has.
 namespace bquic
 
 /// The name of a connection of an `Endpoint`. It is never used for another.
@@ -75,6 +80,8 @@ priv struct EndpointKeys {
     priv resets: [u8; 32] = [0; 32]
     /// For the tokens in Retry packets (RFC 9000 section 8.1.4).
     priv retries: [u8; 32] = [0; 32]
+    /// For what connection IDs say of the part that made them: see `endpoint_stray`.
+    priv cores: std.crypto.SipKey
     /// For the tags of Retry packets, which everybody knows (RFC 9001 section 5.8).
     priv retry_tags: std.crypto.AesGcmKey = expand_retry_key()
 }
@@ -140,6 +147,9 @@ pub linear struct Endpoint {
     priv group: Batch
     /// A copy of a stranger's datagram, to see whether it can be opened.
     priv trial: Batch
+    /// Datagrams for other parts, and which part each is for.
+    priv strays: Batch
+    priv stray_cores: Vec<u64> = []
     /// Lent to the connection that reads or builds packets, so that the others don't each need one.
     priv lent: LentBuffers = LentBuffers {}
 }
@@ -177,6 +187,9 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
 
 /// Makes one server of `cores` endpoints, from 1 to `MAX_CORES`, each for a thread of its own. They accept each other's
 /// Retry tokens, and each has its own copy of the private keys, so that none waits while another signs.
+///
+/// If the parts share a port, a client whose address changes can reach another part than before. So call
+/// `Endpoint.stray` after `receive`, and give what it has to the part that it names.
 ///
 /// The limits in `config` are for all of them together. They share one count of connections, and divide `max_growth`.
 ///
@@ -254,7 +267,9 @@ priv fn first_part(move config: ServerConfig, seed: [u8; 32]) -> EndpointPart fa
 
 /// Makes an endpoint without any connections, which stays on this thread.
 pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
-    let keys = EndpointKeys {}
+    let core_key: [u8; 16] = [0; 16]
+    tls.hkdf_expand(.Sha256, p.seed, "cores", mut core_key)
+    let keys = EndpointKeys { cores: std.crypto.SipKey.from_bytes(core_key) }
     tls.hkdf_expand(.Sha256, p.seed, "resets", mut keys.resets)
     tls.hkdf_expand(.Sha256, p.seed, "retries", mut keys.retries)
     // No two parts may make the same connection ID or secret.
@@ -284,6 +299,7 @@ pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
         loose: Batch.new(),
         group: Batch.new(),
         trial: Batch.new(),
+        strays: Batch.new(),
     }
 }
 

@@ -1,0 +1,66 @@
+/// Datagrams that reached the wrong part of a server that runs on several cores.
+///
+/// The system picks a part for each datagram by its addresses. When a client's address changes, such as behind a
+/// NAT that forgot it, its packets go to whichever part the new one leads to, which knows nothing of the
+/// connection. So connection IDs say which part made them, and that part gets the datagram. A connection never
+/// moves to another part: what comes from its new address takes this way for as long as it lasts.
+///
+/// **What others can tell.** The first byte of an ID is the number of the part, XORed with a hash of the other
+/// seven, whose key all parts derive from the seed. To those without the key, IDs look random and don't show
+/// which of them belong together (RFC 9000 section 5.1). Seven bytes are left that nobody can predict.
+///
+/// **Only 1-RTT packets are handed over.** A client can't change its address during the handshake (RFC 9000
+/// section 9), so its packets with long headers all go to one part. Whatever comes to another can only be a late or
+/// forged one, and is treated as if there were no other parts.
+///
+/// **No loops.** Whoever made an ID never hands it over, but answers with a Stateless Reset if the connection is
+/// gone. So a datagram is handed over once at most.
+namespace bquic
+
+/// The most datagrams kept for other parts, and the most bytes. What comes on top until `stray` was called is
+/// dropped, as a network might.
+priv const MAX_STRAYS: u64 = 256
+priv const MAX_STRAY_BYTES: u64 = 524_288
+
+/// The first byte of the connection ID that ends in `rest`, for part `core`. The same again gives the part back.
+priv fn mask_core(key: std.crypto.SipKey, core: u8, rest: [u8]) -> u8 { core ^ (key.hash24(rest) & 0xff).to_u8() }
+
+/// The other part that made a connection ID, if one did.
+priv fn other_core(e: Endpoint, id: bquic.tls.ConnectionId) -> Option<u64> {
+    if e.cores <= 1 || id.len() != LOCAL_ID_LEN { return .None }
+    let bytes = id.view_of()
+    let core = mask_core(e.keys.cores, bytes[0], bytes[1..]).to_u64()
+    if core < e.cores && core != e.core { .Some(core) } else { .None }
+}
+
+/// Keeps a datagram for the part that it is for, if there is room.
+priv fn keep_stray(mut e: Endpoint, core: u64, bytes: [u8], from: std.sys.SocketAddr) {
+    if e.strays.items.len() >= MAX_STRAYS || e.strays.bytes.len() + bytes.len() > MAX_STRAY_BYTES { return }
+    e.strays.push(bytes, from)
+    e.stray_cores.push(core)
+}
+
+/// Fills `batch` with datagrams that are for another part, and returns its number. What `batch` held before is
+/// gone. Hand it to that part's `receive`, just as if it had come from the socket, or drop it if that part has too
+/// much to do. Call this after `receive`, until it returns `.None`, which costs nothing if there are none.
+///
+/// An endpoint that is a server on its own never has any.
+pub fn Endpoint.stray(mut e: Endpoint, mut batch: Batch) -> Option<u64> {
+    batch.clear()
+    if e.stray_cores.is_empty() { return .None }
+    let core = e.stray_cores[0]
+    let kept: u64 = 0
+    for i in 0..e.stray_cores.len() {
+        if e.stray_cores[i] == core {
+            batch.push(datagram_bytes(e.strays, i), e.strays.items[i].peer)
+        } else {
+            e.stray_cores[kept] = e.stray_cores[i]
+            e.strays.items[kept] = e.strays.items[i]
+            kept += 1
+        }
+    }
+    e.stray_cores.truncate(kept)
+    e.strays.items.truncate(kept)
+    if kept == 0 { e.strays.bytes.clear() }
+    .Some(core)
+}

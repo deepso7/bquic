@@ -6,7 +6,7 @@ priv fn part_nets(move config: ServerConfig, cores: u64) -> Vec<TestNet> fails {
     let parts = Endpoint.split(move config, [5; 32], cores)?
     let nets: Vec<TestNet> = Vec.new_linear()
     parts.drain_with { move part =>
-        nets.push_linear(TestNet { server: part.start(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth: 0 })
+        nets.push_linear(TestNet { server: part.start(), others: Vec.new_linear(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth: 0 })
     }
     nets
 }
@@ -133,7 +133,7 @@ test "whatever happens in the parts, nothing is miscounted and no limit is passe
 /// know of. Returns whether that was ever more than `most`, and how many clients got in.
 priv fn hammer(parts: std.sync.Channel<EndpointPart>, thread: u64, most: u64, held: std.sync.Atomic<u64>) -> (bool, u64) {
     let .Ok(part) = parts.try_recv() else { return (true, 0) }
-    let n = TestNet { server: part.start(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth: 0 }
+    let n = TestNet { server: part.start(), others: Vec.new_linear(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth: 0 }
     let is_over = false
     let entered: u64 = 0
     let mine: u64 = 0
