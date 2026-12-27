@@ -20,6 +20,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 | `bquic` | `Connection`, `Endpoint`, streams, recovery, packets | nothing |
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
 | `bquic.io` | `Client`, `Server` and `Listener` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` for four C functions |
+| `bquic.cores` | `serve`: a handler on every CPU core | the same without `Dns` and `TlsRoots`, and `Tasks` |
 
 `bquic` and `bquic.tls` are namespaces of one package. In Blood `priv` hides an item from other namespaces, also of the same package, but not from its own file. So the few functions that one keeps from everybody but the other are passed on by a file with a part in both, such as `keys.blood`.
 
@@ -181,20 +182,19 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 
 ## Several cores
 
-`listen` serves from one task. `bquic.io.Listener` makes one server for each core, all on one port:
+`listen` serves from one task. `bquic.cores.serve` runs a handler on every core, all on one port:
 
 ```blood
-let l = bquic.io.Listener.new(address, move config, std.tasks.Tasks.width())?
-defer l.close()
-scope {
-    let tasks: Vec<std.tasks.Task<(), bquic.io.Error>> = Vec.new_linear()
-    for _ in 0..l.cores() { tasks.push_linear(fork { serve(l)? }) }   // l.server()?, and then as ever
-    tasks.drain_with { move t => if t.join() is .Err(e) { complain(e) } }
+provide { std.tasks.PoolTasks, bquic.io.Native } {
+    bquic.cores.serve(address, move config) { mut server => try work(mut server, cache) }?
 }
 ```
 
-Each task calls `l.server()` for a `Server` of its own. The caller forks, so `bquic.io` doesn't need `.Scheduler`, which all its users would have to grant. The code is in [listener.blood](pkg/bquic/io/listener.blood) and [cores.blood](pkg/bquic/io/cores.blood).
+Each handler has a `Server` of its own. Under it is `bquic.io.Listener`, which makes one server for each core and leaves it to the caller to start tasks. The code is in [serve.blood](pkg/bquic/cores/serve.blood), [listener.blood](pkg/bquic/io/listener.blood) and [cores.blood](pkg/bquic/io/cores.blood).
 
+- **Its own package.** Whatever `needs { std.tasks.Tasks }` needs `.Scheduler` too once it is installed, though not within a workspace. In `bquic.io` every client would have to grant that. An installed package can only declare names that start with its own, so `bquic.serve` isn't possible.
+- **One ends all.** Nobody answers the clients of a core whose handler is gone. So when one returns or fails, the others are stopped and have a second to deliver, unless `stop` was called before: then its limit holds. The first failure comes out, or else what the first handler returned.
+- **Errors.** Blood lets no callback's own `fails` out of a `fork`, and a type parameter can't be in `fails`. So a handler returns `Result<T, bquic.io.Error>`, and an application's error is its `T`.
 - **One server, several parts.** `Endpoint.split` makes the engines, so limits hold for all together, and any part takes another's Retry tokens. A connection stays on its core.
 - **Who gets a client.** Linux picks one of the sockets with SO_REUSEPORT by a hash of the addresses. Each socket that joins or leaves changes that, so all are opened in `Listener.new`, those for batches too. What arrived before the last was there is dropped: a handshake that began at one part couldn't go on at another, and the client tries again.
 - **Moved clients.** Their datagrams reach any core. That one puts them into the inbox of the right one, and wakes it. An inbox holds 1024 datagrams and 1 MiB, and what comes on top is lost. It is locked only while they are copied, or to swap it for an empty one. Only a wake makes a server look, so without such datagrams there is no lock and no atomic, and with `listen` nothing but a check whether there are other cores.

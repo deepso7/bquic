@@ -1,4 +1,4 @@
-/// Sends back whatever clients write, on every stream they open:
+/// Sends back whatever clients write, on every stream they open, with all CPU cores there are:
 ///
 /// ```sh
 /// blood run bquic_example_server.main -- 127.0.0.1:4433 cert.pem key.pem
@@ -23,7 +23,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     try {
         let address = std.sys.SocketAddr.parse(args[0])?
         let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?, [])?
-        provide { bquic.io.Native } { serve(address, move identity)? }
+        provide { std.tasks.PoolTasks, bquic.io.Native } {
+            let clients = std.sync.Atomic.new(0u64)
+            // A stream that only the client can write to has no echo, so there are none.
+            bquic.cores.serve(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } }) { mut server => try work(mut server, clients) }?
+        }
         0
     } catch {
         std.Malformed { .. } => complain("not an address and port: ${args[0]}")
@@ -38,17 +42,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     }
 }
 
-/// Serves clients until something goes wrong with the socket.
-priv fn serve(address: std.sys.SocketAddr, move identity: tls.ServerIdentity)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native } fails { bquic.io.Error, std.sys.IoError } {
-    // A stream that only the client can write to has no echo, so there are none.
-    let server = bquic.io.listen(address, .{ identities: [move identity], alpn: ["echo"], limits: .{ uni_streams: 0 } })?
-    defer server.close()
-    std.sys.Stdio.write_out("listening on ${server.local_address().text()}\n")?
-
+/// Serves the clients of one core, until something goes wrong with the socket. All cores count in `clients`.
+priv fn work(mut server: bquic.io.Server, clients: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bquic.io.Native } fails { bquic.io.Error } {
     let buf = std.bytes.Bytes.new()
     while server.next()? is .Some(e) {
         match e {
+            .Connected(_) => std.sys.Stdio.eprintln("client ${clients.fetch_add(1, .Relaxed) + 1}")
             // If one stream fails, the others go on.
             .Readable(s) | .Writable(s) => echo(mut server, s, mut buf) catch { _ => server.abandon(s, 1) }
             _ => {}

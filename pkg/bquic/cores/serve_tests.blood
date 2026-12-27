@@ -1,0 +1,181 @@
+/// A handler on all cores, with real clients over loopback. Only Linux has more than one core.
+namespace bquic.cores
+
+/// The system's clock, but for the date, which must suit the test's certificates.
+priv layer CertificateClock: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { bquic.tls.wall_time() }
+    ..
+}
+
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native }
+
+priv fn v4() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
+
+priv fn server_config() -> bquic.ServerConfig fails { bquic.tls.PlanFailed } {
+    bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"] }
+}
+
+priv fn client_of(address: std.sys.SocketAddr) -> bquic.io.Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    let roots = bquic.tls.trusted_roots() ?? fail .Cancelled
+    bquic.io.connect_addr(address, "example.test", .{ alpn: ["echo"], roots: .Some(move roots), timeout: std.time.seconds(5) })?
+}
+
+/// What the handlers share.
+priv struct Board {
+    /// Of a server that is up.
+    priv address: std.sync.Mutex<Option<std.sys.SocketAddr>>
+    priv running: std.sync.Atomic<u64>
+    /// How many clients each handler had that has ended.
+    priv clients: std.sync.Mutex<Vec<u64>>
+}
+
+priv fn new_board() -> Board { Board { address: std.sync.Mutex.new(.None), running: std.sync.Atomic.new(0), clients: std.sync.Mutex.new([]) } }
+
+/// The most clients that one handler had, and the clients of all.
+priv fn take_counts(move b: Board) -> (u64, u64) {
+    let Board { address, clients, .. } = b
+    let _ = std.sync.Mutex.into_inner(move address)
+    let most: u64 = 0
+    let total: u64 = 0
+    for one in std.sync.Mutex.into_inner(move clients) {
+        most = std.num.max<u64>(most, one)
+        total += one
+    }
+    (most, total)
+}
+
+/// Answers `long` with 300 kB, and other words with themselves. At `end` it returns 7, and at `fail` it fails. If someone
+/// else ends the server, it returns 1.
+priv fn work(mut server: bquic.io.Server, b: Board) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    let _ = b.running.fetch_add(1, .AcqRel)
+    defer { let _ = b.running.fetch_sub(1, .AcqRel) }
+    let at = server.local_address()
+    b.address.with { mut a => a = .Some(at) }
+    let mine: u64 = 0
+    let word = std.bytes.Bytes.new()
+    while server.next()? is .Some(e) {
+        match e {
+            .Connected(_) => mine += 1
+            .Readable(s) => {
+                word.clear()
+                // A word comes in one datagram, with its end.
+                let _ = server.read(s, mut word, 100)?
+                if word.view_of().eq(b"end") { return 7 }
+                if word.view_of().eq(b"fail") { fail .TooLarge }
+                let _ = if word.view_of().eq(b"long") { server.write(s, Vec.filled(300_000, 1u8))? } else { server.write(s, word)? }
+                server.finish(s)
+            }
+            _ => {}
+        }
+    }
+    b.clients.with { mut all => all.push(mine) }
+    1
+}
+
+/// Waits until `cores` handlers run. Returns their address, or port 0 if that takes too long.
+priv fn await_start(b: Board, cores: u64) -> std.sys.SocketAddr needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if b.running.load(.Acquire) == cores { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    b.address.with { mut a => a } ?? v4()
+}
+
+/// Says a word, as a client of its own. Returns whether it came back.
+priv fn say(address: std.sys.SocketAddr, word: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    let c = client_of(address)?
+    defer c.close()
+    c.request(word, 100)?.view_of().eq(std.bytes.of_str(word))
+}
+
+/// With four cores, if there are any: has 12 clients served, and then another say `last`. Returns how many were happy,
+/// and where that was.
+priv fn say_all(b: Board, last: str) -> (u64, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } {
+    let at = await_start(b, if std.os.target() is .Linux { 4 } else { 1 })
+    let good: u64 = 0
+    for _ in 0..12 { if say(at, "hello") ?? false { good += 1 } }
+    // This one is cut off.
+    let _ = say(at, last) ?? false
+    (good, at)
+}
+
+test "one handler that returns or fails ends all, and nothing is left" {
+    provide { Real } { provide { CertificateClock } {
+        for last in ["end", "fail"] {
+            let config = server_config()?
+            let b = new_board()
+            let at = v4()
+            scope {
+                let clients = fork { say_all(b, last) }
+                let r: Result<u64, bquic.io.Error> = try serve(at, move config, .Some(4)) { mut s => try work(mut s, b) }
+                let running = b.running.load(.Acquire)
+                let (good, address) = clients.join_ok()
+                at = address
+                assert good == 12 && running == 0
+                assert r == (if last == "end" { .Ok(7) } else { .Err(.TooLarge) })
+            }
+            // Those that didn't end it had clients too. That they had none happens once in 4^12 times.
+            let (_, others) = take_counts(move b)
+            assert !(std.os.target() is .Linux) || others > 0
+            // A port with any socket left on it would be refused.
+            let again = bquic.io.Listener.new(at, server_config()?, 1)?
+            again.close()
+        }
+    } }
+}
+
+/// Asks for a long answer, has the server stopped, and sleeps for longer than the servers would wait for each other.
+/// Returns how much came.
+priv fn read_late(l: bquic.io.Listener) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    let c = client_of(l.local_address())?
+    defer c.close()
+    let s = c.open(.Bidi)?
+    c.write(s, "long")?
+    c.finish(s)
+    let buf = std.bytes.Bytes.new()
+    while buf.is_empty() && c.next()? is .Some(_) { let _ = c.read(s, mut buf, 1)? }
+    l.stop(std.time.seconds(10))
+    std.sys.Clock.sleep(std.time.millis(1500))
+    while !c.read(s, mut buf, 1_000_000)?.fin && c.next()? is .Some(_) {}
+    buf.len()
+}
+
+test "whoever stops the listener says how long that may take" {
+    provide { Real } { provide { CertificateClock } {
+        let l = bquic.io.Listener.new(v4(), server_config()?, 4)?
+        defer l.close()
+        let b = new_board()
+        scope {
+            let client = fork { read_late(l)? }
+            let r: Result<u64, bquic.io.Error> = try serve_on(l) { mut s => try work(mut s, b) }
+            let got = client.join().ok()
+            assert r == .Ok(1) && got == .Some(300_000)
+        }
+        assert take_counts(move b) == (1, 1)
+    } }
+}
+
+/// Ends the scope of a server that is up.
+priv fn cancel_later(b: Board, token: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } {
+    let _ = await_start(b, 1)
+    token.cancel()
+}
+
+test "a cancelled server ends" {
+    provide { Real } {
+        let config = server_config()?
+        let b = new_board()
+        let r: Result<u64, bquic.io.Error> = .Ok(0)
+        scope {
+            let token = std.tasks.scope_token()
+            let canceller = fork { cancel_later(b, token) }
+            r = try serve(v4(), move config) { mut s => try work(mut s, b) }
+            canceller.join_ok()
+        }
+        assert r == .Err(.Cancelled)
+        let _ = take_counts(move b)
+    }
+}

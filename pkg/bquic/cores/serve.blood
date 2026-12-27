@@ -1,0 +1,114 @@
+/// A server on all CPU cores, in one call.
+///
+/// ```blood
+/// provide { std.tasks.PoolTasks, bquic.io.Native } {
+///     let clients = std.sync.Atomic.new(0u64)
+///     bquic.cores.serve(address, move config) { mut server => try work(mut server, clients) }?
+/// }
+///
+/// fn work(mut server: bquic.io.Server, clients: std.sync.Atomic<u64>)
+///     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+///     while server.next()? is .Some(e) {
+///         match e {
+///             .Connected(_) => { let _ = clients.fetch_add(1, .Relaxed) }
+///             .Readable(s) | .Writable(s) => answer(mut server, s) catch { _ => server.abandon(s, 1) }
+///             _ => {}
+///         }
+///     }
+/// }
+/// ```
+///
+/// `work` is the handler. It runs once on each core, in a task and with a `Server` of its own: `bquic.io.Server` says how
+/// to write one. Each gets some of the clients, and a connection stays where it is.
+///
+/// **What the cores share.** A handler may read what is around it, and change what tasks may share: a `std.sync.Atomic`,
+/// as above, or for anything larger a `std.sync.Mutex`. The compiler refuses the rest. Don't hold a lock for long, or the
+/// cores wait for each other. What is about one connection needs none: keep it in the handler.
+///
+/// ```blood
+/// let scores: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new(Map.new())
+/// defer { let _ = std.sync.Mutex.into_inner(move scores) }
+/// bquic.cores.serve(address, move config) { mut server => try work(mut server, scores) }?
+/// // And in `work`:
+/// scores.with { mut all => all.insert("ann", 3) }
+/// ```
+///
+/// **All end together,** since nobody would answer the clients of a core whose handler is gone. So once one handler
+/// returns or fails, the others are stopped, as by `bquic.io.Listener.stop`: `next` delivers what they wrote, for a second
+/// at most, and then returns `.None`. Whoever never calls `next` again holds up everything.
+///
+/// **To stop it from another task,** or to know the port before anyone is served, make the `bquic.io.Listener` yourself:
+///
+/// ```blood
+/// let l = bquic.io.Listener.new(address, move config, std.tasks.Tasks.width())?
+/// defer l.close()
+/// // Lend `l` to a task that calls `l.stop(limit)`.
+/// bquic.cores.serve_on(l) { mut server => try work(mut server, clients) }?
+/// ```
+///
+/// If the task scope around it is cancelled, it fails with `Cancelled`, and what was written may be lost.
+///
+/// **Errors of your own** are what the handler returns, since only one type of error can come out of a task:
+///
+/// ```blood
+/// // With `-> Result<(), Trouble> .. fails { bquic.io.Error }` for `work`.
+/// let r: Result<(), Trouble> = bquic.cores.serve(address, move config) { mut server => try work(mut server) }?
+/// ```
+namespace bquic.cores
+
+/// How long the other servers may go on delivering once a handler has ended.
+priv const LAST_WORDS: std.time.Duration = std.time.seconds(1)
+
+/// Serves clients at `address` on all cores that this program may use, until a handler ends. Returns what the first one
+/// returned. If any failed, it fails with the first failure instead. By then all servers are closed, and the port is free.
+///
+/// `address` and `config` are as for `bquic.io.listen`, and the limits in `config` are for all cores together. `cores` asks
+/// for another number, as for `bquic.io.Listener.new`. Only Linux spreads clients over cores, so elsewhere there is one.
+///
+/// `main` provides `std.tasks.PoolTasks` beside `bquic.io.Native`, and its package has the capability `.Scheduler`.
+pub fn serve<T: std.Portable>(address: std.sys.SocketAddr, move config: bquic.ServerConfig, cores: Option<u64> = .None, handler: |mut bquic.io.Server| -> Result<T, bquic.io.Error> from {}) -> T from {}
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
+    let l = bquic.io.Listener.new(address, move config, cores ?? std.tasks.Tasks.width())?
+    defer l.close()
+    serve_on(l, handler)?
+}
+
+/// `serve` for a listener none of whose servers was started. It still has to be closed.
+pub fn serve_on<T: std.Portable>(l: bquic.io.Listener, handler: |mut bquic.io.Server| -> Result<T, bquic.io.Error> from {}) -> T from {}
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.io.Error } {
+    let count = std.sync.Atomic.new(0u64)
+    // There is at least one core, so somebody ranks before this.
+    let first: Ended<T> = Ended { result: .Err(.NoCoreLeft), rank: 2 * bquic.MAX_CORES }
+    scope {
+        let tasks: Vec<std.tasks.Task<Ended<T>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..l.cores() { tasks.push_linear(fork { serve_core(l, count, handler) }) }
+        for t in move tasks {
+            let one = t.join_ok()
+            if one.rank < first.rank { first = move one }
+        }
+    }
+    let Ended { result, .. } = first
+    (move result)?
+}
+
+/// What a handler did. That of the lowest rank counts: failures come first, and then who ended first.
+priv struct Ended<T> {
+    priv result: Result<T, bquic.io.Error>
+    priv rank: u64
+}
+
+/// One core's part. `count` is of those that have ended.
+priv fn serve_core<T: std.Portable>(l: bquic.io.Listener, count: std.sync.Atomic<u64>, handler: |mut bquic.io.Server| -> Result<T, bquic.io.Error> from {}) -> Ended<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let server = l.server() catch { e => return end_all(l, count, .Err(e)) }
+    defer server.close()
+    end_all(l, count, handler(mut server))
+}
+
+/// Has the others end too. This comes before anything else that takes time, so that ranks tell who was first.
+priv fn end_all<T: std.Portable>(l: bquic.io.Listener, count: std.sync.Atomic<u64>, move result: Result<T, bquic.io.Error>) -> Ended<T> needs { std.sys.Clock } {
+    let before = count.fetch_add(1, .AcqRel)
+    // Whoever has stopped them already has said how long that may take.
+    if !l.is_stopping() { l.stop(LAST_WORDS) }
+    Ended { rank: if result.is_err() { before } else { bquic.MAX_CORES + before }, result }
+}
