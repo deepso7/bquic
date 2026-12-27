@@ -1,0 +1,87 @@
+/// Several endpoints that are one server.
+namespace bquic
+
+priv fn drop_parts(move parts: Vec<EndpointPart>) { parts.drain_with { move p => p.release() } }
+
+/// Part `core` of `cores`, in a net of its own. The others are gone before it starts.
+priv fn net_of_part(move config: ServerConfig, core: u64, cores: u64) -> TestNet fails { BadServerConfig } {
+    let max_growth = config.max_growth / cores + (if core == 0 { config.max_growth % cores } else { 0 })
+    let parts = Endpoint.split(move config, [5; 32], cores)?
+    let found: Vec<Endpoint> = Vec.new_linear()
+    parts.drain_with { move p => if p.core == core { found.push_linear(p.start()) } else { p.release() } }
+    let kept: Result<Endpoint, std.NotFound> = try found.pop_linear()
+    found.drain_with { move e => e.wipe() }
+    match move kept {
+        .Ok(server) => TestNet { server: move server, guests: Vec.new_linear(), unsent: Batch.new(), max_growth }
+        .Err(_) => fail .Cores
+    }
+}
+
+test "every part serves clients by itself, with its own copy of the keys" {
+    for core in 0..3 {
+        let n = net_of_part(test_server_config()?, core, 3)?
+        defer wipe_net(move n)
+        n.host.opens = 1
+        n.host.len = 5000
+        join(mut n, App { count: 1, up: 5000, down: 5000, served: 1 }, Limits {}, 0)?
+        assert run_net(mut no_chance(), mut n, 3000) == [] && n.server.connection_count() == 1
+    }
+}
+
+test "no part waits for the lock of another" {
+    let parts = Endpoint.split(test_server_config()?, [5; 32], 3)?
+    defer drop_parts(move parts)
+    for i in 0..3 {
+        std.sync.Shared.with_mutex(parts[i].tls.settings) { mut _held =>
+            for k in 0..3 { assert (std.sync.Shared.try_with_mutex(parts[k].tls.settings) { mut s => s.alpn.len() }) == (if k == i { .None } else { .Some(1) }) }
+        }
+    }
+}
+
+test "any part takes a token that another one sent, and none repeats a secret" {
+    let first = net_of_part(retry_config(.Always, 10)?, 0, 3)?
+    defer wipe_net(move first)
+    let last = net_of_part(retry_config(.Always, 10)?, 2, 3)?
+    defer wipe_net(move last)
+    let said = answer_to(mut first, first_packet(b"12345678", b""), client_address(0))
+    let .Some((id, token)) = retry_of(said) else { assert false; return }
+    let _ = answer_to(mut last, first_packet(id.view_of(), token), client_address(0))
+    assert last.server.connection_count() == 1 && last.server.retry_count() == 0
+
+    // The same one can end what another began (RFC 9000 section 10.3), once it is known to be gone.
+    assert reset_token(first.server, id) == reset_token(last.server, id)
+    let ids: Vec<Vec<u8>> = []
+    for _ in 0..50 {
+        for one in [make_id(mut first.server), make_id(mut last.server)] {
+            assert !ids.contains(one.view_of().to_vec())
+            ids.push(one.view_of().to_vec())
+        }
+    }
+}
+
+test "the parts divide all of max_growth" {
+    for (max_growth, cores) in [(10u64, 3u64), (2, 5), (0, 4), (u64.MAX, 256), (268_435_456, 1)] {
+        let sum: u64 = 0
+        let next: u64 = 0
+        Endpoint.split(ServerConfig { max_growth, ..test_server_config()? }, [5; 32], cores)?.drain_with { move p =>
+            assert p.growth >= max_growth / cores && p.core == next && p.cores == cores
+            next += 1
+            sum += p.growth
+            p.release()
+        }
+        assert sum == max_growth && next == cores
+    }
+}
+
+test "a server has 1 to 256 parts" {
+    for cores in [0u64, MAX_CORES + 1, u64.MAX] {
+        let made: Result<Vec<EndpointPart>, BadServerConfig> = try Endpoint.split(test_server_config()?, [5; 32], cores)
+        match move made {
+            .Ok(parts) => {
+                drop_parts(move parts)
+                assert false
+            }
+            .Err(fault) => assert fault == .Cores && "$fault" == "a server must have 1 to 256 cores"
+        }
+    }
+}

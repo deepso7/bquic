@@ -1,0 +1,27 @@
+/// The parts of a server on threads of their own.
+namespace bquic.io
+
+test "each part starts on a thread that it was sent to" {
+    provide { std.tasks.PoolTasks } {
+        let config = bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"] }
+        let parts = bquic.Endpoint.split(move config, [5; 32], 4)?
+        let line: std.sync.Channel<bquic.EndpointPart> = std.sync.Channel.new(4)
+        defer std.sync.Channel.close_drain(move line) { move p => p.release() }
+        parts.drain_with { move p => if line.try_send(move p) is .Err(.Full { item } | .Closed { item }) { item.release() } }
+        let started = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..4 {
+                tasks.push_linear(fork {
+                    if move (try line.recv()) is .Ok(p) {
+                        let e = p.start()
+                        if e.connection_count() == 0 && e.deadline() is .None { let _ = started.fetch_add(1, .AcqRel) }
+                        e.wipe()
+                    }
+                })
+            }
+            tasks.drain_with { move t => t.join_ok() }
+        }
+        assert started.load(.Acquire) == 4
+    }
+}
