@@ -22,8 +22,8 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 
 ### Scope
 
-- **Implemented:** QUIC v1 client and server handshakes, streams, flow control, CUBIC loss recovery, key updates, path validation, Retry & per-address handshake limits, PMTU probing, Linux UDP GSO/GRO batching, and multi-core serving. All v1 milestones are complete — see [PLAN.md](PLAN.md) for the full design.
-- **Not in v1:** 0-RTT, session resumption, client certificates, active connection migration, datagrams, HTTP/3, QUIC v2, and Windows. See [PLAN.md](PLAN.md#goals) and [Later](PLAN.md#later).
+- **Implemented:** QUIC v1 client and server handshakes, session resumption, streams, unreliable messages (RFC 9221), flow control, CUBIC loss recovery, key updates, path validation, Retry & per-address handshake limits, PMTU probing, Linux UDP GSO/GRO batching, and multi-core serving. All v1 milestones are complete — see [PLAN.md](PLAN.md) for the full design.
+- **Not in v1:** 0-RTT, client certificates, active connection migration, HTTP/3, QUIC v2, and Windows. See [PLAN.md](PLAN.md#goals) and [Later](PLAN.md#later).
 
 ## Performance
 
@@ -73,7 +73,7 @@ See [interop/speed/README.md](interop/speed/README.md) for all benchmark cases a
 
 ## Installation
 
-The API may still change between releases, so depend on a tag (latest: `v0.1.0`) in your `package.blood`, then run `blood pkg lock`. Workspaces place `grants` in `workspace.blood`.
+The API may still change between releases, so depend on a tag (latest: `v0.1.0`, which doesn't have session resumption or unreliable messages yet) in your `package.blood`, then run `blood pkg lock`. Workspaces place `grants` in `workspace.blood`.
 
 ### Client (`bquic.io`)
 
@@ -179,6 +179,36 @@ Here `chain` and `key` are PEM file contents, `address` is a `std.sys.SocketAddr
 - **Limits & lifecycle:** `ServerConfig` limits apply across all cores combined. If any handler returns or fails, all cores stop and `serve` returns the first failure. Share state across handlers with `std.sync.Atomic` or `std.sync.Mutex`.
 - **Single-core or custom control:** Use `bquic.io.listen` for a single-core `Server` without tasks or `.Scheduler`, or `bquic.io.Listener` ([listener.blood](pkg/bquic/io/listener.blood)) to start tasks yourself, inspect the bound port first, or stop from another task.
 - **References:** Complete echo server in [examples/server/main.blood](examples/server/main.blood); event handling in [server.blood](pkg/bquic/io/server.blood); shared state & custom errors in [serve.blood](pkg/bquic/cores/serve.blood).
+
+### Reconnecting faster
+
+```blood
+let session = c.take_session()   // .None until the server has sent one
+c.close()
+let c = bquic.io.connect(address, move config, move session)?
+```
+
+A returning client passes its last session to `connect`. The server sends no certificates and signs nothing, using about a quarter less CPU time across both ends. This saves no round trip. The client checks the server's certificates again each time. `Peer.resumed` tells whether it worked; if not, the handshake is a normal one.
+
+Servers do this by default. `ServerConfig.ticket_lifetime` is 1 day by default, at most 7 days, and 0 turns it off.
+
+### Unreliable messages
+
+```blood
+// both sides: limits: .{ message_buffer: 262_144 }
+c.send_message(text)?
+
+.MessagesReadable => {
+    while c.read_message(mut buf) is .Some(_) {
+        handle(buf)
+        buf.clear()
+    }
+}
+```
+
+Unreliable messages (datagrams in RFC 9221) suit live media and games, where late data is useless. They are sent once, never resent if lost, and may arrive out of order. Messages and streams share the connection fairly.
+
+They are off by default; both sides set `limits.message_buffer` in bytes. A message must fit in one packet. `max_message()` gives the limit: 1,170 bytes at first, 1,422 once datagrams reach 1,452. `send_message` returns `false` when the queue is full, and `MessagesWritable` signals when there is room. If the reader is too slow, the oldest are dropped. On a `Server`, these calls also take the connection id.
 
 ### Try the examples
 
