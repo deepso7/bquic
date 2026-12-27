@@ -41,7 +41,8 @@ priv struct Cores {
 priv linear struct Member {
     priv cores: std.sync.Shared<Cores>
     priv core: u64
-    priv stop_at: Option<std.time.Instant> = .None
+    /// Whether it has heard that all have to stop.
+    priv is_told: bool = false
     /// Datagrams that go to another server, or have come from one.
     priv batch: bquic.Batch
 }
@@ -127,8 +128,15 @@ priv fn hear_cores(mut m: Member) -> bool {
     m.cores.with { c => swap_inbox(c, core, mut batch) }
     m.batch = move batch
     let stop_at = m.cores.with { c => c.stop_at.load(.Acquire) }
-    if stop_at > 0 { m.stop_at = .Some(std.time.Instant { ns: stop_at }) }
+    m.is_told = stop_at > 0
     m.cores.with { c => swap_asked(c, core, false) }
+}
+
+/// When this server has to have stopped. That can still change, so it is read anew each time, but never by a server that
+/// wasn't told to stop.
+priv fn last_stop(m: Member) -> Option<std.time.Instant> {
+    if !m.is_told { return .None }
+    .Some(std.time.Instant { ns: m.cores.with { c => c.stop_at.load(.Acquire) } })
 }
 
 priv fn swap_inbox(c: Cores, core: u64, mut batch: bquic.Batch) {
