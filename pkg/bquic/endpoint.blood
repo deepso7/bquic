@@ -111,6 +111,9 @@ pub linear struct Endpoint {
     /// How many things were made with `EndpointKeys.making`.
     priv made: u64 = 0
     priv is_accepting: bool = true
+    /// Which part of a server it is, and how many parts there are: see `Endpoint.split`.
+    priv core: u64
+    priv cores: u64
 
     priv slots: Vec<Slot>
     priv free: Vec<u64> = []
@@ -142,13 +145,85 @@ pub linear struct Endpoint {
     priv lent: LentBuffers = LentBuffers {}
 }
 
+/// The most parts that `Endpoint.split` makes.
+pub const MAX_CORES: u64 = 256
+
+/// One of the endpoints that `Endpoint.split` makes, before it is started. It can be moved to another thread, which an
+/// `Endpoint` can't. The compiler refuses to copy or drop one: `start` or `release` it.
+pub linear struct EndpointPart {
+    priv tls: bquic.tls.SharedServerConfig
+    priv parameters: bquic.tls.TransportParameters
+    priv limits: Limits
+    priv max_datagram: u64
+    priv handshake_timeout: std.time.Duration
+    priv max_connections: u64
+    priv max_handshakes: u64
+    priv max_handshakes_per_address: u64
+    priv max_connections_per_address: Option<u64>
+    priv retry: RetryPolicy
+    /// Its share of `ServerConfig.max_growth`.
+    priv growth: u64
+    /// The same for all parts.
+    priv seed: [u8; 32]
+    /// Which part it is, counting from 0, and how many there are.
+    priv core: u64 = 0
+    priv cores: u64 = 1
+}
+
 /// Starts a server without any connections.
 ///
 /// `seed` must be 32 bytes from a cryptographic random source, never used again.
-pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } {
+pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails { BadServerConfig } { first_part(move config, seed)?.start() }
+
+/// Makes one server of `cores` endpoints, from 1 to `MAX_CORES`, each for a thread of its own. They accept each other's
+/// Retry tokens, and each has its own copy of the private keys, so that none waits while another signs.
+///
+/// Each limit in `config` is for one of them alone, but for `max_growth`, which they divide among them.
+///
+/// `seed` is as for `Endpoint.new`.
+pub fn Endpoint.split(move config: ServerConfig, seed: [u8; 32], cores: u64) -> Vec<EndpointPart> fails { BadServerConfig } {
+    // This also wipes the private keys if it fails.
+    let first = first_part(move config, seed)?
+    if cores == 0 || cores > MAX_CORES {
+        first.release()
+        fail .Cores
+    }
+    let share = first.growth / cores
+    first.cores = cores
+    // With what can't be divided.
+    first.growth -= share * (cores - 1)
+    let parts: Vec<EndpointPart> = Vec.new_linear()
+    parts.push_linear(move first)
+    for core in 1..cores {
+        let next = another_part(parts[0], core, share)
+        parts.push_linear(move next)
+    }
+    parts
+}
+
+priv fn another_part(p: EndpointPart, core: u64, growth: u64) -> EndpointPart {
+    EndpointPart {
+        tls: p.tls.duplicate(),
+        parameters: p.parameters.clone(),
+        limits: p.limits,
+        max_datagram: p.max_datagram,
+        handshake_timeout: p.handshake_timeout,
+        max_connections: p.max_connections,
+        max_handshakes: p.max_handshakes,
+        max_handshakes_per_address: p.max_handshakes_per_address,
+        max_connections_per_address: p.max_connections_per_address,
+        retry: p.retry,
+        growth,
+        seed: p.seed,
+        core,
+        cores: p.cores,
+    }
+}
+
+/// Checks `config`, and makes the only part of a server. This also wipes the private keys if it fails.
+priv fn first_part(move config: ServerConfig, seed: [u8; 32]) -> EndpointPart fails { BadServerConfig } {
     let checked: Result<bquic.tls.TransportParameters, BadLimit> = try server_parameters(config)
     let ServerConfig { identities, alpn, handshake_timeout, limits, max_datagram, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, max_growth, .. } = config
-    // This also wipes the private keys if it fails.
     let shared = bquic.tls.ServerConfig { identities, alpn }.share() catch { fault => fail .Tls(fault) }
     let parameters = match move checked {
         .Ok(parameters) => parameters
@@ -157,14 +232,35 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
             fail .Limits(fault)
         }
     }
+    EndpointPart {
+        tls: move shared,
+        parameters,
+        limits,
+        max_datagram,
+        handshake_timeout,
+        max_connections,
+        max_handshakes,
+        max_handshakes_per_address,
+        max_connections_per_address,
+        retry,
+        growth: max_growth,
+        seed,
+    }
+}
+
+/// Makes an endpoint without any connections, which stays on this thread.
+pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
     let keys = EndpointKeys {}
-    tls.hkdf_expand(.Sha256, seed, "making", mut keys.making)
-    tls.hkdf_expand(.Sha256, seed, "resets", mut keys.resets)
-    tls.hkdf_expand(.Sha256, seed, "retries", mut keys.retries)
+    tls.hkdf_expand(.Sha256, p.seed, "resets", mut keys.resets)
+    tls.hkdf_expand(.Sha256, p.seed, "retries", mut keys.retries)
+    // No two parts may make the same connection ID or secret.
+    tls.hkdf_expand(.Sha256, p.seed, "making ${p.core}", mut keys.making)
     let route_key: [u8; 16] = [0; 16]
-    tls.hkdf_expand(.Sha256, seed, "routes", mut route_key)
+    tls.hkdf_expand(.Sha256, p.seed, "routes ${p.core}", mut route_key)
     let crowd_key: [u8; 16] = [0; 16]
-    tls.hkdf_expand(.Sha256, seed, "crowds", mut crowd_key)
+    tls.hkdf_expand(.Sha256, p.seed, "crowds ${p.core}", mut crowd_key)
+    std.mem.volatile_zero(mut p.seed)
+    let EndpointPart { tls: shared, parameters, limits, max_datagram, handshake_timeout, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, growth, core, cores, .. } = p
     Endpoint {
         tls: move shared,
         parameters,
@@ -176,8 +272,10 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
         max_handshakes_per_address,
         max_connections_per_address,
         retry,
-        growth_left: max_growth,
+        growth_left: growth,
         keys,
+        core,
+        cores,
         slots: Vec.new_linear(),
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(route_key)),
         crowds: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(crowd_key)),
@@ -187,6 +285,13 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
     }
 }
 
+/// Zeroes the keys of a part that is never started.
+pub fn EndpointPart.release(move p: EndpointPart) {
+    std.mem.volatile_zero(mut p.seed)
+    let EndpointPart { tls: shared, .. } = p
+    shared.release()
+}
+
 /// A `ServerConfig` that no server can use.
 @derive(Copy, Eq)
 pub enum BadServerConfig {
@@ -194,6 +299,8 @@ pub enum BadServerConfig {
     Tls { fault: bquic.tls.BadServerConfig }
     /// A limit or timeout.
     Limits { fault: BadLimit }
+    /// A server was to have no part, or more than `MAX_CORES`.
+    Cores
 }
 
 impl std.Show for BadServerConfig {
@@ -201,6 +308,7 @@ impl std.Show for BadServerConfig {
         match x {
             .Tls(fault) => s.push("$fault")
             .Limits(fault) => s.push("$fault")
+            .Cores => s.push("a server must have 1 to $MAX_CORES cores")
         }
     }
 }
