@@ -94,7 +94,9 @@ priv fn find_receiver(mut e: Endpoint, batch: Batch, d: u64, now: std.time.Insta
 priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, datagram: [u8], from: std.sys.SocketAddr, now: std.time.Instant) -> Option<u64> {
     // RFC 9000 sections 14.1 and 7.2.
     if datagram.len() < MIN_INITIAL_DATAGRAM || p.dcid.len() < 8 { return .None }
-    if !e.is_accepting || taken_places(e.places).connections >= e.max_connections {
+    // Read once, or other parts could fill the server in between, and the client would be sent a Retry in vain.
+    let taken = taken_places(e.places)
+    if !e.is_accepting || taken.connections >= e.max_connections {
         refuse_client(mut e, p, from, .ConnectionRefused)
         return .None
     }
@@ -104,7 +106,7 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, datagram: [u8], from:
     let is_proven = claim is .Some(c) && c.is_good
     let origin = origin_of(from)
     // In a flood of forged addresses nearly all are sent a Retry whatever their address has.
-    let obstacle: Option<Obstacle> = if !is_proven && e.wants_retry() { .Some(.Unproven) } else { look_for_place(e, origin, is_proven) }
+    let obstacle: Option<Obstacle> = if !is_proven && asks_everyone(e, taken) { .Some(.Unproven) } else { look_for_place(e, origin, is_proven) }
     if obstacle is .Some(why) {
         turn_away(mut e, p, from, why, claim is .Some(_), now)
         return .None
