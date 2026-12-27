@@ -285,7 +285,11 @@ pub fn ClientHandshake.take_session(mut h: ClientHandshake) -> Option<Session> {
 
 /// Takes back the session that was offered, to offer it elsewhere. It is `.None` if there was none, if it wasn't good for this
 /// connection, or once the server has answered. If the server still accepts it, the handshake fails, and if not it goes on.
-pub fn ClientHandshake.take_back_session(mut h: ClientHandshake) -> Option<Session> { std.mem.replace(mut h.slot[0].offer, .None) }
+pub fn ClientHandshake.take_back_session(mut h: ClientHandshake) -> Option<Session> {
+    // A HelloRetryRequest is an answer too, though the session is offered again after it.
+    if h.slot[0].retried { return .None }
+    std.mem.replace(mut h.slot[0].offer, .None)
+}
 
 priv fn state_session(mut st: State) -> Option<Session> {
     let .Some(peer) = st.peer else { return .None }

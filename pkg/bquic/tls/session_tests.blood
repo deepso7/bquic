@@ -196,6 +196,16 @@ test "a session that nobody answered can be offered again" {
     feed(mut answered, .Initial, server_output(mut again, .Initial), 0)?
     end_session(std.mem.replace(mut session, answered.take_back_session()))
     assert session is .None
+
+    // A HelloRetryRequest is an answer.
+    let asked_again = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, first_session(config)?)?
+    defer asked_again.wipe()
+    let third = ServerHandshake.new(config, server_parameters_of(9000), SEED) catch { _ => fail SetupFailed {} }
+    defer third.wipe()
+    feed_server(mut third, .Initial, visit_hello(mut asked_again, Visit { offer: .Some(Offer { retry: true }) }), 0)?
+    feed(mut asked_again, .Initial, server_output(mut third, .Initial), 0)?
+    end_session(std.mem.replace(mut session, asked_again.take_back_session()))
+    assert session is .None && asked_again.slot[0].offer is .Some(_)
 }
 
 test "all parts of a server take each other's tickets, and no other server does" {
