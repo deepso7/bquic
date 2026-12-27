@@ -36,17 +36,17 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 
 | Benchmark | bquic | msquic | quinn | s2n-quic | quic-go | TCP + TLS 1.3 |
 |---|---:|---:|---:|---:|---:|---:|
-| Download, 1 stream (Gbit/s) | 10.9 | 13.3 | 7.8 | 11.9 | 8.5 | 27.5 |
-| Upload, 1 stream (Gbit/s) | 13.9 | 13.9 | 13.4 | 13.4 | 7.5 | 28.6 |
-| New connections (k/s) | 8.8 | 4.9 | 6.2 | 7.0 | 5.8 | 1.2 |
-| Requests, 40 concurrent (k/s) | 175 | 81 | 160 | 130 | 53 | 118 |
-| Requests, 400 concurrent (k/s) | 291 | 279 | 259 | 219 | 104 | 262 |
-| Single request latency, median (µs, lower is better) | 65 | 70 | 72 | 69 | 84 | 101 |
-| Server CPU per request, 40 concurrent (µs, lower is better) | 11.3 | 24.4 | 12.0 | 13.4 | 36.9 | 16.4 |
+| Download, 1 stream (Gbit/s) | 14.4 | 13.0 | 7.8 | 12.1 | 8.5 | 27.4 |
+| Upload, 1 stream (Gbit/s) | 13.7 | 13.7 | 13.3 | 12.9 | 7.2 | 28.5 |
+| New connections (k/s) | 8.4 | 4.9 | 6.0 | 6.7 | 5.7 | 1.2 |
+| Requests, 40 concurrent (k/s) | 181 | 81 | 159 | 128 | 53 | 114 |
+| Requests, 400 concurrent (k/s) | 291 | 282 | 257 | 217 | 103 | 266 |
+| Single request latency, median (µs, lower is better) | 65 | 72 | 73 | 70 | 84 | 102 |
+| Server CPU per request, 40 concurrent (µs, lower is better) | 10.9 | 24.5 | 12.1 | 13.6 | 37.3 | 16.8 |
 
-- **Setup:** bquic (`dcd9f3e`), msquic 2.6.5, quinn 0.11.12, s2n-quic 1.93.0, quic-go 0.67.0, and `secnetperf`'s TCP + TLS 1.3 server on AWS EC2 `c8i-flex.2xlarge` (Intel Xeon 6975P-C, 4 physical cores, Linux 7.0). All servers ran against msquic's `secnetperf` client over loopback: 1 physical core (2 hardware threads) for the server, 3 cores for the client. Medians of 9 two-second rounds (27 Dec 2026); requests send 512 B and receive 4,000 B.
-- **Ahead or level:** Leads on new connections (8.8k/s), 40 concurrent requests (175k/s), single-request latency (65 µs), and server CPU per request (11.3 µs). Level with msquic on uploads (13.9 Gbit/s), and slightly ahead at 400 concurrent requests (291k vs. 279k/s, overlapping ranges 276–301 vs. 264–287).
-- **Behind:** Trails msquic (13.3) and s2n-quic (11.9) on single-stream downloads (10.9 Gbit/s), and trails TCP on loopback transfers (where TCP uses 64 kB packets offloaded to the kernel, which does not reflect real networks).
+- **Setup:** bquic (`77b0fa4`), msquic 2.6.5, quinn 0.11.12, s2n-quic 1.93.0, quic-go 0.67.0, and `secnetperf`'s TCP + TLS 1.3 server on AWS EC2 `c8i-flex.2xlarge` (Intel Xeon 6975P-C, 4 physical cores, Linux 7.0). All servers ran against msquic's `secnetperf` client over loopback: 1 physical core (2 hardware threads) for the server, 3 cores for the client. Medians of 9 two-second rounds (27 Dec 2026); requests send 512 B and receive 4,000 B.
+- **Ahead or level:** Ahead of the other QUIC libraries on single-stream downloads (14.4 Gbit/s), new connections (8.4k/s), 40 concurrent requests (181k/s), single-request latency (65 µs), and server CPU per request (10.9 µs). Level with msquic on single-stream uploads (both 13.7 Gbit/s). On 400 concurrent requests, bquic is slightly ahead of msquic in median (291k/s vs 282k/s), but the ranges overlap (274k to 299k vs 278k to 286k).
+- **Behind:** Only TCP + TLS 1.3 on loopback transfers (27.4 Gbit/s download, 28.5 Gbit/s upload). On loopback, TCP uses 64 kB packets offloaded to the kernel, which does not reflect real networks.
 
 ### Simulated latency (20 MB download, lossless)
 
@@ -59,7 +59,7 @@ Each library using its own client on the same machine (median of 15 rounds, MB/s
 
 ### Multi-core scaling (2 physical cores)
 
-With 2 physical cores for the server and 2 for the client at 400 concurrent requests (10 connections × 40 streams), median throughput is **496k req/s** for bquic (range 424–575), **561k** for msquic (312–575), 372k for TCP, 331k for quinn, 201k for quic-go, and 161k for s2n-quic. In most other 2-core cases the client became CPU-bound first. A single connection always runs on one core, and with few connections load across cores can be uneven.
+With two physical cores for the server and two for the client, 400 concurrent requests (10 connections x 40 streams) reach a median of 503k requests/s for bquic (range 435k to 568k). TCP reaches 431k (396k to 527k), msquic 370k (214k to 459k), quinn 309k, quic-go 197k, and s2n-quic 160k. The msquic result varies a lot between rounds and runs. In an earlier run its median was 561k. In most other 2-core cases the client became CPU-bound first. A single connection always runs on one core, and with few connections load across cores can be uneven.
 
 ### Reproducing
 
