@@ -709,6 +709,62 @@ test "streams take turns, also with the credit of the connection" {
     assert p.server.streams.all[n].highest == 10 && p.client.streams.sent - before > 5000 && p.server.faults == []
 }
 
+/// What stands in the way of a transfer, or beside it.
+@derive(Copy, Eq, Show)
+priv enum Beside { None, End, StreamLimit, DataLimit, Neighbour, Window, Pacer, Ping, Loss, KeyWorn }
+
+/// All that a client sends of `len` bytes, with at most `most` datagrams built at a time, and how many datagrams that is.
+priv fn sent_with(o: Beside, len: u64, most: u64) -> (std.bytes.Bytes, u64)
+    needs { std.test.Asserts } fails { NotFound, ServerBroken, StreamLimit, Closed, StreamStopped, Unencodable, Unsampleable, bquic.tls.PlanFailed, BadClientConfig } {
+    let p = stream_pair(Limits {}, if o is .StreamLimit { 100_000 } else { 1_000_000 }, if o is .DataLimit { 100_000 } else { 1_000_000 }, 5)?
+    defer wipe_pair(move p)
+    let now = at_ms(1000)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, flow_bytes(s, 0, len))?
+    if o is .End { p.client.finish(s) }
+    if o is .Neighbour {
+        let other = p.client.open(.Uni)?
+        p.client.write(other, flow_bytes(other, 0, 40_000))?
+    }
+    if o is .Ping { p.client.ping() }
+    // A size probe goes at the start of a batch, wherever that is.
+    p.client.sizes = new_search(BASE_DATAGRAM)
+    // Nothing else stops it.
+    p.client.recovery.window.size = 10_000_000
+    if o is .Window { p.client.recovery.spaces[2].bytes_in_flight += 9_950_000 }
+    p.client.recovery.pacer = Pacer { budget: if o is .Pacer { 60_000 } else { 1_000_000 }, filled_at: now }
+    if o is .KeyWorn { p.client.sealed[2] = AES_GCM_CONFIDENTIALITY_LIMIT - SEALS_KEPT_BACK - 30 }
+    let all = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let batch = Batch.new()
+    for round in 0..1000 {
+        add_datagrams(mut p.client, mut batch, most, now)
+        if batch.items.is_empty() { break }
+        count += batch.items.len()
+        all.push_bytes(batch.bytes)
+        p.client.sent(mut batch, batch.items.len(), now)
+        batch.clear()
+        if o is .Loss && round == 0 && most > 1 || o is .Loss && most == 1 && count == 20 {
+            p.client.recovery.resend.clear()
+            copy_oldest(p.client.recovery.spaces[2], 3, mut p.client.recovery.resend)
+            p.client.recovery.acked.clear()
+            apply_recovery(mut p.client, .Application)
+        }
+    }
+    (all, count)
+}
+
+test "datagrams that are built together are the same as those built one by one" {
+    for o in [Beside.None, .End, .StreamLimit, .DataLimit, .Neighbour, .Window, .Pacer, .Ping, .Loss, .KeyWorn] {
+        // With the second length, the last datagram is full too.
+        for len in [150_000u64, 150_575] {
+            let (alone, count) = sent_with(o, len, 1)?
+            let (together, same) = sent_with(o, len, 20)?
+            assert count > 25 && same == count && together.view_of().eq(alone)
+        }
+    }
+}
+
 test "a probe carries data even if as much as allowed is in flight" {
     let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 1)?
     defer wipe_pair(move p)
