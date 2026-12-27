@@ -1,7 +1,7 @@
 <h1>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/bquic-dark.svg">
-    <img alt="bquic" src="assets/logo/bquic-light.svg" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/bquic-3d-dark.png">
+    <img alt="bquic" src="assets/logo/bquic-3d-light.png" width="400">
   </picture>
 </h1>
 
