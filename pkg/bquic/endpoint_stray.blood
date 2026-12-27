@@ -23,7 +23,7 @@ priv const MAX_STRAYS: u64 = 256
 priv const MAX_STRAY_BYTES: u64 = 524_288
 
 /// The first byte of the connection ID that ends in `rest`, for part `core`. The same again gives the part back.
-priv fn mask_core(key: std.crypto.SipKey, core: u8, rest: [u8]) -> u8 { core ^ (key.hash24(rest) & 0xff).to_u8() }
+priv fn mask_core(key: [u8; 16], core: u8, rest: [u8]) -> u8 { core ^ (std.crypto.SipKey.from_bytes(key).hash24(rest) & 0xff).to_u8() }
 
 /// The other part that made a connection ID, if one did.
 priv fn other_core(e: Endpoint, id: bquic.tls.ConnectionId) -> Option<u64> {

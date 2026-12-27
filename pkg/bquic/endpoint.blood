@@ -81,7 +81,7 @@ priv struct EndpointKeys {
     /// For the tokens in Retry packets (RFC 9000 section 8.1.4).
     priv retries: [u8; 32] = [0; 32]
     /// For what connection IDs say of the part that made them: see `endpoint_stray`.
-    priv cores: std.crypto.SipKey
+    priv cores: [u8; 16] = [0; 16]
     /// For the tags of Retry packets, which everybody knows (RFC 9001 section 5.8).
     priv retry_tags: std.crypto.AesGcmKey = expand_retry_key()
 }
@@ -267,9 +267,8 @@ priv fn first_part(move config: ServerConfig, seed: [u8; 32]) -> EndpointPart fa
 
 /// Makes an endpoint without any connections, which stays on this thread.
 pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
-    let core_key: [u8; 16] = [0; 16]
-    tls.hkdf_expand(.Sha256, p.seed, "cores", mut core_key)
-    let keys = EndpointKeys { cores: std.crypto.SipKey.from_bytes(core_key) }
+    let keys = EndpointKeys {}
+    tls.hkdf_expand(.Sha256, p.seed, "cores", mut keys.cores)
     tls.hkdf_expand(.Sha256, p.seed, "resets", mut keys.resets)
     tls.hkdf_expand(.Sha256, p.seed, "retries", mut keys.retries)
     // No two parts may make the same connection ID or secret.
@@ -446,6 +445,7 @@ pub fn Endpoint.wipe(move e: Endpoint) {
     std.mem.volatile_zero(mut e.keys.making)
     std.mem.volatile_zero(mut e.keys.resets)
     std.mem.volatile_zero(mut e.keys.retries)
+    std.mem.volatile_zero(mut e.keys.cores)
     for i in 0..e.slots.len() { if !e.slots[i].connection.is_empty() { leave_slot(e, i) } }
     let Endpoint { tls: shared, slots, places, .. } = e
     release_places(move places)
