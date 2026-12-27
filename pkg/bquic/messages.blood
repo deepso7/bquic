@@ -110,7 +110,9 @@ pub fn Connection.send_message(mut c: Connection, data: [u8]) -> bool fails { Me
     // Larger datagrams would be of use.
     if data.len() >= most { c.sizes.is_busy = true }
     // Even if nothing else is sent, for then the application could never send this one.
-    if data.len() > message_room(c, c.recovery.window.datagram) && data.len() < std.num.min<u64>(c.messages[0].peer_limit, c.messages[0].limit) { c.sizes.is_wanted = true }
+    if data.len() > message_room(c, c.recovery.window.datagram) && data.len() < std.num.min<u64>(c.messages[0].peer_limit, c.messages[0].limit) {
+        c.sizes.wanted = data.len() + c.recovery.window.datagram - message_room(c, c.recovery.window.datagram)
+    }
     if data.len() > most { fail MessageTooLarge { max } }
     if !has_message_room(c.messages[0].leaving, c.messages[0].limit, data.len()) {
         c.messages[0].wants_room = true
