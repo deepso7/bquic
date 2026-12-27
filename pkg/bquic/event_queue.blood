@@ -13,6 +13,8 @@ priv enum QueuedEvent {
     Readable { stream: Stream }
     Writable { stream: Stream }
     StreamsAvailable { dir: Dir }
+    MessagesReadable
+    MessagesWritable
     Closed
 }
 

@@ -1,0 +1,230 @@
+/// Messages: data that is sent once and never again, whole or not at all, in DATAGRAM frames (RFC 9221).
+///
+/// They are called messages here because a datagram is a UDP datagram everywhere else in bquic, and one of those can
+/// carry several messages.
+///
+/// `Limits.message_buffer` turns them on. Then a message goes out as soon as the congestion window and the pacer let
+/// it. It can be lost, or overtake others. Flow control doesn't apply, so whoever sends faster than the other side
+/// reads loses the oldest:
+///
+/// ```blood
+/// if !c.send_message(data)? { return }    // full: `MessagesWritable` says when there is room
+///
+/// while c.read_message(mut buf) is .Some(_) {
+///     handle(buf)
+///     buf.clear()
+/// }
+/// ```
+///
+/// **Turns.** While both messages and streams have something to send, every other packet starts with streams. The
+/// others start with messages, and streams get what those leave. So each has half of the packets at least.
+namespace bquic
+
+/// The message doesn't fit in a packet now, or is longer than the peer takes.
+@derive(Copy, Eq, Show)
+pub struct MessageTooLarge {
+    /// `Connection.max_message` as it is now. `.None` means that no message can be sent at all.
+    pub max: Option<u64>
+}
+
+/// The most messages that wait each way, however short they are.
+priv const MAX_MESSAGES: u64 = 1024
+
+/// The largest DATAGRAM frame that we let the peer send, which is any that a packet can hold (RFC 9221 section 3).
+priv const MAX_MESSAGE_FRAME: u64 = 65_535
+
+/// Messages in line, oldest first: their bytes one after the other, and their lengths.
+priv struct MessageQueue {
+    priv data: ByteRing = ByteRing {}
+    priv lens: Queue<u64> = Queue {}
+}
+
+/// A connection has one of these if it has messages, and otherwise no room for it.
+priv struct Messages {
+    /// `Limits.message_buffer`.
+    priv limit: u64
+    /// The peer's max_datagram_frame_size. 0 means that it takes no messages.
+    pub peer_limit: u64 = 0
+    priv arrived: MessageQueue = MessageQueue {}
+    priv leaving: MessageQueue = MessageQueue {}
+    /// How many were given up on this side.
+    pub dropped: u64 = 0
+    /// Whether `send_message` found no room, and `MessagesWritable` is owed.
+    priv wants_room: bool = false
+    /// Where these events are in the queue, if they are.
+    pub readable_at: Option<u64> = .None
+    pub writable_at: Option<u64> = .None
+    /// Whether the next packet starts with streams, if they have something.
+    priv is_streams_turn: bool = false
+}
+
+/// None or one.
+priv fn new_messages(limits: Limits) -> Vec<Messages> {
+    if limits.message_buffer == 0 { return [] }
+    let one: Vec<Messages> = Vec.with_capacity(1)
+    one.push(Messages { limit: limits.message_buffer })
+    one
+}
+
+/// Our max_datagram_frame_size. A message that fits in such a frame fits in the buffer.
+priv fn message_frame_limit(buffer: u64) -> u64 { std.num.min<u64>(buffer, MAX_MESSAGE_FRAME) }
+
+priv fn has_message_room(q: MessageQueue, limit: u64, len: u64) -> bool {
+    queue_len(q.lens) < MAX_MESSAGES && len <= limit.saturating_sub(q.data.end - q.data.start)
+}
+
+priv fn push_message(mut q: MessageQueue, data: [u8]) {
+    let at = q.data.end
+    extend_ring(mut q.data, at + data.len())
+    write_ring(mut q.data, at, data)
+    q.lens.items.push(data.len())
+}
+
+priv fn first_message_len(q: MessageQueue) -> Option<u64> { if queue_len(q.lens) == 0 { .None } else { .Some(q.lens.items[q.lens.head]) } }
+
+/// Removes the first message, and adds its bytes to `out`.
+priv fn take_first_message(mut q: MessageQueue, len: u64, mut out: std.bytes.Bytes) {
+    let end = q.data.start + len
+    let first = ring_run(q.data, ByteRange { start: q.data.start, end })
+    let second = q.data.start + first.len()
+    out.push_bytes(first)
+    out.push_bytes(ring_run(q.data, ByteRange { start: second, end }))
+    drop_first_message(mut q, len)
+}
+
+priv fn drop_first_message(mut q: MessageQueue, len: u64) {
+    q.data.start += len
+    drop_queued(mut q.lens, 1)
+    trim_ring(mut q.data, KEPT_RING)
+}
+
+/// Queues a message, which goes out whole and at most once (RFC 9221 section 5). Returns false, and takes nothing, if
+/// too many wait already. `MessagesWritable` then says when there is room.
+///
+/// If datagrams get smaller while it waits, so that it no longer fits, it is dropped: see `Stats.messages_dropped`. It
+/// fails if it is longer than `max_message`, or if the connection has ended.
+pub fn Connection.send_message(mut c: Connection, data: [u8]) -> bool fails { MessageTooLarge, Closed } {
+    if !(c.phase is .Open) { fail Closed {} }
+    let max = c.max_message()
+    let most = max ?? fail MessageTooLarge { max }
+    // Larger datagrams would be of use.
+    if data.len() >= most { c.sizes.is_busy = true }
+    if data.len() > most { fail MessageTooLarge { max } }
+    if !has_message_room(c.messages[0].leaving, c.messages[0].limit, data.len()) {
+        c.messages[0].wants_room = true
+        // One that is still queued is no longer true.
+        if c.messages[0].writable_at is .Some(place) { let _ = drop_event(mut c.events, place) }
+        c.messages[0].writable_at = .None
+        return false
+    }
+    push_message(mut c.messages[0].leaving, data)
+    true
+}
+
+/// Adds the oldest message that arrived to the end of `out`, and returns its length, which can be 0. `.None` means that
+/// there is none: `MessagesReadable` says when there is.
+///
+/// What arrived before the connection ended can still be read. If more arrive than `Limits.message_buffer` holds, or
+/// 1024, the oldest are dropped: see `Stats.messages_dropped`.
+pub fn Connection.read_message(mut c: Connection, mut out: std.bytes.Bytes) -> Option<u64> {
+    if c.messages.is_empty() { return .None }
+    let len = first_message_len(c.messages[0].arrived)?
+    take_first_message(mut c.messages[0].arrived, len, mut out)
+    if queue_len(c.messages[0].arrived.lens) == 0 {
+        if c.messages[0].readable_at is .Some(place) { let _ = drop_event(mut c.events, place) }
+        c.messages[0].readable_at = .None
+    }
+    .Some(len)
+}
+
+/// How long a message may be now. `.None` means that none can be sent: `Limits.message_buffer` is 0, or the peer takes
+/// none, or the connection isn't open.
+///
+/// It changes with `Stats.datagram_size`, mostly from 1170 bytes to 1422 early on. It can also shrink, but never below
+/// 1158, unless the peer or `Limits.message_buffer` allow less from the start.
+pub fn Connection.max_message(c: Connection) -> Option<u64> {
+    if c.messages.is_empty() || !c.connected || !(c.phase is .Open) || c.messages[0].peer_limit == 0 { return .None }
+    .Some(std.num.min<u64>(message_room(c, c.recovery.window.datagram), std.num.min<u64>(c.messages[0].peer_limit, c.messages[0].limit) - 1))
+}
+
+/// How long a message fits in a datagram of `size` bytes, whatever the packet's number.
+priv fn message_room(c: Connection, size: u64) -> u64 {
+    // The first byte, the longest packet number, and the type of the frame. Its length can be left out.
+    size - TAG_LEN - 6 - current_id(c.peer_ids).len()
+}
+
+/// Whether some that were taken have yet to go out.
+priv fn has_queued_messages(c: Connection) -> bool { !c.messages.is_empty() && queue_len(c.messages[0].leaving.lens) > 0 }
+
+/// Whether the first of them could go now. While datagrams are kept small for a moment, a long one waits.
+priv fn has_message_to_send(c: Connection) -> bool {
+    if c.messages.is_empty() { return false }
+    let .Some(len) = first_message_len(c.messages[0].leaving) else { return false }
+    // One that is too long for good is dropped.
+    len <= message_room(c, full_size(c)) || len > message_room(c, c.recovery.window.datagram)
+}
+
+priv fn messages_dropped(c: Connection) -> u64 { if c.messages.is_empty() { 0 } else { c.messages[0].dropped } }
+
+/// A DATAGRAM frame of `size` bytes with everything (RFC 9221 section 3).
+priv fn take_message(mut c: Connection, data: [u8], size: u64) fails { TransportError } {
+    if c.messages.is_empty() || size > message_frame_limit(c.messages[0].limit) { fail .ProtocolViolation }
+    while !has_message_room(c.messages[0].arrived, c.messages[0].limit, data.len()) {
+        let len = first_message_len(c.messages[0].arrived) ?? return
+        drop_first_message(mut c.messages[0].arrived, len)
+        c.messages[0].dropped += 1
+    }
+    push_message(mut c.messages[0].arrived, data)
+    if c.messages[0].readable_at is .None { c.messages[0].readable_at = .Some(push_event(mut c.events, .MessagesReadable)) }
+}
+
+/// Adds messages and the frames about streams, as far as they fit in `room` bytes.
+priv fn fill_data(mut c: Connection, room: u64) fails { Unencodable } {
+    if !has_message_to_send(c) { return fill_stream_frames(mut c, room)? }
+    let has_streams = has_stream_frames(c.streams)
+    if has_streams && c.messages[0].is_streams_turn {
+        c.messages[0].is_streams_turn = false
+        fill_stream_frames(mut c, room)?
+        // Nothing can follow a frame without a length.
+        if c.tail is .None { let _ = fill_messages(mut c, room)? }
+    } else {
+        let before = c.work.frames.len()
+        let is_over = fill_messages(mut c, room)?
+        c.messages[0].is_streams_turn = has_streams && c.work.frames.len() > before
+        if !is_over { fill_stream_frames(mut c, room)? }
+    }
+    // Other packets left too little of the datagram for the message, which waits for the next. But this packet has to
+    // end the datagram.
+    if c.work.frames.is_empty() && c.tail is .None && c.work.writer.open_at is .Some(_) { c.work.frames.push_byte(0x01) }
+}
+
+/// Adds the messages that fit. Returns whether nothing may follow the last.
+priv fn fill_messages(mut c: Connection, room: u64) -> bool fails { Unencodable } {
+    let max = c.max_message() ?? return false
+    let peer_limit = c.messages[0].peer_limit
+    let before = c.work.frames.len()
+    let has_room = false
+    let is_over = false
+    while !is_over && first_message_len(c.messages[0].leaving) is .Some(len) {
+        if len > max {
+            drop_first_message(mut c.messages[0].leaving, len)
+            c.messages[0].dropped += 1
+            has_room = true
+            continue
+        }
+        let left = room - c.work.frames.len()
+        if 1 + len > left { break }
+        // Its length may be one too many for the packet or the peer.
+        let size = 1 + varint_field_len(len) + len
+        is_over = size > left || size > peer_limit
+        write_message_header(mut c.work.frames, len, is_over)?
+        take_first_message(mut c.messages[0].leaving, len, mut c.work.frames)
+        has_room = true
+    }
+    if c.work.frames.len() > before { c.work.sent_frames.push(.Messages) }
+    if has_room && c.messages[0].wants_room {
+        c.messages[0].wants_room = false
+        c.messages[0].writable_at = .Some(push_event(mut c.events, .MessagesWritable))
+    }
+    is_over
+}

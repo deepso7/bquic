@@ -12,6 +12,7 @@ pub enum BadLimit {
     BidiStreams
     UniStreams
     SendBuffer
+    MessageBuffer
     MaxConnections
     MaxHandshakes
     MaxHandshakesPerAddress
@@ -29,6 +30,7 @@ impl std.Show for BadLimit {
             .BidiStreams => s.push("limits.bidi_streams must be at most $MAX_OPEN_STREAMS")
             .UniStreams => s.push("limits.uni_streams must be at most $MAX_OPEN_STREAMS")
             .SendBuffer => s.push("limits.send_buffer must be at least 1")
+            .MessageBuffer => s.push("limits.message_buffer must be less than 2^62")
             .MaxConnections => s.push("max_connections must be at least 1")
             .MaxHandshakes => s.push("max_handshakes must be at least 1")
             .MaxHandshakesPerAddress => s.push("max_handshakes_per_address must be at least 1")
@@ -50,6 +52,7 @@ priv fn own_parameters(limits: Limits, idle_timeout: std.time.Duration) -> bquic
     if limits.uni_streams > MAX_OPEN_STREAMS { fail .UniStreams }
     // It could still grow, but not once a server has no `max_growth` left. Then nothing could be written.
     if limits.send_buffer == 0 { fail .SendBuffer }
+    if limits.message_buffer > MAX_VARINT { fail .MessageBuffer }
     bquic.tls.TransportParameters {
         max_idle_timeout_ms: idle_ms.to_u64(),
         initial_max_data: limits.connection_window,
@@ -58,6 +61,7 @@ priv fn own_parameters(limits: Limits, idle_timeout: std.time.Duration) -> bquic
         initial_max_stream_data_uni: limits.stream_window,
         initial_max_streams_bidi: limits.bidi_streams,
         initial_max_streams_uni: limits.uni_streams,
+        max_datagram_frame_size: message_frame_limit(limits.message_buffer),
         initial_source_connection_id: connection_id(b""),
     }
 }

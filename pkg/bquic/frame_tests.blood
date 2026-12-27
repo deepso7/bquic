@@ -31,6 +31,8 @@ priv fn golden_frames() -> Vec<(Vec<u8>, Frame)> {
         (b"\x1c\x0a\x06\x02no", .Close { error: .ProtocolViolation, frame_type: 6, reason: Chunk { at: 4, len: 2 } }),
         (b"\x1d\x0a\x02no", .ApplicationClose { code: 10, reason: Chunk { at: 3, len: 2 } }),
         (b"\x1e", .HandshakeDone),
+        (b"\x31\x02hi", .Message { data: Chunk { at: 2, len: 2 } }),
+        (b"\x31\x00", .Message { data: Chunk { at: 2, len: 0 } }),
     ]
 }
 
@@ -57,7 +59,7 @@ priv fn varints(frame_type: u8, fields: [u64]) -> std.bytes.Bytes needs { std.te
     out
 }
 
-test "every frame reads and writes as RFC 9000 section 19 lays it out" {
+test "every frame reads and writes as RFC 9000 section 19 and RFC 9221 section 4 lay it out" {
     for (wire, frame) in golden_frames() {
         let at: u64 = 0
         assert next_frame(wire, mut at, .OneRtt)? == .Some(frame)
@@ -88,6 +90,17 @@ test "a STREAM frame without a length runs to the end of the payload" {
     assert out.view_of().eq(b"\x0d\x04\x07")
 }
 
+test "a DATAGRAM frame without a length runs to the end of the payload" {
+    for (payload, len) in [(b"\x01\x30hello"[..], 5u64), (b"\x01\x30"[..], 0)] {
+        let at: u64 = 1
+        assert next_frame(payload, mut at, .OneRtt)? == .Some(.Message { data: Chunk { at: 2, len } }) && at == 2 + len
+    }
+    let out = std.bytes.Bytes.new()
+    write_message_header(mut out, 5, true)?
+    write_message_header(mut out, 64, false)?
+    assert out.view_of().eq(b"\x30\x31\x40\x40")
+}
+
 test "a payload must hold a frame" {
     let at: u64 = 0
     assert (try next_frame(b"", mut at, .OneRtt)) == .Err(FrameError { error: .ProtocolViolation, frame_type: 0 })
@@ -103,8 +116,11 @@ test "a run of padding is one frame and stops at the next" {
 }
 
 test "unknown and overlong frame types are refused, and the position stays put" {
-    let cases: [([u8], TransportError, u64); 5] = [
+    let cases: [([u8], TransportError, u64); 8] = [
         (b"\x01\x1f"[..], .FrameEncodingError, 0x1f),
+        (b"\x01\x2f"[..], .FrameEncodingError, 0x2f),
+        (b"\x01\x32"[..], .FrameEncodingError, 0x32),
+        (b"\x01\x40\x31"[..], .ProtocolViolation, 0x31),
         (b"\x01\x40\x40"[..], .FrameEncodingError, 0x40),
         (b"\x01\x40\x01"[..], .ProtocolViolation, 0x01),
         (b"\x01\xc0\x00\x00\x00\x00\x00\x00\x00"[..], .ProtocolViolation, 0x00),
@@ -117,10 +133,12 @@ test "unknown and overlong frame types are refused, and the position stays put" 
     }
 }
 
-test "each packet kind carries only the frames RFC 9000 table 3 allows" {
+test "each packet kind carries only the frames RFC 9000 table 3 allows, and messages come with early data at the soonest" {
     let handshake: Vec<u64> = [0x00, 0x01, 0x02, 0x03, 0x06, 0x1c]
     let not_zero_rtt: Vec<u64> = [0x02, 0x03, 0x06, 0x07, 0x19, 0x1b, 0x1e]
-    for t in 0..0x1f {
+    for i in 0..0x21 {
+        // RFC 9221 section 4 adds the last two.
+        let t = if i < 0x1f { i } else { i + 0x11 }
         // Everything after the type is missing, so an allowed frame fails differently or is fine.
         let payload: [u8; 1] = [t.to_u8()]
         for (kind, allowed) in [
@@ -259,7 +277,7 @@ priv fn draw_frame(mut t: std.Tape) -> Frame {
     let offset = a % (MAX_VARINT - 100)
     let bytes8: [u8; 8] = [0; 8]
     for i in 0..8 { bytes8[i] = t.draw<u8>() }
-    match t.pick(19) {
+    match t.pick(20) {
         0 => .Ping
         1 => .ResetStream { stream, code: a, final_size: b }
         2 => .StopSending { stream, code: a }
@@ -282,6 +300,7 @@ priv fn draw_frame(mut t: std.Tape) -> Frame {
         15 => .PathResponse { data: bytes8 }
         16 => .Close { error: TransportError.from_code(a), frame_type: b, reason: data }
         17 => .ApplicationClose { code: a, reason: data }
+        18 => .Message { data }
         _ => .HandshakeDone
     }
 }
@@ -292,6 +311,7 @@ priv fn detach(f: Frame, source: [u8], mut out: std.bytes.Bytes) -> Frame {
     let c = match f {
         .Crypto { data, .. } | .Stream { data, .. } => data
         .NewToken(token) => token
+        .Message(data) => data
         .Close { reason, .. } | .ApplicationClose { reason, .. } => reason
         _ => return f
     }
@@ -301,6 +321,7 @@ priv fn detach(f: Frame, source: [u8], mut out: std.bytes.Bytes) -> Frame {
         .Crypto { offset, .. } => .Crypto { offset, data: moved }
         .Stream { stream, offset, fin, .. } => .Stream { stream, offset, data: moved, fin }
         .NewToken(_) => .NewToken { token: moved }
+        .Message(_) => .Message { data: moved }
         .Close { error, frame_type, .. } => .Close { error, frame_type, reason: moved }
         .ApplicationClose { code, .. } => .ApplicationClose { code, reason: moved }
         _ => f
@@ -366,7 +387,7 @@ test "random payloads never trap, and what they parse to stays inside them" {
         let payload = std.bytes.Bytes.new()
         for _ in 0..t.uint_span(1, 4) {
             // Most random bytes aren't frame types.
-            payload.push_byte(t.pick(0x20).to_u8())
+            payload.push_byte([t.pick(0x20), 0x30, 0x31][t.pick(17) / 15].to_u8())
             for _ in 0..t.pick(5) {
                 // Mostly plausible fields, with the largest varint among them.
                 let value = if t.pick(4) == 0 { MAX_VARINT } else { t.pick(30) }

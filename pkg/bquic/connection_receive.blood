@@ -208,12 +208,13 @@ priv fn take_frames(mut c: Connection, payload: [u8], kind: PacketKind, space: S
         let .Some(frame) = next_frame(payload, mut next, kind)? else { break }
         if !(frame is .Padding(_) | .Ack { .. }) { eliciting = true }
         // The type is one byte: `next_frame` checks that.
-        take_frame(mut c, payload, frame, payload[start].to_u64(), space, at)?
+        take_frame(mut c, payload, frame, payload[start].to_u64(), next - start, space, at)?
     }
     eliciting
 }
 
-priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u64, space: Space, at: std.time.Instant)
+/// `size` is how many bytes the frame has.
+priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u64, size: u64, space: Space, at: std.time.Instant)
     fails { FrameError, bquic.tls.HandshakeError } {
     match frame {
         .Padding(_) | .Ping => {}
@@ -240,6 +241,7 @@ priv fn take_frame(mut c: Connection, payload: [u8], frame: Frame, frame_type: u
         .Stream { .. } | .ResetStream { .. } | .StopSending { .. } | .MaxStreamData { .. } | .StreamDataBlocked { .. } => {
             take_stream_frame(mut c, payload, frame) catch { error => fail FrameError { error, frame_type } }
         }
+        .Message(data) => take_message(mut c, chunk_bytes(payload, data), size) catch { error => fail FrameError { error, frame_type } }
         .NewConnectionId { sequence, retire_prior_to, id, reset_token } => {
             add_peer_id(mut c.peer_ids, PeerId { sequence, id, reset_token: .Some(reset_token) }, retire_prior_to) catch {
                 error => fail FrameError { error, frame_type }

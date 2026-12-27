@@ -1,6 +1,7 @@
 /// Usage: `server ADDRESS CERT.PEM KEY.PEM [update] [retry]`, such as `server 127.0.0.1:4433 cert.pem key.pem`.
 ///
-/// Serves the tasks of `interop/client` on the streams of each connection, and says how connections end.
+/// Serves the tasks of `interop/client` on the streams of each connection, sends its messages back, and says how
+/// connections end.
 /// With `update` it changes to new keys as soon as a client is connected, and with `retry` it has every client come
 /// back with a token. It starts by saying what the system granted to its socket.
 namespace bquic_interop_server
@@ -54,10 +55,11 @@ priv fn serve(address: str, chain: str, key: str, updates: bool, retry: bquic.Re
     fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
     let at = std.sys.SocketAddr.parse(address)?
     let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
-    let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["echo"], retry })?
+    let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["echo"], retry, limits: .{ message_buffer: 100_000 } })?
     defer server.close()
     std.sys.Stdio.write_out("${server.tuning()}\n")?
     std.sys.Stdio.write_out("listening\n")?
+    let message = std.bytes.Bytes.new()
     let jobs: Map<bquic.io.Stream, Job> = Map.new()
     while server.next()? is .Some(e) {
         match e {
@@ -73,6 +75,13 @@ priv fn serve(address: str, chain: str, key: str, updates: bool, retry: bquic.Re
                     true
                 } }
                 if !done { jobs.insert(s, move job) }
+            }
+            .MessagesReadable(c) => {
+                while server.read_message(c, mut message) is .Some(_) {
+                    // If there is no room, or the client has just left, it is lost.
+                    let _ = server.send_message(c, message) ?? false
+                    message.clear()
+                }
             }
             .Closed { connection, cause } => {
                 jobs.retain { s, _ => s.connection() != .Some(connection) }

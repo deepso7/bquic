@@ -125,6 +125,9 @@ priv const RETRY_ID: [u8; 7] = b"retry-1"
 priv linear struct TestServer {
     pub script: ServerScript
     pub faults: Vec<str> = []
+    /// What came in DATAGRAM frames, and the length of the longest such frame.
+    priv messages: Vec<Vec<u8>> = []
+    priv longest_message: u64 = 0
     /// Every frame of the client's but PADDING, ACK and CRYPTO.
     pub frames: Vec<SeenFrame> = []
     pub confirmed: bool = false
@@ -351,9 +354,17 @@ priv fn server_frames_in(mut s: TestServer, payload: [u8], kind: PacketKind, spa
     let i = space_index(space)
     let at: u64 = 0
     let eliciting = false
+    let start: u64 = 0
     while next_frame(payload, mut at, kind)? is .Some(frame) {
+        let size = at - start
+        start = at
         match frame {
             .Padding(_) => {}
+            .Message { data } => {
+                eliciting = true
+                s.messages.push(chunk_bytes(payload, data).to_vec())
+                s.longest_message = std.num.max<u64>(s.longest_message, size)
+            }
             .Ack { largest, delay, ranges, .. } => {
                 ack_received(mut s.recovery, space, payload, largest, delay, ranges, now)?
                 apply_server_results(mut s, i)

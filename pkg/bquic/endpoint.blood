@@ -355,6 +355,9 @@ pub fn Endpoint.event(mut e: Endpoint) -> Option<(ConnId, Event)> {
     .None
 }
 
+/// Whether `event` may have something to return. That can also come of `transmit`: see `Connection.has_events`.
+pub fn Endpoint.has_events(e: Endpoint) -> bool { queue_len(e.speaking) > 0 }
+
 /// Has `f` do something with a connection. `.None` if it is gone.
 ///
 /// `f` is for streams, `disconnect`, `ping` and what else an application does. It must leave `receive`, `transmit`,

@@ -19,7 +19,7 @@ import tempfile
 import aioquic
 from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import ConnectionTerminated, HandshakeCompleted, PingAcknowledged, StreamDataReceived
+from aioquic.quic.events import ConnectionTerminated, DatagramFrameReceived, HandshakeCompleted, PingAcknowledged, StreamDataReceived
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -207,7 +207,7 @@ async def check_own_server(name, client, folder, port, server, mode=(), updates=
 
 
 def describe(mode):
-    names = {"update": ", the client updates keys", "follow": ", the server updates keys", "echo": ", an echo", "resume": ", resumed", "transfer": "", "example": ""}
+    names = {"update": ", the client updates keys", "follow": ", the server updates keys", "echo": ", an echo", "messages": ", messages", "resume": ", resumed", "transfer": "", "example": ""}
     return names[mode[0]] if mode else ""
 
 
@@ -219,6 +219,8 @@ async def check_aioquic(client, folder, port, retry=False, mode=(), example=None
             if isinstance(event, StreamDataReceived):
                 self.streams = getattr(self, "streams", None) or Streams(self._quic)
                 return self.streams.take(event)
+            if isinstance(event, DatagramFrameReceived):
+                return self._quic.send_datagram_frame(event.data)
             log.append(event)
             if isinstance(event, HandshakeCompleted):
                 self._quic.send_ping(1)
@@ -228,7 +230,7 @@ async def check_aioquic(client, folder, port, retry=False, mode=(), example=None
 
     tickets = {}
     keep = lambda ticket: tickets.__setitem__(ticket.ticket, ticket)
-    configuration = QuicConfiguration(is_client=False, alpn_protocols=["echo"])
+    configuration = QuicConfiguration(is_client=False, alpn_protocols=["echo"], max_datagram_frame_size=65536)
     configuration.load_cert_chain(folder / "cert.pem", folder / "key.pem")
     server = await serve("127.0.0.1", port, configuration=configuration, create_protocol=Protocol, retry=retry, session_ticket_fetcher=tickets.get, session_ticket_handler=keep)
     closes = lambda: sum(isinstance(e, ConnectionTerminated) and (e.error_code, e.reason_phrase) == (0, "done") for e in log)
@@ -325,6 +327,7 @@ async def main():
             "aioquic-resume": aioquic_with(mode=["resume"]),
             "aioquic-resume-retry": aioquic_with(mode=["resume"], retry=True),
             "aioquic-echo": aioquic_with(mode=["echo", "20000"]),
+            "aioquic-messages": aioquic_with(mode=["messages", "40"]),
             "aioquic-transfer": aioquic_with(mode=["transfer"]),
             "ngtcp2": ngtcp2_with(),
             "ngtcp2-update": ngtcp2_with(mode=["update"]),
@@ -362,6 +365,8 @@ async def main():
                     f"to-us-{key}-echo": own_with(name, client, mode=["echo", "20000"]),
                     f"to-us-{key}-transfer": own_with(name, client, mode=["transfer"], both=both),
                 }
+                if key in ("bquic", "aioquic"):
+                    checks[f"to-us-{key}-messages"] = own_with(name, client, mode=["messages", "40"])
             # `pkg/quic` has no way to.
             del checks["to-us-ngtcp2-resume"]
             if args.example and args.example_server:

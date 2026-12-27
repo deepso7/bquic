@@ -415,7 +415,7 @@ priv fn app_takes(mut a: App, mut c: Connection, e: Event) -> bool {
             }
             true
         }
-        .Closed(_) => false
+        .Closed(_) | .MessagesReadable | .MessagesWritable => false
     }
 }
 

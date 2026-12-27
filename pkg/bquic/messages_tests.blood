@@ -1,0 +1,539 @@
+/// Messages between our client and our server over a simulated network, and against the scripted server.
+namespace bquic
+
+priv const WITH_MESSAGES: Limits = Limits { message_buffer: 100_000 }
+
+/// A client and a server with these limits, connected and quiet.
+priv fn message_net(client: Limits, server: Limits) -> TestNet
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
+    let n = new_net(ServerConfig { limits: server, ..test_server_config()? })?
+    join(mut n, App {}, client, 0) catch { error => {
+        wipe_net(move n)
+        fail error
+    } }
+    assert run_net(mut no_chance(), mut n, 3000) == []
+    pass_time(mut n, 100)
+    n
+}
+
+/// Message number `i`. The number is in its first four bytes, if it has as many.
+priv fn numbered(i: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..len { out.push(if k < 4 { (i >> (8 * k)).to_u8() } else { stream_byte(i * 7 + k) }) }
+    out
+}
+
+priv fn number_of(bytes: [u8]) -> u64 { std.bytes.load_u32_le(bytes, 0).to_u64() }
+
+priv fn read_all_messages(mut c: Connection) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let buf = std.bytes.Bytes.new()
+    while c.read_message(mut buf) is .Some(len) {
+        if len != buf.len() { return [] }
+        out.push(buf.view_of().to_vec())
+        buf.clear()
+    }
+    out
+}
+
+priv fn host_messages(mut n: TestNet) -> Vec<Vec<u8>> { n.server.with(n.host.connected[0]) { mut c => read_all_messages(mut c) } ?? [] }
+
+/// What sending fails with, or `.None` if it doesn't.
+priv fn too_large(mut c: Connection, len: u64) -> Option<MessageTooLarge> {
+    c.send_message(numbered(0, len)) catch {
+        MessageTooLarge { max } => return .Some(MessageTooLarge { max })
+        Closed { .. } => false
+    }
+    .None
+}
+
+/// The scripted server lets the client send frames of `theirs` bytes, and the client has a buffer of `buffer`.
+priv fn message_pair(buffer: u64, theirs: u64) -> Pair needs { std.test.Asserts } fails { NotFound, bquic.tls.PlanFailed, BadClientConfig } {
+    let client = limited_client(1_000_000, Limits { message_buffer: buffer })?
+    errdefer client.wipe()
+    let script = stream_server(1_000_000, 1_000_000, 10)
+    script.plan.parameters.max_datagram_frame_size = theirs
+    let server = new_server(script)
+    errdefer wipe_server(move server)
+    let .Some(done) = run_network(mut no_chance(), mut client, mut server, Weather {}, 0) else { fail NotFound {} }
+    assert done.confirmed && done.events == [.Connected]
+    Pair { client, server }
+}
+
+test "messages go both ways, whole and in order, also empty ones" {
+    let n = message_net(WITH_MESSAGES, WITH_MESSAGES)?
+    defer wipe_net(move n)
+    let sent = [numbered(1, 100), [], numbered(2, 1170), numbered(3, 1), numbered(4, 63), numbered(5, 64)]
+    for m in sent {
+        assert n.guests[0].c.send_message(m)?
+        assert (n.server.with(n.host.connected[0]) { mut c => c.send_message(m) ?? false }) == .Some(true)
+    }
+    pass_time(mut n, 100)
+    assert host_messages(mut n) == sent && read_all_messages(mut n.guests[0].c) == sent
+    // Once for all that came in one datagram.
+    assert n.guests[0].events.contains(.MessagesReadable) && n.guests[0].c.stats().messages_dropped == 0
+    assert host_messages(mut n) == [] && n.faults == []
+}
+
+test "messages are off unless both sides have them on" {
+    for (client, server) in [(Limits {}, WITH_MESSAGES), (WITH_MESSAGES, Limits {}), (Limits {}, Limits {})] {
+        let n = message_net(client, server)?
+        defer wipe_net(move n)
+        assert n.guests[0].c.max_message() is .None && host_side(n, 0).max_message() is .None
+        assert too_large(mut n.guests[0].c, 0) == .Some(MessageTooLarge { max: .None })
+        assert read_all_messages(mut n.guests[0].c) == [] && n.guests[0].c.stats().messages_dropped == 0
+    }
+}
+
+test "none can be sent before the handshake is complete or after the end" {
+    let c = limited_client(30_000, WITH_MESSAGES)?
+    defer c.wipe()
+    assert c.max_message() is .None && too_large(mut c, 1) == .Some(MessageTooLarge { max: .None })
+    let p = message_pair(5000, 5000)?
+    defer wipe_pair(move p)
+    tell(mut p, 1000, b"\x31\x02hi")?
+    p.client.disconnect(0, "", at_ms(1000))
+    assert p.client.max_message() is .None
+    let closed = false
+    p.client.send_message(b"x") catch {
+        MessageTooLarge { .. } => false
+        Closed { .. } => {
+            closed = true
+            false
+        }
+    }
+    assert closed
+    // What had come can still be read.
+    assert read_all_messages(mut p.client) == [b"hi".to_vec()]
+}
+
+test "a message is a violation if we never offered to take any" {
+    assert reaction(b"\x31\x01x")? == .Some(.ProtocolViolation)
+    assert reaction(b"\x31\x00")? == .Some(.ProtocolViolation)
+    assert reaction(b"\x30")? == .Some(.ProtocolViolation)
+}
+
+/// A DATAGRAM frame of `size` bytes in all, with or without its length.
+priv fn message_frame(size: u64, has_length: bool) -> std.bytes.Bytes needs { std.test.Asserts } {
+    let out = std.bytes.Bytes.new()
+    if has_length {
+        out.push_byte(0x31)
+        assert (try encode_varint(size - 3, mut out)).is_ok() && out.len() == 3
+    } else {
+        out.push_byte(0x30)
+    }
+    out.resize(size, 7)
+    out
+}
+
+test "a frame may have as many bytes as we offered and no more, counting its type and length" {
+    for has_length in [true, false] {
+        for (size, ok) in [(1000u64, true), (1001, false)] {
+            let p = message_pair(1000, 0)?
+            defer wipe_pair(move p)
+            tell(mut p, 1000, message_frame(size, has_length))?
+            let events = all_events(mut p.client)
+            if ok {
+                assert events == [.MessagesReadable] && read_all_messages(mut p.client) == [Vec.filled(if has_length { 997 } else { 999 }, 7u8)]
+            } else {
+                assert events == [.Closed(.Transport { error: .ProtocolViolation, reason: "", by_peer: false })]
+            }
+        }
+    }
+}
+
+/// The messages that reach the scripted server now, and how long each frame is.
+priv fn heard_messages(mut p: Pair) -> Vec<Vec<u8>> fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed } {
+    p.server.messages.clear()
+    pass_on(mut p.client, mut p.server, 1000)?
+    p.server.messages.clone()
+}
+
+test "no frame is longer than the peer takes, down to one byte" {
+    for (theirs, max) in [(1u64, 0u64), (2, 1), (3, 2), (64, 63), (65, 64), (66, 65), (67, 66), (1171, 1170), (1172, 1170), (65_535, 1170), (MAX_VARINT, 1170)] {
+        let p = message_pair(5000, theirs)?
+        defer wipe_pair(move p)
+        assert p.client.max_message() == .Some(max)
+        assert too_large(mut p.client, max + 1) == .Some(MessageTooLarge { max: .Some(max) })
+        // Something else in the same packet takes room.
+        assert p.client.send_message(numbered(1, max))? && p.client.send_message([])? && p.client.send_message(numbered(2, max))?
+        p.client.ping()
+        assert heard_messages(mut p)? == [numbered(1, max), [], numbered(2, max)]
+        assert p.server.faults == [] && p.server.longest_message <= theirs
+    }
+}
+
+test "the buffer also limits what is sent" {
+    let p = message_pair(500, 5000)?
+    defer wipe_pair(move p)
+    assert p.client.max_message() == .Some(499)
+    assert p.client.send_message(numbered(1, 499))? && !p.client.send_message(numbered(2, 2))? && p.client.send_message(numbered(3, 1))?
+    assert !p.client.send_message(numbered(4, 1))? && p.client.send_message([])?
+    assert heard_messages(mut p)? == [numbered(1, 499), numbered(3, 1), []]
+}
+
+test "when too many arrive the oldest go, by bytes or by number" {
+    for (len, count, kept) in [(1000u64, 150u64, 100u64), (4, 3000, MAX_MESSAGES), (4, MAX_MESSAGES, MAX_MESSAGES)] {
+        let p = message_pair(100_000, 0)?
+        defer wipe_pair(move p)
+        for i in 0..count {
+            let out = std.bytes.Bytes.new()
+            write_message_header(mut out, len, false)?
+            out.push_bytes(numbered(i, len))
+            tell(mut p, 1000, out)?
+        }
+        assert p.client.stats().messages_dropped == count - kept && p.client.messages[0].arrived.data.bytes.len() <= 131_072
+        let got = read_all_messages(mut p.client)
+        assert got.len() == kept
+        for i in 0..kept { assert got[i] == numbered(count - kept + i, len) }
+        // There is nothing left to tell.
+        assert all_events(mut p.client) == []
+        tell(mut p, 1000, b"\x31\x02hi")?
+        assert all_events(mut p.client) == [.MessagesReadable]
+        tell(mut p, 1000, b"\x31\x02ho")?
+        assert all_events(mut p.client) == [.MessagesReadable] && read_all_messages(mut p.client).len() == 2
+    }
+}
+
+test "a full queue refuses a message, and says once when there is room" {
+    for (len, most) in [(1000u64, 20u64), (3, MAX_MESSAGES)] {
+        let p = message_pair(20_000, 5000)?
+        defer wipe_pair(move p)
+        for i in 0..most { assert p.client.send_message(numbered(i, len))? }
+        assert !p.client.send_message(numbered(most, len))? && !p.client.send_message(numbered(most, len))?
+        assert !p.client.has_events()
+        let batch = Batch.new()
+        assert p.client.transmit(mut batch, at_ms(1000))
+        // Before anything has arrived, or the application would wait for nothing.
+        assert p.client.has_events() && queued_events(p.client) == [.MessagesWritable]
+        while p.client.send_message(numbered(0, len))? {}
+        assert !p.client.has_events()
+        p.client.sent(mut batch, batch.items.len(), at_ms(1000))
+        p.client.transmit(mut batch, at_ms(1001))
+        assert all_events(mut p.client).len() <= 1
+        // One that wasn't refused has no event.
+        acknowledge_all(mut p)?
+        assert all_events(mut p.client).len() <= 1
+    }
+}
+
+test "messages wait for the congestion window and count towards it" {
+    let p = message_pair(100_000, 5000)?
+    defer wipe_pair(move p)
+    while p.client.send_message(numbered(0, 1000))? {}
+    let batch = Batch.new()
+    let sent: u64 = 0
+    for ms in 0..30 {
+        while p.client.transmit(mut batch, at_ms(1000 + ms)) {
+            sent += batch.items.len()
+            p.client.sent(mut batch, batch.items.len(), at_ms(1000 + ms))
+        }
+    }
+    let stats = p.client.stats()
+    assert sent > 5 && stats.in_flight <= p.client.recovery.window.size && stats.in_flight > sent * 1000
+    assert has_message_to_send(p.client)
+}
+
+test "messages in flight count, even while the window is far too small for them" {
+    let p = message_pair(100_000, 5000)?
+    defer wipe_pair(move p)
+    let batch = Batch.new()
+    for i in 0..8 { assert p.client.send_message(numbered(i, 1000))? }
+    while p.client.transmit(mut batch, at_ms(1000)) { p.client.sent(mut batch, batch.items.len(), at_ms(1000)) }
+    let before = p.client.stats().in_flight
+    p.client.recovery.window.size = 2400
+    // One datagram may go out at the start of a recovery period, whatever the window.
+    p.client.recovery.is_recovering = true
+    assert before > 4800 && p.client.send_message(numbered(8, 1000))?
+    assert p.client.transmit(mut batch, at_ms(1100)) && p.client.stats().in_flight > before + 1000
+}
+
+test "lost messages stay lost, and streams beside them are whole" {
+    let n = message_net(WITH_MESSAGES, WITH_MESSAGES)?
+    defer wipe_net(move n)
+    n.weather = Weather { drop: 20, jitter_ms: 10 }
+    let t = no_chance()
+    let got: Vec<u64> = []
+    let sent: u64 = 0
+    let data = flow_bytes(Stream { id: 2 }, 0, 100_000)
+    let s = n.guests[0].c.open(.Uni)?
+    assert n.guests[0].c.write(s, data)? == 100_000
+    n.guests[0].c.finish(s)
+    for round in 0..20_000 {
+        if sent < 400 && n.guests[0].c.send_message(numbered(sent, 600))? { sent += 1 }
+        step(mut t, mut n)
+        for m in host_messages(mut n) {
+            assert m == numbered(number_of(m), 600)
+            got.push(number_of(m))
+        }
+        if sent == 400 && n.guests[0].c.is_all_delivered() && n.guests[0].c.stats().in_flight == 0 { break }
+    }
+    assert n.guests[0].c.is_all_delivered() && n.faults == [] && n.host.faults == []
+    got.sort()
+    for i in 1..got.len() { assert got[i - 1] != got[i] }
+    assert got.len() > 250 && got.len() < 390 && n.guests[0].c.stats().messages_dropped == 0
+}
+
+test "messages go out between the datagrams of a long transfer, not after them" {
+    let p = message_pair(100_000, 5000)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    p.client.write(s, Vec.filled(500_000, 1u8))?
+    // Full datagrams of one stream are on their way.
+    let batch = Batch.new()
+    for ms in 0..3 {
+        p.client.transmit(mut batch, at_ms(1000 + ms))
+        p.client.sent(mut batch, batch.items.len(), at_ms(1000 + ms))
+        acknowledge_all(mut p)?
+    }
+    for i in 0..4 { assert p.client.send_message(numbered(i, 1000))? }
+    p.client.transmit(mut batch, at_ms(1100))
+    assert batch.items.len() > 8
+    for d in 0..8 { server_receive(mut p.server, datagram_bytes(batch, d), at_ms(1100))? }
+    assert p.server.messages == [numbered(0, 1000), numbered(1, 1000), numbered(2, 1000), numbered(3, 1000)]
+}
+
+/// How many bytes of a stream and of messages arrive in `ms` while both have all they want to send.
+priv fn shared_path(message_len: u64, ms: u64) -> (u64, u64)
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig, StreamLimit, StreamStopped, MessageTooLarge, Closed } {
+    let n = message_net(WITH_MESSAGES, WITH_MESSAGES)?
+    defer wipe_net(move n)
+    // So that the window stays small, and there is always more to send.
+    let t = no_chance()
+    n.weather = Weather { drop: 2 }
+    let s = n.guests[0].c.open(.Uni)?
+    let bytes: u64 = 0
+    let until = n.ms + ms
+    let data = Vec.filled(200_000, 1u8)
+    while n.ms < until {
+        n.guests[0].c.write(s, data)?
+        while n.guests[0].c.send_message(numbered(1, message_len))? {}
+        step(mut t, mut n)
+        for m in host_messages(mut n) { bytes += m.len() }
+    }
+    assert n.faults == []
+    (host_side(n, 0).streams.received, bytes)
+}
+
+test "streams and messages share the path evenly" {
+    for len in [1100u64, 400, 50] {
+        let (stream, messages) = shared_path(len, 5000)?
+        assert stream > 200_000 && messages > 200_000 && messages < 2 * stream && stream < 2 * messages
+    }
+}
+
+test "messages alone make datagrams grow, if larger ones are of use" {
+    for (len, size) in [(1170u64, 1452u64), (1300, 1452), (200, 1200)] {
+        let n = message_net(WITH_MESSAGES, WITH_MESSAGES)?
+        defer wipe_net(move n)
+        let largest: u64 = 0
+        for _ in 0..200 {
+            // What doesn't fit yet is refused, and something small goes instead.
+            if too_large(mut n.guests[0].c, len) is .Some(_) { assert n.guests[0].c.send_message(b"small")? }
+            pass_time(mut n, 10)
+            for m in host_messages(mut n) { largest = std.num.max<u64>(largest, m.len()) }
+        }
+        assert n.guests[0].c.stats().datagram_size == size && largest == len
+        assert n.guests[0].c.max_message() == .Some(size - 30)
+    }
+}
+
+test "messages that no longer fit are dropped, and others go on" {
+    let n = message_net(WITH_MESSAGES, WITH_MESSAGES)?
+    defer wipe_net(move n)
+    set_datagram(mut n.guests[0].c.recovery, 1452)
+    assert n.guests[0].c.send_message(numbered(1, 1422))? && n.guests[0].c.send_message(numbered(2, 1170))?
+    assert n.guests[0].c.send_message(numbered(3, 1171))? && n.guests[0].c.send_message(numbered(4, 9))?
+    set_datagram(mut n.guests[0].c.recovery, 1200)
+    assert n.guests[0].c.max_message() == .Some(1170)
+    pass_time(mut n, 100)
+    assert host_messages(mut n) == [numbered(2, 1170), numbered(4, 9)] && n.guests[0].c.stats().messages_dropped == 2
+}
+
+test "a path that shrinks makes messages smaller" {
+    let n = message_net(WITH_MESSAGES, WITH_MESSAGES)?
+    defer wipe_net(move n)
+    set_datagram(mut n.guests[0].c.recovery, 1452)
+    n.weather.limit = 1300
+    let got: u64 = 0
+    for i in 0..300 {
+        let max = n.guests[0].c.max_message() ?? 0
+        assert n.guests[0].c.send_message(numbered(i, max))?
+        pass_time(mut n, 10)
+        got += host_messages(mut n).len()
+    }
+    assert n.guests[0].c.max_message() is .Some(max) && max < 1270 && got > 200
+}
+
+test "large messages can go with the end of the handshake" {
+    let n = new_net(ServerConfig { limits: WITH_MESSAGES, ..test_server_config()? })?
+    defer wipe_net(move n)
+    join(mut n, App {}, WITH_MESSAGES, 0)?
+    let t = no_chance()
+    while !n.guests[0].c.connected { step(mut t, mut n) }
+    // The first shares its datagram with the client's Finished, and the other doesn't fit there.
+    assert n.guests[0].c.send_message(numbered(1, 500))? && n.guests[0].c.send_message(numbered(2, 1170))?
+    let batch = Batch.new()
+    assert n.guests[0].c.transmit(mut batch, at_ms(n.ms)) && n.guests[0].c.work.writer.open_at is .None
+    for d in 0..batch.items.len() { fly(mut t, mut n, 0, true, client_address(0), datagram_bytes(batch, d)) }
+    n.guests[0].c.sent(mut batch, batch.items.len(), at_ms(n.ms))
+    pass_time(mut n, 200)
+    assert host_messages(mut n) == [numbered(1, 500), numbered(2, 1170)] && n.faults == []
+}
+
+test "a message that has to wait for the next datagram leaves none open" {
+    let n = new_net(ServerConfig { limits: WITH_MESSAGES, ..test_server_config()? })?
+    defer wipe_net(move n)
+    join(mut n, App {}, WITH_MESSAGES, 0)?
+    let t = no_chance()
+    while !n.guests[0].c.connected { step(mut t, mut n) }
+    assert n.guests[0].c.send_message(numbered(1, 1170))?
+    let batch = Batch.new()
+    assert n.guests[0].c.transmit(mut batch, at_ms(n.ms))
+    assert batch.items.len() >= 2 && n.guests[0].c.work.writer.open_at is .None && !n.guests[0].c.recovery.datagram_open
+    for d in 0..batch.items.len() { fly(mut t, mut n, 0, true, client_address(0), datagram_bytes(batch, d)) }
+    n.guests[0].c.sent(mut batch, batch.items.len(), at_ms(n.ms))
+    pass_time(mut n, 200)
+    assert host_messages(mut n) == [numbered(1, 1170)] && n.faults == [] && n.guests[0].c.stats().confirmed
+}
+
+test "large messages wait while the path is in doubt, and hold up neither probes nor streams" {
+    let p = message_pair(100_000, 5000)?
+    defer wipe_pair(move p)
+    set_datagram(mut p.client.recovery, 1452)
+    p.client.recovery.pto_count = 2
+    assert p.client.send_message(numbered(1, 1400))?
+    let batch = Batch.new()
+    assert !p.client.transmit(mut batch, at_ms(1000))
+    probe_space(mut p.client, .Application)
+    assert p.client.transmit(mut batch, at_ms(1000)) && batch.items.len() == 1 && batch.items[0].len < 100
+    p.client.sent(mut batch, 1, at_ms(1000))
+    let s = p.client.open(.Uni)?
+    p.client.write(s, b"data")?
+    assert p.client.transmit(mut batch, at_ms(1000))
+    assert batch.items.len() == 1
+    p.client.sent(mut batch, 1, at_ms(1000))
+    // The server is there after all.
+    acknowledge_all(mut p)?
+    assert heard_messages(mut p)? == [numbered(1, 1400)]
+}
+
+test "a connection without messages keeps no room for them" {
+    let n = message_net(Limits {}, Limits {})?
+    defer wipe_net(move n)
+    assert n.guests[0].c.messages.cap() == 0 && host_side(n, 0).messages.cap() == 0
+}
+
+/// Messages as an application sent them on one side, and what the other can still get.
+priv struct MessageModel {
+    priv sent: u64 = 0
+    /// The length of each, by its number.
+    priv lens: Vec<u64> = []
+    priv seen: Vec<bool> = []
+    /// Whether `MessagesWritable` is owed, and whether the reader was told since it last found nothing.
+    priv refused: bool = false
+}
+
+/// Sends a message of any length. Returns what went wrong.
+priv fn try_message(mut t: std.Tape, mut m: MessageModel, mut c: Connection, buffer: u64) -> Option<str> {
+    let max = c.max_message() ?? return .Some("no message can be sent")
+    let len = [0u64, 4, t.pick(max + 1), max, max + 1][t.pick(5)]
+    let took = c.send_message(numbered(m.sent, len)) catch {
+        MessageTooLarge { max: now } => return if len <= max || now != .Some(max) { .Some("refused one that fits") } else { .None }
+        Closed { .. } => return .Some("closed")
+    }
+    if len > max { return .Some("took one that is too long") }
+    let q = c.messages[0].leaving
+    if queue_len(q.lens) > MAX_MESSAGES || q.data.end - q.data.start >= buffer + 1 { return .Some("holds too much") }
+    if took {
+        m.sent += 1
+        m.lens.push(len)
+        m.seen.push(false)
+    } else {
+        m.refused = true
+    }
+    .None
+}
+
+/// Checks what arrived against what was sent. Those under four bytes have no number.
+priv fn check_messages(mut m: MessageModel, got: [Vec<u8>]) -> Option<str> {
+    for bytes in got {
+        if bytes.len() < 4 { continue }
+        let i = number_of(bytes)
+        if i >= m.sent || bytes != numbered(i, m.lens[i]) { return .Some("a message that nobody sent") }
+        if m.seen[i] { return .Some("a message came twice") }
+        m.seen[i] = true
+    }
+    .None
+}
+
+priv fn random_messages(mut t: std.Tape) -> Vec<str>
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
+    let buffers = [2000u64 + t.pick(3000), 2000 + t.pick(100_000)]
+    let n = message_net(Limits { message_buffer: buffers[0] }, Limits { message_buffer: buffers[1] })?
+    defer wipe_net(move n)
+    n.guests[0].app = App { count: 2, up: t.pick(30_000), down: 0 }
+    n.guests[0].app.down = n.guests[0].app.up
+    app_opens(mut n.guests[0].app, mut n.guests[0].c)
+    n.weather = Weather { drop: t.pick(20), duplicate: t.pick(20), damage: t.pick(5), jitter_ms: t.pick(30), limit: [std.u64.MAX, 1300][t.pick(2)] }
+    let models: [MessageModel; 2] = [MessageModel {}, MessageModel {}]
+    let id = n.host.connected[0]
+    for _ in 0..150 {
+        for _ in 0..t.pick(8) {
+            if try_message(mut t, mut models[0], mut n.guests[0].c, buffers[0]) is .Some(fault) { return [fault] }
+        }
+        for _ in 0..t.pick(4) {
+            let fault = n.server.with(id) { mut c => try_message(mut t, mut models[1], mut c, buffers[1]) } ?? .Some("gone")
+            if fault is .Some(fault) { return [fault] }
+        }
+        step(mut t, mut n)
+        if t.bool() {
+            let got = host_messages(mut n)
+            if check_messages(mut models[0], got) is .Some(fault) { return [fault] }
+            let got = read_all_messages(mut n.guests[0].c)
+            if check_messages(mut models[1], got) is .Some(fault) { return [fault] }
+        }
+        if !n.faults.is_empty() { return n.faults.clone() }
+    }
+    // In the end all have gone, one way or another, and the streams are whole.
+    n.weather = Weather { limit: n.weather.limit }
+    n.guests[0].events = [.Connected]
+    for _ in 0..20_000 {
+        if is_settled(n) || !step(mut t, mut n) || !n.faults.is_empty() { break }
+    }
+    if !is_settled(n) { return ["it never settles"] }
+    if models[0].refused && !n.guests[0].events.contains(.MessagesWritable) && n.guests[0].c.messages[0].wants_room { return ["nobody said that there is room"] }
+    let faults = n.faults.clone()
+    for f in n.guests[0].app.faults { faults.push(f.clone()) }
+    faults
+}
+
+test "whatever is sent over a bad network, no message is changed, invented or repeated" {
+    verify.property(.{ seed: 9221, trials: 150, name: "messages" }) { mut t =>
+        let faults: Option<Vec<str>> = try random_messages(mut t)
+        if faults is .Some(f) && !f.is_empty() { std.test.fail_msg(std.text.join(f, "; ")) }
+        faults is .Some(_)
+    }
+}
+
+test "random frames about messages never trap" {
+    verify.property(seed: 9222, trials: 400) { mut t =>
+        let made: Option<Pair> = try message_pair([1u64, 50, 2000][t.pick(3)], t.pick(100))
+        let .Some(p) = made else { return false }
+        defer wipe_pair(move p)
+        for _ in 0..t.uint_span(1, 30) {
+            let out = std.bytes.Bytes.new()
+            for _ in 0..t.uint_span(1, 3) {
+                out.push_byte([0x30u8, 0x31, 0x31, 0x01][t.pick(4)])
+                let value = if t.pick(4) == 0 { MAX_VARINT } else { t.pick(80) }
+                (try encode_varint(value, mut out)).ok() ?? return false
+                out.push_bytes(t.bytes(60))
+            }
+            tell(mut p, 1000, out) ?? return false
+            if t.pick(4) == 0 { read_all_messages(mut p.client) }
+            let held = p.client.messages[0].arrived
+            if held.data.end - held.data.start > p.client.messages[0].limit { return false }
+        }
+        true
+    }
+}

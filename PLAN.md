@@ -11,7 +11,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 3. **Fast.** Batched packets, no heap allocation per packet once warm, and stream data encrypted straight from its buffer.
 4. **Small.** One way to do each thing. No C code: `bquic.io` calls four functions of the C library, and the rest none.
 
-**Not in v1:** 0-RTT, client certificates, active migration, NEW_TOKEN, datagrams, HTTP/3, QUIC v2, Windows. See [Later](#later).
+**Not in v1:** 0-RTT, client certificates, active migration, NEW_TOKEN, HTTP/3, QUIC v2, Windows. See [Later](#later).
 
 ## Layers
 
@@ -95,7 +95,7 @@ With one identity, the server uses it whatever name the client asks for. With se
 | `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone. As in `disconnect`, a code over 2^62 - 1 traps |
 | `abandon(s, code)` | Both of those |
 
-A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, for `connect` also `BadAddress`, `BadClientConfig`, `Dns` and `Roots`, for `listen` also `BadServerConfig`, for `Listener.server` also `NoCoreLeft`, and on a server `Gone` for a connection that ended so long ago that nobody remembers why. `Gone` is also what a client says of a server's stream, and a server of a client's. A stream error never means the connection failed.
+A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `MessageTooLarge { max }`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, for `connect` also `BadAddress`, `BadClientConfig`, `Dns` and `Roots`, for `listen` also `BadServerConfig`, for `Listener.server` also `NoCoreLeft`, and on a server `Gone` for a connection that ended so long ago that nobody remembers why. `Gone` is also what a client says of a server's stream, and a server of a client's. A stream error never means the connection failed.
 
 Once the connection has ended, `open`, `write` and `writable` fail with `Closed`, so that a loop that ignores events ends too. So does `read`, once what had arrived is read.
 
@@ -113,6 +113,18 @@ There are no separate reset or stop events, so a handler that only knows how to 
 So handlers loop until they make no progress, as `echo` does. Nothing fires repeatedly while nothing changes, and idle streams aren't woken. At most one of each is queued per stream, so the queue is bounded.
 
 A `Stream` is a small `Copy` ID, not a borrowed handle: Blood has no lifetime parameters. Closures can't be stored, so events are pulled. In `bquic.io` a server's also carries its `bquic.ConnId`. There, whatever is about one connection and not one stream takes that, such as `open` and `disconnect`.
+
+### Messages
+
+Messages are for what is of no use if it comes late, such as positions in a game. Each goes out whole and at most once, in a DATAGRAM frame (RFC 9221), and can be lost. They are off until `limits: .{ message_buffer: 262_144 }` turns them on, and both sides have to.
+
+| Call | Notes |
+|---|---|
+| `send_message(data) -> bool` | False means that too many wait, and that nothing was taken. Fails with `MessageTooLarge` |
+| `read_message(mut out) -> Option<u64>` | Appends the oldest message and returns its length, which can be 0. `.None` if there is none |
+| `max_message() -> Option<u64>` | The longest that can be sent now, or `.None` if none can |
+
+On a server each also takes the `ConnId`. `MessagesReadable` and `MessagesWritable` work like the two events about streams. [How they work](#how-messages-work) has the limits.
 
 ### Time, cancellation, closing
 
@@ -136,7 +148,7 @@ scope {
 - `wake()` doesn't interrupt `request` or `shutdown`: the event comes after them.
 - If the task's scope is cancelled, waits fail with `Cancelled`. `Poll.wait` returns silently in that case, so the driver checks.
 - `disconnect(code, reason)` closes with an application error. On a server it takes a `ConnId`.
-- `shutdown(std.time.seconds(5))` refuses new clients, waits for sent data to be acknowledged, then closes. It fails with `Timeout` if time runs out first, having closed anyway. Either way `close()` is still what frees it, so a deferred `close()` is always right.
+- `shutdown(std.time.seconds(5))` refuses new clients, waits for sent data to be acknowledged and for messages to be on their way, then closes. It fails with `Timeout` if time runs out first, having closed anyway. Either way `close()` is still what frees it, so a deferred `close()` is always right.
 - `close()` consumes the client or server without waiting, so it's safe in `defer`. It tries once to send CONNECTION_CLOSE, which a blocked socket can prevent.
 
 ## Engine interface
@@ -171,7 +183,7 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 - **Stale packets.** `sent` also drops anything no longer allowed out: packets whose keys are gone, everything if draining, and everything but the close packet if closing. Their data is requeued without counting as loss.
 - **A blocked socket.** The driver keeps the rest of the batch, polls for writability, and doesn't call `transmit` again until the batch is empty. Before each retry it calls `sent` with 0, so a peer's close is respected. If nothing waits it doesn't, because the engine then derives the keys for the next update, and the answer to a peer's update would be late by as much (RFC 9001 section 9.5).
 - **A send that fails for one peer,** such as an unreachable host, counts as sent and is treated as lost in the network. The usual timers then back off, instead of retrying in a loop, and other peers carry on. Errors in our own socket are different: they fail the client or server. While a client has never had an answer, "refused" and "unreachable" fail the attempt to connect, as they would with TCP. A datagram that the system refuses as too large is lost in the same way, which is what a size probe needs. An oversized incoming datagram is dropped.
-- **What the driver can see** without taking events: `close_cause`, and `has_unsent` and `is_all_delivered` for `request` and `shutdown`.
+- **What the driver can see** without taking events: `close_cause`, `has_unsent` and `is_all_delivered` for `request` and `shutdown`, and `has_events`. Sending can bring about an event too, `MessagesWritable`, and then the driver doesn't wait for a packet before it hands that over.
 - **Windows** start at 1 MiB for a stream and 4 MiB for a connection, and the buffer for sending on a stream at 1 MiB. A window doubles when all of it is read in less than two round trips, counting the shortest seen, so that a queue which the window itself causes doesn't make it grow. The clock starts when the first data comes, not when it is read, or a slow application would look like a fast path. A send buffer grows to twice what may be in flight, and shrinks when it is empty. `Limits.max_window`, 8 MiB, ends this for a stream, and one and a half times that for a connection. A peer can bring about growth by acknowledging late, so all connections of a server share `ServerConfig.max_growth`, 256 MiB. Without any of that left, they work as at the start.
 - **The socket** is tuned before anything is sent: large buffers, Don't Fragment, and on Linux runs and more sockets for batches. `std` can't set those options, so `bquic.io` has an `extern service` of its own, `Native`, with `setsockopt` and `getsockopt`, and two functions for [runs](#runs). Whatever opens a socket or waits for one needs it. Whoever depends on `bquic.io` has to write `allow_ffi: true`, and `provide { bquic.io.Native }` in `main`, around all that it does with a client or server. It was a package of its own once, `bquic.io.tune`, so that nobody had to. But then the call is easy to forget, and without it datagrams can't safely grow. Nothing here fails: `tuning` says what was granted. Linux can allow smaller buffers than it gives by itself, and then asking makes them smaller for good. So a throwaway socket asks first, one for all those of a client or server, since the limits are the same for each.
 - **Simulated networks** make up the numbers of their sockets, which the system may have given to files. `std.sys.Net.native_fd` knows which sockets are the system's, and options are only set on those. Others count as not splitting anything, so that datagrams grow there as on a real network.
@@ -222,6 +234,15 @@ Linux can hand over datagrams that came from one sender, one after the other, as
 - **Memory.** A client or server has one buffer of 64 KB for this. From there datagrams are copied to those of the turn, because making room for 64 KB there would mean to fill it with zeros each time. A turn ends after 64 calls, or as soon as it has 64 datagrams, so it takes up to 127 more than before.
 - **ACKs** go out once per turn, as before (RFC 9000 section 13.2.2).
 - **If the system refuses,** which it does before Linux 5.0 and on macOS, or if `recvmsg` fails, such as under a filter for system calls, datagrams come one at a time through `std.sys.Net`. That is tried once, before the first socket is asked for runs. From then on all sockets of a client or server are read with `recvmsg`, also one that gives no runs. `Tuning.runs` tells. A filter that kills the program for a call it doesn't know, as systemd's does by default, has to allow `recvmsg`. In systemd's groups it is beside `recvfrom`, in `@network-io`.
+
+## How messages work
+
+- **The name.** RFC 9221 says datagram. Here that is always a UDP datagram, as in `Batch` and `max_datagram`, and one of those can carry several messages, or messages and streams.
+- **One limit.** `Limits.message_buffer` is how many bytes may wait to be read, and as many to be sent. Of each there are also at most 1024, since empty ones have no bytes. The peer hears that frames may be as long as the buffer, up to 65,535 bytes, so any that it may send fits. A longer one, or any if they are off, is a PROTOCOL_VIOLATION. A connection without messages keeps one empty `Vec` for them, and one with them allocates when the first comes.
+- **Too many.** If the application doesn't read, the oldest are dropped: what is new is worth more. If it sends too fast it is told, and decides. `Stats.messages_dropped` counts what was dropped on this side.
+- **Length.** A message has to fit in one packet, so `max_message` follows the [size of datagrams](#datagram-size): 1170 bytes at first, and 1422 once they have 1452. A message that fills a datagram, or was refused as too long, makes the search start as a full stream does. If datagrams shrink, those in the queue that no longer fit are dropped. Those that are only kept small for a moment, such as after two probe timeouts, make long messages wait.
+- **Taking turns.** If streams have something to send too, packets start with one and the other in turn, and the rest of a packet goes to whoever fits. So each gets at least about half of the path.
+- **Loss.** Messages count towards the congestion window and are acknowledged like anything else, but nobody sends them again. The application isn't told of losses: RFC 9221 leaves that open, and whoever needs to know can number them.
 
 ## Datagram size
 
@@ -461,7 +482,7 @@ It saves most of the server's first flight and some CPU time, but no round trip.
 
 ## Later
 
-In rough order: datagrams, 0-RTT on top of [resumption](#resumption), HTTP/3, the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
+In rough order: HTTP/3, 0-RTT on top of [resumption](#resumption), the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
 
 HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
 

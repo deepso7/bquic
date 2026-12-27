@@ -245,6 +245,7 @@ priv fn has_eliciting_to_send(c: Connection, s: u64) -> bool {
 /// Whether there is a frame to send in a 1-RTT packet that isn't about one stream.
 priv fn has_shared_frames(c: Connection) -> bool {
     c.ping || c.done_due || is_challenge_due(c) || !c.challenges.is_empty() || has_id_to_retire(c.peer_ids) || has_limit_frames(c.streams)
+        || (!c.messages.is_empty() && has_message_to_send(c))
 }
 
 /// Whether the next packet in the space with this index may be ack-eliciting.
@@ -312,7 +313,9 @@ priv fn fill_packet(mut c: Connection, space: Space, room: u64, allowed: bool, l
         c.work.frames.push_bytes(ring_run(c.output[s].ring, ByteRange { start, end: range.end }))
         c.work.sent_frames.push(.Crypto(range))
     }
-    if space is .Application && limit >= BASE_DATAGRAM { fill_stream_frames(mut c, room)? }
+    if space is .Application && limit >= BASE_DATAGRAM {
+        if c.messages.is_empty() { fill_stream_frames(mut c, room)? } else { fill_data(mut c, room)? }
+    }
     if c.probe[s] && c.work.frames.len() == quiet && quiet < room { c.work.frames.push_byte(0x01) }
     c.probe[s] = false
     c.work.frames.len() > quiet

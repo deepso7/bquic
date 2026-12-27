@@ -39,6 +39,11 @@ test "an error says why TLS failed" {
 
 priv fn refused_for(fault: bquic.tls.BadServerConfig) -> str { "${Error.BadServerConfig(.Tls(fault))}" }
 
+test "an error says how long a message may be" {
+    assert "${Error.MessageTooLarge { max: .Some(1170) }}" == "the message is too large: 1170 bytes are the most now"
+    assert "${Error.MessageTooLarge { max: .None }}" == "no message can be sent: one side has them off"
+}
+
 test "an error says what is wrong with a config" {
     assert "${Error.BadClientConfig(.Tls(.NoAlpn))}" == "the configuration can't be used: alpn must have at least one protocol"
     assert refused_for(.NoIdentity) == "the configuration can't be used: identities must have at least one"
