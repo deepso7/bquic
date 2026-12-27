@@ -48,13 +48,15 @@ priv fn take_counts(move b: Board) -> (u64, u64) {
 /// Answers `long` with 300 kB, and other words with themselves. At `end` it returns 7, and at `fail` it fails. If someone
 /// else ends the server, it returns 1.
 priv fn work(mut server: bquic.io.Server, b: Board) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
-    let _ = b.running.fetch_add(1, .AcqRel)
-    defer { let _ = b.running.fetch_sub(1, .AcqRel) }
     let at = server.local_address()
     b.address.with { mut a => a = .Some(at) }
+    // Whoever waits for this wants the address next.
+    let _ = b.running.fetch_add(1, .AcqRel)
+    defer { let _ = b.running.fetch_sub(1, .AcqRel) }
     let mine: u64 = 0
     let word = std.bytes.Bytes.new()
-    while server.next()? is .Some(e) {
+    // If a client fails, nobody else would end this.
+    while server.next_within(std.time.seconds(20))? is .Some(e) {
         match e {
             .Connected(_) => mine += 1
             .Readable(s) => {

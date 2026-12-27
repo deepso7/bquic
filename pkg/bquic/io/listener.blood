@@ -197,8 +197,8 @@ pub fn Listener.server(l: Listener) -> Server fails { Error } {
 /// later.
 pub fn Listener.stop(l: Listener, limit: std.time.Duration) needs { std.sys.Clock } { stop_cores(l.shared, time_limit(limit)) }
 
-/// Whether `stop` was called.
-pub fn Listener.is_stopping(l: Listener) -> bool { l.shared.with { c => c.stop_at.load(.Acquire) > 0 } }
+/// `stop`, unless that was called already: then its limit stays.
+pub fn Listener.stop_if_running(l: Listener, limit: std.time.Duration) needs { std.sys.Clock } { stop_running_cores(l.shared, time_limit(limit)) }
 
 /// Frees the listener, with all servers that weren't started. The others aren't touched, and each has to be closed.
 pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Poll } {
