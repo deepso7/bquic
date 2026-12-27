@@ -12,7 +12,7 @@
 /// `Timers` and two in the table of connection IDs, however many there are.
 ///
 /// **Turns.** Connections with something to send stand in line, and each adds up to `DATAGRAMS_PER_TURN`
-/// at a time. So do those with events, for one event.
+/// at a time, or more if it is alone. So do those with events, for one event.
 ///
 /// **Strangers.** What someone can do who never completes a handshake:
 ///

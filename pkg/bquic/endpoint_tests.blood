@@ -924,6 +924,24 @@ test "connections take turns, and none is forgotten" {
     assert first > 16 && second > 16
 }
 
+test "a connection that is alone fills one call to the system, and no more" {
+    let n = two_busy()?
+    defer wipe_net(move n)
+    let now = at_ms(n.ms)
+    let gone = n.host.connected[1]
+    let _ = n.server.with(gone) { mut c => c.disconnect(0, "", now) }
+    let batch = Batch.new()
+    // Whatever is said about the end.
+    n.server.transmit(mut batch, now)
+    n.server.sent(mut batch, batch.items.len(), now)
+    // Enough for one that the window and the pacer don't stop.
+    n.server.slots[0].connection[0].recovery.window.size = 10_000_000
+    n.server.slots[0].connection[0].recovery.pacer = Pacer { budget: 1_000_000, filled_at: now }
+    assert n.server.transmit(mut batch, now)
+    let len = batch.items[0].len
+    assert shares(batch) == (65_507 / len, 0) && batch.bytes.len() == batch.items.len() * len
+}
+
 test "what a connection may no longer send leaves the batch, and the others' stays" {
     let n = two_busy()?
     defer wipe_net(move n)
@@ -1245,8 +1263,8 @@ test "a connection that can't build a packet leaves the datagrams of the next al
     n.server.slots[first].connection[0].recovery.spaces[2].largest_acked = .Some(MAX_VARINT - 2)
     let batch = Batch.new()
     n.server.transmit(mut batch, at_ms(n.ms))
-    assert n.server.slots[first].connection[0].close_cause() is .Some(_) && batch.items.len() == 16
-    for d in 0..16 { assert frames_for_guest(n, 1 - first, datagram_bytes(batch, d)).len() > 0 }
+    assert n.server.slots[first].connection[0].close_cause() is .Some(_) && batch.items.len() >= 16
+    for d in 0..batch.items.len() { assert frames_for_guest(n, 1 - first, datagram_bytes(batch, d)).len() > 0 }
 }
 
 /// How many datagrams follow when a server gets `first`, which claims to come from another server or from itself.

@@ -4,8 +4,17 @@ namespace bquic
 /// A batch is full once it holds this many datagrams.
 priv const BATCH_GOAL: u64 = 64
 
-/// The most datagrams of a connection in one batch. Sixteen share a round of header protection.
+/// The most datagrams of a connection in one batch if others wait too. Sixteen share a round of header protection.
 priv const DATAGRAMS_PER_TURN: u64 = 16
+
+/// The longest UDP payload over IPv4, which is also the most that Linux splits into datagrams in one call.
+priv const LONGEST_WRITE: u64 = 65_507
+
+/// The most datagrams of a connection in one batch. If no other waits, that is as many as go out in one call: a few
+/// more would need a second one.
+priv fn turn_length(c: Connection, is_alone: bool) -> u64 {
+    if is_alone { std.num.max<u64>(DATAGRAMS_PER_TURN, LONGEST_WRITE / c.recovery.window.datagram) } else { DATAGRAMS_PER_TURN }
+}
 
 /// Adds datagrams that can go out now to `batch`, of the connections that are first in line. Returns
 /// whether there is anything to send. Call it until it returns false.
@@ -29,7 +38,8 @@ pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instan
         let before = batch.items.len()
         lend_buffers(mut e.slots[i].connection[0], mut e.lent)
         e.slots[i].connection[0].streams.allowance = e.growth_left
-        if add_datagrams(mut e.slots[i].connection[0], mut batch, DATAGRAMS_PER_TURN, now) { again.push(i) }
+        let most = turn_length(e.slots[i].connection[0], before == 0 && queue_len(e.sending) == 0)
+        if add_datagrams(mut e.slots[i].connection[0], mut batch, most, now) { again.push(i) }
         lend_buffers(mut e.slots[i].connection[0], mut e.lent)
         let count = batch.items.len() - before
         if count > 0 { e.runs.push(Run { of: .Some(ConnId { slot: i, serial: e.slots[i].serial }), count }) }
