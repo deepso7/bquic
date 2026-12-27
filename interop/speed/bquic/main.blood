@@ -1,5 +1,6 @@
-/// Usage: `bquic-speed server|perf ADDRESS CERT.PEM KEY.PEM`, or `bquic-speed client ADDRESS ROOT.PEM
-/// TASK COUNT`. `interop/speed/README.md` has the tasks. Nothing that arrives is checked, only counted.
+/// Usage: `bquic-speed server|perf ADDRESS CERT.PEM KEY.PEM [WORKERS]`, or `bquic-speed client ADDRESS ROOT.PEM
+/// TASK COUNT`. Without a number there is a worker for each CPU it may use. `interop/speed/README.md` has the tasks.
+/// Nothing that arrives is checked, only counted.
 namespace bquic_speed
 
 /// Why the run failed, apart from what `bquic.io` says.
@@ -24,10 +25,11 @@ priv struct Job {
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let args = std.os.args()
     try {
-        if args.len() == 4 && args[0] == "server" {
-            provide { bquic.io.Native } { serve(args[1], args[2], args[3])? }
-        } else if args.len() == 4 && args[0] == "perf" {
-            provide { bquic.io.Native } { serve_perf(args[1], args[2], args[3])? }
+        if (args.len() == 4 || args.len() == 5) && (args[0] == "server" || args[0] == "perf") {
+            provide { std.tasks.PoolTasks, bquic.io.Native } {
+                let workers = if args.len() == 5 { std.num.parse_u64(args[4]) ?? fail Failed.Usage } else { std.tasks.Tasks.width() }
+                serve(args[0] == "perf", args[1], args[2], args[3], workers)?
+            }
         } else if args.len() == 5 && args[0] == "client" {
             let count = std.num.parse_u64(args[4]) ?? fail Failed.Usage
             provide { bquic.io.Native } { run(args[1], args[2], args[3], count)? }
@@ -36,7 +38,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         }
         0
     } catch {
-        Failed.Usage => complain("usage: bquic-speed server|perf ADDRESS CERT.PEM KEY.PEM | client ADDRESS ROOT.PEM download|upload|many COUNT")
+        Failed.Usage => complain("usage: bquic-speed server|perf ADDRESS CERT.PEM KEY.PEM [WORKERS] | client ADDRESS ROOT.PEM download|upload|many COUNT")
         Failed.BadRoot => complain("the root certificate can't be used")
         Failed.Ended => complain("the connection ended")
         Failed.WrongReply => complain("a wrong reply")
@@ -61,14 +63,25 @@ priv fn block() -> std.bytes.Bytes {
     b
 }
 
-priv fn serve(address: str, chain: str, key: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native }
+/// Serves with so many workers, for `client` or for `secnetperf`.
+priv fn serve(is_perf: bool, address: str, chain: str, key: str, workers: u64)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native }
     fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
     let at = std.sys.SocketAddr.parse(address)?
     let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
-    let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["speed"] })?
-    defer server.close()
+    let listener = bquic.io.Listener.new(at, .{ identities: [move identity], alpn: [if is_perf { "perf" } else { "speed" }] }, workers)?
+    defer listener.close()
     std.sys.Stdio.write_out("listening\n")?
+    scope {
+        let tasks: Vec<std.tasks.Task<(), bquic.io.Error>> = Vec.new_linear()
+        for _ in 0..listener.cores() { tasks.push_linear(fork { if is_perf { work_for_perf(listener)? } else { work_for_client(listener)? } }) }
+        tasks.drain_with { move t => if t.join() is .Err(e) { std.sys.Stdio.eprintln("a worker failed: $e") } }
+    }
+}
+
+priv fn work_for_client(listener: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    let server = listener.server()?
+    defer server.close()
     let data = block()
     let buf = std.bytes.Bytes.with_capacity(BLOCK)
     let jobs: Map<bquic.io.Stream, Job> = Map.new()

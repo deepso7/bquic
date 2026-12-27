@@ -10,14 +10,9 @@ namespace bquic_speed
     ended: bool = false
 }
 
-priv fn serve_perf(address: str, chain: str, key: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, bquic.io.Native }
-    fails { bquic.io.Error, std.sys.IoError, std.Malformed, tls.ServerConfigError } {
-    let at = std.sys.SocketAddr.parse(address)?
-    let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read(chain)?, std.sys.Fs.read(key)?, [])?
-    let server = bquic.io.listen(at, .{ identities: [move identity], alpn: ["perf"] })?
+priv fn work_for_perf(listener: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    let server = listener.server()?
     defer server.close()
-    std.sys.Stdio.write_out("listening\n")?
     let data = block()
     let buf = std.bytes.Bytes.with_capacity(BLOCK)
     // Most requests come and are answered in one go, and are never in here.

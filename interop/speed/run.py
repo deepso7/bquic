@@ -26,6 +26,8 @@ ROOT = HERE.parent.parent
 IMAGE = "bquic-speed"
 # How much of its CPUs, or how much of one in its busiest thread, a program uses if that is what limits it.
 FULL = 0.9
+# The last commit of bquic without `bquic.io.Listener`. Its program is for all older ones too.
+BEFORE_WORKERS = "89a083e"
 LOCK = pathlib.Path("/tmp/bquic-bench.lock")
 OTHERS = {"quinn": ["speed-rust", "quinn"], "s2n-quic": ["speed-rust", "s2n"], "quic-go": ["speed-go"], "ngtcp2": ["speed-ngtcp2"]}
 # These have only the server of the cases in PERF. The second is TCP with TLS.
@@ -52,6 +54,7 @@ PERF = {
     "perf-upload": "-exec:maxtput -up:{seconds}s -ptput:1",
     "latency-1": "-conns:1 -rstream:1 -run:{seconds}s -up:512 -down:4000 -plat:1",
     "latency-40": "-conns:40 -rstream:1 -run:{seconds}s -up:512 -down:4000 -plat:1",
+    "latency-400": "-conns:400 -rstream:1 -run:{seconds}s -up:512 -down:4000 -plat:1",
     "requests": "-conns:10 -streams:40 -rstream:1 -run:{seconds}s -up:512 -down:4000 -plat:1",
     "handshakes": "-conns:20 -rconn:1 -run:{seconds}s -prate:1",
     "share": "-down:25000000 -ptput:1",
@@ -87,13 +90,18 @@ def quietly(command, **options):
     return done.stdout.strip()
 
 
+def has_workers(source):
+    """Older commits of bquic have no `bquic.io.Listener`, and serve with one thread."""
+    return (source / "pkg/bquic/io/listener.blood").exists()
+
+
 def tunes_itself(source):
     """Older commits of bquic leave the socket as it is, and have no `bquic.io.Native`."""
     return (source / "pkg/bquic/io/tuning.blood").exists()
 
 
 def copy_source(revision, to):
-    """bquic as it is in a commit or, for `.`, in this checkout, with the program from here."""
+    """bquic as it is in a commit or, for `.`, in this checkout, with the program from here, or an older one if need be."""
     to.mkdir(parents=True, exist_ok=True)
     for name in ("pkg", "speed"):
         shutil.rmtree(to / name, ignore_errors=True)
@@ -104,7 +112,12 @@ def copy_source(revision, to):
     else:
         archive = subprocess.run(["git", "-C", ROOT, "archive", revision, "pkg", "workspace.blood", "package.lock"], check=True, capture_output=True)
         subprocess.run(["tar", "-x", "-C", to], input=archive.stdout, check=True)
-    shutil.copytree(HERE / "bquic", to / "speed")
+    if has_workers(to):
+        shutil.copytree(HERE / "bquic", to / "speed")
+    else:
+        (to / "speed").mkdir()
+        archive = subprocess.run(["git", "-C", ROOT, "archive", f"{BEFORE_WORKERS}:interop/speed/bquic"], check=True, capture_output=True)
+        subprocess.run(["tar", "-x", "-C", to / "speed"], input=archive.stdout, check=True)
     if not tunes_itself(to):
         native = r"provide \{ bquic\.io\.Native \}|, bquic\.io\.Native\b"
         for name, pattern in (("main", native), ("perf", native), ("package", r", allow_ffi: true")):
@@ -118,7 +131,16 @@ def can_run(case, name):
     return name != "ngtcp2" if case in PERF else name not in SECNETPERF
 
 
-def perf_run(args, case, name, program, cores, nth, folder):
+def with_workers(args, programs):
+    """With `--workers`, bquic is there once for each number. The name says which, and the command ends in it."""
+    out = {}
+    for name, program in programs.items():
+        can = args.workers and name.startswith("bquic") and has_workers(pathlib.Path(program[0]).parent)
+        out |= {f"{name}-w{count}": (program, [str(count)]) for count in args.workers} if can else {name: (program, [])}
+    return out
+
+
+def perf_run(args, case, name, program, options, cores, nth, folder):
     """A run of a case in PERF, for `measure.py`. `nth` is the place of the library in `share`."""
     # msquic takes the port on every address, so each has another.
     ip, port = (f"127.0.1.{nth + 1}", args.port + 2 * nth) if case == "share" else ("127.0.0.1", args.port)
@@ -129,7 +151,7 @@ def perf_run(args, case, name, program, cores, nth, folder):
         # Otherwise it sends a Retry to all once unfinished handshakes take 0.1% of the memory, and only 100 of these in 100 ms.
         server += ["-retrymemory:65535"] if case == "handshakes" else []
     else:
-        server = [*program, "perf", f"{ip}:{port}", f"{folder}/cert.pem", f"{folder}/key.pem"]
+        server = [*program, "perf", f"{ip}:{port}", f"{folder}/cert.pem", f"{folder}/key.pem", *options]
     client = ["secnetperf", f"-target:{ip}", "-inctarget:0", f"-port:{port}", *PERF[case].format(seconds=args.seconds).split()]
     client += ["-tcp:1"] if name == "tcp" else []
     return {"program": server, "client": client, "task": "share" if case == "share" else "perf", "clients": CLIENTS.get(case, 1), "limit_s": 240 if case == "share" else 60 + args.seconds, "ip": ip, "port": port, "cores": cores}
@@ -357,11 +379,12 @@ def failed_runs(runs):
 def compare_perf(args, folder, meter, programs, as_root):
     """Returns the results of the cases in PERF, by the case and the cores of the server, and then by library."""
     views = [(case, cores) for case in args.cases if case in PERF for cores in ([None] if case == "share" else args.cores)]
-    names = [name for name in programs if can_run("perf-download", name)]
+    programs = with_workers(args, {name: program for name, program in programs.items() if can_run("perf-download", name)})
+    names = list(programs)
     results = {view: {name: [] for name in names} for view in views}
     for _ in range(args.rounds):
         for (case, cores), so_far in results.items():
-            runs = [perf_run(args, case, name, programs[name], cores, nth, folder) for nth, name in enumerate(names)]
+            runs = [perf_run(args, case, name, *programs[name], cores, nth, folder) for nth, name in enumerate(names)]
             sharing = case == "share"
             with narrow_network(as_root, len(runs)) if sharing else contextlib.nullcontext():
                 batch, _ = meter.measure(runs, len(runs) if sharing else 1, counts=True)
@@ -401,7 +424,7 @@ def write_json(args, inside, meter, results, perf_results):
     cases = [{"case": case, "libraries": found} | dict(zip(("task", "count", "relay"), CASES[case])) for case, found in results.items()]
     for (case, cores), found in perf_results.items():
         cases.append({"case": case, "server_cores": cores, "secnetperf": PERF[case].format(seconds=args.seconds), "clients": CLIENTS.get(case, 1), "libraries": found})
-    settings = {"rounds": args.rounds, "seconds": args.seconds, "linux": args.linux, "quiet": args.quiet, "msquic_retry_memory_in_handshakes": 65535}
+    settings = {"rounds": args.rounds, "seconds": args.seconds, "linux": args.linux, "quiet": args.quiet, "workers": args.workers, "msquic_retry_memory_in_handshakes": 65535}
     others = {"median": statistics.median(meter.shares), "most": max(meter.shares)}
     about = {"date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "machine": machine(inside), "versions": versions(args, inside)}
     args.json.write_text(json.dumps(about | {"settings": settings, "cpu_share_of_others": others, "cases": cases}, indent=1) + "\n")
@@ -462,6 +485,8 @@ def main():
     parser.add_argument("--seconds", type=positive, default=2, help="how long each run in perf takes, but for share")
     parser.add_argument("--cores", type=lambda text: [positive(part) for part in text.split(",")], default=[None],
                         help="how many physical cores the server has in perf, while the client has the others; 1,2 does both; if not given, they share all")
+    parser.add_argument("--workers", type=lambda text: [positive(part) for part in text.split(",")], default=[],
+                        help="how many threads bquic's server has in perf; 1,2 does both, as bquic-w1 and bquic-w2; if not given, one for each CPU it may use")
     parser.add_argument("--json", type=pathlib.Path, metavar="FILE", help="also write the results there")
     parser.add_argument("--parallel", type=positive, default=6, help="how many runs through the relay go side by side")
     parser.add_argument("--patience", type=float, default=60, help="how many seconds to spend on waiting for a quiet machine and on rounds that others disturbed")
