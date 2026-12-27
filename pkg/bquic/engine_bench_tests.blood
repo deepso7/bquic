@@ -452,7 +452,9 @@ priv fn first_packet_bench(mut b: std.perf.Bencher, fate: FirstFate, count: u64,
     defer wipe_net(move n)
     if fate is .Ignored { n.server.max_handshakes = 0 }
     if fate is .Refused { n.server.max_connections = 0 }
-    for k in 0..others { n.server.crowds.insert(origin_of(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(k.to_u32()), 1)), Crowd { proven: 1 }) }
+    std.sync.Shared.with_mutex(n.server.places.counts) { mut counts =>
+        for k in 0..others { counts.crowds.insert(origin_of(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(k.to_u32()), 1)), Crowd { proven: 1 }) }
+    }
     let sealed = Batch.new()
     for k in 0..count {
         let hello = match fate {

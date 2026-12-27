@@ -389,7 +389,7 @@ priv fn attack_run(mut t: std.Tape, steps: u64) -> Vec<str>
     check_names(mut a)
     check_endpoint(mut a.n)
     let e = a.n.server
-    if e.connection_count() + e.handshakes + e.routes.len() + e.crowds.len() + e.timers.heap.len() + e.loose.items.len() + queue_len(e.sending) + queue_len(e.speaking) + e.done.len() > 0 { accuse(mut a, "something is left") }
+    if e.connection_count() + taken_places(e.places).handshakes + e.routes.len() + crowd_count(e) + e.timers.heap.len() + e.loose.items.len() + queue_len(e.sending) + queue_len(e.speaking) + e.done.len() > 0 { accuse(mut a, "something is left") }
     for k in a.known.clone() { if !k.ended { accuse(mut a, "a connection that never closed") } }
     a.n.faults.clone()
 }

@@ -642,7 +642,7 @@ test "what isn't a client's first Initial leaves nothing behind" {
         let noise = t.bytes(t.pick(1500))
         if !noise.is_empty() && noise[0] & 0xc0 != 0x40 { answer_to(mut n, noise, from) }
     }
-    assert n.server.connection_count() == 0 && n.server.routes.is_empty() && n.server.handshakes == 0 && n.server.deadline() is .None
+    assert n.server.connection_count() == 0 && n.server.routes.is_empty() && taken_places(n.server.places).handshakes == 0 && n.server.deadline() is .None
 
     // An Initial that is fine but for the length of the ID that the client made up.
     let ids: Vec<Vec<u8>> = [b"1234567", b"12345678"]
@@ -711,7 +711,7 @@ test "a stranger's datagram starts a connection exactly if there is a client in 
         let before = n.server.connection_count()
         answer_to(mut n, datagram, from)
         assert n.server.connection_count() == before + (if expected { 1 } else { 0 })
-        assert expected || (n.server.routes.is_empty() && n.server.crowds.is_empty() && n.server.deadline() is .None)
+        assert expected || (n.server.routes.is_empty() && crowd_count(n.server) == 0 && n.server.deadline() is .None)
         if expected {
             started += 1
             assert is_begun(connection_at(n.server, n.server.slots.len_linear() - 1))
@@ -742,7 +742,7 @@ test "what isn't a client is treated as one until there is room, and never takes
         for k in 0..20 { batch.push(hollow_initial(made_up(k), 1200)?, client_address(k)) }
         batch.push(first_packet(b"a client", b""), client_address(20))
         n.server.receive(mut batch, at_ms(0))
-        assert n.server.connection_count() == 1 && n.server.handshakes == 1 && n.server.retry_count() == 0
+        assert n.server.connection_count() == 1 && taken_places(n.server.places).handshakes == 1 && n.server.retry_count() == 0
         assert connection_at(n.server, 0).path.address == client_address(20)
         check_endpoint(mut n)
         assert n.faults == []
@@ -827,7 +827,7 @@ test "clients over the limits are refused or ignored" {
     n.ms = 10_000
     n.server.expire(at_ms(n.ms))
     server_says_now(mut n)
-    assert n.server.connection_count() == 0 && n.server.handshakes == 0 && n.server.routes.is_empty()
+    assert n.server.connection_count() == 0 && taken_places(n.server.places).handshakes == 0 && n.server.routes.is_empty()
 
     for _ in 0..2 { join(mut n, App {}, Limits {}, 0)? }
     assert run_net(mut no_chance(), mut n, 100) == []

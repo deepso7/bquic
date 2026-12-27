@@ -262,6 +262,8 @@ A Retry only stops those who forge addresses. A machine with one of its own gets
 
 **Why there is no limit for connections by default.** Behind a proxy, a load balancer or a translator from IPv4 to IPv6, all clients can come from one address, or one /64. There `max_handshakes_per_address` should be raised to `max_handshakes` too.
 
+**On several cores** the limits are for the whole server. The parts that `Endpoint.split` makes share the map and the two totals behind one lock, and a client's place is decided and counted while it is held, so they can't let in one too many together. It is taken four times for a connection from its first packet to its end, never for the packets of one that is there, and never while anything is encrypted or signed. In a flood, packets that are answered with a Retry because the server is busy only read an atomic. To split the numbers instead would turn clients away while there is room in another part, and a limit of 4 for an address can't be split between 16.
+
 **What it costs.** A map from addresses to three counts, with a key from the seed since clients choose the addresses. It has an entry for each address with a connection, and none for one that was sent a Retry. It is only looked at for first packets, unless everyone is sent a Retry, and when a handshake completes or a connection is gone. A first packet takes as long as before, 74 us to answer in full, also with 10,000 addresses in the map. `Endpoint.turned_away_count`, also on `bquic.io.Server`, says how often a client was ignored or refused for these limits.
 
 **What it doesn't protect from:**

@@ -2,11 +2,24 @@
 /// Nothing here says what the server should do next, only what must hold whatever happened before.
 namespace bquic
 
+/// What the server has counted for each address.
+priv fn crowds_of(e: Endpoint) -> Vec<(Origin, Crowd)> {
+    std.sync.Shared.with_mutex(e.places.counts) { mut counts =>
+        let out: Vec<(Origin, Crowd)> = []
+        for k in 0..counts.crowds.len() { out.push((counts.crowds.keys_view()[k], counts.crowds.values_view()[k])) }
+        out
+    }
+}
+
+priv fn crowd_count(e: Endpoint) -> u64 { std.sync.Shared.with_mutex(e.places.counts) { mut counts => counts.crowds.len() } }
+
+priv fn crowd_at(e: Endpoint, origin: Origin) -> Crowd { std.sync.Shared.with_mutex(e.places.counts) { mut counts => counts.crowds.get_cloned(origin) ?? Crowd {} } }
+
 /// Checks everything a stranger or a client could make grow, and what must hold between the parts.
 priv fn check_endpoint(mut n: TestNet) {
     let e = n.server
     let count = e.connection_count()
-    if count > e.max_connections || e.handshakes > e.max_handshakes { n.faults.push("too many connections") }
+    if count > e.max_connections || taken_places(e.places).handshakes > e.max_handshakes { n.faults.push("too many connections") }
     if e.loose.items.len() > MAX_LOOSE { n.faults.push("too many answers to strangers") }
     if queue_len(e.sending) > e.slots.len_linear() || queue_len(e.speaking) > e.slots.len_linear() { n.faults.push("too long a line") }
     let handshakes: u64 = 0
@@ -42,11 +55,10 @@ priv fn check_endpoint(mut n: TestNet) {
     }
     for i in 1..e.timers.heap.len() { if e.timers.heap[i].at < e.timers.heap[(i - 1) / 2].at { n.faults.push("timers out of order") } }
     if e.growth_left + grown != n.max_growth { n.faults.push("growth miscounted") }
-    if handshakes != e.handshakes { n.faults.push("handshakes miscounted") }
-    if e.crowds.len() != crowds.len() { n.faults.push("an address without connections") }
-    for k in 0..e.crowds.len() {
-        let there = e.crowds.values_view()[k]
-        if crowds.lookup(e.crowds.keys_view()[k].bytes.to_vec()) != .Some(there) { n.faults.push("an address miscounted") }
+    if taken_places(e.places) != (Taken { connections: count, handshakes }) { n.faults.push("places miscounted") }
+    if crowd_count(e) != crowds.len() { n.faults.push("an address without connections") }
+    for (origin, there) in crowds_of(e) {
+        if crowds.lookup(origin.bytes.to_vec()) != .Some(there) { n.faults.push("an address miscounted") }
         // Without Retry nobody comes back with a token, and those without can have every place.
         if there.proven_handshakes + (if e.retry is .Never { 0 } else { there.unproven }) > e.max_handshakes_per_address { n.faults.push("too many handshakes for an address") }
         if e.max_connections_per_address is .Some(most) && there.proven > most { n.faults.push("too many connections for an address") }
@@ -316,7 +328,7 @@ priv fn hostile_run(mut t: std.Tape, steps: u64) -> Vec<str> fails { bquic.tls.P
         if !n.faults.is_empty() { break }
     }
     server_turn_at(mut t, mut n)
-    if n.server.connection_count() > 0 || !n.server.routes.is_empty() || !n.server.crowds.is_empty() || n.server.handshakes > 0 { n.faults.push("a connection is never forgotten") }
+    if n.server.connection_count() > 0 || !n.server.routes.is_empty() || crowd_count(n.server) > 0 || taken_places(n.server.places).handshakes > 0 { n.faults.push("a connection is never forgotten") }
     // Probe timeouts double, so an RTT that seems long takes a while.
     if n.ms - from_ms > 400_000 { n.faults.push("it took ${n.ms - from_ms} ms to forget them") }
     n.faults.clone()

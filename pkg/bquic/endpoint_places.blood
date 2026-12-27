@@ -1,0 +1,148 @@
+/// The places for connections, which all parts of a server count together, so that its limits hold for the whole of
+/// it however many cores it runs on.
+///
+/// Whoever decides whether a client gets a place and then counts it does both under one lock. The lock is taken a few
+/// times for each connection, and never for the packets of one that is there. Nothing is encrypted, signed or sent
+/// while it is held. In a flood of first packets, most that are to be answered with a Retry need only `taken_places`.
+namespace bquic
+
+/// How many places are taken in the whole server.
+@derive(Copy, Eq, Show)
+priv struct Taken {
+    /// Counting those that have ended until late packets are dealt with.
+    priv connections: u64 = 0
+    /// Those that are still in the handshake.
+    priv handshakes: u64 = 0
+}
+
+priv struct Counts {
+    priv taken: Taken = Taken {}
+    /// Every address that a connection started from. When those are gone, so is its entry.
+    priv crowds: std.SecureMap<Origin, Crowd>
+}
+
+/// A handle on the counts. Each part of a server has one, and has to give it to `release_places`.
+priv linear struct Places {
+    priv counts: std.sync.Shared<std.sync.Mutex<Counts>>
+    /// `Counts.taken`, to be read without the lock: the connections in the upper half, and the handshakes in the lower.
+    priv taken: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// `key` is for the map of addresses, which clients choose.
+priv fn new_places(key: std.crypto.SipKey) -> Places {
+    let counts = Counts { crowds: std.SecureMap.with_key(key) }
+    Places { counts: std.sync.Shared.new_mutex(move counts), taken: std.sync.Shared.new_atomic<u64>(0) }
+}
+
+priv fn share_places(p: Places) -> Places { Places { counts: p.counts.share(), taken: p.taken.share() } }
+
+priv fn release_places(move p: Places) {
+    let Places { counts, taken } = p
+    std.sync.Shared.release_mutex(move counts)
+    std.sync.Shared.release_atomic(move taken)
+}
+
+/// How many are taken now. Other parts may change that at any time, so what is decided by it has to be looked at again
+/// before anything is counted.
+priv fn taken_places(p: Places) -> Taken {
+    let both = std.sync.Shared.with(p.taken) { a => a.load(.Relaxed) }
+    Taken { connections: both >> 32, handshakes: both & 0xffff_ffff }
+}
+
+/// Call this after a change to `Counts.taken`, with the lock still held, so that the last change is what stays.
+priv fn publish_taken(p: Places, now: Taken) {
+    let most: u64 = 0xffff_ffff
+    let both = (std.num.min<u64>(now.connections, most) << 32) | std.num.min<u64>(now.handshakes, most)
+    std.sync.Shared.with(p.taken) { a => a.store(both, .Relaxed) }
+}
+
+/// Why a client doesn't get a place.
+@derive(Copy, Eq, Show)
+priv enum Obstacle {
+    /// The server has all the connections it may have.
+    Full
+    /// The client has to show first that it is where it says.
+    Unproven
+    /// Its address has all the connections it may have.
+    Crowded
+    /// Its address has all the handshakes it may have.
+    Busy
+    /// The server has all the handshakes it may have.
+    Rushed
+}
+
+/// What keeps a client at `origin` from a place, if anything. `is_proven` is whether it came with a good token.
+priv fn find_obstacle(e: Endpoint, counts: Counts, origin: Origin, is_proven: bool) -> Option<Obstacle> {
+    if counts.taken.connections >= e.max_connections { return .Some(.Full) }
+    let there = counts.crowds.get_cloned(origin) ?? Crowd {}
+    if !is_proven && (asks_everyone(e, counts.taken) || is_proof_due(e, there)) { return .Some(.Unproven) }
+    if is_crowded(e, there) { return .Some(.Crowded) }
+    // Those without a token don't count here, since anyone can start them in this address's name.
+    if is_proven && is_busy(e, there) { return .Some(.Busy) }
+    if counts.taken.handshakes >= e.max_handshakes { .Some(.Rushed) } else { .None }
+}
+
+/// Whether a client would get a place now.
+priv fn look_for_place(e: Endpoint, origin: Origin, is_proven: bool) -> Option<Obstacle> {
+    std.sync.Shared.with_mutex(e.places.counts) { mut counts => find_obstacle(e, counts, origin, is_proven) }
+}
+
+/// Takes a place in the handshake, unless something keeps the client from it. Give it back with `leave_place`.
+priv fn take_place(e: Endpoint, origin: Origin, is_proven: bool) -> Option<Obstacle> {
+    std.sync.Shared.with_mutex(e.places.counts) { mut counts =>
+        let obstacle = find_obstacle(e, counts, origin, is_proven)
+        if obstacle is .None {
+            counts.taken.connections += 1
+            counts.taken.handshakes += 1
+            let there = counts.crowds.get_cloned(origin) ?? Crowd {}
+            if is_proven {
+                there.proven += 1
+                there.proven_handshakes += 1
+            } else {
+                there.unproven += 1
+            }
+            counts.crowds.insert(origin, there)
+            publish_taken(e.places, counts.taken)
+        }
+        obstacle
+    }
+}
+
+/// Notes that a handshake is complete, which also proves the address. Returns false, and changes nothing, if others have
+/// taken all connections of that since this one began.
+priv fn settle_place(e: Endpoint, origin: Origin, is_proven: bool) -> bool {
+    std.sync.Shared.with_mutex(e.places.counts) { mut counts =>
+        let there = counts.crowds.get_cloned(origin) ?? Crowd {}
+        if !is_proven && is_crowded(e, there) {
+            false
+        } else {
+            if is_proven {
+                there.proven_handshakes = there.proven_handshakes.saturating_sub(1)
+            } else {
+                there.unproven = there.unproven.saturating_sub(1)
+                there.proven += 1
+            }
+            counts.taken.handshakes = counts.taken.handshakes.saturating_sub(1)
+            counts.crowds.insert(origin, there)
+            publish_taken(e.places, counts.taken)
+            true
+        }
+    }
+}
+
+/// Gives a place back. `is_new` is whether it was still one in the handshake.
+priv fn leave_place(e: Endpoint, origin: Origin, is_proven: bool, is_new: bool) {
+    std.sync.Shared.with_mutex(e.places.counts) { mut counts =>
+        counts.taken.connections = counts.taken.connections.saturating_sub(1)
+        if is_new { counts.taken.handshakes = counts.taken.handshakes.saturating_sub(1) }
+        let there = counts.crowds.get_cloned(origin) ?? Crowd {}
+        if is_proven {
+            there.proven = there.proven.saturating_sub(1)
+            if is_new { there.proven_handshakes = there.proven_handshakes.saturating_sub(1) }
+        } else {
+            there.unproven = there.unproven.saturating_sub(1)
+        }
+        if there.proven + there.unproven == 0 { let _ = counts.crowds.remove(origin) } else { counts.crowds.insert(origin, there) }
+        publish_taken(e.places, counts.taken)
+    }
+}
