@@ -29,6 +29,9 @@ priv fn queue_data(mut b: SendBuffer, data: [u8]) {
 /// Whether there is anything to send.
 priv fn has_data_to_send(b: SendBuffer) -> bool { b.again.count > 0 || b.next < std.num.min<u64>(b.ring.end, b.limit) }
 
+/// How much new data may go out.
+priv fn unsent_data(b: SendBuffer) -> u64 { std.num.min<u64>(b.ring.end, b.limit).saturating_sub(b.next) }
+
 /// Where the next range to send starts.
 priv fn next_to_send(b: SendBuffer) -> u64 { if next_range(b.again, 0) is .Some(r) { r.start } else { b.next } }
 

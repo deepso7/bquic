@@ -402,10 +402,19 @@ priv fn is_data_block_unsaid(st: Streams) -> bool {
 }
 
 /// Whether there is a frame about streams to send.
-priv fn has_stream_frames(st: Streams) -> bool {
+priv fn has_stream_frames(st: Streams) -> bool { has_limit_frames(st) || ready_stream(st) is .Some(_) }
+
+/// Whether there is one about all streams, or all of a kind.
+priv fn has_limit_frames(st: Streams) -> bool {
     if is_data_limit_due(st) || is_data_block_unsaid(st) { return true }
     for kind in 0..4 { if is_stream_limit_due(st, kind) || is_stream_block_unsaid(st, kind) { return true } }
-    ready_stream(st) is .Some(_)
+    false
+}
+
+/// The stream that has new data to send, if no other has anything to send. It has nothing else either.
+priv fn lone_stream(st: Streams) -> Option<u64> {
+    if st.lines[URGENT].first is .Some(_) || st.lines[FRESH].first != st.lines[FRESH].last { return .None }
+    st.lines[FRESH].first
 }
 
 /// Counts data up to `end` against both limits, and checks it against the final size (RFC 9000

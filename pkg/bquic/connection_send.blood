@@ -95,7 +95,9 @@ priv fn build_batch(mut c: Connection, mut batch: Batch, most: u64) -> bool fail
     begin_sending(mut c.recovery, c.clock)
     if c.phase is .Open { start_update(mut c) }
     if c.phase is .Open && most > 0 { try_larger(mut c, mut batch)? }
-    while c.phase is .Open && batch.items.len() - before < most && build_datagram(mut c, mut batch)? {}
+    while c.phase is .Open && batch.items.len() - before < most && build_datagram(mut c, mut batch)? {
+        if c.sizes.is_busy { build_alike(mut c, mut batch, most - (batch.items.len() - before))? }
+    }
     let is_cut = c.phase is .Open && batch.items.len() - before == most
     if !is_cut {
         if c.phase is .Open { ask_before(mut c, mut batch)? }
@@ -167,6 +169,37 @@ priv fn build_datagram(mut c: Connection, mut batch: Batch) -> bool fails { Unen
     false
 }
 
+/// Adds up to `most` more full datagrams with nothing but the next data of one stream, which is what most of a long
+/// transfer is. While a batch is built nothing arrives and no time passes, so most of the reasons to send something
+/// else, or nothing, can't come up between two of them. Those that can are looked at for each. Whatever this leaves,
+/// such as the end of the data, is for `build_datagram`, which would have built the same ones.
+priv fn build_alike(mut c: Connection, mut batch: Batch, most: u64) fails { Unencodable } {
+    // Once the handshake is confirmed there is only one packet in a datagram.
+    if !c.confirmed || is_short(c) || is_kept_small(c) || c.sizes.is_saving { return }
+    if c.probe[2] || c.seen[2].ack_at is .Some(_) || has_data_to_send(c.output[2]) || has_shared_frames(c) { return }
+    let .Some(i) = lone_stream(c.streams) else { return }
+    let stream = c.streams.slots[i].stream
+    let limit = full_size(c)
+    for _ in 0..most {
+        if send_allowance(c.recovery, .Application) == 0 || !can_seal(c, 2, SEALS_KEPT_BACK) { return }
+        let h = next_header(c, .Application)?
+        let room = packet_room(c.work.writer, batch, h, 0, limit)?
+        let start = next_to_send(c.streams.slots[i].send.data)
+        let header = 1 + varint_field_len(stream.id) + (if start > 0 { varint_field_len(start) } else { 0 })
+        let left = std.num.min<u64>(unsent_data(c.streams.slots[i].send.data), send_credit(c.streams))
+        // If this took all, there could be a FIN or a limit to tell of, and the stream would leave its line.
+        if room <= header || left <= room - header { return }
+        let range = take_to_send(mut c.streams.slots[i].send.data, room - header) ?? return
+        c.streams.sent += range.end - range.start
+        c.work.frames.clear()
+        write_stream_header(mut c.work.frames, stream, start, range.end - range.start, false, true)?
+        c.work.sent_frames.clear()
+        c.work.sent_frames.push(.Stream { stream, range, fin: false })
+        c.tail = .Some(StreamTail { slot: i, range })
+        seal_frames(mut c, mut batch, h, room, limit, true, true)?
+    }
+}
+
 /// Whether the amplification limit leaves less than `BASE_DATAGRAM` (RFC 9000 section 8.1).
 priv fn is_short(c: Connection) -> bool { path_room(c.path) < BASE_DATAGRAM }
 
@@ -202,7 +235,12 @@ priv fn has_eliciting_to_send(c: Connection, s: u64) -> bool {
     if c.keys[s] is .None { return false }
     if has_data_to_send(c.output[s]) { return true }
     // Of the streams, what flow control lets through.
-    s == 2 && (c.ping || c.done_due || is_challenge_due(c) || !c.challenges.is_empty() || has_id_to_retire(c.peer_ids) || has_stream_frames(c.streams))
+    s == 2 && (has_shared_frames(c) || ready_stream(c.streams) is .Some(_))
+}
+
+/// Whether there is a frame to send in a 1-RTT packet that isn't about one stream.
+priv fn has_shared_frames(c: Connection) -> bool {
+    c.ping || c.done_due || is_challenge_due(c) || !c.challenges.is_empty() || has_id_to_retire(c.peer_ids) || has_limit_frames(c.streams)
 }
 
 /// Whether the next packet in the space with this index may be ack-eliciting.
