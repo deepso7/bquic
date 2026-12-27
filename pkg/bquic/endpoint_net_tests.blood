@@ -315,7 +315,7 @@ priv fn host_takes(mut h: Host, mut e: Endpoint, id: ConnId, event: Event) {
             for _ in 0..h.opens { host_opens(mut h, mut e, id) }
         }
         .Closed(cause) => h.closed.push((id, cause.clone()))
-        .Opened(_) | .StreamsAvailable(_) => {}
+        .Opened(_) | .StreamsAvailable(_) | .MessagesReadable | .MessagesWritable => {}
         .Readable(s) | .Writable(s) => {
             if s.initiator() is .Server { return host_reads(mut h, mut e, id, s) }
             // As in PLAN.md.

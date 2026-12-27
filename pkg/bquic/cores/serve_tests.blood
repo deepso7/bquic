@@ -46,7 +46,7 @@ priv fn take_counts(move b: Board) -> (u64, u64) {
 }
 
 /// Answers `long` with 300 kB, and other words with themselves. At `end` it returns 7, and at `fail` it fails. If someone
-/// else ends the server, it returns 1.
+/// else ends the server, it returns 1. Messages it sends back.
 priv fn work(mut server: bquic.io.Server, b: Board) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
     let at = server.local_address()
     b.address.with { mut a => a = .Some(at) }
@@ -67,6 +67,11 @@ priv fn work(mut server: bquic.io.Server, b: Board) -> u64 needs { std.sys.Net, 
                 if word.view_of().eq(b"fail") { fail .TooLarge }
                 let _ = if word.view_of().eq(b"long") { server.write(s, Vec.filled(300_000, 1u8))? } else { server.write(s, word)? }
                 server.finish(s)
+            }
+            .MessagesReadable(c) => {
+                word.clear()
+                while server.read_message(c, mut word) is .Some(_) {}
+                let _ = server.send_message(c, word)?
             }
             _ => {}
         }
@@ -125,6 +130,40 @@ test "one handler that returns or fails ends all, and nothing is left" {
             let again = bquic.io.Listener.new(at, server_config()?, 1)?
             again.close()
         }
+    } }
+}
+
+/// Sends a message until one comes back, since any can be lost. Then it ends the server.
+priv fn message_all(b: Board) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    let at = await_start(b, if std.os.target() is .Linux { 4 } else { 1 })
+    // If something fails on the way.
+    defer { let _ = say(at, "end") ?? false }
+    let roots = bquic.tls.trusted_roots() ?? fail .Cancelled
+    let c = bquic.io.connect_addr(at, "example.test", .{ alpn: ["echo"], roots: .Some(move roots), limits: .{ message_buffer: 10_000 } })?
+    defer c.close()
+    let got = std.bytes.Bytes.new()
+    for _ in 0..50 {
+        let _ = c.send_message(b"hello")?
+        if (c.next_within(std.time.millis(200)) ?? .None) is .Some(.MessagesReadable) {
+            let _ = c.read_message(mut got)
+            return got.view_of().eq(b"hello")
+        }
+    }
+    false
+}
+
+test "handlers on every core have messages too" {
+    provide { Real } { provide { CertificateClock } {
+        let config = server_config()?
+        config.limits.message_buffer = 10_000
+        let b = new_board()
+        scope {
+            let client = fork { message_all(b)? }
+            let r: Result<u64, bquic.io.Error> = try serve(v4(), move config, .Some(4)) { mut s => try work(mut s, b) }
+            assert client.join().ok() == .Some(true) && r == .Ok(7)
+        }
+        let _ = take_counts(move b)
     } }
 }
 

@@ -41,6 +41,10 @@ pub enum Event {
     Writable { stream: Stream }
     /// `open` failed, and now the peer allows another stream.
     StreamsAvailable { dir: bquic.Dir }
+    /// A message arrived, or more: call `read_message` until it returns `.None`.
+    MessagesReadable
+    /// `send_message` returned false, and now there is room.
+    MessagesWritable
     /// Someone called `wake` on a waker, once or more.
     Wake
     /// The connection ended. This is the last event.
@@ -59,6 +63,9 @@ pub enum ServerEvent {
     Writable { stream: Stream }
     /// `open` failed, and now the client allows another stream.
     StreamsAvailable { connection: bquic.ConnId, dir: bquic.Dir }
+    /// As in `Event`.
+    MessagesReadable { connection: bquic.ConnId }
+    MessagesWritable { connection: bquic.ConnId }
     /// Someone called `wake` on a waker, once or more.
     Wake
     /// The connection ended, and this is the last of it. What it had received can be read until the next
@@ -79,6 +86,13 @@ priv fn write_to(mut c: bquic.Connection, s: bquic.Stream, data: [u8]) -> u64 fa
 priv fn room_on(mut c: bquic.Connection, s: bquic.Stream) -> u64 fails { Error } {
     c.writable(s) catch {
         bquic.StreamStopped { code } => fail .StreamStopped(code)
+        bquic.Closed {} => fail closed_error(c)
+    }
+}
+
+priv fn send_on(mut c: bquic.Connection, data: [u8]) -> bool fails { Error } {
+    c.send_message(data) catch {
+        bquic.MessageTooLarge { max } => fail .MessageTooLarge(max)
         bquic.Closed {} => fail closed_error(c)
     }
 }

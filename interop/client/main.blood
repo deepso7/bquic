@@ -13,6 +13,9 @@
 /// - `request` is an echo too, but made with `Client.request`.
 /// - `download` sends the number as 8 bytes, and expects as many.
 /// - `upload` sends BYTES bytes, and expects the number of those that arrived as they should.
+///
+/// The task `messages` uses no stream. It sends BYTES messages, not bytes, and expects each of them back. Those that
+/// don't come are sent again, since any can be lost.
 namespace bquic_interop
 
 /// Why the run failed, apart from what `bquic.io` says.
@@ -44,13 +47,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     try {
         if args.len() < 2 || args.len() > 4 { fail Failed.Usage }
         let mode = if args.len() > 2 { args[2] } else { "" }
-        let is_task = mode == "echo" || mode == "request" || mode == "download" || mode == "upload"
+        let is_task = mode == "echo" || mode == "request" || mode == "download" || mode == "upload" || mode == "messages"
         if (mode != "" && mode != "update" && mode != "follow" && mode != "resume" && !is_task) || is_task != (args.len() == 4) { fail Failed.Usage }
         let bytes = if is_task { std.num.parse_u64(args[3]) ?? fail Failed.Usage } else { 0 }
         provide { bquic.io.Native } { run(args[0], args[1], mode, bytes)? }
         0
     } catch {
-        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | resume | echo BYTES | request BYTES | download BYTES | upload BYTES]")
+        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | resume | echo BYTES | request BYTES | download BYTES | upload BYTES | messages COUNT]")
         Failed.TooSlow => complain("too slow")
         Failed.Ended => complain("the connection ended")
         Failed.BadRoot => complain("the root certificate can't be used")
@@ -101,6 +104,7 @@ priv fn visit(address: std.sys.SocketAddr, roots: tls.TrustStore, mode: str, byt
         alpn: ["echo"],
         roots: .Some(roots.clone()),
         timeout: std.time.nanos(LIMIT_NS),
+        limits: .{ message_buffer: 100_000 },
     }, move session)?
     defer c.close()
     say(started, "${c.tuning()}")?
@@ -131,6 +135,9 @@ priv fn visit(address: std.sys.SocketAddr, roots: tls.TrustStore, mode: str, byt
             drop_session(move next)
             pause(mut c, give_up)?
         }
+    } else if mode == "messages" {
+        let rounds = exchange_messages(mut c, bytes)?
+        say(started, "$bytes messages came back after $rounds rounds, the longest of ${LONGEST_MESSAGE} bytes")?
     } else if mode != "" && mode != "resume" {
         let before = std.sys.Clock.now()
         let t = Task { kind: if mode == "request" { 'e' } else { mode.byte(0) }, bytes }
@@ -173,6 +180,45 @@ priv fn request_byte(t: Task, i: u64) -> u8 {
 priv fn reply_byte(t: Task, i: u64) -> u8 {
     if t.kind == 'e' { return request_byte(t, i) }
     if t.kind == 'd' { pattern(i) } else { (t.bytes >> (8 * (7 - i))).to_u8() }
+}
+
+/// The most that aioquic puts in a datagram of 1200 bytes. It always leaves room for the longest connection ID.
+priv const LONGEST_MESSAGE: u64 = 1158
+
+/// Message number `i` of `count`: the number in 4 bytes, and then the pattern. The last is the longest.
+priv fn numbered(i: u64, count: u64) -> Vec<u8> {
+    let len = if i + 1 == count { LONGEST_MESSAGE } else { 4 + i * 97 % (LONGEST_MESSAGE - 4) }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for k in 0..4 { out.push((i >> (8 * (3 - k))).to_u8()) }
+    for k in 4..len { out.push(pattern(k)) }
+    out
+}
+
+/// Has `count` messages sent back, and returns how many times it had to send those that were missing.
+priv fn exchange_messages(mut c: bquic.io.Client, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    let missing = Vec.filled(count, true)
+    let left = count
+    let buf = std.bytes.Bytes.new()
+    for round in 1..100 {
+        for i in 0..count {
+            if !missing[i] { continue }
+            while !c.send_message(numbered(i, count))? { let _ = c.next_within(std.time.nanos(LIMIT_NS))? }
+        }
+        let until = std.sys.Clock.now() + 200_000_000
+        while std.sys.Clock.now() < until {
+            pause(mut c, until + LIMIT_NS)?
+            while c.read_message(mut buf) is .Some(_) {
+                let i = std.bytes.load_u32_be(buf, 0).to_u64()
+                if i >= count || !buf.view_of().eq(numbered(i, count)) { fail .WrongReply(count - left) }
+                if missing[i] { left -= 1 }
+                missing[i] = false
+                buf.clear()
+            }
+            if left == 0 { return round }
+        }
+    }
+    fail .TooSlow
 }
 
 /// An echo in one call.

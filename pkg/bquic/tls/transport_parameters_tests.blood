@@ -58,6 +58,7 @@ test "every parameter survives a round trip" {
         active_connection_id_limit: 8,
         initial_source_connection_id: cid(b"\xaa"),
         retry_source_connection_id: .Some(cid([])),
+        max_datagram_frame_size: 65_535,
     }
     let raw = encoded(p, .Server)?
     assert TransportParameters.decode(raw, .Server)? == p
@@ -66,6 +67,9 @@ test "every parameter survives a round trip" {
 test "the encoding is the RFC's" {
     let client = TransportParameters { initial_source_connection_id: cid(b"\xab\xcd"), initial_max_data: 16_384, disable_active_migration: true }
     assert std.enc.hex_str(encoded(client, .Client)?) == "0404800040000c000f02abcd"
+    // RFC 9221 section 3.
+    let takes_messages = TransportParameters { initial_source_connection_id: cid(b""), max_datagram_frame_size: 65_535 }
+    assert std.enc.hex_str(encoded(takes_messages, .Client)?) == "0f0020048000ffff"
     // Integers may use more bytes than they need (RFC 9000 section 16).
     let wide = std.enc.hex_decode_vec("400408c0000000000000050f00")?
     assert TransportParameters.decode(wide, .Client)?.initial_max_data == 5
@@ -74,7 +78,7 @@ test "the encoding is the RFC's" {
 test "absent parameters have their defaults" {
     let p = TransportParameters.decode(std.enc.hex_decode_vec(REQUIRED)?, .Server)?
     assert p.max_udp_payload_size == 65527 && p.ack_delay_exponent == 3 && p.max_ack_delay_ms == 25
-    assert p.active_connection_id_limit == 2 && p.max_idle_timeout_ms == 0 && !p.disable_active_migration
+    assert p.active_connection_id_limit == 2 && p.max_idle_timeout_ms == 0 && !p.disable_active_migration && p.max_datagram_frame_size == 0
     assert p.original_destination_connection_id == .Some(cid([])) && p.retry_source_connection_id is .None
 }
 
@@ -90,6 +94,7 @@ test "limits are exact" {
         ("0c00", "0c0100", DISABLE_ACTIVE_MIGRATION),
         ("1014${"11".repeat(20)}", "1015${"11".repeat(21)}", RETRY_SOURCE_CONNECTION_ID),
         ("0210${"22".repeat(16)}", "020f${"22".repeat(15)}", STATELESS_RESET_TOKEN),
+        ("20027fff", "20037fff00", MAX_DATAGRAM_FRAME_SIZE),
         // An integer that ends early, and one with a byte after it.
         ("040105", "040140", INITIAL_MAX_DATA),
         ("010105", "01020500", MAX_IDLE_TIMEOUT),

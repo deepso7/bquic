@@ -14,7 +14,7 @@
 /// It is over when `deadline` returns `.None`.
 ///
 /// The work is split up by file: `connection_receive`, `connection_handshake`, `connection_path`,
-/// `connection_streams`, `connection_send`, `datagram_size` and `connection_close`.
+/// `connection_streams`, `messages`, `connection_send`, `datagram_size` and `connection_close`.
 namespace bquic
 
 /// The length of the connection IDs we issue. A short header doesn't say, so it is always the same.
@@ -89,6 +89,10 @@ pub enum Event {
     Writable { stream: Stream }
     /// `open` failed, and now the peer allows another stream.
     StreamsAvailable { dir: Dir }
+    /// A message arrived. More may have by the time you look: call `read_message` until it returns `.None`.
+    MessagesReadable
+    /// `send_message` returned false, and now there is room.
+    MessagesWritable
     /// Nothing more will be exchanged. `deadline` may still ask for time, to deal with late packets.
     Closed { cause: CloseCause }
 }
@@ -108,6 +112,9 @@ pub struct Stats {
     pub key_updates: u64
     /// The size of a full datagram, which grows once a probe has shown that the path carries more.
     pub datagram_size: u64
+    /// How many messages were dropped on this side: the oldest of those that arrived, when too many were waiting to be
+    /// read, and those waiting to go out that no longer fit in a datagram. The ones lost on the way aren't counted.
+    pub messages_dropped: u64
 }
 
 /// Where a connection is in its life (RFC 9000 section 10.2).
@@ -214,6 +221,8 @@ pub linear struct Connection {
     priv probe: [bool; 3] = [false, false, false]
     priv recovery: Recovery
     priv streams: Streams
+    /// None, unless `Limits.message_buffer` turns messages on.
+    priv messages: Vec<Messages>
     /// Whether a probe has yet to go out. Until it does, the recovery timer has nothing to add.
     priv probing: bool = false
     /// How many packets couldn't be opened, with any key (RFC 9001 section 6.6).
@@ -330,6 +339,7 @@ priv fn new_connection(
         ],
         recovery: Recovery { role },
         streams: new_streams(role, limits),
+        messages: new_messages(limits),
         sizes: new_search(max_datagram),
         // As the peer hears of it.
         idle_timeout: std.time.Duration { ns: idle_timeout.ns / 1_000_000 * 1_000_000 },
@@ -348,7 +358,8 @@ priv fn made_up_id(seed: [u8; 32], label: str, len: u64) -> bquic.tls.Connection
 
 /// The next event, or `.None` if nothing more has happened.
 ///
-/// `Readable` and `Writable` come once for each change, and not at all if they are no longer true.
+/// Those that say that something can be read or written come once for each change, and not at all if they are no
+/// longer true.
 pub fn Connection.event(mut c: Connection) -> Option<Event> {
     match take_event(mut c.events)? {
         .Connected => .Some(.Connected)
@@ -365,9 +376,21 @@ pub fn Connection.event(mut c: Connection) -> Option<Event> {
             c.streams.kinds[kind_of(c.streams.role, dir)].is_announced = false
             .Some(.StreamsAvailable(dir))
         }
+        .MessagesReadable => {
+            c.messages[0].readable_at = .None
+            .Some(.MessagesReadable)
+        }
+        .MessagesWritable => {
+            c.messages[0].writable_at = .None
+            .Some(.MessagesWritable)
+        }
         .Closed => .Some(.Closed(c.cause.clone() ?? .Local))
     }
 }
+
+/// Whether `event` has something to return. That can also come of `transmit`, when it makes room for messages. So look
+/// before waiting for the socket.
+pub fn Connection.has_events(c: Connection) -> bool { event_count(c.events) > 0 }
 
 /// Why the connection ended, or `.None` if it hasn't. The `Closed` event says the same once.
 pub fn Connection.close_cause(c: Connection) -> Option<CloseCause> { c.cause.clone() }
@@ -407,6 +430,7 @@ pub fn Connection.stats(c: Connection) -> Stats {
         confirmed: c.confirmed,
         key_updates: c.updates.opening,
         datagram_size: c.recovery.window.datagram,
+        messages_dropped: messages_dropped(c),
     }
 }
 

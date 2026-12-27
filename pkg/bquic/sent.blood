@@ -51,6 +51,8 @@ priv enum SentFrame {
     StreamsBlocked { kind: u64, limit: u64 }
     /// Size probe `number`, and nothing else. `size` is that of its datagram. Never sent again.
     SizeProbe { number: u64, size: u64 }
+    /// Messages, however many. Never sent again (RFC 9221 section 5.2).
+    Messages
 }
 
 /// How a packet counts (RFC 9002 section 2).

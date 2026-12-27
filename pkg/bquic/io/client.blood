@@ -35,6 +35,20 @@
 ///     }
 /// }
 /// ```
+///
+/// Messages are for what is of no use if it comes late: they go out once, and can be lost. With
+/// `limits: .{ message_buffer: 262_144 }` on both sides:
+///
+/// ```blood
+/// c.send_message(position)?
+/// while c.next()? is .Some(e) {
+///     if !(e is .MessagesReadable) { continue }
+///     while c.read_message(mut buf) is .Some(_) {
+///         handle(buf)
+///         buf.clear()
+///     }
+/// }
+/// ```
 namespace bquic.io
 
 /// A connection to a server, and its socket. It belongs to the task that made it. Get rid of it with
@@ -94,6 +108,8 @@ priv fn passed_on(mut c: Client, move e: bquic.Event) -> Option<Event> {
             c.refused[dir_index(dir)] = false
             if is_owed { .Some(.StreamsAvailable(dir)) } else { .None }
         }
+        .MessagesReadable => .Some(.MessagesReadable)
+        .MessagesWritable => .Some(.MessagesWritable)
         .Closed(cause) => .Some(.Closed(cause.clone()))
     }
 }
@@ -149,6 +165,22 @@ pub fn Client.stop(mut c: Client, s: Stream, code: u64) requires code <= bquic.M
 /// Gives up both directions: `reset` and `stop`. A code over `bquic.MAX_VARINT` traps.
 pub fn Client.abandon(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.abandon(s.stream, code) } }
 
+/// Queues a message, which goes out whole and at most once, and can be lost: nobody sends it again (RFC 9221). Returns
+/// false, and takes nothing, if too many wait already. `MessagesWritable` then says when there is room.
+///
+/// `bquic.Limits.message_buffer` has to turn messages on. It fails with `MessageTooLarge` if the message is longer than
+/// `max_message`.
+pub fn Client.send_message(mut c: Client, data: [u8]) -> bool fails { Error } { send_on(mut c.driver.engine, data)? }
+
+/// Adds the oldest message that arrived to the end of `out`, and returns its length, which can be 0. `.None` means that
+/// there is none: `MessagesReadable` says when there is. If more arrive than `bquic.Limits.message_buffer` holds, or 1024,
+/// the oldest are dropped.
+pub fn Client.read_message(mut c: Client, mut out: std.bytes.Bytes) -> Option<u64> { c.driver.engine.read_message(mut out) }
+
+/// How long a message may be now, which changes with the size of datagrams. `.None` if none can be sent, because
+/// `bquic.Limits.message_buffer` is 0 here, or the server takes none.
+pub fn Client.max_message(c: Client) -> Option<u64> { c.driver.engine.max_message() }
+
 /// The protocol that was agreed, one of `ClientConfig.alpn`.
 pub fn Client.alpn(c: Client) -> str { if c.driver.engine.peer() is .Some(p) { p.alpn.clone() } else { "" } }
 
@@ -191,8 +223,8 @@ pub fn Client.disconnect(mut c: Client, code: u64, reason: str) needs { std.sys.
     let _ = send_batches(mut c.driver) ?? false
 }
 
-/// Waits until the server has acknowledged everything that was written, then closes the connection. It is
-/// closed in any case, but after a failure something may be lost. `close` must still follow.
+/// Waits until the server has acknowledged everything that was written, and all messages are on their way. Then it
+/// closes the connection. It is closed in any case, but after a failure something may be lost. `close` must still follow.
 pub fn Client.shutdown(mut c: Client, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let until = time_limit(limit)
     defer c.disconnect(0, "")

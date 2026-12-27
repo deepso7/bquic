@@ -2,7 +2,7 @@
 namespace bquic.io
 
 /// Why a call failed. `StreamReset`, `StreamStopped`, `StreamLimit` and `TooLarge` are about a stream,
-/// and the connection goes on.
+/// and `MessageTooLarge` about a message. The connection goes on.
 @derive(Eq)
 pub enum Error {
     /// The peer reset the stream, with its application's code. What wasn't read is gone.
@@ -13,6 +13,9 @@ pub enum Error {
     StreamLimit
     /// The reply to `request` is longer than the limit it was given.
     TooLarge
+    /// The message doesn't fit in a packet now, or is longer than the peer takes. `max` is the most that it could have, or
+    /// `.None` if no message can be sent.
+    MessageTooLarge { max: Option<u64> }
     /// Time ran out.
     Timeout
     /// The task scope that this ran in was cancelled.
@@ -50,6 +53,7 @@ impl std.Show for Error {
             .StreamStopped(code) => s.push("the peer stopped reading the stream with code $code")
             .StreamLimit => s.push("the peer allows no more streams for now")
             .TooLarge => s.push("the reply is too large")
+            .MessageTooLarge(max) => s.push(if max is .Some(n) { "the message is too large: $n bytes are the most now" } else { "no message can be sent: one side has them off" })
             .Timeout => s.push("timed out")
             .Cancelled => s.push("cancelled")
             .Closed(cause) => s.push("the connection ended: $cause")

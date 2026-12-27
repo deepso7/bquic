@@ -140,10 +140,10 @@ pub fn Connection.has_unsent(c: Connection, s: Stream) -> bool {
 }
 
 /// Whether the peer has acknowledged everything that was written, and the end of each stream that was
-/// finished or reset. After that, closing the connection loses nothing.
+/// finished or reset. Messages only have to be on their way. After that, closing the connection loses nothing else.
 pub fn Connection.is_all_delivered(c: Connection) -> bool {
     for s in c.streams.slots { if !has_arrived(s.send) { return false } }
-    true
+    !has_queued_messages(c)
 }
 
 /// Adds up to `max` bytes, in order, to the end of `out`. With `max` 0 it only says whether the

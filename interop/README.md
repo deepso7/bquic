@@ -9,13 +9,14 @@ It shakes hands, waits for HANDSHAKE_DONE, has a PING acknowledged and closes. T
 - `-update` and `-follow` also change to new keys, started by the client or the server. Only aioquic has `-follow`: quinn's server here never starts it, and `pkg/quic` has no way to.
 - `-resume` connects again with a ticket from the first connection, which the server has to take. `ngtcp2` has none, since `pkg/quic` has no way to.
 - `-echo` also has 20 kB echoed on a stream.
+- `-messages` also has 40 messages (RFC 9221) sent back, one of them as long as aioquic allows in a datagram of 1200 bytes. The client sends again what doesn't come. Only aioquic has it: the programs on quinn and `pkg/quic` have no messages.
 - `-transfer` downloads and uploads 10 MB instead, and has 10 MB echoed with `Client.request`, straight from the server and then through a proxy that loses 1% of the datagrams.
 - In `aioquic-retry` the server sends a Retry first.
 - `-example` runs [examples/client](../examples/client/main.blood), which looks up `localhost`.
 
 ## Our server
 
-The checks whose names start with `to-us-` run a client against our server, and need `--server`. After `to-us-` comes the client: `bquic`, which is ours, `aioquic`, `quinn` or `ngtcp2`. Each connects, has something echoed and closes, and then again without each of the datagrams. `-update`, `-follow`, `-resume`, `-echo` and `-transfer` are as above, but in `-follow` it is our server that starts the key update. In `-retry` our server sends every client a Retry first, and the client then has 20 kB echoed. The check fails if there were fewer Retries than connections. `to-us-example` runs [examples/client](../examples/client/main.blood) against [examples/server](../examples/server/main.blood). It needs `--example` and `--example-server` too.
+The checks whose names start with `to-us-` run a client against our server, and need `--server`. After `to-us-` comes the client: `bquic`, which is ours, `aioquic`, `quinn` or `ngtcp2`. Each connects, has something echoed and closes, and then again without each of the datagrams. `-update`, `-follow`, `-resume`, `-echo`, `-messages` and `-transfer` are as above, but `quinn` and `ngtcp2` have no `-messages`, and in `-follow` it is our server that starts the key update. In `-retry` our server sends every client a Retry first, and the client then has 20 kB echoed. The check fails if there were fewer Retries than connections. `to-us-example` runs [examples/client](../examples/client/main.blood) against [examples/server](../examples/server/main.blood). It needs `--example` and `--example-server` too.
 
 ## Running it
 

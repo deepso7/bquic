@@ -138,6 +138,8 @@ priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {
         .Readable(stream) => .Readable(Stream { connection: .Some(connection), stream })
         .Writable(stream) => .Writable(Stream { connection: .Some(connection), stream })
         .StreamsAvailable(dir) => .StreamsAvailable { connection, dir }
+        .MessagesReadable => .MessagesReadable(connection)
+        .MessagesWritable => .MessagesWritable(connection)
         .Closed(cause) => .Closed { connection, cause: cause.clone() }
     }
 }
@@ -209,6 +211,31 @@ pub fn Server.abandon(mut v: Server, s: Stream, code: u64) requires code <= bqui
     let _ = v.driver.engine.with(id) { mut c => c.abandon(s.stream, code) }
 }
 
+/// Queues a message to a client, which goes out whole and at most once, and can be lost: nobody sends it again (RFC
+/// 9221). Returns false, and takes nothing, if too many wait already. `MessagesWritable` then says when there is room.
+///
+/// `bquic.Limits.message_buffer` has to turn messages on. It fails with `MessageTooLarge` if the message is longer than
+/// `max_message`.
+pub fn Server.send_message(mut v: Server, connection: bquic.ConnId, data: [u8]) -> bool fails { Error } {
+    let took = v.driver.engine.with(connection) { mut c => send_on(mut c, data)? }?
+    took ?? fail .Gone
+}
+
+/// Adds the oldest message that arrived from a client to the end of `out`, and returns its length, which can be 0.
+/// `.None` means that there is none, or that the connection is gone: `MessagesReadable` says when there is. If more
+/// arrive than `bquic.Limits.message_buffer` holds, or 1024, the oldest are dropped.
+pub fn Server.read_message(mut v: Server, connection: bquic.ConnId, mut out: std.bytes.Bytes) -> Option<u64> {
+    let len = v.driver.engine.with(connection) { mut c => c.read_message(mut out) }
+    len ?? .None
+}
+
+/// How long a message to a client may be now, which changes with the size of datagrams. `.None` if none can be sent,
+/// because `bquic.Limits.message_buffer` is 0 here, or the client takes none, or the connection is gone.
+pub fn Server.max_message(v: Server, connection: bquic.ConnId) -> Option<u64> {
+    let c = v.driver.engine.connection(connection)?
+    c.max_message()
+}
+
 /// Closes a client's connection with a code and a reason of the application's. Of the reason only the first 256
 /// bytes are sent, and a code over `bquic.MAX_VARINT` traps. `Closed` follows. What wasn't delivered may be lost. It
 /// does nothing if the connection is gone.
@@ -277,8 +304,9 @@ pub fn Server.update_keys(mut v: Server, connection: bquic.ConnId) { let _ = v.d
 /// `wake` doesn't interrupt `shutdown`: the event comes after it.
 pub fn Server.waker(mut v: Server) -> Waker fails { Error } { new_waker(mut v.driver)? }
 
-/// Refuses new clients, waits until the others have acknowledged everything that was written, and closes
-/// their connections with code 0. That happens in any case, but after a failure something may be lost.
+/// Refuses new clients, waits until the others have acknowledged everything that was written and all messages are on
+/// their way, and closes their connections with code 0. That happens in any case, but after a failure something may be
+/// lost.
 ///
 /// After this `next` returns what events are left, and then `.None`. `close` must still follow.
 pub fn Server.shutdown(mut v: Server, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {

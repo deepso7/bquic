@@ -1146,11 +1146,11 @@ priv fn server_fault(move config: ServerConfig) -> Option<BadServerConfig> {
 }
 
 /// Limits that neither side can have, each with one fault.
-priv fn bad_limits() -> [(BadLimit, Limits); 5] {
+priv fn bad_limits() -> [(BadLimit, Limits); 6] {
     [
         (.StreamWindow, Limits { stream_window: MAX_VARINT + 1 }), (.ConnectionWindow, Limits { connection_window: MAX_VARINT + 1 }),
         (.BidiStreams, Limits { bidi_streams: MAX_OPEN_STREAMS + 1 }), (.UniStreams, Limits { uni_streams: MAX_OPEN_STREAMS + 1 }),
-        (.SendBuffer, Limits { send_buffer: 0 }),
+        (.SendBuffer, Limits { send_buffer: 0 }), (.MessageBuffer, Limits { message_buffer: MAX_VARINT + 1 }),
     ]
 }
 

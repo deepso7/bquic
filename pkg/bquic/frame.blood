@@ -1,4 +1,4 @@
-/// Frames (RFC 9000 section 19).
+/// Frames (RFC 9000 section 19, RFC 9221 section 4).
 namespace bquic
 
 /// A run of acknowledged packet numbers, both ends included.
@@ -61,6 +61,8 @@ priv enum Frame {
     ApplicationClose { code: u64, reason: Chunk }
     /// Only a server may send one (RFC 9000 section 19.20).
     HandshakeDone
+    /// A DATAGRAM frame: see `messages`.
+    Message { data: Chunk }
 }
 
 /// Why a payload is invalid, with what to put in the CONNECTION_CLOSE frame (RFC 9000 section
@@ -77,14 +79,14 @@ priv struct FrameError {
 ///
 /// This checks everything a frame says about itself, and that this kind of packet may carry it (RFC
 /// 9000 section 12.4). What depends on the connection is the caller's to check, including that only
-/// servers send `NewToken` and `HandshakeDone`.
+/// servers send `NewToken` and `HandshakeDone`, and whether we take a `Message`.
 priv fn next_frame(payload: [u8], mut at: u64, kind: PacketKind) -> Option<Frame> fails { FrameError } {
     // A packet must hold at least one frame (RFC 9000 section 12.4).
     if payload.is_empty() { fail FrameError { error: .ProtocolViolation, frame_type: 0 } }
     if at >= payload.len() { return .None }
     let type_ = decode_varint(payload[at..]) ?? fail FrameError { error: .FrameEncodingError, frame_type: 0 }
     let frame_type = type_.value
-    if frame_type > 0x1e { fail FrameError { error: .FrameEncodingError, frame_type } }
+    if frame_type > 0x1e && frame_type >> 1 != 0x18 { fail FrameError { error: .FrameEncodingError, frame_type } }
     // Every type we know fits in one byte, and must use only one (RFC 9000 section 12.4).
     if type_.len != 1 || !may_carry(kind, frame_type) { fail FrameError { error: .ProtocolViolation, frame_type } }
     let end = at + 1
@@ -169,7 +171,13 @@ priv fn parse_frame_body(p: [u8], mut at: u64, frame_type: u64) -> Frame fails {
             .ApplicationClose { code, reason: field_chunk(p, mut at)? }
         }
         0x1e => .HandshakeDone
-        // The caller refuses types over 0x1e, which leaves STREAM, 0x08 to 0x0f.
+        0x30 => {
+            let data = Chunk { at, len: p.len() - at }
+            at = p.len()
+            .Message { data }
+        }
+        0x31 => .Message { data: field_chunk(p, mut at)? }
+        // The caller refuses other types over 0x1e, which leaves STREAM, 0x08 to 0x0f.
         _ => {
             let stream = field_stream(p, mut at)?
             let offset = if frame_type & 0x04 != 0 { field(p, mut at)? } else { 0 }
@@ -339,7 +347,17 @@ priv fn write_frame_parts(mut out: std.bytes.Bytes, frame: Frame, source: [u8]) 
             out.push_bytes(chunk_bytes(source, reason))
         }
         .HandshakeDone => out.push_byte(0x1e)
+        .Message(data) => {
+            write_message_header(mut out, data.len, false)?
+            out.push_bytes(chunk_bytes(source, data))
+        }
     }
+}
+
+/// Appends a DATAGRAM frame up to its data, which must follow (RFC 9221 section 4). With `last` the length is left out
+/// and the data must fill the rest of the packet.
+priv fn write_message_header(mut out: std.bytes.Bytes, len: u64, last: bool) fails { Unencodable } {
+    if last { out.push_byte(0x30) } else { put_fields(mut out, 0x31, [len])? }
 }
 
 /// Appends a STREAM frame up to its data, which must follow (RFC 9000 section 19.8). With `last`

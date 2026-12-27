@@ -13,7 +13,7 @@ namespace bquic
 /// Whatever the peer does, what comes in takes at most about twice `connection_window`, or three times
 /// `max_window` if that is more, and 4 KiB for each open stream. What goes out takes up to twice `send_buffer`,
 /// or 4 KiB, for each stream written to, and twice `max_window` for all of them. Another 2 MiB may be kept for
-/// what comes next.
+/// what comes next. Messages take up to twice `message_buffer` each way, and 32 KiB for both.
 @derive(Copy, Eq, Show)
 pub struct Limits {
     /// How many bytes the peer may send on a stream before the application has read them. At most
@@ -31,6 +31,10 @@ pub struct Limits {
     /// How large `stream_window` and `send_buffer` may grow, and `connection_window` half as large again. At
     /// 8 MiB and a round trip of 100 ms, a stream carries 80 MB/s. With 0 none of them grows.
     pub max_window: u64 = 8_388_608
+    /// How many bytes of messages wait at most: this much to be read, and as much to be sent. With 0, the default,
+    /// there are none either way, and a peer that sends one breaks the rules. A message has to be shorter than this,
+    /// which must be less than 2^62. See `Connection.send_message`.
+    pub message_buffer: u64 = 0
 }
 
 /// The most streams of a kind that `Limits` may allow. A single frame can open them all.

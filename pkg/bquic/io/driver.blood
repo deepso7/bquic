@@ -14,6 +14,7 @@ priv trait Engine {
     fn fill(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) -> bool
     fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant)
     fn wakes_at(x: Self) -> Option<std.time.Instant>
+    fn has_news(x: Self) -> bool
     fn run_timers(mut x: Self, now: std.time.Instant)
     /// Fills `batch` with what arrived for another core, and says which.
     fn stray(mut x: Self, mut batch: bquic.Batch) -> Option<u64>
@@ -24,6 +25,7 @@ impl Engine for bquic.Connection {
     fn fill(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) -> bool { x.transmit(mut batch, now) }
     fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant) { x.sent(mut batch, count, now) }
     fn wakes_at(x: Self) -> Option<std.time.Instant> { x.deadline() }
+    fn has_news(x: Self) -> bool { x.has_events() }
     fn run_timers(mut x: Self, now: std.time.Instant) { x.expire(now) }
     fn stray(mut _x: Self, mut _batch: bquic.Batch) -> Option<u64> { .None }
 }
@@ -33,6 +35,7 @@ impl Engine for bquic.Endpoint {
     fn fill(mut x: Self, mut batch: bquic.Batch, now: std.time.Instant) -> bool { x.transmit(mut batch, now) }
     fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant) { x.sent(mut batch, count, now) }
     fn wakes_at(x: Self) -> Option<std.time.Instant> { x.deadline() }
+    fn has_news(x: Self) -> bool { x.has_events() }
     fn run_timers(mut x: Self, now: std.time.Instant) { x.expire(now) }
     fn stray(mut x: Self, mut batch: bquic.Batch) -> Option<u64> { x.stray(mut batch) }
 }
@@ -65,8 +68,11 @@ priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     try {
         d.handed_out = 0
-        // Neither more to send nor the news that nobody is there can wait.
-        let is_urgent = send_batches(mut d)? || d.socket.unreachable is .Some(_)
+        // `request` and `shutdown` leave events for later, so only the first counts.
+        let had_news = d.engine.has_news()
+        // Neither more to send nor the news that nobody is there can wait. Nor can the application's next messages, if
+        // there is room again.
+        let is_urgent = send_batches(mut d)? || d.socket.unreachable is .Some(_) || (!had_news && d.engine.has_news())
         let wake_at = until
         if d.engine.wakes_at() is .Some(at) { wake_at = .Some(std.num.min<std.time.Instant>(at, until ?? at)) }
         let woken = wait_for_socket(mut d.socket, time_to_wait(wake_at, is_urgent, instant()))?
