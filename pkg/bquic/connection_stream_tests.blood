@@ -715,7 +715,7 @@ priv enum Beside { None, End, StreamLimit, DataLimit, Neighbour, Window, Pacer, 
 
 /// All that a client sends of `len` bytes, with at most `most` datagrams built at a time, and how many datagrams that is.
 priv fn sent_with(o: Beside, len: u64, most: u64) -> (std.bytes.Bytes, u64)
-    needs { std.test.Asserts } fails { NotFound, ServerBroken, StreamLimit, Closed, StreamStopped, Unencodable, Unsampleable, bquic.tls.PlanFailed, BadClientConfig } {
+    needs { std.test.Asserts } fails { NotFound, StreamLimit, Closed, StreamStopped, bquic.tls.PlanFailed, BadClientConfig } {
     let p = stream_pair(Limits {}, if o is .StreamLimit { 100_000 } else { 1_000_000 }, if o is .DataLimit { 100_000 } else { 1_000_000 }, 5)?
     defer wipe_pair(move p)
     let now = at_ms(1000)
