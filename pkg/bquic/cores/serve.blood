@@ -46,7 +46,8 @@
 /// bquic.cores.serve_on(l) { mut server => try work(mut server, clients) }?
 /// ```
 ///
-/// If the task scope around it is cancelled, it fails with `Cancelled`, and what was written may be lost.
+/// If the task scope around it is cancelled, `next` fails with `Cancelled` in every handler, and what was written may be
+/// lost. What the handlers make of that is what comes out here, as with any other failure.
 ///
 /// **Errors of your own** are what the handler returns, since only one type of error can come out of a task:
 ///
@@ -109,6 +110,6 @@ priv fn serve_core<T: std.Portable>(l: bquic.io.Listener, count: std.sync.Atomic
 priv fn end_all<T: std.Portable>(l: bquic.io.Listener, count: std.sync.Atomic<u64>, move result: Result<T, bquic.io.Error>) -> Ended<T> needs { std.sys.Clock } {
     let before = count.fetch_add(1, .AcqRel)
     // Whoever has stopped them already has said how long that may take.
-    if !l.is_stopping() { l.stop(LAST_WORDS) }
+    l.stop_if_running(LAST_WORDS)
     Ended { rank: if result.is_err() { before } else { bquic.MAX_CORES + before }, result }
 }

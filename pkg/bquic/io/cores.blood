@@ -93,6 +93,14 @@ priv fn stop_cores(cores: std.sync.Shared<Cores>, at: std.time.Instant) {
     }
 }
 
+/// The same, unless they were told already. That is one step, so that no other limit is lost in between.
+priv fn stop_running_cores(cores: std.sync.Shared<Cores>, at: std.time.Instant) {
+    cores.with { c =>
+        let (_, is_first) = c.stop_at.compare_exchange(0, std.num.max<u64>(at.ns, 1), .AcqRel, .Acquire)
+        if is_first { wake_all(c) }
+    }
+}
+
 priv fn wake_all(c: Cores) {
     let all = c.all.view_linear()
     for i in 0..all.len() { all[i].waker.wake() }

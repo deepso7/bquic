@@ -45,6 +45,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
 /// Serves the clients of one core, until something goes wrong with the socket. All cores count in `clients`.
 priv fn work(mut server: bquic.io.Server, clients: std.sync.Atomic<u64>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bquic.io.Native } fails { bquic.io.Error } {
+    std.sys.Stdio.write_out("listening on ${server.local_address().text()}\n") ?? ()
     let buf = std.bytes.Bytes.new()
     while server.next()? is .Some(e) {
         match e {
