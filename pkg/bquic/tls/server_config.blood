@@ -104,6 +104,19 @@ pub fn SharedServerConfig.share(c: SharedServerConfig) -> SharedServerConfig {
     SharedServerConfig { settings: c.settings.share() }
 }
 
+/// The same configuration behind a lock of its own, with its own copies of the private keys. So a server on another
+/// thread never waits for this one to sign.
+pub fn SharedServerConfig.duplicate(c: SharedServerConfig) -> SharedServerConfig {
+    let settings = std.sync.Shared.with_mutex(c.settings) { mut s =>
+        let identities: Vec<Identity> = Vec.new_linear()
+        for i in 0..s.identities.len() {
+            identities.push_linear(Identity { key: s.identities[i].key.duplicate(), names: s.identities[i].names.clone(), certificate: s.identities[i].certificate.clone() })
+        }
+        ServerSettings { identities, alpn: s.alpn.clone() }
+    }
+    SharedServerConfig { settings: std.sync.Shared.new_mutex(move settings) }
+}
+
 /// Gives up this handle. Handshakes under way keep their own.
 pub fn SharedServerConfig.release(move c: SharedServerConfig) {
     let SharedServerConfig { settings } = c
