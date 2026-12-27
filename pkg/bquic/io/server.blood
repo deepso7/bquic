@@ -48,7 +48,7 @@ pub linear struct Server {
 
 /// Starts serving clients at `address`, such as `std.sys.SocketAddr.unspecified(4433)` for every IPv4
 /// address of this machine. With port 0 the system picks one, which `Server.local_address` tells.
-/// This is for one core. `Listener` is for several.
+/// This is for one core. `bquic.cores.serve` and `Listener` are for several.
 ///
 /// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
 /// `provide { bquic.io.Native } { serve()? }`, where `serve` listens and waits for events.

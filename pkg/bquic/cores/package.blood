@@ -1,0 +1,16 @@
+/// EXPERIMENTAL and UNAUDITED. Do not use in production.
+///
+/// `bquic.cores`: a `bquic.io` server on all CPU cores. It is a package of its own for its capability `.Scheduler`, which
+/// is to start tasks. The others are what `bquic.io` needs. It has no C functions of its own: `ffi` is there because it
+/// uses those of `bquic.io`.
+///
+/// Whoever depends on this also depends on `bquic.io`, for `bquic.io.Native`, and needs `allow_ffi: true` for both.
+Package {
+    name: "bquic.cores"
+    caps: [.Fs, .Net, .Clock, .Random, .Scheduler]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "bquic", caps: [.Fs] }
+        Dep { name: "bquic.io", caps: [.Fs, .Net, .Clock, .Random], allow_ffi: true }
+    ]
+}

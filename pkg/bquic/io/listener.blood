@@ -1,15 +1,18 @@
 /// A server on several CPU cores.
 ///
+/// `bquic.cores.serve` is the easy way to use this. It starts a task for each core, and ends them all if one of them ends.
+/// To start the tasks yourself:
+///
 /// ```blood
 /// let l = bquic.io.Listener.new(address, move config, std.tasks.Tasks.width())?
 /// defer l.close()
 /// scope {
 ///     let tasks: Vec<std.tasks.Task<(), bquic.io.Error>> = Vec.new_linear()
-///     for _ in 0..l.cores() { tasks.push_linear(fork { serve(l)? }) }
+///     for _ in 0..l.cores() { tasks.push_linear(fork { work(l)? }) }
 ///     tasks.drain_with { move t => if t.join() is .Err(e) { complain(e) } }
 /// }
 ///
-/// fn serve(l: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+/// fn work(l: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
 ///     let server = l.server()?
 ///     defer server.close()
 ///     while server.next()? is .Some(e) { .. }
@@ -193,6 +196,9 @@ pub fn Listener.server(l: Listener) -> Server fails { Error } {
 /// It doesn't wait for that. If it is called again, the last `limit` counts. It also ends servers that are only started
 /// later.
 pub fn Listener.stop(l: Listener, limit: std.time.Duration) needs { std.sys.Clock } { stop_cores(l.shared, time_limit(limit)) }
+
+/// Whether `stop` was called.
+pub fn Listener.is_stopping(l: Listener) -> bool { l.shared.with { c => c.stop_at.load(.Acquire) > 0 } }
 
 /// Frees the listener, with all servers that weren't started. The others aren't touched, and each has to be closed.
 pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Poll } {
