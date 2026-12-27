@@ -1,7 +1,7 @@
-//! Usage: `quinn-client ADDRESS ROOT.PEM [update | follow | TASK BYTES]`. It does what `interop/client`
+//! Usage: `quinn-client ADDRESS ROOT.PEM [update | follow | resume | TASK BYTES]`. It does what `interop/client`
 //! does: see there.
 
-use std::{error::Error, fs::File, io::BufReader, sync::Arc, time::Instant};
+use std::{error::Error, fs::File, io::BufReader, sync::Arc, time::{Duration, Instant}};
 
 use quinn::{ClientConfig, Connection, Endpoint, TransportConfig, crypto::rustls::QuicClientConfig, rustls};
 
@@ -29,6 +29,16 @@ async fn main() -> Outcome {
     endpoint.set_default_client_config(config);
 
     let connection = endpoint.connect(address.parse()?, "localhost")?.await?;
+    // The server says whether it takes a ticket: rustls doesn't.
+    let connection = if mode == "resume" {
+        work(&connection, b'e', 5).await?;
+        // One that was lost comes again within this time.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        connection.close(0u32.into(), b"until later");
+        endpoint.connect(address.parse()?, "localhost")?.await?
+    } else {
+        connection
+    };
     if mode == "update" || mode == "follow" {
         work(&connection, b'e', 5).await?;
         if mode == "update" {

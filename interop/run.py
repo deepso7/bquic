@@ -192,6 +192,10 @@ async def check_own_server(name, client, folder, port, server, mode=(), updates=
                 print(f"  {changed} of them after a key update", flush=True)
                 # If it takes a resent datagram to allow our update, the client can be done before that.
                 good = good and changed > closes() // 2
+            if "resume" in mode:
+                resumed = said().count("resumed\n")
+                print(f"  {resumed} connections were resumed", flush=True)
+                good = good and resumed >= closes()
             if retry:
                 sent = max(map(int, re.findall(r"(\d+) Retries", said())), default=0)
                 print(f"  it sent {sent} Retries", flush=True)
@@ -203,7 +207,7 @@ async def check_own_server(name, client, folder, port, server, mode=(), updates=
 
 
 def describe(mode):
-    names = {"update": ", the client updates keys", "follow": ", the server updates keys", "echo": ", an echo", "transfer": "", "example": ""}
+    names = {"update": ", the client updates keys", "follow": ", the server updates keys", "echo": ", an echo", "resume": ", resumed", "transfer": "", "example": ""}
     return names[mode[0]] if mode else ""
 
 
@@ -222,9 +226,11 @@ async def check_aioquic(client, folder, port, retry=False, mode=(), example=None
                 self._quic.request_key_update()
                 self._quic.send_ping(2)
 
+    tickets = {}
+    keep = lambda ticket: tickets.__setitem__(ticket.ticket, ticket)
     configuration = QuicConfiguration(is_client=False, alpn_protocols=["echo"])
     configuration.load_cert_chain(folder / "cert.pem", folder / "key.pem")
-    server = await serve("127.0.0.1", port, configuration=configuration, create_protocol=Protocol, retry=retry)
+    server = await serve("127.0.0.1", port, configuration=configuration, create_protocol=Protocol, retry=retry, session_ticket_fetcher=tickets.get, session_ticket_handler=keep)
     closes = lambda: sum(isinstance(e, ConnectionTerminated) and (e.error_code, e.reason_phrase) == (0, "done") for e in log)
     name = f"aioquic {aioquic.__version__}{' with Retry' if retry else ''}{describe(mode)}"
     if example:
@@ -316,6 +322,8 @@ async def main():
             "aioquic-retry": aioquic_with(retry=True),
             "aioquic-update": aioquic_with(mode=["update"]),
             "aioquic-follow": aioquic_with(mode=["follow"]),
+            "aioquic-resume": aioquic_with(mode=["resume"]),
+            "aioquic-resume-retry": aioquic_with(mode=["resume"], retry=True),
             "aioquic-echo": aioquic_with(mode=["echo", "20000"]),
             "aioquic-transfer": aioquic_with(mode=["transfer"]),
             "ngtcp2": ngtcp2_with(),
@@ -327,6 +335,7 @@ async def main():
             checks |= {
                 "quinn": quinn_with(),
                 "quinn-update": quinn_with(mode=["update"]),
+                "quinn-resume": quinn_with(mode=["resume"]),
                 "quinn-echo": quinn_with(mode=["echo", "20000"]),
                 "quinn-transfer": quinn_with(mode=["transfer"]),
             }
@@ -349,9 +358,12 @@ async def main():
                     f"to-us-{key}-retry": own_with(name, client, mode=["echo", "20000"], retry=True),
                     f"to-us-{key}-update": own_with(name, client, mode=["update"]),
                     f"to-us-{key}-follow": own_with(name, client, mode=["follow"], updates=True),
+                    f"to-us-{key}-resume": own_with(name, client, mode=["resume"]),
                     f"to-us-{key}-echo": own_with(name, client, mode=["echo", "20000"]),
                     f"to-us-{key}-transfer": own_with(name, client, mode=["transfer"], both=both),
                 }
+            # `pkg/quic` has no way to.
+            del checks["to-us-ngtcp2-resume"]
             if args.example and args.example_server:
                 example = lambda port: check_own_server("the example client", [args.example], folder, port, [args.example_server], mode=["example"])
                 checks["to-us-example"] = example
