@@ -61,7 +61,10 @@ priv fn serve(address: str, chain: str, key: str, updates: bool, retry: bquic.Re
     let jobs: Map<bquic.io.Stream, Job> = Map.new()
     while server.next()? is .Some(e) {
         match e {
-            .Connected(c) => if updates { server.update_keys(c) }
+            .Connected(c) => {
+                if updates { server.update_keys(c) }
+                if server.peer(c) is .Some(client) && client.resumed { std.sys.Stdio.write_out("resumed\n")? }
+            }
             .Opened(s) => jobs.insert(s, Job { stream: s })
             .Readable(s) | .Writable(s) => {
                 let .Some(job) = jobs.remove(s) else { continue }

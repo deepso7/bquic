@@ -1,10 +1,11 @@
-/// Usage: `client ADDRESS ROOT.PEM [update | follow | TASK BYTES]`, such as
+/// Usage: `client ADDRESS ROOT.PEM [update | follow | resume | TASK BYTES]`, such as
 /// `client 127.0.0.1:4433 root.pem echo 1000`.
 ///
 /// Connects to a server for `localhost` that speaks "echo", waits for it to confirm, has a PING
 /// acknowledged, and closes. With `update` it also changes to new keys before it closes, and with
-/// `follow` it waits for the server to. Then it has another PING acknowledged. It prints what happens and
-/// exits with 0 if all of it did.
+/// `follow` it waits for the server to. Then it has another PING acknowledged. With `resume` it does all of this
+/// twice, and the second time the server has to take the ticket from the first. It prints what happens and exits
+/// with 0 if all of it did.
 ///
 /// A task opens a stream, whose first byte says which it is:
 ///
@@ -23,6 +24,8 @@ priv enum Failed {
     TooSlow
     /// The connection ended by itself.
     Ended
+    /// The server didn't take the ticket, or took one that it couldn't have.
+    WrongResumption
     /// This many right bytes came, and no more, or a wrong one.
     WrongReply { after: u64 }
 }
@@ -42,15 +45,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         if args.len() < 2 || args.len() > 4 { fail Failed.Usage }
         let mode = if args.len() > 2 { args[2] } else { "" }
         let is_task = mode == "echo" || mode == "request" || mode == "download" || mode == "upload"
-        if (mode != "" && mode != "update" && mode != "follow" && !is_task) || is_task != (args.len() == 4) { fail Failed.Usage }
+        if (mode != "" && mode != "update" && mode != "follow" && mode != "resume" && !is_task) || is_task != (args.len() == 4) { fail Failed.Usage }
         let bytes = if is_task { std.num.parse_u64(args[3]) ?? fail Failed.Usage } else { 0 }
         provide { bquic.io.Native } { run(args[0], args[1], mode, bytes)? }
         0
     } catch {
-        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | echo BYTES | request BYTES | download BYTES | upload BYTES]")
+        Failed.Usage => complain("usage: client ADDRESS ROOT.PEM [update | follow | resume | echo BYTES | request BYTES | download BYTES | upload BYTES]")
         Failed.TooSlow => complain("too slow")
         Failed.Ended => complain("the connection ended")
         Failed.BadRoot => complain("the root certificate can't be used")
+        Failed.WrongResumption => complain("the wrong connection was resumed")
         Failed.WrongReply(after) => complain("a wrong reply after $after bytes")
         std.Malformed { .. } => complain("the address isn't one")
         std.sys.IoError { path, kind } => complain("$path: $kind")
@@ -74,15 +78,36 @@ priv fn run(address_text: str, root: str, mode: str, bytes: u64)
     fails { Failed, bquic.io.Error, std.sys.IoError, std.Malformed } {
     let address = std.sys.SocketAddr.parse(address_text)?
     let pem = std.sys.Fs.read(root)?
+    let roots = tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot
+    let session = visit(address, roots, mode, bytes, .None)?
+    if mode != "resume" { return drop_session(move session) }
+    drop_session(visit(address, roots, mode, bytes, move session)?)
+}
+
+priv fn drop_session(move session: Option<bquic.tls.Session>) {
+    match move session {
+        .Some(s) => s.wipe()
+        .None => {}
+    }
+}
+
+/// One connection. With `resume` it returns the session to come back with.
+priv fn visit(address: std.sys.SocketAddr, roots: tls.TrustStore, mode: str, bytes: u64, move session: Option<bquic.tls.Session>) -> Option<bquic.tls.Session>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, bquic.io.Native }
+    fails { Failed, bquic.io.Error, std.sys.IoError } {
     let started = std.sys.Clock.now()
+    let is_back = session is .Some(_)
     let c = bquic.io.connect_addr(address, "localhost", .{
         alpn: ["echo"],
-        roots: .Some(tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot),
+        roots: .Some(roots.clone()),
         timeout: std.time.nanos(LIMIT_NS),
-    })?
+    }, move session)?
     defer c.close()
     say(started, "${c.tuning()}")?
-    if c.peer() is .Some(p) { say(started, "connected: ${p.suite}, ${p.group}, ${p.alpn}")? }
+    if c.peer() is .Some(p) {
+        say(started, "connected: ${p.suite}, ${p.group}, ${p.alpn}${if p.resumed { ", resumed" } else { "" }}")?
+        if p.resumed != is_back { fail .WrongResumption }
+    }
     let give_up = std.sys.Clock.now() + LIMIT_NS
     while !c.stats().confirmed { pause(mut c, give_up)? }
     say(started, "confirmed")?
@@ -96,7 +121,17 @@ priv fn run(address_text: str, root: str, mode: str, bytes: u64)
         while c.stats().key_updates == 0 { pause(mut c, give_up)? }
         ping(mut c)?
         say(started, "keys updated, PING acknowledged")?
-    } else if mode != "" {
+    } else if mode == "resume" && !is_back {
+        loop {
+            let next = c.take_session()
+            if next is .Some(_) {
+                c.disconnect(0, "until later")
+                return next
+            }
+            drop_session(move next)
+            pause(mut c, give_up)?
+        }
+    } else if mode != "" && mode != "resume" {
         let before = std.sys.Clock.now()
         let t = Task { kind: if mode == "request" { 'e' } else { mode.byte(0) }, bytes }
         if mode == "request" { request(mut c, t)? } else { work(mut c, t)? }
@@ -106,6 +141,7 @@ priv fn run(address_text: str, root: str, mode: str, bytes: u64)
     c.disconnect(0, "done")
     let stats = c.stats()
     say(started, "closed, ${stats.datagrams_sent} datagrams sent, ${stats.datagrams_received} received")?
+    .None
 }
 
 /// Lets a little time pass. No event is expected but the end.
