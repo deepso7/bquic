@@ -48,6 +48,9 @@ priv struct SizeSearch {
     priv rest_until: Option<std.time.Instant> = .None
     /// Whether the last datagram with stream data was full, or the application had a message since that would fill one.
     pub is_busy: bool = false
+    /// Whether the application had a message that was too long, but wouldn't be in a larger datagram. Then a probe goes out
+    /// without anything else to send.
+    pub is_wanted: bool = false
     /// Whether a probe is due that the window has no room for yet, so that data has to wait. A busy sender
     /// would fill whatever becomes free, and never have enough for a large one.
     pub is_saving: bool = false
@@ -203,8 +206,11 @@ priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     if !c.confirmed || !c.sizes.is_busy || c.validation is .Some(_) || is_kept_small(c) { return }
     // What was lost goes first.
     if c.recovery.is_recovering { return }
-    if !(has_stream_frames(c.streams) || has_message_to_send(c)) || !can_seal(c, 2, SEALS_KEPT_BACK) || send_allowance(c.recovery, .Application) == 0 { return }
-    let .Some(size) = size_to_try(mut c.sizes, c.recovery.window.datagram, c.recovery.window.size, c.clock) else { return }
+    if !(c.sizes.is_wanted || has_stream_frames(c.streams) || has_message_to_send(c)) || !can_seal(c, 2, SEALS_KEPT_BACK) || send_allowance(c.recovery, .Application) == 0 { return }
+    let .Some(size) = size_to_try(mut c.sizes, c.recovery.window.datagram, c.recovery.window.size, c.clock) else {
+        c.sizes.is_wanted = false
+        return
+    }
     if window_room(c.recovery, .Application) < size {
         // ACKs for what is in flight will make room, but only up to the whole window. A little data needn't wait
         // for that.
@@ -214,6 +220,7 @@ priv fn try_larger(mut c: Connection, mut batch: Batch) fails { Unencodable } {
     let h = next_header(c, .Application)?
     c.sizes.asked = .Some(size)
     c.sizes.asked_in = h.number
+    c.sizes.is_wanted = false
     let room = packet_room(c.work.writer, batch, h, 0, size)?
     c.work.frames.clear()
     c.work.frames.push_byte(0x01)

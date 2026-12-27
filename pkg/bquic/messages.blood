@@ -109,6 +109,8 @@ pub fn Connection.send_message(mut c: Connection, data: [u8]) -> bool fails { Me
     let most = max ?? fail MessageTooLarge { max }
     // Larger datagrams would be of use.
     if data.len() >= most { c.sizes.is_busy = true }
+    // Even if nothing else is sent, for then the application could never send this one.
+    if data.len() > message_room(c, c.recovery.window.datagram) && data.len() < std.num.min<u64>(c.messages[0].peer_limit, c.messages[0].limit) { c.sizes.is_wanted = true }
     if data.len() > most { fail MessageTooLarge { max } }
     if !has_message_room(c.messages[0].leaving, c.messages[0].limit, data.len()) {
         c.messages[0].wants_room = true
@@ -153,8 +155,9 @@ priv fn message_room(c: Connection, size: u64) -> u64 {
     size - TAG_LEN - 6 - current_id(c.peer_ids).len()
 }
 
-/// Whether some that were taken have yet to go out.
-priv fn has_queued_messages(c: Connection) -> bool { !c.messages.is_empty() && queue_len(c.messages[0].leaving.lens) > 0 }
+/// Whether some that were taken have yet to go out. They may also be in a batch that the socket hasn't taken: nobody notes in
+/// which datagrams, so all of them count.
+priv fn has_queued_messages(c: Connection) -> bool { !c.messages.is_empty() && (queue_len(c.messages[0].leaving.lens) > 0 || !c.recovery.unsent.is_empty()) }
 
 /// Whether the first of them could go now. While datagrams are kept small for a moment, a long one waits.
 priv fn has_message_to_send(c: Connection) -> bool {
