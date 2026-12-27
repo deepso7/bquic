@@ -313,7 +313,11 @@ pub fn Server.shutdown(mut v: Server, limit: std.time.Duration) needs { std.sys.
     let until = time_limit(limit)
     begin_shutdown(mut v)
     defer close_connections(mut v)
-    while !is_all_delivered(mut v) { wait_until(mut v.driver, until)? }
+    while !is_all_delivered(mut v) {
+        // Messages need no answer, so this can be the end of it.
+        send_waiting(mut v.driver)?
+        if !is_all_delivered(mut v) { wait_until(mut v.driver, until)? }
+    }
 }
 
 priv fn begin_shutdown(mut v: Server) needs { std.sys.Clock } {
@@ -331,15 +335,22 @@ priv fn is_all_delivered(mut v: Server) -> bool {
     true
 }
 
+/// The same once what can go out has, since messages need no answer. If that fails, so does the turn that follows.
+priv fn is_all_out(mut v: Server) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if is_all_delivered(mut v) { return true }
+    send_waiting(mut v.driver) ?? ()
+    is_all_delivered(mut v)
+}
+
 /// For a server whose `Listener` says that it has to stop by `at`: the part of `shutdown` between two waits. Returns
 /// whether it is through.
 priv fn is_stopped(mut v: Server, at: std.time.Instant) -> bool needs { std.sys.Net, std.sys.Clock } {
     if !v.is_stopping { begin_shutdown(mut v) }
     if instant() < at {
-        if !is_all_delivered(mut v) { return false }
+        if !is_all_out(mut v) { return false }
         // The application may have written more between two calls of `next`.
         v.waiting = v.driver.engine.open_connections()
-        if !is_all_delivered(mut v) { return false }
+        if !is_all_out(mut v) { return false }
     }
     close_connections(mut v)
     true
