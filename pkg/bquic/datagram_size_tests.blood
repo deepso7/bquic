@@ -77,6 +77,22 @@ test "a connection with little to say sends no probes" {
     assert n.too_large == 0 && n.guests[0].c.sizes.asked is .None && n.guests[0].c.stats().datagram_size == 1200
 }
 
+test "a transfer that fits in one batch has a probe too, if it isn't tiny" {
+    // How many full datagrams there are before a short one.
+    for (full, expected) in [(5u64, false), (14, false), (25, true), (40, true)] {
+        let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 5)?
+        defer wipe_pair(move p)
+        p.client.recovery.window.size = 1_000_000
+        p.client.recovery.pacer = Pacer { budget: 1_000_000, filled_at: at_ms(1000) }
+        let s = p.client.open(.Uni)?
+        p.client.write(s, Vec.filled(full * 1173 + 1, 1u8))?
+        let batch = Batch.new()
+        assert p.client.transmit(mut batch, at_ms(1000))
+        assert batch.items.len() == full + 1 + (if expected { 1 } else { 0 })
+        assert batch.items.any({ d => d.len == 1452 }) == expected && !has_stream_frames(p.client.streams)
+    }
+}
+
 test "a path that shrinks midway costs little time, and its new limit is found" {
     for (first, second, found) in [(1452u64, 1200u64, 1200u64), (1452, 1400, 1232), (9000, 1452, 1452), (9000, 1300, 1232)] {
         let n = sized_net(first, first)?
