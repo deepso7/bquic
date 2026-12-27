@@ -101,14 +101,14 @@ Datagrams start at 1200 bytes and grow to 1452 if the path carries that. `max_da
 
 ### In your package
 
-`bquic` isn't released, so depend on a commit. In your `package.blood`:
+The API may still change between versions, so depend on a tag (the latest is `v0.1.0`). In your `package.blood`:
 
 ```blood
 caps: [.Clock, .Fs, .Net, .Random, .Stdio]
 deps: [
     Dep {
         name: "bquic.io"
-        source: .Git { url: "https://github.com/deepso7/bquic", rev: "<commit>", path: "pkg/bquic/io" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.1.0", path: "pkg/bquic/io" }
         caps: [.Clock, .Fs, .Net, .Random]
         allow_ffi: true
     }
@@ -128,13 +128,13 @@ caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
 deps: [
     Dep {
         name: "bquic.cores"
-        source: .Git { url: "https://github.com/deepso7/bquic", rev: "<commit>", path: "pkg/bquic/cores" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.1.0", path: "pkg/bquic/cores" }
         caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
         allow_ffi: true
     }
     Dep {
         name: "bquic.io"
-        source: .Git { url: "https://github.com/deepso7/bquic", rev: "<commit>", path: "pkg/bquic/io" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.1.0", path: "pkg/bquic/io" }
         caps: [.Clock, .Fs, .Net, .Random]
         allow_ffi: true
     }
@@ -146,7 +146,7 @@ grants: [Grant { via: ["bquic.cores", "bquic"], caps: [.Fs] }]
 The engine alone needs no network and no `allow_ffi`. Its `path` is `pkg/bquic`, and `.Fs` is there only because `tls` declares it:
 
 ```blood
-deps: [Dep { name: "bquic", source: .Git { url: "https://github.com/deepso7/bquic", rev: "<commit>", path: "pkg/bquic" }, caps: [.Fs] }]
+deps: [Dep { name: "bquic", source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.1.0", path: "pkg/bquic" }, caps: [.Fs] }]
 grants: [Grant { via: ["bquic", "tls"], caps: [.Fs] }]
 ```
 
