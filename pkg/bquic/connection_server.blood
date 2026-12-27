@@ -147,7 +147,7 @@ priv fn server_connection(
     let tls_seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut tls_seed)
     tls.hkdf_expand(.Sha256, secrets.seed, "tls", mut tls_seed)
-    let handshake = bquic.tls.ServerHandshake.new(config, own, tls_seed, now) catch { fault => {
+    let handshake = bquic.tls.ServerHandshake.new(config, own, tls_seed) catch { fault => {
         wipe_first_keys(move keys)
         fail fault
     } }

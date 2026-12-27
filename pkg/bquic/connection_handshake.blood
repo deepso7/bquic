@@ -55,7 +55,7 @@ priv fn tell_tls(mut h: Handshake, level: bquic.tls.Level, bytes: [u8], now: std
     // A client has nothing to say after its Finished: we ask for nothing, and QUIC has no KeyUpdate of TLS's (RFC
     // 9001 section 6).
     if is_finished(h) { fail .Protocol(.UnexpectedMessage) }
-    if h.client.is_empty_linear() { h.server[0].receive(level, bytes)? } else { h.client[0].receive(level, bytes, now)? }
+    if h.client.is_empty_linear() { h.server[0].receive(level, bytes, now)? } else { h.client[0].receive(level, bytes, now)? }
 }
 
 /// The level that TLS reads now.

@@ -246,7 +246,7 @@ test "the server's preferences decide" {
     // Our order for protocols too: "echo" before "first".
     let h = start_server(config)?
     defer h.wipe()
-    h.receive(.Initial, write_draft(with(usual, EXT_ALPN, b"\x00\x0b\x05first\x04echo")))?
+    h.receive(.Initial, write_draft(with(usual, EXT_ALPN, b"\x00\x0b\x05first\x04echo")), NOW_AT)?
     assert h.client() is .Some(c) && c.alpn == "echo"
 }
 
@@ -324,7 +324,7 @@ test "several identities are chosen by name" {
     for (draft, name, scheme) in served {
         let h = start_server(config)?
         defer h.wipe()
-        h.receive(.Initial, write_draft(with(draft, EXT_SERVER_NAME, host_name(name))))?
+        h.receive(.Initial, write_draft(with(draft, EXT_SERVER_NAME, host_name(name))), NOW_AT)?
         assert h.client() is .Some(c) && c.scheme == .Some(scheme)
         // An empty server_name says the name was used (RFC 6066 section 3).
         assert server_output(mut h, .Handshake).view_of()[6..10].eq(b"\x00\x00\x00\x00")

@@ -57,8 +57,8 @@ priv linear struct ServerState {
     priv phase: ServerPhase
     /// Given up once it has signed, so that a long connection doesn't keep private keys around.
     priv config: Option<SharedServerConfig>
-    /// When the handshake began, for tickets.
-    priv now: std.time.Instant
+    /// When the last bytes came, for tickets.
+    priv now: std.time.Instant = std.time.Instant { ns: 0 }
     /// Ours, encoded.
     priv transport_parameters: std.bytes.Bytes
     /// All our randomness. Wiped once the ClientHello is answered.
@@ -92,15 +92,14 @@ pub linear struct ServerHandshake {
 /// they're complete before any TLS is read. They're refused if a client would have to.
 ///
 /// `config` stays the caller's. `seed` must be 32 bytes from a cryptographic random source, used for
-/// nothing else and never again. `now` is on the clock that all handshakes with this `config` go by: tickets have it.
-pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: TransportParameters, seed: [u8; 32], now: std.time.Instant) -> ServerHandshake fails { ParameterError } {
+/// nothing else and never again.
+pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: TransportParameters, seed: [u8; 32]) -> ServerHandshake fails { ParameterError } {
     let encoded = std.bytes.Bytes.new()
     transport_parameters.encode(.Server, mut encoded)?
     let slot: Vec<ServerState> = Vec.with_capacity(1)
     slot.push_linear(ServerState {
         phase: .ClientHello,
         config: .Some(config.share()),
-        now,
         transport_parameters: encoded,
         seed: [0; 32],
         retry: .None,
@@ -121,12 +120,14 @@ pub fn ServerHandshake.new(config: SharedServerConfig, transport_parameters: Tra
 
 /// Gives the handshake the next CRYPTO bytes from the client at `level`, in order and without
 /// repeats, split anywhere (RFC 9001 section 4.1.3). Bytes that arrive for a later level must wait
-/// until the handshake gets there, which `level()` tells.
+/// until the handshake gets there, which `level()` tells. `now` is when they came, on the clock that all handshakes with
+/// the same `config` go by: tickets have it.
 ///
 /// On failure every secret in here is wiped, including any not yet taken, and the connection must
 /// close with the error's `transport_error`. Later calls fail the same way. `client` stays if the handshake
 /// was complete before this call.
-pub fn ServerHandshake.receive(mut h: ServerHandshake, level: Level, bytes: [u8]) fails { HandshakeError } {
+pub fn ServerHandshake.receive(mut h: ServerHandshake, level: Level, bytes: [u8], now: std.time.Instant) fails { HandshakeError } {
+    h.slot[0].now = now
     if h.slot[0].phase is .Failed(error) { fail error }
     let was_complete = h.is_complete()
     try {

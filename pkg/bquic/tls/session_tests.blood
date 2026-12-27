@@ -58,12 +58,12 @@ priv fn meet(config: SharedServerConfig, move asked: ClientConfig, visit: Visit,
     fails { BadClientConfig, HandshakeError, SetupFailed } {
     let client = ClientHandshake.new(move asked, [visit.seed; 32], visit.wall, visit.client_at, std.mem.replace(mut session, .None))?
     defer client.wipe()
-    let server = ServerHandshake.new(config, server_parameters_of(9000), [visit.seed ^ 0x80; 32], visit.server_at) catch { _ => fail SetupFailed {} }
+    let server = ServerHandshake.new(config, server_parameters_of(9000), [visit.seed ^ 0x80; 32]) catch { _ => fail SetupFailed {} }
     defer server.wipe()
-    feed_server(mut server, .Initial, visit_hello(mut client, visit), visit.chunk)?
+    feed_server(mut server, .Initial, visit_hello(mut client, visit), visit.chunk, visit.server_at)?
     if server.client() is .None {
         feed(mut client, .Initial, server_output(mut server, .Initial), visit.chunk)?
-        feed_server(mut server, .Initial, visit_hello(mut client, visit), visit.chunk)?
+        feed_server(mut server, .Initial, visit_hello(mut client, visit), visit.chunk, visit.server_at)?
     }
     feed(mut client, .Initial, server_output(mut server, .Initial), visit.chunk)?
     let flight = server_output(mut server, .Handshake)
@@ -71,7 +71,7 @@ priv fn meet(config: SharedServerConfig, move asked: ClientConfig, visit: Visit,
     assert client.is_complete()
     // No ticket for someone who hasn't shown that they know the keys.
     assert server_output(mut server, .OneRtt).is_empty()
-    feed_server(mut server, .Handshake, output(mut client, .Handshake), visit.chunk)?
+    feed_server(mut server, .Handshake, output(mut client, .Handshake), visit.chunk, visit.server_at)?
     assert server.is_complete() && std.sync.Shared.strong_count(config.settings) == 1
     let theirs = pair_bytes(client.take_secrets(.Handshake))
     assert pair_bytes(server.take_handshake_secrets()) == theirs && theirs.0 != theirs.1
@@ -160,7 +160,7 @@ test "a ticket for another hash means a full handshake" {
         assert meet(config, usual_config()?, Visit { offer: .Some(Offer { suite }) }, mut session)? == .Full
         let client = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, std.mem.replace(mut session, .None))?
         defer client.wipe()
-        let server = ServerHandshake.new(config, server_parameters_of(9000), SEED, NOW_AT) catch { _ => fail SetupFailed {} }
+        let server = ServerHandshake.new(config, server_parameters_of(9000), SEED) catch { _ => fail SetupFailed {} }
         defer server.wipe()
         feed_server(mut server, .Initial, visit_hello(mut client, Visit { offer: .Some(Offer { retry: true }) }), 0)?
         feed(mut client, .Initial, server_output(mut server, .Initial), 0)?
@@ -180,7 +180,7 @@ test "a session that nobody answered can be offered again" {
     assert session is .Some(_) && left_alone.slot[0].offer is .None
 
     // An answer that comes after all is refused.
-    let server = ServerHandshake.new(config, server_parameters_of(9000), SEED, NOW_AT) catch { _ => fail SetupFailed {} }
+    let server = ServerHandshake.new(config, server_parameters_of(9000), SEED) catch { _ => fail SetupFailed {} }
     defer server.wipe()
     feed_server(mut server, .Initial, hello, 0)?
     let error = received(mut left_alone, .Initial, server_output(mut server, .Initial))
@@ -190,7 +190,7 @@ test "a session that nobody answered can be offered again" {
     // Once it was answered there is nothing to take back.
     let answered = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, std.mem.replace(mut session, .None))?
     defer answered.wipe()
-    let again = ServerHandshake.new(config, server_parameters_of(9000), SEED, NOW_AT) catch { _ => fail SetupFailed {} }
+    let again = ServerHandshake.new(config, server_parameters_of(9000), SEED) catch { _ => fail SetupFailed {} }
     defer again.wipe()
     feed_server(mut again, .Initial, output(mut answered, .Initial), 0)?
     feed(mut answered, .Initial, server_output(mut again, .Initial), 0)?
@@ -285,6 +285,39 @@ test "a ticket is good for its time, however often it was renewed" {
     assert session is .Some(s) && s.ticket.lifetime == std.time.seconds(3600)
     // Another part of the server can be a little behind.
     assert meet(config, usual_config()?, Visit { seed: 4, server_at: std.time.Instant { ns: NOW_AT.ns - 5 } }, mut session)? == .Resumed
+}
+
+test "a ticket's time is up to when the whole ClientHello has arrived" {
+    let config = ticket_server(.Leaf, "echo", 5, std.time.seconds(3600))?
+    defer config.release()
+    // The rest of the first ClientHello comes late, or the second after a HelloRetryRequest does.
+    for offer in [Offer {}, Offer { retry: true }] {
+        for (late, expected) in [(HOUR_NS - 1, true), (HOUR_NS, false)] {
+            let client = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, first_session(config)?)?
+            defer client.wipe()
+            let server = start_server(config)?
+            defer server.wipe()
+            let visit = Visit { offer: .Some(offer) }
+            let hello = visit_hello(mut client, visit)
+            server.receive(.Initial, hello[..100], NOW_AT)?
+            if offer.retry {
+                server.receive(.Initial, hello[100..], NOW_AT)?
+                feed(mut client, .Initial, server_output(mut server, .Initial), 0)?
+                hello = visit_hello(mut client, visit)
+                server.receive(.Initial, hello[..100], NOW_AT)?
+            }
+            assert server.client() is .None
+            server.receive(.Initial, hello[100..], after(late))?
+            assert server.client() is .Some(c) && c.resumed == expected
+            feed(mut client, .Initial, server_output(mut server, .Initial), 0)?
+            feed(mut client, .Handshake, server_output(mut server, .Handshake), 0)?
+            server.receive(.Handshake, output(mut client, .Handshake), after(late + 5))?
+            let ticket = server_output(mut server, .OneRtt)
+            // The new one counts from when the certificate was sent. With less than a second left there is none.
+            assert ticket.is_empty() == expected
+            if !expected { assert std.bytes.load_u32_be(ticket, 4) == 3600 }
+        }
+    }
 }
 
 test "a ticket goes with a certificate, a name and a protocol" {
