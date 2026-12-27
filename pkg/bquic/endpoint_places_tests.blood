@@ -1,0 +1,187 @@
+/// The limits of a server in several parts, which hold for all of them together.
+namespace bquic
+
+/// The parts of a server, each with a network of its own.
+priv fn part_nets(move config: ServerConfig, cores: u64) -> Vec<TestNet> fails { BadServerConfig } {
+    let parts = Endpoint.split(move config, [5; 32], cores)?
+    let nets: Vec<TestNet> = Vec.new_linear()
+    parts.drain_with { move part =>
+        nets.push_linear(TestNet { server: part.start(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth: 0 })
+    }
+    nets
+}
+
+priv fn wipe_nets(move nets: Vec<TestNet>) { nets.drain_with { move n => wipe_net(move n) } }
+
+/// Whether what is counted for all parts is what they have.
+priv fn is_counted(nets: Vec<TestNet>) -> bool {
+    let taken = Taken {}
+    let crowds: Map<Vec<u8>, Crowd> = Map.new()
+    for n in nets.view_linear() {
+        taken.connections += n.server.connection_count()
+        for s in n.server.slots.view_linear() {
+            if s.connection.is_empty_linear() { continue }
+            if s.is_new { taken.handshakes += 1 }
+            let there = crowds.lookup(s.origin.bytes.to_vec()) ?? Crowd {}
+            if s.is_proven { there.proven += 1 } else { there.unproven += 1 }
+            if s.is_proven && s.is_new { there.proven_handshakes += 1 }
+            crowds.insert(s.origin.bytes.to_vec(), there)
+        }
+    }
+    let counted = crowds_of(nets[0].server)
+    for (origin, there) in counted { if crowds.lookup(origin.bytes.to_vec()) != .Some(there) { return false } }
+    counted.len() == crowds.len() && taken_places(nets[0].server.places) == taken
+}
+
+/// One client after another starts, each at the next part and from an address of its own unless `is_alone`.
+priv fn start_around(mut nets: Vec<TestNet>, count: u64, is_alone: bool, has_token: bool) -> Vec<Welcome> {
+    let out: Vec<Welcome> = []
+    let parts = nets.len()
+    for k in 0..count { out.push(start(mut nets[k % parts], k, host(if is_alone { 1 } else { k + 1 }, 1000), has_token)) }
+    out
+}
+
+test "the limits are for all parts of a server together" {
+    // For connections, whichever part they are in.
+    let nets = part_nets(ServerConfig { max_connections: 4, ..limited(.Never, 64)? }, 3)?
+    defer wipe_nets(move nets)
+    assert start_around(mut nets, 7, false, false) == [.LetIn, .LetIn, .LetIn, .LetIn, .Refused, .Refused, .Refused] && is_counted(nets)
+
+    // For handshakes: once one of them is complete, there is room for one more, in any part.
+    let nets = part_nets(ServerConfig { max_handshakes: 4, ..limited(.Never, 64)? }, 3)?
+    defer wipe_nets(move nets)
+    assert start_around(mut nets, 6, false, false) == [.LetIn, .LetIn, .LetIn, .LetIn, .Ignored, .Ignored]
+    settle_connection(mut nets[0].server, 0)
+    assert is_counted(nets) && start(mut nets[2], 7, host(8, 1), false) is .LetIn && start(mut nets[1], 8, host(9, 1), false) is .Ignored
+
+    // For the handshakes of one address, with a token and without.
+    let nets = part_nets(limited(.WhenBusy, 4)?, 3)?
+    defer wipe_nets(move nets)
+    assert start_around(mut nets, 5, true, true) == [.LetIn, .LetIn, .LetIn, .Ignored, .Ignored]
+    assert start(mut nets[1], 6, host(1, 1), false) is .LetIn && start(mut nets[2], 7, host(1, 1), false) is .SentRetry && is_counted(nets)
+    // What a part counts for itself.
+    let turned_away: Vec<u64> = []
+    for n in nets.view_linear() { turned_away.push(n.server.turned_away_count()) }
+    assert turned_away == [1, 1, 0]
+
+    // For the connections of one address, though others in it are about to complete the handshake.
+    let nets = part_nets(ServerConfig { max_connections_per_address: .Some(1), ..limited(.Never, 64)? }, 2)?
+    defer wipe_nets(move nets)
+    assert start_around(mut nets, 2, true, false) == [.LetIn, .LetIn]
+    settle_connection(mut nets[1].server, 0)
+    assert start(mut nets[0], 3, host(1, 1), false) is .Refused
+    settle_connection(mut nets[0].server, 0)
+    assert nets[0].server.slots[0].is_refused && !nets[1].server.slots[0].is_refused && is_counted(nets)
+}
+
+test "a place in one part is free for the others again, however it was given up" {
+    let nets = part_nets(ServerConfig { max_connections: 2, ..limited(.Never, 64)? }, 3)?
+    defer wipe_nets(move nets)
+    // What isn't a client never has one.
+    let _ = answer_to(mut nets[0], hollow_initial(b"12345678", 1200)?, host(3, 1))
+    assert taken_places(nets[0].server.places) == (Taken {}) && is_counted(nets)
+    assert start_around(mut nets, 2, false, false) == [.LetIn, .LetIn] && start(mut nets[2], 2, host(3, 1), false) is .Refused
+    remove_connection(mut nets[0].server, 0)
+    assert is_counted(nets) && start(mut nets[2], 3, host(3, 1), false) is .LetIn && start(mut nets[0], 4, host(4, 1), false) is .Refused
+    // With a whole part go all of its connections.
+    wipe_net(nets.pop_linear()?)
+    assert is_counted(nets) && start(mut nets[0], 5, host(5, 1), false) is .LetIn && start(mut nets[1], 6, host(6, 1), false) is .Refused
+}
+
+test "a flood in one part has all others ask for proof, and one part's token is good in another" {
+    let nets = part_nets(retry_config(.WhenBusy, 4)?, 2)?
+    defer wipe_nets(move nets)
+    for k in 0..2 { assert !nets[1].server.wants_retry() && start(mut nets[0], k, host(k + 1, 1), false) is .LetIn }
+    assert nets[0].server.wants_retry() && nets[1].server.wants_retry()
+    let at = host(3, 1)
+    let .Some((id, token)) = retry_of(answer_to(mut nets[1], first_packet(b"12345678", b""), at)) else { assert false; return }
+    assert nets[0].server.retry_count() == 0 && nets[1].server.retry_count() == 1
+    let _ = answer_to(mut nets[0], first_packet(id.view_of(), token), at)
+    assert nets[0].server.connection_count() == 3 && is_counted(nets)
+    for i in 0..2 { remove_connection(mut nets[0].server, i) }
+    assert !nets[0].server.wants_retry() && !nets[1].server.wants_retry()
+}
+
+test "whatever happens in the parts, nothing is miscounted and no limit is passed" {
+    for seed in 0..40 {
+        let t = std.tape.fresh(seed)
+        let config = ServerConfig { max_connections: 3 + t.pick(6), max_handshakes: 2 + t.pick(5), ..limited([RetryPolicy.WhenBusy, .Never][t.pick(2)], [2u64, 8][t.pick(2)])? }
+        config.max_connections_per_address = [Option.None<u64>, .Some(2)][t.pick(2)]
+        let (most, most_new) = (config.max_connections, config.max_handshakes)
+        let nets = part_nets(move config, 3)?
+        defer wipe_nets(move nets)
+        for k in 0..60 {
+            let i = t.pick(nets.len())
+            let used: Vec<u64> = []
+            for s in 0..nets[i].server.slots.len() { if !nets[i].server.slots[s].connection.is_empty() { used.push(s) } }
+            match t.pick(6) {
+                0 => if used.len() > 0 { remove_connection(mut nets[i].server, used[t.pick(used.len())]) }
+                1 => if used.len() > 0 {
+                    let s = used[t.pick(used.len())]
+                    if nets[i].server.slots[s].is_new && !nets[i].server.slots[s].is_refused { settle_connection(mut nets[i].server, s) }
+                }
+                2 => if nets.len() > 1 && t.pick(5) == 0 { wipe_net(nets.pop_linear()?) }
+                _ => { let _ = start(mut nets[i], k, host(t.pick(3), 1), t.pick(2) == 0) }
+            }
+            let taken = taken_places(nets[0].server.places)
+            assert is_counted(nets) && taken.connections <= most && taken.handshakes <= most_new
+        }
+    }
+}
+
+/// What a thread does to the server's part that it has: clients come and go. `held` is how many places all threads
+/// know of. Returns whether that was ever more than `most`, and how many clients got in.
+priv fn hammer(parts: std.sync.Channel<EndpointPart>, thread: u64, most: u64, held: std.sync.Atomic<u64>) -> (bool, u64) {
+    let .Ok(part) = parts.try_recv() else { return (true, 0) }
+    let n = TestNet { server: part.start(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth: 0 }
+    let is_over = false
+    let entered: u64 = 0
+    let mine: u64 = 0
+    for k in 0..300 {
+        if start(mut n, thread * 1000 + k, host(k % 5, 1), false) is .LetIn {
+            entered += 1
+            mine += 1
+            if held.fetch_add(1, .SeqCst) >= most { is_over = true }
+        }
+        if k % 3 == 2 {
+            for i in 0..n.server.slots.len() {
+                if n.server.slots[i].connection.is_empty() { continue }
+                if n.server.slots[i].is_new && k % 2 == 0 { settle_connection(mut n.server, i) }
+                // Before the place is free, so that `held` is never too high.
+                let _ = held.fetch_sub(1, .SeqCst)
+                mine -= 1
+                remove_connection(mut n.server, i)
+            }
+        }
+    }
+    let _ = held.fetch_sub(mine, .SeqCst)
+    wipe_net(move n)
+    (is_over, entered)
+}
+
+test "parts on several threads never let in one too many, and give every place back" {
+    provide { std.tasks.PoolTasks } {
+        let most: u64 = 5
+        let parts = Endpoint.split(ServerConfig { max_connections: most, ..limited(.Never, 64)? }, [5; 32], 4)?
+        let places = share_places(parts[0].places)
+        // A `fork` can't take one along.
+        let channel: std.sync.Channel<EndpointPart> = std.sync.Channel.new(4)
+        parts.drain_with { move part => if channel.try_send(move part) is .Err(.Full { item } | .Closed { item }) { item.release() } }
+        let held = std.sync.Atomic.new(0u64)
+        let is_over = false
+        let entered: Vec<u64> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<(bool, u64), std.tasks.NoError>> = Vec.new_linear()
+            for thread in 0..4 { tasks.push_linear(fork { hammer(channel, thread, most, held) }) }
+            tasks.drain_with { move t =>
+                let (over, count) = t.join_ok()
+                is_over = is_over || over
+                entered.push(count)
+            }
+        }
+        std.sync.Channel.close_drain(move channel) { move part => part.release() }
+        let is_all_back = taken_places(places) == (Taken {}) && std.sync.Shared.with_mutex(places.counts) { mut counts => counts.crowds.is_empty() && counts.taken == (Taken {}) }
+        release_places(move places)
+        assert !is_over && is_all_back && entered.len() == 4 && !entered.contains(0)
+    }
+}

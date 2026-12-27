@@ -19,6 +19,9 @@ pub enum RetryPolicy {
 }
 
 /// What a server needs to know to answer clients.
+///
+/// The limits are for the whole server, however many parts `Endpoint.split` makes of it: they count together, so a
+/// client gets a place as long as there is one anywhere. Only `max_growth` is split evenly.
 pub struct ServerConfig {
     /// Certificates and their keys, from `tls.ServerIdentity.from_pem`. One alone is used whatever name a
     /// client asks for. Of several, each needs the `names` it is for, and a client that asks for another
@@ -66,6 +69,7 @@ pub struct ServerConfig {
     pub retry: RetryPolicy = .WhenBusy
     /// How much all connections together may hold beyond what `limits` start them with, as their windows and
     /// send buffers grow. When it is used up, the others keep the size they have, and with 0 all do.
+    /// Each part of a server that is split has the same share of it for its own connections.
     pub max_growth: u64 = 268_435_456
 }
 

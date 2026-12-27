@@ -98,7 +98,7 @@ test "a token gets a client in once, and is only good where it was sent" {
     assert n.server.connection_count() == 0 && n.server.retry_count() == 1
     n.ms = 30_000
     for _ in 0..50 { assert retry_of(answer_to(mut n, back, client_address(0))) is .None }
-    assert n.server.connection_count() == 1 && n.server.handshakes == 1 && n.server.retry_count() == 1
+    assert n.server.connection_count() == 1 && taken_places(n.server.places).handshakes == 1 && n.server.retry_count() == 1
     let c = connection_at(n.server, 0)
     assert c.path.validated && c.original_id == id && c.local_id != id && c.datagrams_received == 50
     // Someone else with a copy gets nothing, and doesn't disturb the connection.
@@ -374,7 +374,7 @@ test "a client with a token gets in once there is room, however late that is" {
     // Someone else takes the only place, and has it for ten seconds.
     let (id, token) = retry_of(answer_to(mut n, first_packet(b"stranger", b""), client_address(500))) ?? fail bquic.tls.PlanFailed {}
     answer_to(mut n, first_packet(id.view_of(), token), client_address(500))
-    assert n.server.handshakes == 1
+    assert taken_places(n.server.places).handshakes == 1
     // So what this one sends after about 1, 3 and 7 seconds is ignored, but not what it sends after 15.
     join(mut n, App {}, Limits {}, 0)?
     pass_time(mut n, 14_000)

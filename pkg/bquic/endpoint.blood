@@ -117,14 +117,13 @@ pub linear struct Endpoint {
 
     priv slots: Vec<Slot>
     priv free: Vec<u64> = []
-    /// How many connections there have been, and how many are in the handshake.
+    /// How many connections there have been.
     priv begun: u64 = 0
-    priv handshakes: u64 = 0
     /// Slots by the connection ID we gave, and by the one the client made up, which it uses at first.
     /// Both stay until late packets can no longer be mistaken for new ones.
     priv routes: std.SecureMap<bquic.tls.ConnectionId, u64>
-    /// Every address that a connection started from. When those are gone, so is its entry.
-    priv crowds: std.SecureMap<Origin, Crowd>
+    /// What all parts of the server count together.
+    priv places: Places
     priv timers: Timers = Timers {}
     /// Slots with something to send, with events, and with a connection that is over.
     priv sending: Queue<u64> = Queue {}
@@ -161,6 +160,7 @@ pub linear struct EndpointPart {
     priv max_handshakes_per_address: u64
     priv max_connections_per_address: Option<u64>
     priv retry: RetryPolicy
+    priv places: Places
     /// Its share of `ServerConfig.max_growth`.
     priv growth: u64
     /// The same for all parts.
@@ -178,7 +178,7 @@ pub fn Endpoint.new(move config: ServerConfig, seed: [u8; 32]) -> Endpoint fails
 /// Makes one server of `cores` endpoints, from 1 to `MAX_CORES`, each for a thread of its own. They accept each other's
 /// Retry tokens, and each has its own copy of the private keys, so that none waits while another signs.
 ///
-/// Each limit in `config` is for one of them alone, but for `max_growth`, which they divide among them.
+/// The limits in `config` are for all of them together. They share one count of connections, and divide `max_growth`.
 ///
 /// `seed` is as for `Endpoint.new`.
 pub fn Endpoint.split(move config: ServerConfig, seed: [u8; 32], cores: u64) -> Vec<EndpointPart> fails { BadServerConfig } {
@@ -213,6 +213,7 @@ priv fn another_part(p: EndpointPart, core: u64, growth: u64) -> EndpointPart {
         max_handshakes_per_address: p.max_handshakes_per_address,
         max_connections_per_address: p.max_connections_per_address,
         retry: p.retry,
+        places: share_places(p.places),
         growth,
         seed: p.seed,
         core,
@@ -232,6 +233,8 @@ priv fn first_part(move config: ServerConfig, seed: [u8; 32]) -> EndpointPart fa
             fail .Limits(fault)
         }
     }
+    let crowd_key: [u8; 16] = [0; 16]
+    tls.hkdf_expand(.Sha256, seed, "crowds", mut crowd_key)
     EndpointPart {
         tls: move shared,
         parameters,
@@ -243,6 +246,7 @@ priv fn first_part(move config: ServerConfig, seed: [u8; 32]) -> EndpointPart fa
         max_handshakes_per_address,
         max_connections_per_address,
         retry,
+        places: new_places(std.crypto.SipKey.from_bytes(crowd_key)),
         growth: max_growth,
         seed,
     }
@@ -257,10 +261,8 @@ pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
     tls.hkdf_expand(.Sha256, p.seed, "making ${p.core}", mut keys.making)
     let route_key: [u8; 16] = [0; 16]
     tls.hkdf_expand(.Sha256, p.seed, "routes ${p.core}", mut route_key)
-    let crowd_key: [u8; 16] = [0; 16]
-    tls.hkdf_expand(.Sha256, p.seed, "crowds ${p.core}", mut crowd_key)
     std.mem.volatile_zero(mut p.seed)
-    let EndpointPart { tls: shared, parameters, limits, max_datagram, handshake_timeout, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, growth, core, cores, .. } = p
+    let EndpointPart { tls: shared, parameters, limits, max_datagram, handshake_timeout, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, places, growth, core, cores, .. } = p
     Endpoint {
         tls: move shared,
         parameters,
@@ -278,7 +280,7 @@ pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
         cores,
         slots: Vec.new_linear(),
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(route_key)),
-        crowds: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(crowd_key)),
+        places: move places,
         loose: Batch.new(),
         group: Batch.new(),
         trial: Batch.new(),
@@ -288,7 +290,8 @@ pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
 /// Zeroes the keys of a part that is never started.
 pub fn EndpointPart.release(move p: EndpointPart) {
     std.mem.volatile_zero(mut p.seed)
-    let EndpointPart { tls: shared, .. } = p
+    let EndpointPart { tls: shared, places, .. } = p
+    release_places(move places)
     shared.release()
 }
 
@@ -358,30 +361,32 @@ pub fn Endpoint.open_connections(e: Endpoint) -> Vec<ConnId> {
 }
 
 /// How many connections there are, counting those in the handshake, and those that have ended until late
-/// packets are dealt with.
+/// packets are dealt with. Of a server in several parts, this is about this one alone.
 pub fn Endpoint.connection_count(e: Endpoint) -> u64 { e.slots.len() - e.free.len() }
 
 /// Whether any new client would now be sent a Retry, to show that it is where it says. See
-/// `ServerConfig.retry`. If this is false, clients still are whose address has a lot of connections already.
-pub fn Endpoint.wants_retry(e: Endpoint) -> bool {
+/// `ServerConfig.retry`. All parts of a server say the same. If this is false, clients still are whose address has a lot of connections already.
+pub fn Endpoint.wants_retry(e: Endpoint) -> bool { asks_everyone(e, taken_places(e.places)) }
+
+priv fn asks_everyone(e: Endpoint, taken: Taken) -> bool {
     match e.retry {
         .Always => true
         .Never => false
         .WhenBusy => {
             // Connections past the handshake can leave less room than `max_handshakes`.
-            let settled = e.connection_count() - e.handshakes
+            let settled = taken.connections.saturating_sub(taken.handshakes)
             let places = std.num.min<u64>(e.max_handshakes, e.max_connections.saturating_sub(settled))
-            e.handshakes >= places / 2
+            taken.handshakes >= places / 2
         }
     }
 }
 
-/// How many Retry packets were sent. If that grows, clients are being asked to show where they are.
+/// How many Retry packets were sent, by this part of the server. If that grows, clients are being asked to show where they are.
 pub fn Endpoint.retry_count(e: Endpoint) -> u64 { e.retries }
 
 /// How often a client was turned away because its address had all that it may have: see
 /// `ServerConfig.max_handshakes_per_address` and `max_connections_per_address`. One that is ignored tries
-/// again, and counts each time.
+/// again, and counts each time. The limits are for the whole server, but this counts the clients of this part.
 pub fn Endpoint.turned_away_count(e: Endpoint) -> u64 { e.turned_away }
 
 /// Refuses new clients from now on, and gives up on those in the handshake.
@@ -425,7 +430,9 @@ pub fn Endpoint.wipe(move e: Endpoint) {
     std.mem.volatile_zero(mut e.keys.making)
     std.mem.volatile_zero(mut e.keys.resets)
     std.mem.volatile_zero(mut e.keys.retries)
-    let Endpoint { tls: shared, slots, .. } = e
+    for i in 0..e.slots.len() { if !e.slots[i].connection.is_empty() { leave_slot(e, i) } }
+    let Endpoint { tls: shared, slots, places, .. } = e
+    release_places(move places)
     shared.release()
     slots.drain_with { move slot =>
         let Slot { connection, .. } = slot
@@ -495,18 +502,20 @@ priv fn sweep(mut e: Endpoint) {
     }
 }
 
+/// Gives back the place of the connection in a slot.
+priv fn leave_slot(e: Endpoint, i: u64) { leave_place(e, e.slots[i].origin, e.slots[i].is_proven, e.slots[i].is_new) }
+
+/// `take_place` has counted it already, for the same origin.
 priv fn add_connection(mut e: Endpoint, move c: Connection, origin: Origin, is_proven: bool) -> u64 {
     let i = e.slots.len()
     if e.free.try_pop() is .Some(old) { i = old } else { e.slots.push_linear(Slot { connection: Vec.with_capacity(1) }) }
     e.begun += 1
-    e.handshakes += 1
     e.routes.insert(c.local_id, i)
     e.routes.insert(c.original_id, i)
     e.slots[i].serial = e.begun
     e.slots[i].is_new = true
     e.slots[i].origin = origin
     e.slots[i].is_proven = is_proven
-    count_in(mut e, i)
     e.slots[i].connection.push_linear(move c)
     i
 }
@@ -520,8 +529,7 @@ priv fn remove_connection(mut e: Endpoint, i: u64) {
         }
         .Err(_) => return
     }
-    count_out(mut e, i)
-    if e.slots[i].is_new { e.handshakes -= 1 }
+    leave_slot(e, i)
     e.slots[i].is_new = false
     e.slots[i].is_refused = false
     e.growth_left += e.slots[i].growth

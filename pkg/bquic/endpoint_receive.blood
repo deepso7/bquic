@@ -94,7 +94,7 @@ priv fn find_receiver(mut e: Endpoint, batch: Batch, d: u64, now: std.time.Insta
 priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, datagram: [u8], from: std.sys.SocketAddr, now: std.time.Instant) -> Option<u64> {
     // RFC 9000 sections 14.1 and 7.2.
     if datagram.len() < MIN_INITIAL_DATAGRAM || p.dcid.len() < 8 { return .None }
-    if !e.is_accepting || e.connection_count() >= e.max_connections {
+    if !e.is_accepting || taken_places(e.places).connections >= e.max_connections {
         refuse_client(mut e, p, from, .ConnectionRefused)
         return .None
     }
@@ -104,30 +104,23 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, datagram: [u8], from:
     let is_proven = claim is .Some(c) && c.is_good
     let origin = origin_of(from)
     // In a flood of forged addresses nearly all are sent a Retry whatever their address has.
-    let asks_everyone = e.wants_retry()
-    let there = if !is_proven && asks_everyone { Crowd {} } else { crowd_at(e, origin) }
-    if !is_proven && (asks_everyone || is_proof_due(e, there)) {
-        // A client takes one Retry and no more (RFC 9000 section 17.2.5.2). So all that is left for one whose
-        // token is too old, or whose address has changed, is to start again (section 8.1.2).
-        if claim is .Some(_) { refuse_client(mut e, p, from, .InvalidToken) } else { send_retry(mut e, p, from, now) }
+    let obstacle: Option<Obstacle> = if !is_proven && e.wants_retry() { .Some(.Unproven) } else { look_for_place(e, origin, is_proven) }
+    if obstacle is .Some(why) {
+        turn_away(mut e, p, from, why, claim is .Some(_), now)
         return .None
     }
-    if is_crowded(e, there) {
-        e.turned_away += 1
-        refuse_client(mut e, p, from, .ConnectionRefused)
-        return .None
-    }
-    // Those without a token don't count here, since anyone can start them in this address's name.
-    if is_proven && is_busy(e, there) {
-        e.turned_away += 1
-        return .None
-    }
-    if e.handshakes >= e.max_handshakes { return .None }
     // Anything can look like an Initial, and a connection takes much longer to make than to see that it isn't one.
     let keys = first_keys(p.dcid)
     let found: Option<bool> = try holds_initial(mut e, datagram, from, keys)
     if found != .Some(true) {
         wipe_first_keys(move keys)
+        return .None
+    }
+    // Only now, so that what isn't a client never has a place. Another part of the server may have taken the last one
+    // since we looked.
+    if take_place(e, origin, is_proven) is .Some(why) {
+        wipe_first_keys(move keys)
+        turn_away(mut e, p, from, why, claim is .Some(_), now)
         return .None
     }
 
@@ -137,8 +130,28 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, datagram: [u8], from:
     let first = FirstPacket { address: from, dcid: p.dcid, claim }
     // `Endpoint.new` has checked all that this could refuse.
     let made: Option<Connection> = try server_connection(e.tls, e.parameters, e.limits, e.max_datagram, connect_by, first, secrets, move keys, now)
-    let .Some(c) = made else { return .None }
+    let .Some(c) = made else {
+        leave_place(e, origin, is_proven, true)
+        return .None
+    }
     .Some(add_connection(mut e, move c, origin, is_proven))
+}
+
+/// Answers a client that gets no place, where that is of use to it.
+priv fn turn_away(mut e: Endpoint, p: ProtectedPacket, from: std.sys.SocketAddr, why: Obstacle, has_token: bool, now: std.time.Instant) {
+    match why {
+        .Full => refuse_client(mut e, p, from, .ConnectionRefused)
+        // A client takes one Retry and no more (RFC 9000 section 17.2.5.2). So all that is left for one whose
+        // token is too old, or whose address has changed, is to start again (section 8.1.2).
+        .Unproven => if has_token { refuse_client(mut e, p, from, .InvalidToken) } else { send_retry(mut e, p, from, now) }
+        .Crowded => {
+            e.turned_away += 1
+            refuse_client(mut e, p, from, .ConnectionRefused)
+        }
+        // It tries again.
+        .Busy => e.turned_away += 1
+        .Rushed => {}
+    }
 }
 
 /// Whether any Initial in a datagram can be opened, as a connection made for it would. Such a connection still reads it
