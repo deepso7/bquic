@@ -208,7 +208,8 @@ priv fn exchange_messages(mut c: bquic.io.Client, count: u64) -> u64
         let until = std.sys.Clock.now() + 200_000_000
         while std.sys.Clock.now() < until {
             pause(mut c, until + LIMIT_NS)?
-            while c.read_message(mut buf) is .Some(_) {
+            while c.read_message(mut buf) is .Some(len) {
+                if len < 4 { fail .WrongReply(count - left) }
                 let i = std.bytes.load_u32_be(buf, 0).to_u64()
                 if i >= count || !buf.view_of().eq(numbered(i, count)) { fail .WrongReply(count - left) }
                 if missing[i] { left -= 1 }

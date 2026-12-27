@@ -114,13 +114,22 @@ pub fn Connection.send_message(mut c: Connection, data: [u8]) -> bool fails { Me
     if data.len() > most { fail MessageTooLarge { max } }
     if !has_message_room(c.messages[0].leaving, c.messages[0].limit, data.len()) {
         c.messages[0].wants_room = true
-        // One that is still queued is no longer true.
-        if c.messages[0].writable_at is .Some(place) { let _ = drop_event(mut c.events, place) }
-        c.messages[0].writable_at = .None
+        take_back_writable(mut c)
         return false
     }
     push_message(mut c.messages[0].leaving, data)
+    // The event that is still queued has to wait for room again.
+    if c.messages[0].writable_at is .Some(_) && !has_message_room(c.messages[0].leaving, c.messages[0].limit, 1) {
+        c.messages[0].wants_room = true
+        take_back_writable(mut c)
+    }
     true
+}
+
+/// Removes a `MessagesWritable` that is no longer true.
+priv fn take_back_writable(mut c: Connection) {
+    if c.messages[0].writable_at is .Some(place) { let _ = drop_event(mut c.events, place) }
+    c.messages[0].writable_at = .None
 }
 
 /// Adds the oldest message that arrived to the end of `out`, and returns its length, which can be 0. `.None` means that

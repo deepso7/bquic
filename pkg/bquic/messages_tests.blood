@@ -217,6 +217,30 @@ test "a full queue refuses a message, and says once when there is room" {
     }
 }
 
+test "a queue that is full again takes back what it said about room" {
+    // Full by bytes, and by number.
+    for (len, most) in [(1000u64, 20u64), (3, MAX_MESSAGES)] {
+        let p = message_pair(20_000, 5000)?
+        defer wipe_pair(move p)
+        while p.client.send_message(numbered(0, len))? {}
+        let batch = Batch.new()
+        assert p.client.transmit(mut batch, at_ms(1000)) && queued_events(p.client) == [.MessagesWritable]
+        let q = p.client.messages[0].leaving
+        let free = most - queue_len(q.lens)
+        for i in 0..free {
+            assert p.client.has_events() && p.client.send_message(numbered(i, len))?
+        }
+        assert free > 0 && !p.client.has_events()
+        // It is still owed, though nothing was refused since.
+        p.client.sent(mut batch, batch.items.len(), at_ms(1000))
+        acknowledge_all(mut p)?
+        for ms in 1001u64..1100 {
+            if p.client.transmit(mut batch, at_ms(ms)) { p.client.sent(mut batch, batch.items.len(), at_ms(ms)) }
+        }
+        assert queued_events(p.client) == [.MessagesWritable]
+    }
+}
+
 test "messages wait for the congestion window and count towards it" {
     let p = message_pair(100_000, 5000)?
     defer wipe_pair(move p)
