@@ -96,7 +96,11 @@ priv fn build_batch(mut c: Connection, mut batch: Batch, most: u64) -> bool fail
     if c.phase is .Open { start_update(mut c) }
     if c.phase is .Open && most > 0 { try_larger(mut c, mut batch)? }
     while c.phase is .Open && batch.items.len() - before < most && build_datagram(mut c, mut batch)? {
-        if c.sizes.is_busy { build_alike(mut c, mut batch, most - (batch.items.len() - before))? }
+        if !c.sizes.is_busy { continue }
+        build_alike(mut c, mut batch, most - (batch.items.len() - before))?
+        // A transfer that ends within this batch has no other for its probe, as its last datagram is seldom full.
+        let count = batch.items.len() - before
+        if count >= DATAGRAMS_PER_TURN && count < most { try_larger(mut c, mut batch)? }
     }
     let is_cut = c.phase is .Open && batch.items.len() - before == most
     if !is_cut {
