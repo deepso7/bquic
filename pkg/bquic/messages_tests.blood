@@ -376,6 +376,16 @@ test "a message that is too long makes datagrams grow, even if nothing else is s
     }
 }
 
+test "for a message that is too long the search goes on after a lost probe" {
+    let n = message_net(WITH_MESSAGES, WITH_MESSAGES)?
+    defer wipe_net(move n)
+    // 1452 bytes don't get through, but 1232 do. The application asks once, and is silent then.
+    n.weather.limit = 1400
+    assert too_large(mut n.guests[0].c, 1200) is .Some(_)
+    pass_time(mut n, 5000)
+    assert n.too_large == 1 && n.guests[0].c.stats().datagram_size == 1232 && n.guests[0].c.send_message(numbered(0, 1200))?
+}
+
 test "messages aren't on their way before the socket has taken them" {
     let p = message_pair(5000, 5000)?
     defer wipe_pair(move p)
