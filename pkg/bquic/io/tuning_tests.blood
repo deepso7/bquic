@@ -468,3 +468,42 @@ test "the system hears nothing of simulated sockets, whose numbers may be those 
         assert server.tuning() == Tuning { is_unsplit: true }
     } }
 }
+
+/// Counts the sockets that are opened, as a client's, and those that are closed, and refuses to open number `last` and
+/// all after it.
+priv layer FewSockets(last: u64): std.sys.Net needs { std.sys.Net, Tally } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if Tally.total().by_client + 1 >= last { fail std.sys.io_of(std.os.EMFILE, "") }
+        let fd = std.sys.Net.socket(family, kind)?
+        Tally.add(Counts { by_client: 1 })
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        Tally.add(Counts { by_server: 1 })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+/// Opens a listener and closes it again. Returns whether there was one.
+priv fn open_and_close() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions, Native } {
+    let made: Result<Listener, Error> = try new_listener(v4(), server_config() ?? return false, 3)
+    if move made is .Ok(l) {
+        l.close()
+        return true
+    }
+    false
+}
+
+test "whichever socket can't be opened, none is left behind" {
+    provide { Real } { provide { SystemOptions } {
+        for last in 1..30 {
+            provide { Tally.Live() } { provide { FewSockets(last) } {
+                // It can do without those for batches.
+                let works = open_and_close()
+                let count = Tally.total()
+                assert count.by_client == count.by_server && (works || last <= 3)
+            } }
+        }
+    } }
+}

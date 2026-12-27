@@ -87,6 +87,19 @@ priv fn bind_socket(address: std.sys.SocketAddr) -> Socket needs { std.sys.Net, 
     prepare_socket(std.sys.bind_udp(address)?, .None, "UDP socket at ${address.text()}")?
 }
 
+/// Another socket at `address`, where all that are there have to share the port: see `share_port`.
+priv fn bind_shared_socket(address: std.sys.SocketAddr) -> Socket needs { std.sys.Net, std.sys.Poll, SocketOptions } fails { std.sys.IoError } {
+    prepare_socket(bind_shared(address)?, .None, "UDP socket at ${address.text()}")?
+}
+
+priv fn bind_shared(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, SocketOptions } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(address.family(), .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if !share_port(fd) { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    std.sys.Net.bind(fd, address)?
+    fd
+}
+
 priv fn prepare_socket(move fd: std.os.Fd, peer: Option<std.sys.SocketAddr>, purpose: str) -> Socket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?

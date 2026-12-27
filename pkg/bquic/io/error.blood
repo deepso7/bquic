@@ -32,6 +32,8 @@ pub enum Error {
     BadClientConfig { error: bquic.BadClientConfig }
     /// No client can be served with this `bquic.ServerConfig`.
     BadServerConfig { error: bquic.BadServerConfig }
+    /// All servers of a `Listener` were started already.
+    NoCoreLeft
     /// The host's name wasn't resolved.
     Dns { error: std.sys.DnsError }
     /// The system's root certificates can't be used.
@@ -56,6 +58,7 @@ impl std.Show for Error {
             .BadAddress(address) => s.push("not a usable address: $address")
             .BadClientConfig(error) => s.push("the configuration can't be used: $error")
             .BadServerConfig(error) => s.push("the configuration can't be used: $error")
+            .NoCoreLeft => s.push("the listener has no core left for another server")
             .Dns(error) => s.push("the name wasn't resolved: $error")
             .Roots(error) => s.push("the system's root certificates can't be used: $error")
             .Io(error) => s.push(if error.path.is_empty() { "${error.kind}" } else { "${error.path}: ${error.kind}" })

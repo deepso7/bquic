@@ -1,0 +1,143 @@
+/// What the servers of a `Listener` share: a way to wake each other, and an inbox for each.
+///
+/// The system picks a server for each datagram by its addresses, so a client whose address changes can reach another
+/// server than the one with its connection. That one puts the datagram into the right inbox: see `Endpoint.stray`.
+///
+/// **Cost.** Nobody looks at an inbox unless woken, so a server that nobody hands anything to never touches a lock or
+/// an atomic for it. An inbox is locked while datagrams are copied into it, or to take it as a whole, and never while
+/// anything is decrypted, sent or received.
+///
+/// **What strangers can do.** They can have datagrams handed over, so an inbox has limits. What comes on top is
+/// dropped, as is all for a server that has closed or was never started. To QUIC that is loss like any other.
+namespace bquic.io
+
+/// The most that waits in an inbox. That is as many full datagrams as a server reads in several turns.
+priv const MAX_HANDED: u64 = 1024
+priv const MAX_HANDED_BYTES: u64 = 1_048_576
+
+/// What one server has for the others.
+priv struct Core {
+    priv waker: std.sys.Waker
+    /// Whether the application used a `Waker`, and not one of us.
+    priv is_asked: std.sync.Atomic<bool>
+    priv inbox: std.sync.Mutex<Inbox>
+}
+
+priv struct Inbox {
+    /// Whether there is a server that will look.
+    priv is_open: bool = false
+    priv batch: bquic.Batch
+}
+
+/// None of these is declared `linear`, or tasks couldn't share it. The compiler refuses to drop them all the same, for what
+/// they hold.
+priv struct Cores {
+    priv all: Vec<Core>
+    /// When all have to be through with their shutdown, in ns, or 0 if they weren't told to stop.
+    priv stop_at: std.sync.Atomic<u64>
+}
+
+/// A server's place among them.
+priv linear struct Member {
+    priv cores: std.sync.Shared<Cores>
+    priv core: u64
+    priv stop_at: Option<std.time.Instant> = .None
+    /// Datagrams that go to another server, or have come from one.
+    priv batch: bquic.Batch
+}
+
+priv fn new_core(move waker: std.sys.Waker) -> Core {
+    Core { waker, is_asked: std.sync.Atomic.new(false), inbox: std.sync.Mutex.new(Inbox { batch: bquic.Batch.new() }) }
+}
+
+priv fn release_cores(move cores: std.sync.Shared<Cores>) {
+    std.sync.Shared.release_with(move cores) { move c =>
+        let Cores { all, .. } = c
+        all.drain_with { move one => release_core(move one) }
+    }
+}
+
+priv fn release_core(move c: Core) {
+    let Core { waker, inbox, .. } = c
+    waker.release()
+    let _ = std.sync.Mutex.into_inner(move inbox)
+}
+
+/// From now on `core` gets what the others hand over.
+priv fn join_cores(cores: std.sync.Shared<Cores>, core: u64) -> Member {
+    cores.with { c => open_inbox(c, core, true) }
+    Member { cores: cores.share(), core, batch: bquic.Batch.new() }
+}
+
+priv fn leave_cores(move m: Member) {
+    let Member { cores, core, .. } = m
+    cores.with { c => open_inbox(c, core, false) }
+    release_cores(move cores)
+}
+
+/// Whether others may put anything into it. What is there is dropped.
+priv fn open_inbox(c: Cores, core: u64, is_open: bool) {
+    let all = c.all.view_linear()
+    all[core].inbox.with { mut i =>
+        i.is_open = is_open
+        i.batch = bquic.Batch.new()
+    }
+}
+
+/// Tells all servers to be through by `at`.
+priv fn stop_cores(cores: std.sync.Shared<Cores>, at: std.time.Instant) {
+    cores.with { c =>
+        c.stop_at.store(std.num.max<u64>(at.ns, 1), .Release)
+        wake_all(c)
+    }
+}
+
+priv fn wake_all(c: Cores) {
+    let all = c.all.view_linear()
+    for i in 0..all.len() { all[i].waker.wake() }
+}
+
+/// Puts `Member.batch` into the inbox of another server, as far as there is room.
+priv fn hand_over(m: Member, to: u64) { m.cores.with { c => if to < c.all.len_linear() { fill_inbox(c, to, m.batch) } } }
+
+priv fn fill_inbox(c: Cores, to: u64, more: bquic.Batch) {
+    let all = c.all.view_linear()
+    let is_news = all[to].inbox.with { mut i => i.is_open && add_datagrams(mut i.batch, more) }
+    if is_news { all[to].waker.wake() }
+}
+
+/// Adds those of `more` that fit. Returns whether any did.
+priv fn add_datagrams(mut b: bquic.Batch, more: bquic.Batch) -> bool {
+    let before = b.items.len()
+    let bytes = more.bytes.view_of()
+    for d in more.items {
+        if b.items.len() >= MAX_HANDED { break }
+        if d.len <= MAX_HANDED_BYTES - b.bytes.len() { b.push(bytes[d.at..d.at + d.len], d.peer) }
+    }
+    b.items.len() > before
+}
+
+/// Takes in what the others said since the last time. Returns whether the application is owed `Wake`. Call this after
+/// each wake: whoever wakes us has written down why before that.
+priv fn hear_cores(mut m: Member) -> bool {
+    let core = m.core
+    // The two batches swap places, so that both keep their buffers.
+    let batch = std.mem.replace(mut m.batch, bquic.Batch.new())
+    batch.clear()
+    m.cores.with { c => swap_inbox(c, core, mut batch) }
+    m.batch = move batch
+    let stop_at = m.cores.with { c => c.stop_at.load(.Acquire) }
+    if stop_at > 0 { m.stop_at = .Some(std.time.Instant { ns: stop_at }) }
+    m.cores.with { c => swap_asked(c, core, false) }
+}
+
+priv fn swap_inbox(c: Cores, core: u64, mut batch: bquic.Batch) {
+    let all = c.all.view_linear()
+    all[core].inbox.with { mut i => std.mem.swap(mut i.batch, mut batch) }
+}
+
+/// Notes that a `Waker` for this server was used, or, with false, takes that back. Returns whether it was so before.
+priv fn swap_asked(c: Cores, core: u64, is_asked: bool) -> bool {
+    let all = c.all.view_linear()
+    all[core].is_asked.swap(is_asked, .AcqRel)
+}

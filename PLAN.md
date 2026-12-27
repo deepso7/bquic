@@ -19,7 +19,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and it
 |---|---|---|
 | `bquic` | `Connection`, `Endpoint`, streams, recovery, packets | nothing |
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
-| `bquic.io` | `Client` and `Server` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` for four C functions |
+| `bquic.io` | `Client`, `Server` and `Listener` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` for four C functions |
 
 `bquic` and `bquic.tls` are namespaces of one package. In Blood `priv` hides an item from other namespaces, also of the same package, but not from its own file. So the few functions that one keeps from everybody but the other are passed on by a file with a part in both, such as `keys.blood`.
 
@@ -94,7 +94,7 @@ With one identity, the server uses it whatever name the client asks for. With se
 | `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone. As in `disconnect`, a code over 2^62 - 1 traps |
 | `abandon(s, code)` | Both of those |
 
-A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, for `connect` also `BadAddress`, `BadClientConfig`, `Dns` and `Roots`, for `listen` also `BadServerConfig`, and on a server `Gone` for a connection that ended so long ago that nobody remembers why. `Gone` is also what a client says of a server's stream, and a server of a client's. A stream error never means the connection failed.
+A blocked write is never an error. Errors are typed: `StreamReset { code }`, `StreamStopped { code }`, `Closed { .. }`, `StreamLimit`, `TooLarge`, `Timeout`, `Cancelled`, `Tls { .. }`, `Io { .. }`, for `connect` also `BadAddress`, `BadClientConfig`, `Dns` and `Roots`, for `listen` also `BadServerConfig`, for `Listener.server` also `NoCoreLeft`, and on a server `Gone` for a connection that ended so long ago that nobody remembers why. `Gone` is also what a client says of a server's stream, and a server of a client's. A stream error never means the connection failed.
 
 Once the connection has ended, `open`, `write` and `writable` fail with `Closed`, so that a loop that ignores events ends too. So does `read`, once what had arrived is read.
 
@@ -131,6 +131,7 @@ scope {
 }
 ```
 
+- The waker is a type of `bquic.io`, not `std.sys.Waker`, because the servers of a [`Listener`](#several-cores) also wake each other, and a poller can have only one waker. That way the application hears only of its own.
 - `wake()` doesn't interrupt `request` or `shutdown`: the event comes after them.
 - If the task's scope is cancelled, waits fail with `Cancelled`. `Poll.wait` returns silently in that case, so the driver checks.
 - `disconnect(code, reason)` closes with an application error. On a server it takes a `ConnId`.
@@ -177,6 +178,39 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 - **Datagram size.** It starts at 1200 bytes, and grows to what the path carries, the peer takes and `max_datagram` allows, which is 1452 unless it is set. See [Datagram size](#datagram-size).
 - **Fairness.** The driver reads until the socket is empty or it hits a per-turn limit, then sends.
 - `Connection` is `linear`, because the TLS key types in `pkg/tls` are. Hash keys come from the seed through `SecureMap.with_key`.
+
+## Several cores
+
+`listen` serves from one task. `bquic.io.Listener` makes one server for each core, all on one port:
+
+```blood
+let l = bquic.io.Listener.new(address, move config, std.tasks.Tasks.width())?
+defer l.close()
+scope {
+    let tasks: Vec<std.tasks.Task<(), bquic.io.Error>> = Vec.new_linear()
+    for _ in 0..l.cores() { tasks.push_linear(fork { serve(l)? }) }   // l.server()?, and then as ever
+    tasks.drain_with { move t => if t.join() is .Err(e) { complain(e) } }
+}
+```
+
+Each task calls `l.server()` for a `Server` of its own. The caller forks, so `bquic.io` doesn't need `.Scheduler`, which all its users would have to grant. The code is in [listener.blood](pkg/bquic/io/listener.blood) and [cores.blood](pkg/bquic/io/cores.blood).
+
+- **One server, several parts.** `Endpoint.split` makes the engines, so limits hold for all together, and any part takes another's Retry tokens. A connection stays on its core.
+- **Who gets a client.** Linux picks one of the sockets with SO_REUSEPORT by a hash of the addresses. Each socket that joins or leaves changes that, so all are opened in `Listener.new`, those for batches too. What arrived before the last was there is dropped: a handshake that began at one part couldn't go on at another, and the client tries again.
+- **Moved clients.** Their datagrams reach any core. That one puts them into the inbox of the right one, and wakes it. An inbox holds 1024 datagrams and 1 MiB, and what comes on top is lost. It is locked only while they are copied, or to swap it for an empty one. Only a wake makes a server look, so without such datagrams there is no lock and no atomic, and with `listen` nothing but a check whether there are other cores.
+- **The port.** The first socket is bound without SO_REUSEPORT, so a port that someone has is refused, also if it is a second copy of the same server. Only then is the option set. It has to stay on, or Linux gives everything to one socket. So a program of the same user that sets it too can join, and gets a share of the clients. `listen`, and a `Listener` with one core, turn it off again.
+- **Every server must be started.** Nobody reads the sockets of one that isn't, but Linux gives it clients all the same. If one is closed, its clients are told, its sockets leave, and the others get all new clients. Then Linux picks anew for everyone: connections go on, by way of the inboxes, but handshakes may have to begin again.
+- **`stop(limit)`**, from any thread, has each server do in `next` what `shutdown` does, and then return `.None`.
+- **Files.** Each core has the sockets that a server has, four on Linux, and a poller with its waker. If a first socket can't be opened, `new` fails and closes the others. Without those for batches it goes on.
+- **Not on Linux,** or if it refuses the option, there is one core, and `cores()` says so. macOS gives all clients to one socket.
+- **What it gains.** Thousand requests in a second, with msquic's client. The server may use two physical cores of a Xeon 6975P-C, which are four CPUs, and the client the other two:
+
+  | Servers | 1 | 2 | 4 |
+  |---|---|---|---|
+  | 400 at a time on 10 connections | 192 | 442 | 483 |
+  | One at a time on each of 400 connections | 111 | 173 | 176 |
+
+  From two on the client is at its limit too. On a single physical core two servers answer 290 of the first kind, and one 188. One connection gains nothing, and with few of them chance can give most to one server.
 
 ## Runs
 
@@ -316,7 +350,7 @@ An idle server connection takes 10 KB, and 10.7 after a small request. Nothing i
   | 20 MB down, 40 ms, no loss but in full sockets | 14 | 31 | 12 |
 
 - **A client seals up to 64 datagrams** before the first goes out, as a server does. When it sealed all that the window allowed, uploads on Linux were 7% slower: 855 MB/s instead of 921, in another run than the table's.
-- **Many clients.** With 300 that ask as fast as they are answered, over loopback on Linux, a server answers 209,000 requests of 100 bytes in a second: `crowd` in `interop/speed`. Each takes 4.8 us of CPU time, and its one thread is always busy, so one core is the limit. quinn's server answers 190,000 with 2.1 cores. The application gets up to 64 events before the socket has its turn: with 16 it was 192,000. After 16 a turn ends once it has taken 1 ms, so that answers don't wait for a slow application. The engine's part grows with the number of clients, since less and less of what it needs is in the CPU's caches: 1.8 us with 100, 2.9 with 1000 and 5.8 with 10,000, of which the timers take no more than 0.1.
+- **Many clients.** With 300 that ask as fast as they are answered, over loopback on Linux, a server on one core answers 209,000 requests of 100 bytes in a second: `crowd` in `interop/speed`. Each takes 4.8 us of CPU time, and its one thread is always busy, so one core is the limit. quinn's server answers 190,000 with 2.1 cores. The application gets up to 64 events before the socket has its turn: with 16 it was 192,000. After 16 a turn ends once it has taken 1 ms, so that answers don't wait for a slow application. The engine's part grows with the number of clients, since less and less of what it needs is in the CPU's caches: 1.8 us with 100, 2.9 with 1000 and 5.8 with 10,000, of which the timers take no more than 0.1.
 - **One datagram** takes Linux 530 ns to send with `sendto` and 420 with `sendmmsg` (blood#1132), but 140 in a batch of 16. To receive one takes 200 ns, 110 with `recvmmsg`, and 40 if it comes in one [run](#runs) with others.
 - **What an upload costs a server** without [runs](#runs) is above all the system call for each datagram. msquic's client sends on one stream over loopback, and our thread is always busy. Time for each datagram of 1452 bytes, on Linux:
 

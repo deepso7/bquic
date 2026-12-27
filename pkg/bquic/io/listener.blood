@@ -1,0 +1,208 @@
+/// A server on several CPU cores.
+///
+/// ```blood
+/// let l = bquic.io.Listener.new(address, move config, std.tasks.Tasks.width())?
+/// defer l.close()
+/// scope {
+///     let tasks: Vec<std.tasks.Task<(), bquic.io.Error>> = Vec.new_linear()
+///     for _ in 0..l.cores() { tasks.push_linear(fork { serve(l)? }) }
+///     tasks.drain_with { move t => if t.join() is .Err(e) { complain(e) } }
+/// }
+///
+/// fn serve(l: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+///     let server = l.server()?
+///     defer server.close()
+///     while server.next()? is .Some(e) { .. }
+/// }
+/// ```
+///
+/// Each task has a `Server` of its own, with its own connections, and works as if it were alone. `main` provides
+/// `std.tasks.PoolTasks` beside `bquic.io.Native`, and its package has the capability `.Scheduler`. This one doesn't:
+/// it never starts a task.
+///
+/// **Which server a client gets** is up to the system, which goes by address and port. The connection stays there, also
+/// if the client's address changes. Its datagrams then come in at another server, and are handed over.
+///
+/// **Start all of them.** The system gives clients to every server from the beginning, and nobody answers those of one
+/// that wasn't started. If one is closed, its connections are lost, and new clients go to the others. That also changes
+/// which server the system picks for the clients there are, so a handshake that is under way may have to begin again.
+///
+/// **Only on Linux.** Other systems give all clients to one socket, so there is one server whatever was asked for:
+/// `Listener.cores` tells.
+///
+/// **Who else can have the port.** It must be free, or `new` fails, even if the other program would share it. With more
+/// than one core it stays open to other sockets (SO_REUSEPORT) until all servers are closed. So a program of the same
+/// user can join it if it sets that option too, and then gets some of the clients. No other user can. A `listen` server,
+/// or a `Listener` with one core, leaves no such door open.
+namespace bquic.io
+
+/// A port, and a server for each core. Lend it to the tasks that serve. Get rid of it with `close`.
+pub struct Listener {
+    priv parts: std.sync.Channel<Part>
+    priv shared: std.sync.Shared<Cores>
+    priv address: std.sys.SocketAddr
+    priv count: u64
+}
+
+/// A server that wasn't started. Unlike a `Server` it can go to another thread.
+priv linear struct Part {
+    priv socket: Socket
+    priv engine: bquic.EndpointPart
+    priv core: u64
+}
+
+/// Opens the sockets for servers on up to `cores` cores, but serves nobody before those are started. Take
+/// `std.tasks.Tasks.width()` for as many as this program may use. More than `bquic.MAX_CORES` count as that many, and 0
+/// is refused.
+///
+/// `address`, `config` and what `main` has to do are as for `listen`. The limits in `config` are for all servers
+/// together.
+pub fn Listener.new(address: std.sys.SocketAddr, move config: bquic.ServerConfig, cores: u64) -> Listener
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Native }
+    fails { Error } {
+    provide { SystemOptions } { new_listener(address, move config, cores)? }
+}
+
+priv fn new_listener(address: std.sys.SocketAddr, move config: bquic.ServerConfig, cores: u64) -> Listener
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions, Native }
+    fails { Error } {
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let doors = open_doors(address, cores, mut seed) catch { error => {
+        wipe_identities(move config)
+        fail error
+    } }
+    let count = doors.sockets.len_linear()
+    // All end up with the least that any of them can do.
+    for i in 0..count { config.max_datagram = tune_socket(mut doors.sockets[i], address, config.max_datagram) }
+    // This wipes the private keys if it fails.
+    let engines = bquic.Endpoint.split(move config, seed, count) catch { error => {
+        close_doors(move doors)
+        fail .BadServerConfig(error)
+    } }
+    let Doors { sockets, all } = doors
+    if count == 1 { add_batch_sockets(mut sockets[0], address, engines[0].datagram_sizes()) } else { add_shared_batch_sockets(mut sockets, address, engines[0].datagram_sizes()) }
+    let port = std.sys.Net.local_port(sockets[0].fd) ?? address.port()
+    let parts: std.sync.Channel<Part> = std.sync.Channel.new(count)
+    while move (try engines.pop_linear()) is .Ok(engine) {
+        let core = engines.len_linear()
+        match move (try sockets.pop_linear()) {
+            .Ok(socket) => {
+                ask_for_runs(mut socket)
+                if move parts.try_send(Part { socket, engine, core }) is .Err(.Full { item } | .Closed { item }) { release_part(move item) }
+            }
+            .Err(_) => engine.release()
+        }
+    }
+    engines.drain_with { move e => e.release() }
+    sockets.drain_with { move s => close_socket(move s) }
+    Listener { parts, shared: std.sync.Shared.new(Cores { all, stop_at: std.sync.Atomic.new(0) }), address: address.with_port(port), count }
+}
+
+/// The first socket of each server, and what the servers share. All have the same port.
+priv linear struct Doors {
+    priv sockets: Vec<Socket>
+    priv all: Vec<Core>
+}
+
+/// All that can go wrong before the engines have the private keys. This opens fewer than `cores` where the system can't
+/// spread clients over sockets.
+priv fn open_doors(address: std.sys.SocketAddr, cores: u64, mut seed: [u8; 32]) -> Doors
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, SocketOptions } fails { Error } {
+    if cores == 0 { fail .BadServerConfig(.Cores) }
+    let doors = Doors { sockets: Vec.new_linear(), all: Vec.new_linear() }
+    errdefer close_doors(move doors)
+    // If someone else has the port, this fails, whatever options they set. So nobody joins another server by accident.
+    add_door(mut doors, open_listener(address, mut seed)?, address)?
+    if cores == 1 || !(std.os.target() is .Linux) || !share_port(doors.sockets[0].fd) { return doors }
+    let port = std.sys.Net.local_port(doors.sockets[0].fd) catch { e => fail .Io(e) }
+    let at = address.with_port(port)
+    for _ in 1..std.num.min<u64>(cores, bquic.MAX_CORES) {
+        add_door(mut doors, bind_shared_socket(at) catch { std.sys.IoError { kind, .. } => fail .Io(std.sys.IoError { kind, path: at.text() }) }, at)?
+    }
+    doors
+}
+
+priv fn add_door(mut d: Doors, move socket: Socket, address: std.sys.SocketAddr) fails { Error } {
+    let made: Result<std.sys.Waker, std.sys.IoError> = try socket.poller.waker(std.sys.WAKE_TOKEN)
+    d.sockets.push_linear(move socket)
+    match move made {
+        .Ok(waker) => d.all.push_linear(new_core(move waker))
+        .Err(e) => fail .Io(std.sys.IoError { kind: e.kind, path: address.text() })
+    }
+}
+
+priv fn close_doors(move d: Doors) needs { std.sys.Net, std.sys.Poll } {
+    let Doors { sockets, all } = d
+    sockets.drain_with { move s => close_socket(move s) }
+    all.drain_with { move c => release_core(move c) }
+}
+
+/// Adds the sockets for batches to all servers, before anyone is served: each socket that joins the port changes which
+/// one the system picks for a client. They stay open to each other.
+priv fn add_shared_batch_sockets(mut sockets: Vec<Socket>, address: std.sys.SocketAddr, sizes: [u64]) needs { std.sys.Net, std.sys.Poll, SocketOptions } {
+    // If one server can't have a size, none gets a further one, so that each has its share of the clients.
+    let is_done = std.os.UDP_SEGMENT == 0
+    for size in sizes {
+        for i in 0..sockets.len_linear() { is_done = is_done || !add_batch_socket(mut sockets[i], address, size) }
+    }
+    for i in 0..sockets.len_linear() { discard_arrived(sockets[i]) }
+}
+
+/// Reads and drops what came in while there were fewer sockets. The system would give what follows from the same client
+/// to another server, so that its handshake couldn't go on. This way it begins again, with all of them there.
+priv fn discard_arrived(s: Socket) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for number in 0..=s.outlets.len_linear() {
+        for _ in 0..MAX_DISCARDED {
+            buf.clear()
+            let got: Option<std.sys.SocketAddr> = try recv_with(s.fd, s.outlets, number, s.peer, mut buf)
+            if got is .None { break }
+        }
+    }
+}
+
+/// As many as a socket's buffer holds, or a flood could keep us here for ever.
+priv const MAX_DISCARDED: u64 = 4096
+
+/// How many servers there are to start. That is 1 unless this is Linux.
+pub fn Listener.cores(l: Listener) -> u64 { l.count }
+
+/// Where all of them listen, with the port that the system picked if it was to.
+pub fn Listener.local_address(l: Listener) -> std.sys.SocketAddr { l.address }
+
+/// Makes the server for the task that calls this. It works like one of `listen`, but only counts its own connections.
+/// Call it once in each of `cores` tasks, since a `Server` can't go to another one. After that it fails with `NoCoreLeft`:
+/// a server that was closed can't be started again.
+pub fn Listener.server(l: Listener) -> Server fails { Error } {
+    match move l.parts.try_recv() {
+        .Ok(part) => {
+            let Part { socket, engine, core } = part
+            let members: Vec<Member> = Vec.new_linear()
+            members.push_linear(join_cores(l.shared, core))
+            Server { driver: Driver { socket, engine: engine.start(), members }, address: l.address }
+        }
+        .Err(_) => fail .NoCoreLeft
+    }
+}
+
+/// Ends all servers, from any thread. Each does by itself what `Server.shutdown` does, in `next`, and may take until
+/// `limit`. After that `next` returns what events are left, and then `.None`. What wasn't acknowledged by then may be
+/// lost, and nobody is told.
+///
+/// It doesn't wait for that. If it is called again, the last `limit` counts. It also ends servers that are only started
+/// later.
+pub fn Listener.stop(l: Listener, limit: std.time.Duration) needs { std.sys.Clock } { stop_cores(l.shared, time_limit(limit)) }
+
+/// Frees the listener, with all servers that weren't started. The others aren't touched, and each has to be closed.
+pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Poll } {
+    let Listener { parts, shared, .. } = l
+    parts.close_drain { move p => release_part(move p) }
+    release_cores(move shared)
+}
+
+priv fn release_part(move p: Part) needs { std.sys.Net, std.sys.Poll } {
+    let Part { socket, engine, .. } = p
+    close_socket(move socket)
+    engine.release()
+}

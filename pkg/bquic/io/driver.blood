@@ -15,6 +15,8 @@ priv trait Engine {
     fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant)
     fn wakes_at(x: Self) -> Option<std.time.Instant>
     fn run_timers(mut x: Self, now: std.time.Instant)
+    /// Fills `batch` with what arrived for another core, and says which.
+    fn stray(mut x: Self, mut batch: bquic.Batch) -> Option<u64>
 }
 
 impl Engine for bquic.Connection {
@@ -23,6 +25,7 @@ impl Engine for bquic.Connection {
     fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant) { x.sent(mut batch, count, now) }
     fn wakes_at(x: Self) -> Option<std.time.Instant> { x.deadline() }
     fn run_timers(mut x: Self, now: std.time.Instant) { x.expire(now) }
+    fn stray(mut _x: Self, mut _batch: bquic.Batch) -> Option<u64> { .None }
 }
 
 impl Engine for bquic.Endpoint {
@@ -31,6 +34,7 @@ impl Engine for bquic.Endpoint {
     fn count_sent(mut x: Self, mut batch: bquic.Batch, count: u64, now: std.time.Instant) { x.sent(mut batch, count, now) }
     fn wakes_at(x: Self) -> Option<std.time.Instant> { x.deadline() }
     fn run_timers(mut x: Self, now: std.time.Instant) { x.expire(now) }
+    fn stray(mut x: Self, mut batch: bquic.Batch) -> Option<u64> { x.stray(mut batch) }
 }
 
 priv linear struct Driver<E> {
@@ -42,6 +46,8 @@ priv linear struct Driver<E> {
     priv handed_out: u64 = 0
     /// When that turn ended.
     priv turn_ended: std.time.Instant = std.time.Instant { ns: 0 }
+    /// One or none: its place among the servers of a `Listener`.
+    priv members: Vec<Member> = Vec.new_linear()
 }
 
 priv fn instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
@@ -64,13 +70,31 @@ priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time
         let wake_at = until
         if d.engine.wakes_at() is .Some(at) { wake_at = .Some(std.num.min<std.time.Instant>(at, until ?? at)) }
         let woken = wait_for_socket(mut d.socket, time_to_wait(wake_at, is_urgent, instant()))?
-        if woken.by_waker { d.woken = true }
-        if woken.readable && read_arrived(mut d.socket)? { d.engine.take_in(mut d.socket.arrived, instant()) }
+        if woken.by_waker { note_wake(mut d) }
+        if woken.readable && read_arrived(mut d.socket)? {
+            d.engine.take_in(mut d.socket.arrived, instant())
+            if !d.members.is_empty_linear() { pass_on_strays(mut d) }
+        }
         if is_overdue(d) { d.engine.run_timers(instant()) }
         d.turn_ended = instant()
     } catch {
         std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
     }
+}
+
+/// Finds out who woke us, and takes in what the servers on other cores handed over.
+priv fn note_wake<E: Engine + ?Discard>(mut d: Driver<E>) needs { std.sys.Clock } {
+    if d.members.is_empty_linear() {
+        d.woken = true
+        return
+    }
+    if hear_cores(mut d.members[0]) { d.woken = true }
+    if !d.members[0].batch.items.is_empty() { d.engine.take_in(mut d.members[0].batch, instant()) }
+}
+
+/// Gives what arrived for connections on other cores to those. It never waits for them.
+priv fn pass_on_strays<E: Engine + ?Discard>(mut d: Driver<E>) {
+    while d.engine.stray(mut d.members[0].batch) is .Some(core) { hand_over(d.members[0], core) }
 }
 
 /// How many ns to wait for the socket until `wake_at`. `.None` means for as long as it takes.
@@ -141,6 +165,13 @@ priv fn take_wake<E: ?Discard>(mut d: Driver<E>) -> bool {
     woken
 }
 
-priv fn new_waker<E: ?Discard>(mut d: Driver<E>) -> std.sys.Waker fails { Error } {
-    d.socket.poller.waker(std.sys.WAKE_TOKEN) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+priv fn new_waker<E: ?Discard>(mut d: Driver<E>) -> Waker fails { Error } {
+    let waker = d.socket.poller.waker(std.sys.WAKE_TOKEN) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+    let cores: Vec<std.sync.Shared<Cores>> = Vec.new_linear()
+    let core: u64 = 0
+    for m in d.members.view_linear() {
+        cores.push_linear(m.cores.share())
+        core = m.core
+    }
+    Waker { waker, cores, core }
 }

@@ -41,10 +41,14 @@ pub linear struct Server {
     priv address: std.sys.SocketAddr
     /// Whether `shutdown` is through, so that there will be no more events.
     priv is_shut: bool = false
+    /// During a shutdown: the connections that may still have something to deliver.
+    priv is_stopping: bool = false
+    priv waiting: Vec<bquic.ConnId> = []
 }
 
 /// Starts serving clients at `address`, such as `std.sys.SocketAddr.unspecified(4433)` for every IPv4
 /// address of this machine. With port 0 the system picks one, which `Server.local_address` tells.
+/// This is for one core. `Listener` is for several.
 ///
 /// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
 /// `provide { bquic.io.Native } { serve()? }`, where `serve` listens and waits for events.
@@ -112,6 +116,12 @@ priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option
     loop {
         keep_pace(mut v.driver, mut had_turn)?
         if take_wake(mut v.driver) { return .Some(.Wake) }
+        if !v.is_shut && stop_time(v.driver) is .Some(at) && !is_stopped(mut v, at) {
+            if had_turn && until is .Some(end) && instant() >= end { fail .Timeout }
+            take_turn(mut v.driver, .Some(std.num.min<std.time.Instant>(at, until ?? at)))?
+            had_turn = true
+            continue
+        }
         if v.driver.engine.event() is .Some((id, e)) {
             v.driver.handed_out += 1
             return .Some(server_event(id, e))
@@ -265,7 +275,7 @@ pub fn Server.update_keys(mut v: Server, connection: bquic.ConnId) { let _ = v.d
 /// with `share`, or lend it to those in a scope. Each must be released.
 ///
 /// `wake` doesn't interrupt `shutdown`: the event comes after it.
-pub fn Server.waker(mut v: Server) -> std.sys.Waker fails { Error } { new_waker(mut v.driver)? }
+pub fn Server.waker(mut v: Server) -> Waker fails { Error } { new_waker(mut v.driver)? }
 
 /// Refuses new clients, waits until the others have acknowledged everything that was written, and closes
 /// their connections with code 0. That happens in any case, but after a failure something may be lost.
@@ -273,18 +283,37 @@ pub fn Server.waker(mut v: Server) -> std.sys.Waker fails { Error } { new_waker(
 /// After this `next` returns what events are left, and then `.None`. `close` must still follow.
 pub fn Server.shutdown(mut v: Server, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let until = time_limit(limit)
-    v.driver.engine.stop_accepting(instant())
+    begin_shutdown(mut v)
     defer close_connections(mut v)
-    // Nothing more is written meanwhile, so one that is done stays so.
-    let waiting = v.driver.engine.open_connections()
-    while waiting.len() > 0 {
-        if is_delivered(v, waiting[waiting.len() - 1]) {
-            waiting.truncate(waiting.len() - 1)
-            continue
-        }
-        wait_until(mut v.driver, until)?
-    }
+    while !is_all_delivered(mut v) { wait_until(mut v.driver, until)? }
 }
+
+priv fn begin_shutdown(mut v: Server) needs { std.sys.Clock } {
+    v.driver.engine.stop_accepting(instant())
+    v.waiting = v.driver.engine.open_connections()
+    v.is_stopping = true
+}
+
+/// Nothing more is written meanwhile, so a connection that is done stays so.
+priv fn is_all_delivered(mut v: Server) -> bool {
+    while !v.waiting.is_empty() {
+        if !is_delivered(v, v.waiting[v.waiting.len() - 1]) { return false }
+        v.waiting.truncate(v.waiting.len() - 1)
+    }
+    true
+}
+
+/// For a server whose `Listener` says that it has to stop by `at`: the part of `shutdown` between two waits. Returns
+/// whether it is through.
+priv fn is_stopped(mut v: Server, at: std.time.Instant) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !v.is_stopping { begin_shutdown(mut v) }
+    if !is_all_delivered(mut v) && instant() < at { return false }
+    close_connections(mut v)
+    true
+}
+
+/// When its `Listener` wants it to have stopped, if so.
+priv fn stop_time(d: Driver<bquic.Endpoint>) -> Option<std.time.Instant> { if d.members.is_empty_linear() { .None } else { d.members.view_linear()[0].stop_at } }
 
 priv fn is_delivered(v: Server, connection: bquic.ConnId) -> bool {
     let .Some(c) = v.driver.engine.connection(connection) else { return true }
@@ -306,7 +335,8 @@ priv fn close_connections(mut v: Server) needs { std.sys.Net, std.sys.Clock } {
 pub fn Server.close(move v: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     close_connections(mut v)
     let Server { driver, .. } = v
-    let Driver { socket, engine, .. } = driver
+    let Driver { socket, engine, members, .. } = driver
+    members.drain_with { move m => leave_cores(move m) }
     engine.wipe()
     close_socket(move socket)
 }
