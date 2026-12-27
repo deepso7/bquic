@@ -399,19 +399,24 @@ priv fn ping_bench(mut b: std.perf.Bencher, open: u64, waiting: bool) -> u64 fai
 }
 
 /// A connection from the first datagram until both sides are done with the handshake.
-priv fn handshake_bench(mut b: std.perf.Bencher) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
+/// With `resumes`, all but the first bring the ticket from the one before.
+priv fn handshake_bench(mut b: std.perf.Bencher, resumes: bool) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig, BadServerConfig } {
     let l = bench_link(0, BENCH_LIMITS)?
     defer wipe_link(move l)
+    let session: Option<bquic.tls.Session> = .None
+    defer drop_session(move session)
     let made: u64 = 0
     while b.step() {
-        let c = guest_connection(l.n, made, BENCH_LIMITS, 0)?
+        let c = guest_connection(l.n, made, BENCH_LIMITS, 0, std.mem.replace(mut session, .None))?
         l.n.guests.push_linear(Guest { c, address: client_address(0), unsent: Batch.new() })
         for _ in 0..10 {
             to_server(mut l, 0)
             to_clients(mut l)
             if l.n.guests[0].c.stats().confirmed { break }
         }
-        if l.n.guests[0].c.stats().confirmed { made += 1 }
+        let is_right = l.n.guests[0].c.peer() is .Some(p) && p.resumed == (resumes && made > 0)
+        if l.n.guests[0].c.stats().confirmed && is_right { made += 1 }
+        if resumes { drop_session(std.mem.replace(mut session, l.n.guests[0].c.take_session())) }
         // Both forget it at once.
         while l.n.server.event() is .Some(_) {}
         for i in 0..l.n.server.slots.len() { if !l.n.server.slots[i].connection.is_empty() { remove_connection(mut l.n.server, i) } }
@@ -489,7 +494,8 @@ pub fn bench_engine_receive_x16(mut b: std.perf.Bencher) -> u64 { one_way_bench(
 /// Both ends together.
 pub fn bench_engine_download_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mut b, false, 1_000_000) ?? 0 }
 pub fn bench_engine_upload_1mb(mut b: std.perf.Bencher) -> u64 { bulk_bench(mut b, true, 1_000_000) ?? 0 }
-pub fn bench_engine_handshake(mut b: std.perf.Bencher) -> u64 { handshake_bench(mut b) ?? 0 }
+pub fn bench_engine_handshake(mut b: std.perf.Bencher) -> u64 { handshake_bench(mut b, false) ?? 0 }
+pub fn bench_engine_handshake_resumed(mut b: std.perf.Bencher) -> u64 { handshake_bench(mut b, true) ?? 0 }
 /// Sixteen first packets, each of which costs a server what it says.
 pub fn bench_engine_first_accepted_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Accepted, 16, 0) ?? 0 }
 pub fn bench_engine_first_accepted_among_10000_addresses_x16(mut b: std.perf.Bencher) -> u64 { first_packet_bench(mut b, .Accepted, 16, 10_000) ?? 0 }
@@ -522,6 +528,7 @@ test "the engine's benchmarks do what they say" {
     assert tries({ mut b => bench_engine_download_1mb(mut b) }) == 1_000_000
     assert tries({ mut b => bench_engine_upload_1mb(mut b) }) == 1_000_000
     assert tries({ mut b => bench_engine_handshake(mut b) }) > 1
+    assert tries({ mut b => bench_engine_handshake_resumed(mut b) }) == 2
     assert tries({ mut b => bench_engine_first_accepted_x16(mut b) }) >= 16
     assert tries({ mut b => bench_engine_first_accepted_among_10000_addresses_x16(mut b) }) >= 16
     assert tries({ mut b => bench_engine_first_ignored_x16(mut b) }) == 16

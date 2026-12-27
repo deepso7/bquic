@@ -16,6 +16,7 @@ pub enum BadLimit {
     MaxHandshakes
     MaxHandshakesPerAddress
     MaxConnectionsPerAddress
+    TicketLifetime
 }
 
 impl std.Show for BadLimit {
@@ -32,6 +33,7 @@ impl std.Show for BadLimit {
             .MaxHandshakes => s.push("max_handshakes must be at least 1")
             .MaxHandshakesPerAddress => s.push("max_handshakes_per_address must be at least 1")
             .MaxConnectionsPerAddress => s.push("max_connections_per_address must be at least 1, or .None")
+            .TicketLifetime => s.push("ticket_lifetime must be at most 7 days, or 0 for no tickets")
         }
     }
 }
@@ -67,5 +69,7 @@ priv fn server_parameters(config: ServerConfig) -> bquic.tls.TransportParameters
     if config.max_handshakes == 0 { fail .MaxHandshakes }
     if config.max_handshakes_per_address == 0 { fail .MaxHandshakesPerAddress }
     if config.max_connections_per_address == .Some(0) { fail .MaxConnectionsPerAddress }
+    // RFC 8446 section 4.6.1.
+    if config.ticket_lifetime.ns < 0 || config.ticket_lifetime.ns > bquic.tls.MAX_TICKET_LIFETIME.ns { fail .TicketLifetime }
     own_parameters(config.limits, config.idle_timeout)?
 }

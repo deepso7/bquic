@@ -86,6 +86,68 @@ test "clients have their data echoed, with IPv4 and IPv6" {
     } }
 }
 
+/// Connects `times` times with the session from the time before, and says which connections were resumed.
+priv fn come_back(address: std.sys.SocketAddr, times: u64) -> Vec<bool>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
+    let session: Option<bquic.tls.Session> = .None
+    defer drop_session(move session)
+    let resumed: Vec<bool> = []
+    for _ in 0..times {
+        let c = connect_addr(address, "example.test", client_config()?, std.mem.replace(mut session, .None))?
+        defer leave(move c)
+        if c.request("hello", 100)?.view_of().eq("hello") { resumed.push(c.peer() is .Some(p) && p.resumed) }
+        drop_session(std.mem.replace(mut session, c.take_session()))
+    }
+    resumed
+}
+
+test "a client that comes back is resumed, unless the server turned that off" {
+    provide { Real } { provide { CertificateClock } {
+        for lifetime in [std.time.seconds(3600), std.time.seconds(0)] {
+            let server = listen(v4(), bquic.ServerConfig { ticket_lifetime: lifetime, ..server_config()? })?
+            defer server.close()
+            let at = server.local_address()
+            scope {
+                let a = fork { come_back(at, 3)? }
+                let ended = serve_echo(mut server, 3) ?? []
+                let is_on = lifetime.ns > 0
+                let resumed = a.join().ok()
+                assert ended.len() == 3 && resumed == .Some([false, is_on, is_on])
+            }
+        }
+    } }
+}
+
+/// Connects twice, the second time with an address before the right one where nobody is. Says whether that was resumed.
+priv fn come_back_by_detour(address: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
+    let c = client_of(address)?
+    let first = try c.request("hello", 100)
+    let session = c.take_session()
+    defer drop_session(move session)
+    leave(move c)
+    first?
+    let plan = new_plan(tls.ServerName.parse("example.test") ?? fail .Timeout, client_config()?)?
+    let nobody = std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("::1") ?? fail .Timeout, address.port())
+    let c = provide { SystemOptions } { connect_any([nobody, address], plan, mut session, time_limit(std.time.seconds(10)))? }
+    defer leave(move c)
+    c.request("hello", 100)?
+    c.peer() is .Some(p) && p.resumed
+}
+
+test "an address that refuses doesn't use up the session" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let a = fork { come_back_by_detour(at)? }
+            serve_echo(mut server, 2) ?? []
+            assert a.join().ok() == .Some(true)
+        }
+    } }
+}
+
 /// Writes 200 kB, but reads only 2 kB every 2 ms.
 priv fn read_slowly(address: std.sys.SocketAddr) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {

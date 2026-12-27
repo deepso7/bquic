@@ -145,28 +145,35 @@ priv fn wipe_net(move n: TestNet) {
 priv fn client_address(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((10_000 + n % 50_000).to_u16()) }
 
 /// Adds a client that starts connecting. `extra` more protocol names make its ClientHello longer.
-priv fn join(mut n: TestNet, app: App, limits: Limits, extra: u64) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig } {
+priv fn join(mut n: TestNet, app: App, limits: Limits, extra: u64, move session: Option<bquic.tls.Session> = .None) -> u64 fails { bquic.tls.PlanFailed, BadClientConfig } {
     let k = n.guests.len()
-    let c = guest_connection(n, k, limits, extra)?
+    let c = guest_connection(n, k, limits, extra, move session)?
     n.guests.push_linear(Guest { c, app: app.clone(), address: client_address(k), unsent: Batch.new() })
     k
 }
 
 /// The connection of client `k`, whose IDs and keys follow from that number.
-priv fn guest_connection(n: TestNet, k: u64, limits: Limits, extra: u64) -> Connection fails { bquic.tls.PlanFailed, BadClientConfig } {
+priv fn guest_connection(n: TestNet, k: u64, limits: Limits, extra: u64, move session: Option<bquic.tls.Session> = .None) -> Connection fails { bquic.tls.PlanFailed, BadClientConfig } {
+    let config = guest_config(n, limits, extra) catch { e => {
+        drop_session(move session)
+        fail e
+    } }
+    let seed: [u8; 32] = [9; 32]
+    seed[0] = k.to_u8()
+    seed[1] = (k >> 8).to_u8()
+    Connection.client(config, server_address(), seed, at_ms(n.ms), bquic.tls.wall_time(), move session)?
+}
+
+priv fn guest_config(n: TestNet, limits: Limits, extra: u64) -> ClientConfig fails { bquic.tls.PlanFailed } {
     let alpn: Vec<str> = [if n.has_long_chain { LONG_PROTOCOL } else { "echo" }]
     for i in 0..extra { alpn.push("filler protocol number ${i + 10} that is long enough to take room in a hello, so that it does not fit") }
-    let config = ClientConfig {
+    ClientConfig {
         server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
         roots: if n.has_long_chain { bquic.tls.long_roots()? } else { bquic.tls.trusted_roots()? },
         alpn,
         idle_timeout: LONG_TIME,
         limits,
     }
-    let seed: [u8; 32] = [9; 32]
-    seed[0] = k.to_u8()
-    seed[1] = (k >> 8).to_u8()
-    Connection.client(config, server_address(), seed, at_ms(n.ms), bquic.tls.wall_time())?
 }
 
 priv fn ledger(mut n: TestNet, address: std.sys.SocketAddr) -> u64 {

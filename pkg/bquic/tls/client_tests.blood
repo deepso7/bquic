@@ -2,11 +2,11 @@ namespace bquic.tls
 
 /// Passes `bytes` on in pieces of `chunk` bytes, or whole when it's 0.
 priv fn feed(mut h: ClientHandshake, level: Level, bytes: [u8], chunk: u64) fails { HandshakeError } {
-    if chunk == 0 { return h.receive(level, bytes)? }
+    if chunk == 0 { return h.receive(level, bytes, NOW_AT)? }
     let at: u64 = 0
     while at < bytes.len() {
         let end = std.num.min(at + chunk, bytes.len())
-        h.receive(level, bytes[at..end])?
+        h.receive(level, bytes[at..end], NOW_AT)?
         at = end
     }
 }
@@ -14,7 +14,7 @@ priv fn feed(mut h: ClientHandshake, level: Level, bytes: [u8], chunk: u64) fail
 /// How `receive` fails, if it does.
 priv fn received(mut h: ClientHandshake, level: Level, bytes: [u8]) -> Option<HandshakeError> {
     try {
-        h.receive(level, bytes)?
+        h.receive(level, bytes, NOW_AT)?
         Option<HandshakeError>.None
     } catch {
         error => .Some(error)
@@ -52,7 +52,7 @@ priv fn greet(mut h: ClientHandshake, script: Script, chunk: u64) -> Served
 
 /// What the usual server sends to the usual ClientHello, which is always the same.
 priv fn usual_flight() -> Served needs { std.test.Asserts } fails { BadClientConfig, HandshakeError, SetupFailed } {
-    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
     defer h.wipe()
     greet(mut h, usual_script()?, 0)?
 }
@@ -83,7 +83,7 @@ priv fn check_no_secrets(mut h: ClientHandshake) needs { std.test.Asserts } {
 
 /// Runs a whole handshake that must succeed, checking everything it hands out and when.
 priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fails { BadClientConfig, HandshakeError, SetupFailed } {
-    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
     defer h.wipe()
     let served = greet(mut h, script, chunk)?
     check_no_secrets(mut h)
@@ -98,7 +98,7 @@ priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fai
     assert !h.is_complete() && h.peer() is .None
     assert output(mut h, .Handshake).is_empty()
     check_no_secrets(mut h)
-    h.receive(.Handshake, served.flight.view_of()[last..])?
+    h.receive(.Handshake, served.flight.view_of()[last..], NOW_AT)?
     assert h.is_complete() && h.level() == .OneRtt
     check_wiped(h)
     check_secrets(h.take_secrets(.OneRtt), script.suite, served.client_one_rtt, served.server_one_rtt)
@@ -106,7 +106,7 @@ priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fai
     assert output(mut h, .Handshake) == served.reply
     assert output(mut h, .Initial).is_empty()
     let .Some(peer) = h.peer() else { assert false; return }
-    assert peer.suite == script.suite && peer.group == script.group && peer.scheme == script.scheme
+    assert peer.suite == script.suite && peer.group == script.group && peer.scheme == .Some(script.scheme) && !peer.resumed
     assert peer.alpn == "echo"
     assert peer.transport_parameters == server_parameters()
 }
@@ -115,12 +115,12 @@ priv fn check_success(script: Script, chunk: u64) needs { std.test.Asserts } fai
 priv fn failure(move config: ClientConfig, script: Script) -> Option<HandshakeError>
     needs { std.test.Asserts }
     fails { BadClientConfig, SetupFailed } {
-    let h = ClientHandshake.new(move config, SEED, NOW)?
+    let h = ClientHandshake.new(move config, SEED, NOW, NOW_AT)?
     defer h.wipe()
     let result = try {
         let served = greet(mut h, script, 0)?
-        h.receive(.Initial, served.hello)?
-        h.receive(.Handshake, served.flight)?
+        h.receive(.Initial, served.hello, NOW_AT)?
+        h.receive(.Handshake, served.flight, NOW_AT)?
         Option<HandshakeError>.None
     } catch {
         SetupFailed {} => fail SetupFailed {}
@@ -162,8 +162,8 @@ test "every suite and group completes with the server's secrets" {
 test "a group we don't have is refused, wherever it comes from" {
     assert known_group(0x18) is .None && known_group(0x11ec) is .None
     for group in GROUPS { assert known_group(group.code()) == .Some(group) }
-    let schedule = tls.KeySchedule.early(.Sha256)
-    defer schedule.wipe()
+    let schedule = Schedule { hash: .Sha256 }
+    defer wipe_schedule(move schedule)
     let entered: Result<(), HandshakeError> = try enter_handshake(mut schedule, SEED, .Secp384r1, Vec.filled(97, 4u8))
     assert entered is .Err(error) && error == .Protocol(.InternalError)
 }
@@ -181,19 +181,19 @@ test "one byte at a time" {
 test "CRYPTO bytes split at every boundary" {
     let served = usual_flight()?
     for cut in 0..=served.hello.len() {
-        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
         defer h.wipe()
-        h.receive(.Initial, served.hello.view_of()[..cut])?
-        h.receive(.Initial, served.hello.view_of()[cut..])?
+        h.receive(.Initial, served.hello.view_of()[..cut], NOW_AT)?
+        h.receive(.Initial, served.hello.view_of()[cut..], NOW_AT)?
         assert h.level() == .Handshake
     }
     for cut in 0..=served.flight.len() {
-        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
         defer h.wipe()
-        h.receive(.Initial, served.hello)?
-        h.receive(.Handshake, served.flight.view_of()[..cut])?
+        h.receive(.Initial, served.hello, NOW_AT)?
+        h.receive(.Handshake, served.flight.view_of()[..cut], NOW_AT)?
         assert h.is_complete() == (cut == served.flight.len())
-        h.receive(.Handshake, served.flight.view_of()[cut..])?
+        h.receive(.Handshake, served.flight.view_of()[cut..], NOW_AT)?
         assert output(mut h, .Handshake) == served.reply
     }
 }
@@ -204,12 +204,12 @@ priv fn check_signer(signer: Signer, certificate: str, schemes: Vec<tls.SigSchem
     fails { BadClientConfig, HandshakeError, SetupFailed, std.Malformed } {
     let der = std.enc.hex_decode_vec(certificate)?
     for scheme in schemes {
-        let h = ClientHandshake.new(ClientConfig { roots: trusting(der)?, ..usual_config()? }, SEED, NOW)?
+        let h = ClientHandshake.new(ClientConfig { roots: trusting(der)?, ..usual_config()? }, SEED, NOW, NOW_AT)?
         defer h.wipe()
         let served = greet(mut h, Script { signer, scheme, chain: [der.clone()], ..usual_script()? }, 0)?
-        h.receive(.Initial, served.hello)?
-        h.receive(.Handshake, served.flight)?
-        assert h.peer() is .Some(peer) && peer.scheme == scheme && peer.chain_len == 1 && peer.not_after == 2_208_988_800
+        h.receive(.Initial, served.hello, NOW_AT)?
+        h.receive(.Handshake, served.flight, NOW_AT)?
+        assert h.peer() is .Some(peer) && peer.scheme == .Some(scheme) && peer.chain_len == 1 && peer.not_after == 2_208_988_800
     }
 }
 
@@ -240,14 +240,14 @@ test "certificates are checked for name, time and trust" {
 
 test "an IP address is matched but never sent as a name" {
     let config = ClientConfig { server_name: .Ip4(0xc0000207), ..usual_config()? }
-    let h = ClientHandshake.new(move config, SEED, NOW)?
+    let h = ClientHandshake.new(move config, SEED, NOW, NOW_AT)?
     defer h.wipe()
     let first = output(mut h, .Initial)
     assert hello_extension(first, EXT_SERVER_NAME) is .None
     let script = Script { chain: [leaf_certificate("192.0.2.7", NOW.ns + YEAR_NS / 2)?], ..usual_script()? }
     let served = serve(script, b"", first)?
-    h.receive(.Initial, served.hello)?
-    h.receive(.Handshake, served.flight)?
+    h.receive(.Initial, served.hello, NOW_AT)?
+    h.receive(.Handshake, served.flight, NOW_AT)?
     assert h.is_complete()
     // Answering a name we didn't send is unsolicited.
     let answered = join([usual_script()?.extensions, extension(EXT_SERVER_NAME, b"")])
@@ -324,7 +324,7 @@ test "bad transport parameters fail with their own code" {
 
 /// How a fresh client takes `hello` as the server's first message.
 priv fn answer(hello: [u8]) -> Option<HandshakeError> needs { std.test.Asserts } fails { BadClientConfig, SetupFailed } {
-    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
     defer h.wipe()
     let error = received(mut h, .Initial, hello)
     if error is .Some(e) { check_failed(mut h, e) }
@@ -397,7 +397,7 @@ test "bytes at the wrong level or left over when a level ends" {
     let served = usual_flight()?
     // RFC 9001 section 4.1.3 makes these PROTOCOL_VIOLATION.
     assert HandshakeError.WrongLevel.transport_error().code() == 0x0a
-    let early = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    let early = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
     defer early.wipe()
     assert received(mut early, .Handshake, served.hello) == .Some(.WrongLevel)
     // The start of the next message right behind ServerHello, at Initial.
@@ -409,9 +409,9 @@ test "bytes at the wrong level or left over when a level ends" {
         (.Handshake, join([served.flight.clone(), message(NEW_SESSION_TICKET, b"")])),
     ]
     for (level, bytes) in cases {
-        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
         defer h.wipe()
-        h.receive(.Initial, served.hello)?
+        h.receive(.Initial, served.hello, NOW_AT)?
         assert received(mut h, level, bytes) == .Some(.WrongLevel)
         check_failed(mut h, .WrongLevel)
     }
@@ -439,11 +439,11 @@ test "after the handshake only well-formed tickets are welcome" {
         ([NEW_SESSION_TICKET, 0, 0x40, 1], .Protocol(.Decode)),
     ]
     for (bytes, error) in cases {
-        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
         defer h.wipe()
-        h.receive(.Initial, served.hello)?
-        h.receive(.Handshake, served.flight)?
-        for byte in good { h.receive(.OneRtt, [byte])? }
+        h.receive(.Initial, served.hello, NOW_AT)?
+        h.receive(.Handshake, served.flight, NOW_AT)?
+        for byte in good { h.receive(.OneRtt, [byte], NOW_AT)? }
         assert h.is_complete()
         assert received(mut h, .OneRtt, bytes) == .Some(error)
         // Its secrets are gone, even those that nobody took. But the server is who it was.
@@ -467,10 +467,10 @@ test "oversized messages are refused from their header" {
         (3, join([[FINISHED, 0, 0, 31], Vec.filled(31, 0)]), .Decode),
     ]
     for (index, header, rule) in cases {
-        let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+        let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
         defer h.wipe()
-        h.receive(.Initial, served.hello)?
-        h.receive(.Handshake, served.flight.view_of()[..served.starts[index]])?
+        h.receive(.Initial, served.hello, NOW_AT)?
+        h.receive(.Handshake, served.flight.view_of()[..served.starts[index]], NOW_AT)?
         assert received(mut h, .Handshake, header) == .Some(.Protocol(rule))
     }
 }
@@ -499,7 +499,7 @@ test "a certificate request is declined" {
 }
 
 test "ClientHello is TLS 1.3 for QUIC" {
-    let h = ClientHandshake.new(usual_config()?, SEED, NOW)?
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
     defer h.wipe()
     let hello = output(mut h, .Initial)
     assert hello[0] == CLIENT_HELLO && message_len(hello) == hello.len()
@@ -515,7 +515,7 @@ test "ClientHello is TLS 1.3 for QUIC" {
     assert hello_extension(hello, EXT_EARLY_DATA) is .None && hello_extension(hello, 41) is .None
 
     // Another seed changes the random and the share.
-    let other = ClientHandshake.new(usual_config()?, [8; 32], NOW)?
+    let other = ClientHandshake.new(usual_config()?, [8; 32], NOW, NOW_AT)?
     defer other.wipe()
     let changed = output(mut other, .Initial)
     assert changed.view_of()[6..38] != hello.view_of()[6..38]
@@ -524,7 +524,7 @@ test "ClientHello is TLS 1.3 for QUIC" {
 
 /// How `new` refuses `config`.
 priv fn refused(move config: ClientConfig) -> Option<BadClientConfig> {
-    let made = try ClientHandshake.new(move config, SEED, NOW)
+    let made = try ClientHandshake.new(move config, SEED, NOW, NOW_AT)
     match move made {
         .Ok(h) => {
             h.wipe()

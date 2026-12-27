@@ -71,6 +71,18 @@ pub struct ServerConfig {
     /// send buffers grow. When it is used up, the others keep the size they have, and with 0 all do.
     /// Each part of a server that is split has the same share of it for its own connections.
     pub max_growth: u64 = 268_435_456
+    /// How long a client can come back without being sent the certificates again (RFC 8446 section 2.2), at most 7
+    /// days. That saves the server a signature, over a third of its work for a handshake, and more with an RSA key. 0 turns it
+    /// off. See `bquic.tls.Session` for the client's side.
+    ///
+    /// It is safe to leave on. Each connection still has a key exchange of its own, so whoever learns the server's
+    /// secrets later can't read it, and nothing is accepted before the handshake is complete, so nobody can repeat what
+    /// a client sent. The server keeps nothing for it: the client brings a ticket, which only this server can read, and
+    /// which works only for the same certificate, server name and protocol. After a restart, or on another machine, the
+    /// handshake is a full one.
+    ///
+    /// The time counts from the last handshake with certificates, however often the client came back since.
+    pub ticket_lifetime: std.time.Duration = std.time.Duration { ns: 86_400_000_000_000 }
 }
 
 /// Without the identities, which have private keys.
@@ -78,7 +90,7 @@ impl std.Show for ServerConfig {
     fn show(x: Self, mut s: str) {
         s.push("ServerConfig { alpn: ${x.alpn}, idle_timeout: ${x.idle_timeout}, handshake_timeout: ${x.handshake_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, ")
         s.push("max_connections: ${x.max_connections}, max_handshakes: ${x.max_handshakes}, max_handshakes_per_address: ${x.max_handshakes_per_address}, ")
-        s.push("max_connections_per_address: ${x.max_connections_per_address}, retry: ${x.retry}, max_growth: ${x.max_growth}, .. }")
+        s.push("max_connections_per_address: ${x.max_connections_per_address}, retry: ${x.retry}, max_growth: ${x.max_growth}, ticket_lifetime: ${x.ticket_lifetime}, .. }")
     }
 }
 
@@ -135,7 +147,7 @@ priv fn server_connection(
     let tls_seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut tls_seed)
     tls.hkdf_expand(.Sha256, secrets.seed, "tls", mut tls_seed)
-    let handshake = bquic.tls.ServerHandshake.new(config, own, tls_seed) catch { fault => {
+    let handshake = bquic.tls.ServerHandshake.new(config, own, tls_seed, now) catch { fault => {
         wipe_first_keys(move keys)
         fail fault
     } }

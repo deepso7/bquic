@@ -1,0 +1,81 @@
+/// The key schedule (RFC 8446 section 7.1), with or without a pre-shared key. The one of `tls` knows no such keys.
+namespace bquic.tls
+
+/// One secret, which moves from the Early Secret to the Handshake Secret and then the Master Secret.
+priv linear struct Schedule {
+    priv hash: tls.HashAlg
+    /// The first `hash.len()` bytes count.
+    priv secret: [u8; 48] = [0; 48]
+}
+
+/// Starts over with the Early Secret of `psk`, or of zeros if it is empty.
+priv fn begin_schedule(mut s: Schedule, hash: tls.HashAlg, psk: [u8]) requires psk.is_empty() || psk.len() == hash.len() {
+    let zeros: [u8; 48] = [0; 48]
+    let len = hash.len()
+    s.hash = hash
+    std.mem.volatile_zero(mut s.secret)
+    tls.hkdf_extract(hash, b"", if psk.is_empty() { zeros[..len] } else { psk }, mut s.secret[..len])
+}
+
+/// Moves on to the secret that `input` leads to.
+priv fn advance_schedule(mut s: Schedule, input: [u8]) {
+    let len = s.hash.len()
+    let salt: [u8; 48] = [0; 48]
+    let empty: [u8; 48] = [0; 48]
+    tls.hash_into(s.hash, b"", mut empty[..len])
+    derive_secret(s, "derived", empty[..len], mut salt[..len])
+    std.mem.volatile_zero(mut s.secret)
+    tls.hkdf_extract(s.hash, salt[..len], input, mut s.secret[..len])
+    std.mem.volatile_zero(mut salt)
+}
+
+/// Moves on from the Handshake Secret to the Master Secret.
+priv fn enter_master(mut s: Schedule) {
+    let zeros: [u8; 48] = [0; 48]
+    advance_schedule(mut s, zeros[..s.hash.len()])
+}
+
+/// Derive-Secret, over messages with the hash `digest`.
+priv fn derive_secret(s: Schedule, label: str, digest: [u8], mut out: [u8]) requires digest.len() == s.hash.len() && out.len() == s.hash.len() {
+    tls.derive_secret(s.hash, s.secret[..s.hash.len()], label, digest, mut out)
+}
+
+/// Zeroes the secret in place.
+priv fn zero_schedule(mut s: Schedule) { std.mem.volatile_zero(mut s.secret) }
+
+/// Ends it. Call `zero_schedule` before: this takes the schedule by value, which can leave a copy of what it held.
+priv fn wipe_schedule(move s: Schedule) {
+    zero_schedule(mut s)
+    let Schedule { .. } = s
+}
+
+/// The binder that shows knowledge of a pre-shared key from a ticket (RFC 8446 section 4.2.11.2). `s` is at its Early
+/// Secret, and `hellos` is every message so far, the last one up to its list of binders.
+priv fn push_binder(s: Schedule, before: [u8], hello: [u8], mut out: std.bytes.Bytes) {
+    let len = s.hash.len()
+    let key: [u8; 48] = [0; 48]
+    let digest: [u8; 48] = [0; 48]
+    tls.hash_into(s.hash, b"", mut digest[..len])
+    derive_secret(s, "res binder", digest[..len], mut key[..len])
+    let hash = tls.Sha2.new(s.hash)
+    hash.update(before)
+    hash.update(hello)
+    hash.finish_into(mut digest[..len])
+    hash.wipe()
+    push_finished_mac(s.hash, key[..len], digest[..len], mut out)
+    std.mem.volatile_zero(mut key)
+}
+
+/// The secret that tickets are made from (RFC 8446 section 7.1), over all messages up to the client's Finished. `s` is at
+/// its Master Secret.
+priv fn derive_resumption(s: Schedule, transcript: tls.Sha2, mut out: [u8; 48]) {
+    let len = s.hash.len()
+    let digest: [u8; 48] = [0; 48]
+    transcript.finish_into(mut digest[..len])
+    derive_secret(s, "res master", digest[..len], mut out[..len])
+}
+
+/// The pre-shared key that goes with a ticket (RFC 8446 section 4.6.1).
+priv fn derive_ticket_secret(hash: tls.HashAlg, resumption: [u8; 48], nonce: [u8], mut out: [u8; 48]) requires nonce.len() <= 255 {
+    tls.hkdf_expand_label(hash, resumption[..hash.len()], "resumption", nonce, mut out[..hash.len()])
+}

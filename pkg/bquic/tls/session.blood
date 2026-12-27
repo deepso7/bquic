@@ -1,0 +1,111 @@
+/// What a client keeps of a connection, to come back to the same server without its certificates (RFC 8446 section 2.2).
+namespace bquic.tls
+
+/// A ticket from a server, and what it was given for. `ClientHandshake.take_session` returns one, and a later
+/// `ClientHandshake.new` takes it.
+///
+/// **It is only a shortcut.** A client that comes back with it doesn't ask the server for a signature. The server proves
+/// instead that it can read the ticket, and so that it is the one that signed before. The keys are still from a new key
+/// exchange, so whoever learns the secret of a session can't read any connection. If the server won't have it, the
+/// handshake is a full one.
+///
+/// **What isn't trusted now isn't resumed.** The server's certificates are kept in here, and checked again each time, as if
+/// it had just sent them: for the name, against the roots and at the time of the new connection. A session is also left
+/// aside if the name is another one, if its protocol isn't wanted any more, or if the server's last signature is over 7 days
+/// old.
+///
+/// **Use it once.** Whoever watches the network can tell that two connections with the same ticket are from the same client
+/// (RFC 8446 section C.4). Each connection brings a new one.
+///
+/// It can't be written to a file, which would leave its secret there. The compiler refuses to copy or drop one: connect
+/// with it or `wipe` it.
+pub linear struct Session {
+    priv ticket: HeldTicket
+    priv server: ProvenServer
+}
+
+/// A ticket, and the secret that goes with it.
+priv linear struct HeldTicket {
+    /// One, as in `TrafficSecret`.
+    priv secret: Vec<[u8; 48]>
+    priv bytes: Vec<u8>
+    /// Hides the ticket's age from others (RFC 8446 section 4.2.11.1).
+    priv age_add: u32
+    priv lifetime: std.time.Duration
+    priv came_at: std.time.Instant
+}
+
+/// A server that has proved who it is.
+priv struct ProvenServer {
+    priv name: tls.ServerName
+    priv alpn: str
+    priv hash: tls.HashAlg
+    /// Its whole Certificate message.
+    priv certificate: Vec<u8>
+    /// When it signed a handshake, which it doesn't when it is resumed.
+    priv signed_at: std.time.Timestamp
+}
+
+/// The longest ticket kept. It has to fit in a ClientHello, which should fit in a datagram or two.
+priv const MAX_TICKET_LEN: u64 = 2048
+
+/// The longest Certificate message kept for a session. Few take more than 5 kB.
+priv const MAX_KEPT_CERTIFICATE: u64 = 16_384
+
+/// The most tickets kept for a connection. Servers send one or two, and those that come later are worth more.
+priv const MAX_HELD_TICKETS: u64 = 4
+
+/// Zeroes the secret and frees the session.
+pub fn Session.wipe(move s: Session) {
+    let Session { ticket, .. } = s
+    wipe_ticket(move ticket)
+}
+
+/// Whose session it is.
+impl std.Show for Session { fn show(x: Self, mut s: str) { s.push("Session { server_name: ${x.server.name}, alpn: ${x.server.alpn}, .. }") } }
+
+priv fn wipe_ticket(move t: HeldTicket) {
+    let HeldTicket { secret, .. } = t
+    zero_secret(mut secret[0])
+}
+
+priv fn end_session(move s: Option<Session>) {
+    match move s {
+        .Some(session) => session.wipe()
+        .None => {}
+    }
+}
+
+/// The server's certificate, if this session may be used for a connection to `name` that starts now: `wall` on the clock that
+/// certificates go by, and `at` on the one that tickets do.
+priv fn check_session(s: Session, name: tls.ServerName, roots: tls.TrustStore, alpn: Vec<str>, wall: std.time.Timestamp, at: std.time.Instant) -> Option<Leaf> {
+    if s.server.name != name || !alpn.contains(s.server.alpn) { return .None }
+    if at.ns.saturating_sub(s.ticket.came_at.ns) >= s.ticket.lifetime.ns.to_u64() { return .None }
+    // Nothing is known of a time before that.
+    if wall.ns < s.server.signed_at.ns || wall.ns.saturating_sub(s.server.signed_at.ns) >= MAX_TICKET_LIFETIME.ns { return .None }
+    let leaf: Option<Leaf> = try check_certificates(s.server.certificate, roots, name, wall)
+    leaf
+}
+
+/// The ticket's age, as only the server can read it (RFC 8446 section 4.2.11.1).
+priv fn hidden_age(t: HeldTicket, at: std.time.Instant) -> u32 {
+    let ms = at.ns.saturating_sub(t.came_at.ns) / 1_000_000
+    (((ms & 0xffff_ffff) + t.age_add.to_u64()) & 0xffff_ffff).to_u32()
+}
+
+/// Keeps the ticket in a NewSessionTicket message, if it can be used. When there are too many the oldest goes.
+priv fn hold_ticket(mut held: Vec<HeldTicket>, msg: [u8], hash: tls.HashAlg, resumption: [u8; 48], at: std.time.Instant) fails { HandshakeError } {
+    let t = read_ticket(msg)?
+    if left(t.ticket) > MAX_TICKET_LEN || t.lifetime == 0 { return }
+    if held.len_linear() >= MAX_HELD_TICKETS {
+        match move held.try_remove(0) {
+            .Some(old) => wipe_ticket(move old)
+            .None => {}
+        }
+    }
+    let secret = blank_secret()
+    derive_ticket_secret(hash, resumption, msg[t.nonce.at..t.nonce.end], mut secret[0])
+    // Longer ones are cut short, whatever the server says (RFC 8446 section 4.6.1).
+    let lifetime = std.num.min<i64>(t.lifetime.to_i64() * 1_000_000_000, MAX_TICKET_LIFETIME.ns)
+    held.push_linear(HeldTicket { secret, bytes: msg[t.ticket.at..t.ticket.end].to_vec(), age_add: t.age_add, lifetime: std.time.Duration { ns: lifetime }, came_at: at })
+}

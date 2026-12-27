@@ -1,0 +1,643 @@
+/// Resumption between our client and our server. `recorded_tests.blood` and `interop` have other servers and clients.
+namespace bquic.tls
+
+priv const HOUR_NS: u64 = 3_600_000_000_000
+
+/// A server that gives out tickets good for `lifetime`. All with the same `secret` take each other's.
+priv fn ticket_server(signer: Signer, alpn: str, secret: u8, lifetime: std.time.Duration) -> SharedServerConfig fails { SetupFailed } {
+    let identity = identity_of(signer, [])?
+    try {
+        ServerConfig { identities: [move identity], alpn: [alpn.clone()], tickets: .Some(Tickets { secret: [secret; 32], lifetime }) }.share()?
+    } catch {
+        _ => fail SetupFailed {}
+    }
+}
+
+priv fn usual_ticket_server() -> SharedServerConfig fails { SetupFailed } { ticket_server(.Leaf, "echo", 5, std.time.seconds(86_400))? }
+
+priv fn after(ns: u64) -> std.time.Instant { std.time.Instant { ns: NOW_AT.ns + ns } }
+
+/// One connection.
+@derive(Copy)
+priv struct Visit {
+    priv offer: Option<Offer> = .None
+    /// The time on either side.
+    priv client_at: std.time.Instant = NOW_AT
+    priv server_at: std.time.Instant = NOW_AT
+    priv wall: std.time.Timestamp = NOW
+    /// Makes the randomness of both sides.
+    priv seed: u8 = 1
+    priv chunk: u64 = 0
+}
+
+/// How a connection went.
+@derive(Copy, Eq, Show)
+priv enum Outcome { Full, Resumed }
+
+/// Puts the binder right after a test has changed the ClientHello, as the client whose session it is would.
+priv fn bind_again(mut client: ClientHandshake, mut hello: Vec<u8>) {
+    let len = client.slot[0].schedule.hash.len()
+    let start = client.slot[0].hellos.len() - hello.len()
+    let binder = std.bytes.Bytes.new()
+    push_binder(client.slot[0].schedule, client.slot[0].hellos.view_of()[..start], hello.view_of()[..hello.len() - binders_len(len)], mut binder)
+    client.slot[0].hellos.truncate(start)
+    for i in 0..len { hello[hello.len() - len + i] = binder.view_of()[i] }
+    client.slot[0].hellos.push_bytes(hello)
+}
+
+priv fn visit_hello(mut client: ClientHandshake, visit: Visit) -> Vec<u8> needs { std.test.Asserts } {
+    let .Some(offer) = visit.offer else { return output(mut client, .Initial) }
+    let hello = offered_hello(mut client, offer)
+    if client.slot[0].offer is .Some(_) { bind_again(mut client, mut hello) }
+    hello
+}
+
+/// Runs a whole connection. It takes the session from `session`, and leaves the next one there.
+priv fn meet(config: SharedServerConfig, move asked: ClientConfig, visit: Visit, mut session: Option<Session>) -> Outcome
+    needs { std.test.Asserts }
+    fails { BadClientConfig, HandshakeError, SetupFailed } {
+    let client = ClientHandshake.new(move asked, [visit.seed; 32], visit.wall, visit.client_at, std.mem.replace(mut session, .None))?
+    defer client.wipe()
+    let server = ServerHandshake.new(config, server_parameters_of(9000), [visit.seed ^ 0x80; 32], visit.server_at) catch { _ => fail SetupFailed {} }
+    defer server.wipe()
+    feed_server(mut server, .Initial, visit_hello(mut client, visit), visit.chunk)?
+    if server.client() is .None {
+        feed(mut client, .Initial, server_output(mut server, .Initial), visit.chunk)?
+        feed_server(mut server, .Initial, visit_hello(mut client, visit), visit.chunk)?
+    }
+    feed(mut client, .Initial, server_output(mut server, .Initial), visit.chunk)?
+    let flight = server_output(mut server, .Handshake)
+    feed(mut client, .Handshake, flight, visit.chunk)?
+    assert client.is_complete()
+    // No ticket for someone who hasn't shown that they know the keys.
+    assert server_output(mut server, .OneRtt).is_empty()
+    feed_server(mut server, .Handshake, output(mut client, .Handshake), visit.chunk)?
+    assert server.is_complete() && std.sync.Shared.strong_count(config.settings) == 1
+    let theirs = pair_bytes(client.take_secrets(.Handshake))
+    assert pair_bytes(server.take_handshake_secrets()) == theirs && theirs.0 != theirs.1
+    let one_rtt = pair_bytes(client.take_secrets(.OneRtt))
+    assert secret_bytes(server.take_send_secret()) == one_rtt.1 && secret_bytes(server.take_receive_secret()) == one_rtt.0
+    let .Some(peer) = client.peer() else { fail SetupFailed {} }
+    let .Some(info) = server.client() else { fail SetupFailed {} }
+    assert peer.resumed == info.resumed && peer.alpn == info.alpn && peer.suite == info.suite && peer.group == info.group
+    assert (peer.scheme is .None) == peer.resumed && peer.scheme == info.scheme && peer.chain_len == 1
+    assert peer.transport_parameters == server_parameters_of(9000) && info.transport_parameters == usual_config()?.transport_parameters
+    // EncryptedExtensions and Finished, or certificates and a signature too.
+    assert (flight.len() < 200) == peer.resumed
+    let resumed = peer.resumed
+    // Nothing needs the last session any more.
+    assert client.slot[0].offer is .None
+    for byte in server_output(mut server, .OneRtt) { client.receive(.OneRtt, [byte], visit.client_at)? }
+    assert server_output(mut server, .OneRtt).is_empty()
+    end_session(std.mem.replace(mut session, client.take_session()))
+    if resumed { .Resumed } else { .Full }
+}
+
+/// A session from a first connection to `config`.
+priv fn first_session(config: SharedServerConfig) -> Option<Session> needs { std.test.Asserts } fails { BadClientConfig, HandshakeError, SetupFailed } {
+    let session: Option<Session> = .None
+    errdefer end_session(move session)
+    assert meet(config, usual_config()?, Visit { seed: 9 }, mut session)? == .Full
+    assert session is .Some(_)
+    session
+}
+
+priv fn has_no_session(mut h: ClientHandshake) -> bool {
+    let session = h.take_session()
+    let is_none = session is .None
+    end_session(move session)
+    is_none
+}
+
+/// Whether the client offers a session at all.
+priv fn is_offered(move asked: ClientConfig, wall: std.time.Timestamp, at: std.time.Instant, move session: Option<Session>) -> bool fails { BadClientConfig } {
+    let client = ClientHandshake.new(move asked, SEED, wall, at, move session)?
+    defer client.wipe()
+    hello_extension(output(mut client, .Initial), EXT_PRE_SHARED_KEY) is .Some(_)
+}
+
+test "a client comes back without certificates, again and again" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    for seed in 1u8..5 { assert meet(config, usual_config()?, Visit { seed }, mut session)? == .Resumed }
+    // And with full handshakes in between.
+    end_session(std.mem.replace(mut session, .None))
+    assert meet(config, usual_config()?, Visit { seed: 6 }, mut session)? == .Full
+    assert meet(config, usual_config()?, Visit { seed: 7, chunk: 1 }, mut session)? == .Resumed
+}
+
+test "resumption with every suite, group and retry" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    for suite in tls.SUITES {
+        for offer in [Offer { suite }, Offer { suite, share: .Secp256r1 }, Offer { suite, retry: true }] {
+            let session: Option<Session> = .None
+            defer end_session(move session)
+            assert meet(config, usual_config()?, Visit { offer: .Some(offer) }, mut session)? == .Full
+            assert meet(config, usual_config()?, Visit { offer: .Some(offer), seed: 2 }, mut session)? == .Resumed
+            assert meet(config, usual_config()?, Visit { offer: .Some(offer), seed: 3, chunk: 7 }, mut session)? == .Resumed
+        }
+    }
+}
+
+test "a ticket for another hash means a full handshake" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    for retry in [false, true] {
+        let session: Option<Session> = .None
+        defer end_session(move session)
+        let long = Offer { suite: .Aes256GcmSha384 }
+        assert meet(config, usual_config()?, Visit { offer: .Some(long) }, mut session)? == .Full
+        assert meet(config, usual_config()?, Visit { offer: .Some(Offer { retry }), seed: 2 }, mut session)? == .Full
+    }
+
+    // Once the server has chosen one, a ticket for the other isn't offered again (RFC 8446 section 4.1.4).
+    for suite in [tls.CipherSuite.Aes256GcmSha384, tls.CipherSuite.Aes128GcmSha256] {
+        let session: Option<Session> = .None
+        defer end_session(move session)
+        assert meet(config, usual_config()?, Visit { offer: .Some(Offer { suite }) }, mut session)? == .Full
+        let client = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, std.mem.replace(mut session, .None))?
+        defer client.wipe()
+        let server = ServerHandshake.new(config, server_parameters_of(9000), SEED, NOW_AT) catch { _ => fail SetupFailed {} }
+        defer server.wipe()
+        feed_server(mut server, .Initial, visit_hello(mut client, Visit { offer: .Some(Offer { retry: true }) }), 0)?
+        feed(mut client, .Initial, server_output(mut server, .Initial), 0)?
+        assert (hello_extension(output(mut client, .Initial), EXT_PRE_SHARED_KEY) is .Some(_)) == (suite == .Aes128GcmSha256)
+    }
+}
+
+test "a session that nobody answered can be offered again" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    let left_alone = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, std.mem.replace(mut session, .None))?
+    defer left_alone.wipe()
+    let hello = output(mut left_alone, .Initial)
+    end_session(std.mem.replace(mut session, left_alone.take_back_session()))
+    assert session is .Some(_) && left_alone.slot[0].offer is .None
+
+    // An answer that comes after all is refused.
+    let server = ServerHandshake.new(config, server_parameters_of(9000), SEED, NOW_AT) catch { _ => fail SetupFailed {} }
+    defer server.wipe()
+    feed_server(mut server, .Initial, hello, 0)?
+    let error = received(mut left_alone, .Initial, server_output(mut server, .Initial))
+    assert error is .Some(_) && code_of(error) == 0x016e
+
+    assert meet(config, usual_config()?, Visit { seed: 2 }, mut session)? == .Resumed
+    // Once it was answered there is nothing to take back.
+    let answered = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, std.mem.replace(mut session, .None))?
+    defer answered.wipe()
+    let again = ServerHandshake.new(config, server_parameters_of(9000), SEED, NOW_AT) catch { _ => fail SetupFailed {} }
+    defer again.wipe()
+    feed_server(mut again, .Initial, output(mut answered, .Initial), 0)?
+    feed(mut answered, .Initial, server_output(mut again, .Initial), 0)?
+    end_session(std.mem.replace(mut session, answered.take_back_session()))
+    assert session is .None
+}
+
+test "all parts of a server take each other's tickets, and no other server does" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let part = config.duplicate()
+    defer part.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    assert meet(part, usual_config()?, Visit {}, mut session)? == .Resumed
+    assert meet(config, usual_config()?, Visit { seed: 2 }, mut session)? == .Resumed
+    // As after a restart.
+    let other = ticket_server(.Leaf, "echo", 6, std.time.seconds(86_400))?
+    defer other.release()
+    assert meet(other, usual_config()?, Visit { seed: 3 }, mut session)? == .Full
+    assert session is .Some(_)
+    // One without tickets takes none and gives none.
+    let plain = server_with(.Leaf)?
+    defer plain.release()
+    assert meet(plain, usual_config()?, Visit { seed: 4 }, mut session)? == .Full
+    assert session is .None
+}
+
+/// What a session has, to look at.
+priv struct Facts {
+    priv ticket: Vec<u8> = []
+    priv secret: [u8; 48] = [0; 48]
+    priv age_add: u32 = 0
+    priv lifetime: std.time.Duration = std.time.Duration { ns: 0 }
+    priv came_at: std.time.Instant = NOW_AT
+    priv text: str = ""
+}
+
+priv fn facts(session: Option<Session>) -> Facts {
+    if session is .Some(s) {
+        return Facts { ticket: s.ticket.bytes.clone(), secret: s.ticket.secret[0], age_add: s.ticket.age_add, lifetime: s.ticket.lifetime, came_at: s.ticket.came_at, text: "$s" }
+    }
+    Facts {}
+}
+
+/// The session with another ticket.
+priv fn with_ticket(move session: Option<Session>, bytes: Vec<u8>, age_add: u32) -> Option<Session> {
+    match move session {
+        .Some(s) => {
+            s.ticket.bytes = bytes.clone()
+            s.ticket.age_add = age_add
+            .Some(move s)
+        }
+        .None => .None
+    }
+}
+
+test "a damaged ticket means a full handshake" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    for at in 0..TICKET_LEN + 3 {
+        let session = first_session(config)?
+        defer end_session(move session)
+        let bytes = facts(session).ticket
+        if at < TICKET_LEN {
+            bytes[at] = bytes[at] ^ 0x10
+        } else if at == TICKET_LEN {
+            bytes.push(0)
+        } else {
+            // A byte short, and not even the random bytes.
+            bytes.truncate(if at == TICKET_LEN + 1 { TICKET_LEN - 1 } else { 5 })
+        }
+        let changed = with_ticket(std.mem.replace(mut session, .None), bytes, 0)
+        end_session(std.mem.replace(mut session, move changed))
+        assert meet(config, usual_config()?, Visit {}, mut session)? == .Full
+    }
+}
+
+test "a ticket is good for its time, however often it was renewed" {
+    let config = ticket_server(.Leaf, "echo", 5, std.time.seconds(3600))?
+    defer config.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    // The client doesn't know that time has passed, so this is the server's doing.
+    assert meet(config, usual_config()?, Visit { server_at: after(HOUR_NS - 2_000_000_000) }, mut session)? == .Resumed
+    assert session is .Some(s) && s.ticket.lifetime == std.time.seconds(2)
+    assert meet(config, usual_config()?, Visit { seed: 2, server_at: after(HOUR_NS - 1) }, mut session)? == .Resumed
+    // With less than a second left there is no point in another.
+    assert session is .None
+    end_session(std.mem.replace(mut session, first_session(config)?))
+    assert meet(config, usual_config()?, Visit { seed: 3, server_at: after(HOUR_NS) }, mut session)? == .Full
+    assert session is .Some(s) && s.ticket.lifetime == std.time.seconds(3600)
+    // Another part of the server can be a little behind.
+    assert meet(config, usual_config()?, Visit { seed: 4, server_at: std.time.Instant { ns: NOW_AT.ns - 5 } }, mut session)? == .Resumed
+}
+
+test "a ticket goes with a certificate, a name and a protocol" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    // The client is made to offer the session, so that the server has to refuse it.
+    let elsewhere = ticket_server(.Ed25519, "echo", 5, std.time.seconds(86_400))?
+    defer elsewhere.release()
+    let first = ticket_server(.Leaf, "first", 5, std.time.seconds(86_400))?
+    defer first.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    assert meet(first, usual_config()?, Visit {}, mut session)? == .Full
+    end_session(std.mem.replace(mut session, first_session(config)?))
+    let trusts_both = usual_config()?
+    trusts_both.roots.insert_der(server_chain(.Ed25519)?) catch { _ => fail SetupFailed {} }
+    assert meet(elsewhere, move trusts_both, Visit { seed: 2 }, mut session)? == .Full
+
+    // Every certificate here is for one name, so look at what the server binds to instead.
+    let named = Choice { identity: 0, by_name: false, scheme: .Ed25519, alpn: "echo", certificate_hash: [1; 32] }
+    let usual = ticket_binding(named, .Some("a.test"))
+    assert usual == ticket_binding(Choice { scheme: .EcdsaP256Sha256, ..named.clone() }, .Some("a.test"))
+    let others: Vec<[u8; 32]> = [
+        ticket_binding(named, .Some("b.test")),
+        ticket_binding(named, .None),
+        ticket_binding(Choice { alpn: "echo2", ..named.clone() }, .Some("a.test")),
+        ticket_binding(Choice { alpn: "techo", ..named.clone() }, .Some("a.tes")),
+        ticket_binding(Choice { certificate_hash: [2; 32], ..named.clone() }, .Some("a.test")),
+    ]
+    for other in others { assert other != usual }
+}
+
+/// A ClientHello that offers these tickets, all with binders for `secret`, or made up ones.
+priv fn hello_with_tickets(draft: Draft, tickets: Vec<Vec<u8>>, secret: [u8; 48]) -> Vec<u8> {
+    let list: Vec<u8> = []
+    let blanks: Vec<u8> = []
+    for ticket in tickets {
+        list.push_bytes(vec16(ticket))
+        list.push_u32_be(0)
+        blanks.push(32)
+        blanks.push_bytes([0u8; 32])
+    }
+    let hello = write_draft(with(draft, EXT_PRE_SHARED_KEY, join([vec16(list), vec16(blanks)])))
+    let schedule = Schedule { hash: .Sha256 }
+    defer wipe_schedule(move schedule)
+    begin_schedule(mut schedule, .Sha256, secret[..32])
+    let binder = std.bytes.Bytes.new()
+    let end = hello.len() - blanks.len() - 2
+    push_binder(schedule, b"", hello.view_of()[..end], mut binder)
+    for i in 0..tickets.len() {
+        for j in 0..32 { hello[end + 3 + 33 * i + j] = binder.view_of()[j] }
+    }
+    hello
+}
+
+/// How the server answers: which ticket it takes, if any, and whether it gives one.
+@derive(Copy, Eq, Show)
+priv enum Answer {
+    Refused { error: HandshakeError }
+    Took { index: u64 }
+    TookNone
+}
+
+priv fn answer_to_hello(config: SharedServerConfig, hello: [u8]) -> Answer needs { std.test.Asserts } fails { SetupFailed } {
+    let h = start_server(config)?
+    defer h.wipe()
+    if server_received(mut h, .Initial, hello) is .Some(error) {
+        check_server_failed(mut h, error)
+        assert h.slot[0].ticket_output.is_empty()
+        return .Refused(error)
+    }
+    let said = server_output(mut h, .Initial)
+    // The extensions of a ServerHello, after version, random, session ID, suite and compression.
+    let body = said.view_of()[4 + 2 + 32 + 1 + 2 + 1 + 2..]
+    let at: u64 = 0
+    while at < body.len() {
+        if std.bytes.load_u16_be(body, at) == EXT_PRE_SHARED_KEY {
+            assert h.client() is .Some(c) && c.resumed
+            return .Took(std.bytes.load_u16_be(body, at + 4).to_u64())
+        }
+        at += 4 + std.bytes.load_u16_be(body, at + 2).to_u64()
+    }
+    assert h.client() is .Some(c) && !c.resumed
+    .TookNone
+}
+
+test "only psk_dhe_ke, the first good ticket, and never a wrong binder" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    let Facts { ticket: good, secret, .. } = facts(session)
+    let stray: Vec<u8> = Vec.filled(TICKET_LEN, 7u8)
+    let draft = with(usual_draft()?, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x01")
+    assert answer_to_hello(config, hello_with_tickets(draft, [good.clone()], secret))? == .Took(0)
+    assert answer_to_hello(config, hello_with_tickets(draft, [stray.clone(), [1], stray.clone(), good.clone()], secret))? == .Took(3)
+    assert answer_to_hello(config, hello_with_tickets(draft, [stray.clone(), stray.clone(), stray.clone(), stray.clone(), good.clone()], secret))? == .TookNone
+    let both = with(draft, EXT_PSK_KEY_EXCHANGE_MODES, b"\x02\x00\x01")
+    assert answer_to_hello(config, hello_with_tickets(both, [good.clone()], secret))? == .Took(0)
+    // Without a key exchange, whoever learns the secret later can read it all.
+    let without_exchange = with(draft, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x00")
+    assert answer_to_hello(config, hello_with_tickets(without_exchange, [good.clone()], secret))? == .TookNone
+    // Early data is refused by saying nothing of it (RFC 8446 section 4.2.10).
+    assert answer_to_hello(config, hello_with_tickets(with(draft, EXT_EARLY_DATA, b""), [good.clone()], secret))? == .Took(0)
+
+    let hello = hello_with_tickets(draft, [good.clone()], secret)
+    // The random, a protocol, the age and the binder itself.
+    for at in [10u64, hello.len() - 35 - 1, hello.len() - 32, hello.len() - 1] {
+        let changed = hello.clone()
+        changed[at] = changed[at] ^ 1
+        assert answer_to_hello(config, changed)? == .Refused(.BadBinder)
+    }
+    assert HandshakeError.BadBinder.transport_error().code() == 0x0133
+    let wrong = secret
+    wrong[0] = wrong[0] ^ 1
+    assert answer_to_hello(config, hello_with_tickets(draft, [good.clone()], wrong))? == .Refused(.BadBinder)
+    // But nobody can prove anything about a ticket that we can't open.
+    assert answer_to_hello(config, hello_with_tickets(draft, [stray], wrong))? == .TookNone
+
+    // A binder of another length.
+    let short = with(draft, EXT_PRE_SHARED_KEY, join([vec16(join([vec16(good), [0, 0, 0, 0]])), vec16(join([[33], Vec.filled(33, 0u8)]))]))
+    assert answer_to_hello(config, write_draft(short))? == .Refused(.BadBinder)
+}
+
+test "tickets and binders in a bad form" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let draft = with(usual_draft()?, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x01")
+    let binder = join([[32], Vec.filled(32, 0u8)])
+    let ticket: Vec<u8> = b"\x00\x01t\x00\x00\x00\x00"
+    let decode: Vec<Vec<u8>> = [
+        b"",
+        b"\x00\x00\x00\x00",
+        join([vec16(ticket), vec16(b"")]),
+        join([vec16(b""), vec16(binder)]),
+        // An empty ticket, half an age, a short binder, and something after them.
+        join([vec16(b"\x00\x00\x00\x00\x00\x00"), vec16(binder)]),
+        join([vec16(b"\x00\x01t\x00\x00"), vec16(binder)]),
+        join([vec16(ticket), vec16(join([[31], Vec.filled(31, 0u8)]))]),
+        join([vec16(ticket), vec16(binder), [0]]),
+    ]
+    for body in decode { assert answer_to_hello(config, write_draft(with(draft, EXT_PRE_SHARED_KEY, body)))? == .Refused(.Protocol(.Decode)) }
+    for body in [join([vec16(join([ticket.clone(), ticket.clone()])), vec16(binder)]), join([vec16(ticket), vec16(join([binder.clone(), binder.clone()]))])] {
+        assert answer_to_hello(config, write_draft(with(draft, EXT_PRE_SHARED_KEY, body)))? == .Refused(.Protocol(.IllegalParameter))
+    }
+    let bad_modes: Vec<Vec<u8>> = [b"", b"\x00", b"\x02\x01", b"\x01\x01\x00"]
+    for modes in bad_modes {
+        assert answer_to_hello(config, write_draft(with(draft, EXT_PSK_KEY_EXCHANGE_MODES, modes)))? == .Refused(.Protocol(.Decode))
+    }
+}
+
+test "a client offers a session only where it would trust the server again" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let day_ns: i64 = 86_400_000_000_000
+    let later = std.time.Timestamp { ns: NOW.ns + day_ns / 2 }
+    assert is_offered(usual_config()?, NOW, NOW_AT, first_session(config)?)?
+    assert is_offered(usual_config()?, later, after(12 * HOUR_NS), first_session(config)?)?
+    // Another name, protocol or root.
+    assert !is_offered(ClientConfig { server_name: .Dns("other.test"), ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
+    assert !is_offered(ClientConfig { alpn: ["first"], ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
+    assert !is_offered(ClientConfig { roots: trusting(root_certificate("another")?)?, ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
+    assert !is_offered(ClientConfig { roots: tls.TrustStore.new(), ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
+    // The certificate has expired, though the ticket hasn't, or the clock was put back.
+    assert !is_offered(usual_config()?, std.time.Timestamp { ns: NOW.ns + YEAR_NS / 2 + 1_000_000_000 }, NOW_AT, first_session(config)?)?
+    assert !is_offered(usual_config()?, std.time.Timestamp { ns: NOW.ns - 1 }, NOW_AT, first_session(config)?)?
+    // The ticket has expired, on the one clock or the other.
+    assert !is_offered(usual_config()?, NOW, after(24 * HOUR_NS), first_session(config)?)?
+    assert !is_offered(usual_config()?, std.time.Timestamp { ns: NOW.ns + 7 * day_ns }, NOW_AT, first_session(config)?)?
+}
+
+test "a certificate that expires ends its sessions" {
+    let expires = NOW.ns + 60_000_000_000
+    let identity = identity_of(.Leaf, [])?
+    identity.chain = [leaf_certificate(NAME, expires) ?? []]
+    let config = ServerConfig { identities: [move identity], alpn: ["echo"], tickets: .Some(Tickets { secret: [5; 32], lifetime: std.time.seconds(3600) }) }.share() catch { _ => fail SetupFailed {} }
+    defer config.release()
+    assert is_offered(usual_config()?, std.time.Timestamp { ns: expires - 1_000_000_000 }, NOW_AT, first_session(config)?)?
+    assert !is_offered(usual_config()?, std.time.Timestamp { ns: expires + 1_000_000_000 }, NOW_AT, first_session(config)?)?
+}
+
+test "a certificate for many names doesn't make them one" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    // As if the certificate were for both. It alone would let the session pass.
+    let changed: Option<Session> = match move first_session(config)? {
+        .Some(s) => {
+            s.server.name = .Dns("other.test")
+            .Some(move s)
+        }
+        .None => .None
+    }
+    defer end_session(move changed)
+    assert !is_offered(usual_config()?, NOW, NOW_AT, std.mem.replace(mut changed, .None))?
+}
+
+test "a session doesn't outlive the last signature by over 7 days" {
+    let config = ticket_server(.Leaf, "echo", 5, MAX_TICKET_LIFETIME)?
+    defer config.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    let days_ns: u64 = 4 * 24 * HOUR_NS
+    let wall = std.time.Timestamp { ns: NOW.ns + days_ns.to_i64() }
+    // A server that starts the time again with each ticket, as others do.
+    assert meet(config, usual_config()?, Visit { client_at: after(days_ns), wall }, mut session)? == .Resumed
+    assert session is .Some(s) && s.server.signed_at == NOW && s.ticket.came_at == after(days_ns) && s.ticket.lifetime == MAX_TICKET_LIFETIME
+    let too_late = std.time.Timestamp { ns: wall.ns + days_ns.to_i64() }
+    assert meet(config, usual_config()?, Visit { seed: 2, client_at: after(2 * days_ns), wall: too_late }, mut session)? == .Full
+    assert session is .Some(s) && s.server.signed_at == too_late
+}
+
+/// A client that offers a session, and the ServerHello it gets. `extra` goes before what a full handshake has.
+priv fn hear(config: SharedServerConfig, suite: tls.CipherSuite, extra: [u8]) -> Option<HandshakeError> needs { std.test.Asserts } fails { BadClientConfig, HandshakeError, SetupFailed } {
+    let client = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, first_session(config)?)?
+    defer client.wipe()
+    let served = serve(Script { suite, ..usual_script()? }, b"", output(mut client, .Initial))?
+    let hello = server_hello([0x5a; 32], suite.code(), join([std.slice.to_vec(extra), extension(EXT_KEY_SHARE, share_entry(.X25519)), tls13_extension()]))
+    if received(mut client, .Initial, hello) is .Some(error) {
+        check_failed(mut client, error)
+        return .Some(error)
+    }
+    // It takes the ticket, but can't read it: so all it can do is what a stranger can.
+    if !extra.is_empty() { assert received(mut client, .Handshake, [CERTIFICATE]) is .Some(_) }
+    if received(mut client, .Handshake, served.flight) is .Some(error) { return .Some(error) }
+    .None
+}
+
+test "a server can't make up a resumption" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let taken = extension(EXT_PRE_SHARED_KEY, b"\x00\x00")
+    // Without it the same server gets through with its certificates.
+    assert hear(config, .Aes128GcmSha256, b"")? is .None
+    assert hear(config, .Aes128GcmSha256, extension(EXT_PRE_SHARED_KEY, b"\x00\x01"))? == .Some(.Protocol(.IllegalParameter))
+    assert hear(config, .Aes128GcmSha256, extension(EXT_PRE_SHARED_KEY, b"\x00"))? == .Some(.Protocol(.Decode))
+    assert hear(config, .Aes128GcmSha256, extension(EXT_PRE_SHARED_KEY, b"\x00\x00\x00"))? == .Some(.Protocol(.Decode))
+    // The ticket goes with SHA-256.
+    assert hear(config, .Aes256GcmSha384, taken)? == .Some(.Protocol(.IllegalParameter))
+
+    // Nor say that it took what wasn't offered.
+    let client = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
+    defer client.wipe()
+    let hello = server_hello([0x5a; 32], 0x1301, join([taken.clone(), extension(EXT_KEY_SHARE, share_entry(.X25519)), tls13_extension()]))
+    let error = received(mut client, .Initial, hello)
+    assert error is .Some(_) && code_of(error) == 0x016e
+
+    // One that doesn't know the secret fails at its Finished, whatever it sends before.
+    for certificates in [false, true] {
+        let asking = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT, first_session(config)?)?
+        defer asking.wipe()
+        let served = serve(usual_script()?, b"", output(mut asking, .Initial))?
+        asking.receive(.Initial, hello, NOW_AT)?
+        asking.receive(.Handshake, served.flight.view_of()[..served.starts[1]], NOW_AT)?
+        if certificates {
+            assert received(mut asking, .Handshake, served.flight.view_of()[served.starts[1]..]) == .Some(.Protocol(.UnexpectedMessage))
+            check_failed(mut asking, .Protocol(.UnexpectedMessage))
+        } else {
+            assert received(mut asking, .Handshake, served.flight.view_of()[served.starts[3]..]) == .Some(.Protocol(.BadFinished))
+            check_failed(mut asking, .Protocol(.BadFinished))
+        }
+        assert asking.slot[0].offer is .None && has_no_session(mut asking)
+    }
+}
+
+priv fn numbered_ticket(lifetime: u32, nonce: u8, ticket: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(lifetime)
+    body.push_bytes([1, 2, 3, 4, 1, nonce])
+    body.push_bytes(vec16(ticket))
+    body.push_bytes([0, 0])
+    message(NEW_SESSION_TICKET, body)
+}
+
+test "a client keeps a few tickets, and none that are of no use" {
+    let served = usual_flight()?
+    let h = ClientHandshake.new(usual_config()?, SEED, NOW, NOW_AT)?
+    defer h.wipe()
+    assert has_no_session(mut h)
+    h.receive(.Initial, served.hello, NOW_AT)?
+    h.receive(.Handshake, served.flight, NOW_AT)?
+    // Good for no time, or too long to send.
+    h.receive(.OneRtt, numbered_ticket(0, 0, b"?"), NOW_AT)?
+    h.receive(.OneRtt, numbered_ticket(60, 1, Vec.filled(MAX_TICKET_LEN + 1, 0u8)), NOW_AT)?
+    assert h.slot[0].tickets.is_empty_linear()
+    for i in 0u8..100 { h.receive(.OneRtt, numbered_ticket(if i == 99 { 0xffff_ffff } else { 60 }, i, [i]), after(i.to_u64()))? }
+    assert h.slot[0].tickets.len_linear() == MAX_HELD_TICKETS
+    for i in [99u8, 98, 97, 96] {
+        let session = h.take_session()
+        defer end_session(move session)
+        let f = facts(session)
+        assert f.ticket == [i] && f.came_at == after(i.to_u64()) && f.age_add == 0x0102_0304
+        assert f.lifetime == if i == 99 { MAX_TICKET_LIFETIME } else { std.time.seconds(60) }
+        assert f.text == "Session { server_name: ServerName.Dns { name: example.test }, alpn: echo, .. }"
+    }
+    assert has_no_session(mut h)
+    // What is left goes with the connection when it fails.
+    h.receive(.OneRtt, numbered_ticket(60, 1, Vec.filled(MAX_TICKET_LEN, 1u8)), NOW_AT)?
+    assert h.slot[0].tickets.len_linear() == 1
+    assert received(mut h, .OneRtt, [FINISHED]) is .Some(_)
+    assert h.slot[0].tickets.is_empty_linear() && std.bytes.eq(h.slot[0].resumption, [0u8; 48]) && has_no_session(mut h)
+}
+
+test "the ticket's age is hidden" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let session = with_ticket(first_session(config)?, b"t", 0xffff_ff00)
+    defer end_session(move session)
+    for (at, hidden) in [(NOW_AT, 0xffff_ff00u32), (after(300_999_999), 0x2c), (std.time.Instant { ns: 0 }, 0xffff_ff00)] {
+        assert session is .Some(s) && hidden_age(s.ticket, at) == hidden
+    }
+}
+
+test "ticket lifetimes that can't be are refused" {
+    for (ns, is_good) in [(0i64, false), (-1, false), (1, true), (MAX_TICKET_LIFETIME.ns, true), (MAX_TICKET_LIFETIME.ns + 1, false)] {
+        let tickets: Option<Tickets> = .Some(Tickets { secret: [5; 32], lifetime: std.time.Duration { ns } })
+        let fault = config_fault(ServerConfig { identities: [identity_of(.Ed25519, [])?], alpn: ["echo"], tickets })
+        assert fault == if is_good { .None } else { .Some(.BadTicketLifetime) }
+    }
+    assert !"${Tickets { secret: [5; 32], lifetime: std.time.seconds(1) }}".contains("5")
+}
+
+test "damage to a ClientHello with a ticket is never taken for a resumption" {
+    let config = usual_ticket_server()?
+    defer config.release()
+    let session = first_session(config)?
+    defer end_session(move session)
+    let Facts { ticket, secret, .. } = facts(session)
+    let draft = with(usual_draft()?, EXT_PSK_KEY_EXCHANGE_MODES, b"\x01\x01")
+    let stray: Vec<u8> = Vec.filled(TICKET_LEN, 7u8)
+    let hello = hello_with_tickets(draft, [stray, ticket], secret)
+    assert answer_to_hello(config, hello)? == .Took(1)
+    let tail = 2 * (TICKET_LEN + 6) + 2 * 33 + 8
+    verify.property(seed: 9021, trials: 1500) { mut t =>
+        let from = if t.draw<bool>() { 4 + t.pick(hello.len() - 4) } else { hello.len() - 1 - t.pick(tail) }
+        let to = std.num.min(from + 40, hello.len())
+        let body = std.slice.to_vec(hello.view_of()[4..from])
+        body.push_bytes(damage(mut t, hello.view_of()[from..to]))
+        body.push_bytes(hello.view_of()[to..])
+        let hurt = message(CLIENT_HELLO, body)
+        let is_taken: Option<bool> = try resumes(config, hurt)
+        is_taken is .Some(taken) && (!taken || hurt == hello || same_offer(hello, hurt))
+    }
+}
+
+/// Nothing covers the binder of the ticket that wasn't taken. So only that may differ.
+priv fn same_offer(hello: [u8], hurt: [u8]) -> bool {
+    if hello.len() != hurt.len() { return false }
+    let stray = hello.len() - 66
+    hello[..stray + 1].eq(hurt[..stray + 1]) && hello[stray + 33..].eq(hurt[stray + 33..])
+}
+
+priv fn resumes(config: SharedServerConfig, hello: [u8]) -> bool fails { SetupFailed } {
+    let h = start_server(config)?
+    defer h.wipe()
+    server_received(mut h, .Initial, hello) is .None && h.client() is .Some(c) && c.resumed
+}

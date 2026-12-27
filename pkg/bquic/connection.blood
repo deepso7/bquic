@@ -247,15 +247,22 @@ pub linear struct Connection {
 ///
 /// `seed` must be 32 bytes from a cryptographic random source, never used again. `now` is from a
 /// monotonic clock, as in every other call. `wall` is the time of day, to judge certificates by.
+///
+/// `session` is from an earlier connection to the server. `Peer.resumed` tells whether it was still good and the server took
+/// it. If not, the server sends its certificates as usual.
 pub fn Connection.client(
     move config: ClientConfig,
     address: std.sys.SocketAddr,
     seed: [u8; 32],
     now: std.time.Instant,
     wall: std.time.Timestamp,
+    move session: Option<bquic.tls.Session> = .None,
 ) -> Connection fails { BadClientConfig } {
     let ClientConfig { server_name, roots, alpn, idle_timeout, limits, max_datagram } = config
-    let parameters = own_parameters(limits, idle_timeout) catch { fault => fail .Limits(fault) }
+    let parameters = own_parameters(limits, idle_timeout) catch { fault => {
+        drop_session(move session)
+        fail .Limits(fault)
+    } }
     let local_id = made_up_id(seed, "local connection id", LOCAL_ID_LEN)
     let original_id = made_up_id(seed, "first destination id", FIRST_ID_LEN)
     let tls_seed: [u8; 32] = [0; 32]
@@ -266,10 +273,17 @@ pub fn Connection.client(
         roots,
         alpn,
         transport_parameters: bquic.tls.TransportParameters { initial_source_connection_id: local_id, ..parameters },
-    }, tls_seed, wall) catch { fault => fail .Tls(fault) }
+    }, tls_seed, wall, now, move session) catch { fault => fail .Tls(fault) }
     let c = new_connection(.Client, Path { address, validated: true }, client_handshake(move handshake), initial_keys(.Client, original_id), local_id, original_id, limits, idle_timeout, max_datagram, now)
     queue_crypto(mut c, .Initial)
     c
+}
+
+priv fn drop_session(move session: Option<bquic.tls.Session>) {
+    match move session {
+        .Some(s) => s.wipe()
+        .None => {}
+    }
 }
 
 /// A connection with nothing but its Initial keys. `original_id` is what the client's first Initial goes to.
@@ -361,6 +375,19 @@ pub fn Connection.close_cause(c: Connection) -> Option<CloseCause> { c.cause.clo
 /// What the handshake agreed and proved about the server, from `Connected` on. `.None` on a server.
 pub fn Connection.peer(c: Connection) -> Option<view bquic.tls.Peer> {
     if c.connected && !is_server(c) { c.handshake.client[0].peer() } else { .None }
+}
+
+/// Takes a session with which a client can connect to the same server later, with less work for both: see
+/// `bquic.tls.Session`. Servers send what it takes after the handshake, so it is `.None` until about a round trip after
+/// `Connected`, and always if the server doesn't. Later calls return others, if there are more.
+pub fn Connection.take_session(mut c: Connection) -> Option<bquic.tls.Session> {
+    if is_server(c) { .None } else { c.handshake.client[0].take_session() }
+}
+
+/// Takes back the session given to `client`, if the server hasn't answered yet and it was good for this connection. For a
+/// client that gives up on one address and tries the next.
+pub fn Connection.take_back_session(mut c: Connection) -> Option<bquic.tls.Session> {
+    if is_server(c) { .None } else { c.handshake.client[0].take_back_session() }
 }
 
 /// What the client asked for and got, from `Connected` on. `.None` on a client.
