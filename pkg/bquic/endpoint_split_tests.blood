@@ -12,7 +12,7 @@ priv fn net_of_part(move config: ServerConfig, core: u64, cores: u64) -> TestNet
     let kept: Result<Endpoint, std.NotFound> = try found.pop_linear()
     found.drain_with { move e => e.wipe() }
     match move kept {
-        .Ok(server) => TestNet { server: move server, guests: Vec.new_linear(), unsent: Batch.new(), max_growth }
+        .Ok(server) => TestNet { server: move server, others: Vec.new_linear(), guests: Vec.new_linear(), unsent: Batch.new(), max_growth }
         .Err(_) => fail .Cores
     }
 }
