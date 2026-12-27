@@ -335,4 +335,5 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
     c.work.frames.push_bytes(ring_run(c.streams.slots[i].send.data.ring, ByteRange { start: second, end: range.end }))
 }
 
+@inline(always)
 priv fn varint_field_len(value: u64) -> u64 { varint_len(value) ?? 8 }

@@ -240,6 +240,7 @@ priv fn write_ring(mut r: ByteRing, offset: u64, data: [u8]) {
 
 /// The first bytes of `range`, which must lie between `start` and `end`. There may be a second run
 /// after them, but never a third.
+@inline(always)
 priv fn ring_run(r: ByteRing, range: ByteRange) -> [u8] {
     if range.start >= range.end { return r.bytes.view_of()[..0] }
     let at = range.start & (r.bytes.len() - 1)

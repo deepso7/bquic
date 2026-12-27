@@ -17,6 +17,7 @@ priv const CHACHA20_POLY1305_INTEGRITY_LIMIT: u64 = 0x10_0000_0000
 
 /// How many packets one key of this suite may seal. ChaCha20-Poly1305 has no limit of its own, so
 /// that's every packet number, 2^62 (RFC 9001 section 6.6).
+@inline(always)
 priv fn confidentiality_limit(suite: tls.CipherSuite) -> u64 {
     match suite {
         .Aes128GcmSha256 | .Aes256GcmSha384 => AES_GCM_CONFIDENTIALITY_LIMIT

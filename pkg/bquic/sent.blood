@@ -147,6 +147,7 @@ priv struct SentPackets {
 }
 
 /// Records packet `next_number`, now sealed. `bytes` is its size on the wire.
+@inline(always)
 priv fn add_built(mut s: SentPackets, kind: SentKind, bytes: u64, frames: [SentFrame]) {
     let number = s.next_number
     s.next_number += 1

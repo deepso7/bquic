@@ -19,6 +19,7 @@ priv struct Varint {
 }
 
 /// The length of the shortest encoding of `value`: 1, 2, 4 or 8 (RFC 9000 section 16, table 4).
+@inline(always)
 priv fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
     if value < 0x40 { return 1 }
     if value < 0x4000 { return 2 }
@@ -29,6 +30,7 @@ priv fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
 
 /// Appends the shortest encoding of `value` to `out` (RFC 9000 section 16). On failure `out` is
 /// unchanged.
+@inline(always)
 priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) fails { VarintTooLarge } {
     match varint_len(value)? {
         1 => out.push_byte(value.to_u8())
