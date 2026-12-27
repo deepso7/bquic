@@ -50,12 +50,12 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 
 ### Simulated latency (20 MB download, lossless)
 
-Each library using its own client on the same machine (median of 15 rounds, MB/s):
+Each library uses its own client on the same machine, measured 27 Dec 2026 with bquic `v0.2.0` (median of 15 rounds, MB/s):
 
 | Round trip | bquic | quinn | s2n-quic | quic-go | ngtcp2 |
 |---|---:|---:|---:|---:|---:|
-| 40 ms | 34.5 | 18.8 | 28.2 | 40.1 | 36.1 |
-| 100 ms | 14.1 | 8.2 | 13.4 | 17.9 | 14.8 |
+| 40 ms | 34.4 | 17.9 | 26.4 | 39.6 | 36.0 |
+| 100 ms | 14.1 | 8.2 | 13.5 | 17.8 | 14.8 |
 
 ### Multi-core scaling (2 physical cores)
 
