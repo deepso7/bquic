@@ -294,7 +294,7 @@ priv fn begin_shutdown(mut v: Server) needs { std.sys.Clock } {
     v.is_stopping = true
 }
 
-/// Nothing more is written meanwhile, so a connection that is done stays so.
+/// Looks at a connection only until it is done. So what is written after that has to be looked for: see `is_stopped`.
 priv fn is_all_delivered(mut v: Server) -> bool {
     while !v.waiting.is_empty() {
         if !is_delivered(v, v.waiting[v.waiting.len() - 1]) { return false }
@@ -307,13 +307,18 @@ priv fn is_all_delivered(mut v: Server) -> bool {
 /// whether it is through.
 priv fn is_stopped(mut v: Server, at: std.time.Instant) -> bool needs { std.sys.Net, std.sys.Clock } {
     if !v.is_stopping { begin_shutdown(mut v) }
-    if !is_all_delivered(mut v) && instant() < at { return false }
+    if instant() < at {
+        if !is_all_delivered(mut v) { return false }
+        // The application may have written more between two calls of `next`.
+        v.waiting = v.driver.engine.open_connections()
+        if !is_all_delivered(mut v) { return false }
+    }
     close_connections(mut v)
     true
 }
 
-/// When its `Listener` wants it to have stopped, if so.
-priv fn stop_time(d: Driver<bquic.Endpoint>) -> Option<std.time.Instant> { if d.members.is_empty_linear() { .None } else { d.members.view_linear()[0].stop_at } }
+/// When its `Listener` wants it to have stopped, if it has heard of that.
+priv fn stop_time(d: Driver<bquic.Endpoint>) -> Option<std.time.Instant> { if d.members.is_empty_linear() { .None } else { last_stop(d.members.view_linear()[0]) } }
 
 priv fn is_delivered(v: Server, connection: bquic.ConnId) -> bool {
     let .Some(c) = v.driver.engine.connection(connection) else { return true }

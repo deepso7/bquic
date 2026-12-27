@@ -191,6 +191,33 @@ test "stop delivers what was written, waits no longer than it is told, and lets 
     } }
 }
 
+test "a server that stops waits for what is written meanwhile, and heeds a later limit" {
+    provide { Real } { provide { CertificateClock } {
+        let l = Listener.new(v4(), server_config()?, 1)?
+        defer l.close()
+        let server = l.server()?
+        defer server.close()
+        let at = l.local_address()
+        scope {
+            let client = fork { visit(at, true)? }
+            let id = connected_id(soon(mut server))
+            let s = opened(mut server, id)
+            // As if this connection was done when it was last looked at, and there was another that wasn't.
+            begin_shutdown(mut server)
+            server.waiting.clear()
+            assert (server.write(s, bquic.remote_bytes(3, 0, 500_000)) ?? 0) == 500_000
+            let is_through = is_stopped(mut server, time_limit(std.time.seconds(10)))
+            l.stop(std.time.millis(200))
+            let before = failure(try server.next_within(std.time.millis(5)))
+            std.sys.Clock.sleep(std.time.millis(210))
+            l.stop(std.time.seconds(10))
+            let is_early = stop_time(server.driver) is .Some(until) && until <= instant()
+            assert !is_through && before == .Some(.Timeout) && !is_early && !server.is_shut
+            let _ = client.join()
+        }
+    } }
+}
+
 /// Why there is no such listener. If there is one, it is closed without starting anything.
 priv fn listener_refusal(address: std.sys.SocketAddr, move config: bquic.ServerConfig, cores: u64) -> Option<Error>
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, Native } {
