@@ -148,8 +148,8 @@ pub linear struct Endpoint {
 /// The most parts that `Endpoint.split` makes.
 pub const MAX_CORES: u64 = 256
 
-/// One of the endpoints that `Endpoint.split` makes, before it is started. It can be moved to another thread, which an
-/// `Endpoint` can't. The compiler refuses to copy or drop one: `start` or `release` it.
+/// One of the endpoints that `Endpoint.split` makes, before it is started. It can go to another thread, through a
+/// `std.sync.Channel`, which an `Endpoint` can't. The compiler refuses to copy or drop one: `start` or `release` it.
 pub linear struct EndpointPart {
     priv tls: bquic.tls.SharedServerConfig
     priv parameters: bquic.tls.TransportParameters
