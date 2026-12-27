@@ -260,11 +260,13 @@ priv fn pacing_deadline(c: Connection) -> Option<std.time.Instant> {
 }
 
 /// Whether the key of a space may seal `spare` more packets (RFC 9001 section 6.6).
+@inline(always)
 priv fn can_seal(c: Connection, s: u64, spare: u64) -> bool {
     let .Some(keys) = c.keys[s] else { return false }
     c.sealed[s] + spare <= confidentiality_limit(keys.suite)
 }
 
+@inline(always)
 priv fn next_header(c: Connection, space: Space) -> PacketHeader fails { Unencodable } {
     let number = next_number(c.recovery, space) ?? fail Unencodable {}
     let number_len = packet_number_len(number, c.recovery.spaces[space_index(space)].largest_acked) ?? fail Unencodable {}
@@ -353,6 +355,7 @@ priv fn answer_challenges(mut c: Connection, room: u64) fails { Unencodable } {
 /// Whether the packet being built needn't be remembered as one that awaits acknowledgment. Those about a move
 /// go out even if the congestion window is full, and have timers of their own. So a client that keeps moving
 /// and acknowledges nothing would add one each time.
+@inline(always)
 priv fn is_spare(c: Connection) -> bool {
     if c.probing || bytes_in_flight(c.recovery) < 2 * c.recovery.window.size { return false }
     // PATH_CHALLENGE, PATH_RESPONSE and PING frames aren't listed.

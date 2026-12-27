@@ -20,6 +20,7 @@ priv enum Space {
 priv const SPACES: [Space; 3] = [.Initial, .Handshake, .Application]
 
 /// Its place in arrays that have one item for each space.
+@inline(always)
 priv fn space_index(space: Space) -> u64 {
     match space {
         .Initial => 0
@@ -118,6 +119,7 @@ priv fn next_number(r: Recovery, space: Space) -> Option<u64> {
 
 /// Records the packet just sealed with `next_number`. `bytes` is its size on the wire, and `last`
 /// means it ends its datagram, as in `seal_packet`.
+@inline(always)
 priv fn packet_built(mut r: Recovery, space: Space, kind: SentKind, bytes: u64, frames: [SentFrame], last: bool) {
     let i = space_index(space)
     if !r.datagram_open { r.unsent.push(UnsentDatagram {}) }
@@ -138,6 +140,7 @@ priv fn begin_sending(mut r: Recovery, now: std.time.Instant) { fill_pacer(mut r
 ///
 /// Probes, and packets with nothing but ACK or CONNECTION_CLOSE frames, needn't ask (RFC 9002 sections
 /// 7, 7.5 and 7.7).
+@inline(always)
 priv fn send_allowance(r: Recovery, space: Space) -> u64 {
     let bytes = if r.pacer.paused { 0 } else { std.num.min<u64>(window_room(r, space), r.pacer.budget) }
     if bytes >= r.window.datagram { return bytes }
@@ -151,6 +154,7 @@ priv fn holds_up_handshake(r: Recovery, space: Space) -> bool {
 }
 
 /// What the window leaves for packets of `space`.
+@inline(always)
 priv fn window_room(r: Recovery, space: Space) -> u64 {
     let kept = if space is .Application && !r.confirmed { HANDSHAKE_ROOM } else { 0 }
     let room = r.window.size.saturating_sub(bytes_in_flight(r) + kept)
@@ -411,6 +415,7 @@ priv fn set_datagram(mut r: Recovery, datagram: u64) {
 }
 
 /// The size of all packets in flight, counting those built but not sent yet.
+@inline(always)
 priv fn bytes_in_flight(r: Recovery) -> u64 {
     r.spaces[0].bytes_in_flight + r.spaces[1].bytes_in_flight + r.spaces[2].bytes_in_flight
 }

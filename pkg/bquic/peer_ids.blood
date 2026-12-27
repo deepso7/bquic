@@ -36,6 +36,7 @@ priv struct PeerIds {
 }
 
 /// The ID to send to.
+@inline(always)
 priv fn current_id(p: PeerIds) -> bquic.tls.ConnectionId { p.active[0].id }
 
 /// Takes the ID of a NEW_CONNECTION_ID frame, and stops using those the frame retires (RFC 9000

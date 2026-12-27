@@ -254,6 +254,7 @@ priv fn write_long_header(
 
 /// Appends an unprotected 1-RTT header, packet number included (RFC 9000 section 17.3.1).
 /// `number_len` comes from `packet_number_len`.
+@inline(always)
 priv fn write_short_header(
     mut out: std.bytes.Bytes,
     dcid: bquic.tls.ConnectionId,
@@ -299,6 +300,7 @@ priv fn write_long_start(mut out: std.bytes.Bytes, first: u8, version: u32, dcid
 }
 
 /// Appends the low `len` bytes of `number`, 1 to 4 (RFC 9000 section 17.1).
+@inline(always)
 priv fn push_packet_number(mut out: std.bytes.Bytes, number: u64, len: u64) {
     for i in 0..len { out.push_byte((number >> (8 * (len - 1 - i))).to_u8()) }
 }

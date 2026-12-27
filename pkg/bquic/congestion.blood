@@ -257,6 +257,7 @@ priv fn fill_pacer(mut p: Pacer, w: Window, rtt: std.time.Duration, now: std.tim
 
 /// Takes a packet of `bytes` out of the bucket. A probe may take more than there is. `datagram` is the size
 /// of a full one.
+@inline(always)
 priv fn spend_paced(mut p: Pacer, bytes: u64, datagram: u64) {
     p.budget = p.budget.saturating_sub(bytes)
     p.used = true

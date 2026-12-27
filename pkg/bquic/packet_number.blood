@@ -7,6 +7,7 @@ namespace bquic
 ///
 /// `.None` if no size is enough, because 2^31 or more packets are unacknowledged, or if `number`
 /// isn't a new packet number: over 2^62 - 1, or not above `largest_acked`.
+@inline(always)
 priv fn packet_number_len(number: u64, largest_acked: Option<u64>) -> Option<u64> {
     if number > MAX_VARINT { return .None }
     let unacked = match largest_acked {

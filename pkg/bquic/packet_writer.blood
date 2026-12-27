@@ -35,6 +35,7 @@ priv struct PacketWriter {
 }
 
 /// `.None` for 0-RTT, which we never send.
+@inline(always)
 priv fn sending_index(kind: PacketKind) -> Option<u64> {
     match kind {
         .Initial => .Some(0)
@@ -47,6 +48,7 @@ priv fn sending_index(kind: PacketKind) -> Option<u64> {
 /// How many bytes of frames fit in a packet with this header, added to the unfinished datagram or
 /// to a new one, if the datagram may hold `limit` bytes. 0 means it isn't worth sending, or that
 /// the datagram would be padded past `limit`.
+@inline(always)
 priv fn packet_room(w: PacketWriter, batch: Batch, h: PacketHeader, token_len: u64, limit: u64) -> u64 fails { Unencodable } {
     if limit < MIN_INITIAL_DATAGRAM && (w.has_initial || h.kind is .Initial) { return 0 }
     let used = batch.bytes.len() - (w.open_at ?? batch.bytes.len())
