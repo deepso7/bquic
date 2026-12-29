@@ -81,7 +81,7 @@ test "messages are off unless both sides have them on" {
         defer wipe_net(move n)
         assert n.guests[0].c.max_message() is .None && host_side(n, 0).max_message() is .None
         assert too_large(mut n.guests[0].c, 0) == .Some(MessageTooLarge { max: .None })
-        assert read_all_messages(mut n.guests[0].c) == [] && n.guests[0].c.stats().messages_dropped == 0
+        assert read_all_messages(mut n.guests[0].c) == [] && !n.guests[0].c.has_messages() && n.guests[0].c.stats().messages_dropped == 0
     }
 }
 
@@ -187,11 +187,15 @@ test "when too many arrive the oldest go, by bytes or by number" {
         assert got.len() == kept
         for i in 0..kept { assert got[i] == numbered(count - kept + i, len) }
         // There is nothing left to tell.
+        assert !p.client.has_messages()
         assert all_events(mut p.client) == []
         tell(mut p, 1000, b"\x31\x02hi")?
-        assert all_events(mut p.client) == [.MessagesReadable]
+        assert p.client.has_messages() && all_events(mut p.client) == [.MessagesReadable]
         tell(mut p, 1000, b"\x31\x02ho")?
-        assert all_events(mut p.client) == [.MessagesReadable] && read_all_messages(mut p.client).len() == 2
+        assert all_events(mut p.client) == [.MessagesReadable]
+        let one = std.bytes.Bytes.new()
+        assert p.client.read_message(mut one) == .Some(2) && p.client.has_messages()
+        assert read_all_messages(mut p.client).len() == 1 && !p.client.has_messages()
     }
 }
 
