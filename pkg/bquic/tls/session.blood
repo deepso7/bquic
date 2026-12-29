@@ -10,7 +10,7 @@ namespace bquic.tls
 /// handshake is a full one.
 ///
 /// **What isn't trusted now isn't resumed.** The server's certificates are kept in here, and checked again each time, as if
-/// it had just sent them: for the name, against the roots and at the time of the new connection. A session is also left
+/// it had just sent them: for the name, under the current trust policy and at the time of the new connection. A session is also left
 /// aside if the name is another one, if its protocol isn't wanted any more, or if the server's last signature is over 7 days
 /// old.
 ///
@@ -78,12 +78,12 @@ priv fn end_session(move s: Option<Session>) {
 
 /// The server's certificate, if this session may be used for a connection to `name` that starts now: `wall` on the clock that
 /// certificates go by, and `at` on the one that tickets do.
-priv fn check_session(s: Session, name: tls.ServerName, roots: tls.TrustStore, alpn: Vec<str>, wall: std.time.Timestamp, at: std.time.Instant) -> Option<Leaf> {
+priv fn check_session(s: Session, name: tls.ServerName, trust: Trust, alpn: Vec<str>, wall: std.time.Timestamp, at: std.time.Instant) -> Option<Leaf> {
     if s.server.name != name || !alpn.contains(s.server.alpn) { return .None }
     if at.ns.saturating_sub(s.ticket.came_at.ns) >= s.ticket.lifetime.ns.to_u64() { return .None }
     // Nothing is known of a time before that.
     if wall.ns < s.server.signed_at.ns || wall.ns.saturating_sub(s.server.signed_at.ns) >= MAX_TICKET_LIFETIME.ns { return .None }
-    let leaf: Option<Leaf> = try check_certificates(s.server.certificate, roots, name, wall)
+    let leaf: Option<Leaf> = try check_certificates(s.server.certificate, trust, name, wall)
     leaf
 }
 

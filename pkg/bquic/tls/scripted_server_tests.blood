@@ -132,7 +132,7 @@ priv fn usual_config() -> ClientConfig fails { SetupFailed } {
     let roots = trusting(root_certificate("root")?)?
     ClientConfig {
         server_name: .Dns(NAME),
-        roots,
+        trust: .Roots(move roots),
         alpn: ["first", "echo"],
         transport_parameters: TransportParameters { initial_source_connection_id: cid(b"\x01\x02\x03"), initial_max_data: 5000 },
     }

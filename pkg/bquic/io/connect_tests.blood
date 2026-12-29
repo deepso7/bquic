@@ -190,6 +190,25 @@ priv layer LostRoots: std.sys.TlsRoots {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "roots") }
 }
 
+test "explicit roots work even when system roots cannot be read" {
+    provide { Simulation } { provide { ClientSide, LostRoots } {
+        begin_simulation()
+        let address = std.sys.SocketAddr.localhost(4433)
+        let config = usual_config()?
+        assert connect_failure("example.test:4433", config.clone()) is .None
+        let c = connect_addr(address, "example.test", move config)?
+        c.close()
+        let result: Result<Client, Error> = try connect_addr(address, "example.test", ClientConfig { alpn: ["echo"] })
+        match move result {
+            .Ok(unexpected) => {
+                unexpected.close()
+                assert false
+            }
+            .Err(error) => assert error is .Roots(_)
+        }
+    } }
+}
+
 test "a resolver that takes all the time leaves none to load roots or open a socket" {
     provide { Simulation } { provide { ClientSide, SlowDns, LostRoots } {
         begin_simulation()

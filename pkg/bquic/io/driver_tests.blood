@@ -135,7 +135,7 @@ priv fn test_driver_client(server: Server, limits: bquic.Limits) -> bquic.Connec
     needs { std.sys.Clock } fails { bquic.tls.PlanFailed, bquic.BadClientConfig } {
     let config = bquic.ClientConfig {
         server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
-        roots: bquic.tls.trusted_roots()?,
+        trust: .Roots { store: bquic.tls.trusted_roots()? },
         alpn: ["echo"],
         idle_timeout: std.time.seconds(30),
         limits,

@@ -1,12 +1,30 @@
 /// Connecting to a server.
 namespace bquic.io
 
+/// How to verify the server's certificate (RFC 8446 section 4.4.2).
+pub enum Trust {
+    /// Load the system's trusted roots once per connection, before trying any address.
+    System
+    /// Trust only this store. To pin a self-signed leaf, pass its PEM alone to `tls.TrustStore.from_pem`.
+    /// Generate it with `-addext basicConstraints=critical,CA:FALSE`. A CA leaf fails with `CaAsLeaf`.
+    Roots { store: tls.TrustStore }
+}
+
+impl std.Show for Trust {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .System => s.push("Trust.System")
+            .Roots(_) => s.push("Trust.Roots { .. }")
+        }
+    }
+}
+
 /// How to connect.
 pub struct ClientConfig {
     /// Application protocols, most preferred first. There must be at least one.
     pub alpn: Vec<str>
-    /// The certificates that the server's must lead to. `.None` takes the system's.
-    pub roots: Option<tls.TrustStore> = .None
+    /// How to verify the server's certificate.
+    pub trust: Trust = .System
     /// How long `connect` and each `request` may take. See also `Client.request_within`.
     pub timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
     /// How long nothing may arrive before the connection ends. The server can shorten it.
@@ -20,7 +38,7 @@ pub struct ClientConfig {
 
 impl std.Show for ClientConfig {
     fn show(x: Self, mut s: str) {
-        s.push("ClientConfig { alpn: ${x.alpn}, timeout: ${x.timeout}, idle_timeout: ${x.idle_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, .. }")
+        s.push("ClientConfig { alpn: ${x.alpn}, trust: ${x.trust}, timeout: ${x.timeout}, idle_timeout: ${x.idle_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, .. }")
     }
 }
 
@@ -28,8 +46,8 @@ impl std.Show for ClientConfig {
 priv const HEAD_START_NS: u64 = 1_000_000_000
 
 /// Connects to `address`, such as `example.com:443`, `192.0.2.1:443` or `[2001:db8::1]:443`. It returns
-/// once the server has proved that it has a certificate for that name or IP address, from an issuer that
-/// `ClientConfig.roots` trusts.
+/// once the server has proved that it has a certificate for that name or IP address, verified according to
+/// `ClientConfig.trust`.
 ///
 /// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
 /// `provide { bquic.io.Native } { ask()? }`, where `ask` connects and does the rest.
@@ -53,7 +71,7 @@ pub fn connect(address: str, move config: ClientConfig, move session: Option<bqu
     let until = time_limit(config.timeout)
     let (host, port) = split_address(address) ?? fail .BadAddress(address.clone())
     let name = tls.ServerName.parse(host) ?? fail .BadAddress(address.clone())
-    let plan = new_plan(move name, move config)?
+    check_config(name, config)?
     let addresses: Vec<std.sys.SocketAddr> = []
     let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
     if literal is .Some(ip) {
@@ -63,7 +81,7 @@ pub fn connect(address: str, move config: ClientConfig, move session: Option<bqu
         addresses = alternate_families(std.sys.SocketAddr.from_dns(found, port) ?? fail .Dns(.NotFound(host.clone())))
         if addresses.is_empty() { fail .Dns(.NotFound(host)) }
     }
-    connect_first(move addresses, move plan, mut held, until)?
+    connect_first(move addresses, move name, move config, mut held, until)?
 }
 
 /// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
@@ -75,8 +93,8 @@ pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: ClientC
     defer drop_session(move held)
     let until = time_limit(config.timeout)
     let server_name = tls.ServerName.parse(name) ?? fail .BadAddress(name.clone())
-    let plan = new_plan(move server_name, move config)?
-    connect_first([address], move plan, mut held, until)?
+    check_config(server_name, config)?
+    connect_first([address], move server_name, move config, mut held, until)?
 }
 
 priv fn drop_session(move session: Option<bquic.tls.Session>) {
@@ -122,27 +140,30 @@ priv fn alternate_families(addresses: Vec<std.sys.SocketAddr>) -> Vec<std.sys.So
 /// What every attempt needs.
 priv struct Plan {
     priv config: bquic.ClientConfig
-    /// Whether `config.roots` is still empty, and to be those of the system.
-    priv wants_roots: bool
     priv timeout: std.time.Duration
 }
 
-/// Checks the configuration, before anything that takes time or leaves a trace.
-priv fn new_plan(move server_name: tls.ServerName, move config: ClientConfig) -> Plan fails { Error } {
-    let ClientConfig { alpn, roots, timeout, idle_timeout, limits, max_datagram } = config
-    let wants_roots = roots is .None
-    let plan = bquic.ClientConfig { server_name, roots: move roots ?? tls.TrustStore.new(), alpn, idle_timeout, limits, max_datagram }
-    plan.check() catch { error => fail .BadClientConfig(error) }
-    Plan { config: plan, wants_roots, timeout }
+priv fn check_config(name: tls.ServerName, config: ClientConfig) fails { Error } {
+    bquic.ClientConfig.check_settings(name, config.alpn, config.limits, config.idle_timeout) catch { error => fail .BadClientConfig(error) }
+}
+
+priv fn new_plan(move server_name: tls.ServerName, move config: ClientConfig) -> Plan needs { std.sys.TlsRoots } fails { Error } {
+    let ClientConfig { alpn, trust, timeout, idle_timeout, limits, max_datagram } = config
+    let store = match move trust {
+        .System => tls.TrustStore.system() catch { error => fail .Roots(error) }
+        .Roots(store) => store
+    }
+    let plan = bquic.ClientConfig { server_name, trust: .Roots(move store), alpn, idle_timeout, limits, max_datagram }
+    Plan { config: plan, timeout }
 }
 
 /// What is left to do once the addresses are known.
-priv fn connect_first(move addresses: Vec<std.sys.SocketAddr>, move plan: Plan, mut session: Option<bquic.tls.Session>, until: std.time.Instant) -> Client
+priv fn connect_first(move addresses: Vec<std.sys.SocketAddr>, move name: tls.ServerName, move config: ClientConfig, mut session: Option<bquic.tls.Session>, until: std.time.Instant) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
     // Nobody can stop the resolver when time is up.
     if instant() >= until { fail .Timeout }
-    if plan.wants_roots { plan.config.roots = tls.TrustStore.system() catch { error => fail .Roots(error) } }
+    let plan = new_plan(move name, move config)?
     provide { SystemOptions } { connect_any(move addresses, plan, mut session, until)? }
 }
 

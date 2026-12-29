@@ -2,7 +2,7 @@
 namespace bquic.io
 
 priv fn usual_config() -> ClientConfig fails { bquic.tls.PlanFailed } {
-    ClientConfig { alpn: ["echo"], roots: .Some(bquic.tls.trusted_roots()?), timeout: std.time.seconds(5) }
+    ClientConfig { alpn: ["echo"], trust: .Roots(bquic.tls.trusted_roots()?), timeout: std.time.seconds(5) }
 }
 
 /// A client of a server that does this.

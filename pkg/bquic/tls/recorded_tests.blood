@@ -90,7 +90,7 @@ priv fn check_recording(r: Recording, suite: tls.CipherSuite, group: tls.Group)
 }
 
 priv fn recorded_config() -> ClientConfig fails { SetupFailed, std.Malformed } {
-    ClientConfig { roots: trusting(std.enc.hex_decode_vec(RECORDED_ROOT)?)?, ..usual_config()? }
+    ClientConfig { trust: .Roots(trusting(std.enc.hex_decode_vec(RECORDED_ROOT)?)?), ..usual_config()? }
 }
 
 /// Lets the client read what the server said, and checks its secrets and replies.

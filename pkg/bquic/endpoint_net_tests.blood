@@ -169,7 +169,7 @@ priv fn guest_config(n: TestNet, limits: Limits, extra: u64) -> ClientConfig fai
     for i in 0..extra { alpn.push("filler protocol number ${i + 10} that is long enough to take room in a hello, so that it does not fit") }
     ClientConfig {
         server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
-        roots: if n.has_long_chain { bquic.tls.long_roots()? } else { bquic.tls.trusted_roots()? },
+        trust: .Roots(if n.has_long_chain { bquic.tls.long_roots()? } else { bquic.tls.trusted_roots()? }),
         alpn,
         idle_timeout: LONG_TIME,
         limits,

@@ -18,7 +18,7 @@ priv fn server_config() -> bquic.ServerConfig fails { bquic.tls.PlanFailed } {
 priv fn client_of(address: std.sys.SocketAddr) -> bquic.io.Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
     let roots = bquic.tls.trusted_roots() ?? fail .Cancelled
-    bquic.io.connect_addr(address, "example.test", .{ alpn: ["echo"], roots: .Some(move roots), timeout: std.time.seconds(5) })?
+    bquic.io.connect_addr(address, "example.test", .{ alpn: ["echo"], trust: .Roots(move roots), timeout: std.time.seconds(5) })?
 }
 
 /// What the handlers share.
@@ -140,7 +140,7 @@ priv fn message_all(b: Board) -> bool
     // If something fails on the way.
     defer { let _ = say(at, "end") ?? false }
     let roots = bquic.tls.trusted_roots() ?? fail .Cancelled
-    let c = bquic.io.connect_addr(at, "example.test", .{ alpn: ["echo"], roots: .Some(move roots), limits: .{ message_buffer: 10_000 } })?
+    let c = bquic.io.connect_addr(at, "example.test", .{ alpn: ["echo"], trust: .Roots(move roots), limits: .{ message_buffer: 10_000 } })?
     defer c.close()
     let got = std.bytes.Bytes.new()
     for _ in 0..50 {
