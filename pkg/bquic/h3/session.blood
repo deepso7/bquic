@@ -1,0 +1,1038 @@
+/// Pull-based, sans-I/O HTTP/3 session and stream router (RFC 9114, RFC 9204, RFC 9218, RFC 9220, RFC 9297),
+/// with first-class WebTransport stream handoff hooks (draft-ietf-webtrans-http3).
+///
+/// `Session` borrows `mut bquic.Connection` on each call and performs no I/O, clock, or randomness (`needs {}`).
+/// Every map keyed by peer-chosen stream IDs uses `std.SecureMap` seeded from the caller's explicit 16-byte key,
+/// and every peer-growable buffer is capped.
+namespace bquic.h3
+
+/// Default maximum field section size in bytes (64 KiB, RFC 9114 section 4.2.2).
+pub const DEFAULT_MAX_FIELD_SECTION_SIZE: u64 = 65_536
+
+/// Default local SETTINGS advertised on the control stream (RFC 9114 section 7.2.4).
+pub fn default_settings() -> Settings needs {} {
+    Settings { max_field_section_size: DEFAULT_MAX_FIELD_SECTION_SIZE }
+}
+
+/// Limits and options for an HTTP/3 `Session`.
+@derive(Eq, Show)
+pub struct Config {
+    /// Local SETTINGS advertised on the control stream (RFC 9114 section 7.2.4).
+    /// `qpack_max_table_capacity` and `qpack_blocked_streams` must remain 0 (static-only QPACK).
+    pub settings: Settings = default_settings()
+    /// Maximum incoming header or trailer block size accepted (defaults to 64 KiB, synced with
+    /// `settings.max_field_section_size`).
+    pub max_field_section_size: u64 = DEFAULT_MAX_FIELD_SECTION_SIZE
+    /// Maximum fields per incoming header or trailer section (passed in `FieldLimits`).
+    pub max_headers: u64 = 128
+    /// Maximum payload bytes buffered for incoming control frames (SETTINGS, GOAWAY, PRIORITY_UPDATE) and
+    /// maximum unwritten bytes buffered for outgoing control frames.
+    pub max_control_frame: u64 = 16_384
+    /// Maximum concurrent peer-opened streams still parsing their initial stream type or WebTransport prefix.
+    pub max_pending_streams: u64 = 256
+    /// Maximum pre-stream PRIORITY_UPDATE entries buffered for not-yet-opened streams (RFC 9218 section 7.1).
+    pub max_pending_priorities: u64 = 64
+    /// Enables WebTransport stream routing hooks (0x54 uni, 0x41 bidi, server-opened bidi, post-GOAWAY WT bidi).
+    pub allow_webtransport: bool = false
+}
+
+/// Why a `Config` cannot be used to create a `Session`.
+@derive(Copy, Eq, Show)
+pub enum BadConfig {
+    /// Static-only QPACK requires `qpack_max_table_capacity == 0` and `qpack_blocked_streams == 0` (RFC 9204).
+    DynamicTableUnsupported
+    /// Local `Settings` cannot be encoded (RFC 9114 section 7.2.4).
+    Settings { error: SettingsError }
+    /// A session cap is zero or too small to hold the encoded local SETTINGS frame.
+    InvalidLimit
+}
+
+/// Synchronizes `max_field_section_size` between `Config` and `Config.settings` and validates the config,
+/// returning the effective config and the encoded local SETTINGS frame.
+priv fn normalize_config(config: Config) -> (Config, std.bytes.Bytes) needs {} fails { BadConfig } {
+    let eff = config.clone()
+    if eff.settings.qpack_max_table_capacity != 0 || eff.settings.qpack_blocked_streams != 0 {
+        fail .DynamicTableUnsupported
+    }
+    if eff.max_control_frame == 0 || eff.max_pending_streams == 0 {
+        fail .InvalidLimit
+    }
+    if eff.settings.max_field_section_size == DEFAULT_MAX_FIELD_SECTION_SIZE && eff.max_field_section_size != DEFAULT_MAX_FIELD_SECTION_SIZE {
+        eff.settings.max_field_section_size = eff.max_field_section_size
+    } else if eff.max_field_section_size == DEFAULT_MAX_FIELD_SECTION_SIZE && eff.settings.max_field_section_size != DEFAULT_MAX_FIELD_SECTION_SIZE {
+        eff.max_field_section_size = eff.settings.max_field_section_size
+    } else {
+        let limit = std.num.min<u64>(eff.max_field_section_size, eff.settings.max_field_section_size)
+        eff.max_field_section_size = limit
+        eff.settings.max_field_section_size = limit
+    }
+    let encoded = std.bytes.Bytes.new()
+    encode_settings(eff.settings, mut encoded) catch { error => fail .Settings { error } }
+    if encoded.len() > eff.max_control_frame {
+        fail .InvalidLimit
+    }
+    (eff, encoded)
+}
+
+/// Validates a `Config` without constructing a `Session`.
+pub fn Config.check(config: Config) needs {} fails { BadConfig } {
+    let _ = normalize_config(config)?
+}
+
+/// Errors returned by `Session` operations.
+@derive(Copy, Eq, Show)
+pub enum SessionError {
+    /// The HTTP/3 session or underlying QUIC connection is closed.
+    Closed
+    /// The peer allows no more streams of this direction (RFC 9000 section 4.6).
+    StreamLimit
+    /// The stream is not an active HTTP/3 stream tracked by this session.
+    UnknownStream
+    /// The operation is not valid for this role (client vs server).
+    WrongRole
+    /// The operation is not valid in the stream's current state.
+    InvalidState
+    /// The peer's GOAWAY prevents opening new requests on this stream ID (RFC 9114 section 5.2).
+    Goaway
+    /// Outgoing headers or trailers failed HTTP/3 validation (RFC 9114 section 4.2).
+    InvalidHeaders { error: HeaderError }
+    /// The peer reset the stream with `code`.
+    StreamReset { code: u64 }
+    /// The peer asked us to stop sending on the stream with `code`.
+    StreamStopped { code: u64 }
+    /// An HTTP/3 protocol error (`code`) occurred while processing the stream.
+    Protocol { code: u64 }
+    /// Outgoing control buffer (`Config.max_control_frame`) is full.
+    ControlBufferFull
+    /// Invalid GOAWAY identifier (e.g., increasing, or not a client bidi stream ID on server; RFC 9114 section 7.2.6).
+    InvalidGoawayId
+    /// Outgoing PRIORITY_UPDATE stream ID is not a client-initiated bidi stream (RFC 9218 section 7.2).
+    InvalidPriorityStream
+    /// Invalid HTTP/3 datagram stream ID (RFC 9297 section 2.1).
+    Datagram { error: DatagramError }
+    /// HTTP/3 datagrams are not enabled on both sides (RFC 9297 section 2.1.1).
+    DatagramsDisabled
+    /// Datagram exceeds the available payload size after subtracting the quarter-stream-ID prefix.
+    DatagramTooLarge { max: Option<u64> }
+}
+
+/// Events produced by `Session.handle` and `Session.read_body`.
+@derive(Eq, Show)
+pub enum Event {
+    /// The peer's SETTINGS frame arrived on its control stream (RFC 9114 section 7.2.4).
+    PeerSettings { settings: Settings }
+    /// The peer sent a GOAWAY frame with `id` (RFC 9114 section 5.2, 7.2.6).
+    Goaway { id: u64 }
+    /// A client request arrived on `stream` (server only, RFC 9114 section 4.3.1).
+    /// `fin` is true when the receive side has already ended with no body.
+    Request { stream: bquic.Stream, head: RequestHead, headers: Vec<Header>, fin: bool }
+    /// An interim 1xx response arrived on `stream` (client only, RFC 9114 section 4.1).
+    Informational { stream: bquic.Stream, head: ResponseHead, headers: Vec<Header> }
+    /// A final response (2xx-5xx) arrived on `stream` (client only, RFC 9114 section 4.3.2).
+    /// `fin` is true when the receive side has already ended with no body.
+    Response { stream: bquic.Stream, head: ResponseHead, headers: Vec<Header>, fin: bool }
+    /// Body bytes (or FIN) can be pulled from `stream` with `Session.read_body`.
+    BodyReadable { stream: bquic.Stream }
+    /// Send buffer space is available for `Session.write_body` on `stream`.
+    BodyWritable { stream: bquic.Stream }
+    /// Trailing headers arrived after the body on `stream` (RFC 9114 section 4.1).
+    Trailers { stream: bquic.Stream, headers: Vec<Header> }
+    /// The peer reset `stream`, or a stream-level HTTP/3 error caused us to abandon it.
+    StreamReset { stream: bquic.Stream, code: u64 }
+    /// The peer sent STOP_SENDING on `stream`.
+    StreamStopped { stream: bquic.Stream, code: u64 }
+    /// An HTTP/3 datagram arrived for `stream_id` (RFC 9297 section 2.1).
+    Datagram { stream_id: u64, data: Vec<u8> }
+    /// Space is available to send HTTP/3 datagrams again after `send_datagram` returned false.
+    DatagramsWritable
+    /// The peer opened more stream credit for `dir`.
+    StreamsAvailable { dir: bquic.Dir }
+    /// A peer-opened WebTransport unidirectional stream (type 0x54) was handed off (draft-ietf-webtrans-http3 section 4.2).
+    /// `Session` no longer tracks `stream`. Unread payload or FIN may already be queued in `bquic`, so the owner
+    /// should read `stream` immediately upon receiving this event.
+    WebTransportUni { stream: bquic.Stream, session_id: u64 }
+    /// A peer-opened WebTransport bidirectional stream (prefix 0x41) was handed off (draft-ietf-webtrans-http3 section 4.3).
+    /// `Session` no longer tracks `stream`. Unread payload or FIN may already be queued in `bquic`, so the owner
+    /// should read `stream` immediately upon receiving this event.
+    WebTransportBidi { stream: bquic.Stream, session_id: u64 }
+    /// The HTTP/3 session ended due to a local protocol error or QUIC connection closure.
+    Closed { code: Option<u64>, cause: bquic.CloseCause }
+}
+
+/// Chunk size used when draining skipped unknown/GREASE frames and QPACK stream instructions.
+priv const DRAIN_CHUNK: u64 = 1024
+
+/// Incrementally reads one QUIC variable-length integer (RFC 9000 section 16) without reading past its end.
+@derive(Copy, Eq, Show)
+priv struct VarintReader {
+    priv buf: [u8; 8] = [0; 8]
+    priv have: u8 = 0
+}
+
+/// Progress of an incremental varint read.
+@derive(Copy, Eq, Show)
+priv enum VarintStep {
+    Done { value: u64 }
+    NeedMore
+    /// Stream hit FIN cleanly before the first byte of the varint.
+    Eof
+    /// Stream hit FIN in the middle of the varint.
+    Truncated
+}
+
+/// Reads at most the exact remaining bytes of one varint from `c` on `s`.
+priv fn read_varint(mut r: VarintReader, mut c: bquic.Connection, s: bquic.Stream, mut tmp: std.bytes.Bytes) -> VarintStep
+    needs {} fails { bquic.StreamReset, bquic.Closed } {
+    if r.have == 0 {
+        tmp.clear()
+        let rd = c.read(s, mut tmp, 1)?
+        if rd.len == 0 {
+            return if rd.fin { .Eof } else { .NeedMore }
+        }
+        r.buf[0] = tmp.view_of()[0]
+        r.have = 1
+    }
+    let target: u64 = 1u64 << (r.buf[0] >> 6).to_u64()
+    if r.have.to_u64() < target {
+        let need = target - r.have.to_u64()
+        tmp.clear()
+        let rd = c.read(s, mut tmp, need)?
+        let bytes = tmp.view_of()
+        for i in 0..rd.len {
+            r.buf[r.have.to_u64() + i] = bytes[i]
+        }
+        r.have = (r.have.to_u64() + rd.len).to_u8()
+        if r.have.to_u64() < target {
+            return if rd.fin { .Truncated } else { .NeedMore }
+        }
+    }
+    let .Some(v) = bquic.decode_varint(r.buf[..target]) else { return .Truncated }
+    r = VarintReader {}
+    .Done { value: v.value }
+}
+
+/// Incrementally reads an HTTP/3 frame header (`kind` and `len`, RFC 9114 section 7.1) without over-reading.
+@derive(Copy, Eq, Show)
+priv struct FrameHeaderReader {
+    priv varint: VarintReader = VarintReader {}
+    priv kind: Option<u64> = .None
+}
+
+/// Progress of an incremental frame header read.
+@derive(Copy, Eq, Show)
+priv enum FrameHeaderStep {
+    Done { header: FrameHeader }
+    NeedMore
+    /// Clean EOF right before the frame type varint.
+    Eof
+    /// EOF inside the frame type or frame length varint.
+    Truncated
+}
+
+priv fn read_frame_header(mut f: FrameHeaderReader, mut c: bquic.Connection, s: bquic.Stream, mut tmp: std.bytes.Bytes) -> FrameHeaderStep
+    needs {} fails { bquic.StreamReset, bquic.Closed } {
+    if f.kind is .None {
+        match read_varint(mut f.varint, mut c, s, mut tmp)? {
+            .NeedMore => return .NeedMore
+            .Eof => return .Eof
+            .Truncated => return .Truncated
+            .Done { value } => f.kind = .Some(value)
+        }
+    }
+    let .Some(kind) = f.kind else { return .NeedMore }
+    match read_varint(mut f.varint, mut c, s, mut tmp)? {
+        .NeedMore => .NeedMore
+        .Eof | .Truncated => .Truncated
+        .Done { value } => {
+            f = FrameHeaderReader {}
+            .Done { header: FrameHeader { kind, len: value } }
+        }
+    }
+}
+
+/// What a peer-opened stream is waiting to parse before being classified or handed off.
+@derive(Copy, Eq, Show)
+priv enum PendingKind {
+    /// Reading the leading stream-type varint of a peer-opened unidirectional stream (RFC 9114 section 6.2).
+    UniType
+    /// Reading the leading varint of a client-opened bidirectional stream on the server (0x41 vs HTTP/3 frame type).
+    ClientBidiPrefix
+    /// Reading the leading varint of a server-opened bidirectional stream on the client (must be 0x41 when WT enabled).
+    ServerBidiPrefix
+    /// Reading the WebTransport `session_id` varint after `0x54` (uni) or `0x41` (bidi).
+    WtSession { is_bidi: bool }
+}
+
+/// State for a peer-opened stream still reading its initial varint prefix.
+@derive(Copy, Eq, Show)
+priv struct PendingStream {
+    priv stream: bquic.Stream
+    priv kind: PendingKind
+    priv varint: VarintReader = VarintReader {}
+}
+
+/// Receive state machine for the peer's control stream (RFC 9114 section 6.2.1).
+@derive(Copy, Eq, Show)
+priv enum ControlRxState {
+    Header { reader: FrameHeaderReader }
+    Payload { kind: u64, remaining: u64 }
+    Skip { remaining: u64 }
+}
+
+/// A sans-I/O HTTP/3 session layered over a `bquic.Connection`.
+pub struct Session {
+    priv role: bquic.Role
+    priv config: Config
+    priv closed: bool = false
+    priv close_code: Option<u64> = .None
+
+    priv local_control: Option<bquic.Stream> = .None
+    priv control_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv control_out_pos: u64 = 0
+
+    priv peer_control: Option<bquic.Stream> = .None
+    priv control_rx: ControlRxState = .Header { reader: FrameHeaderReader {} }
+    priv control_in: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    priv peer_qpack_encoder: Option<bquic.Stream> = .None
+    priv peer_qpack_decoder: Option<bquic.Stream> = .None
+    priv qpack_decoder_check: DecoderStreamCheck = DecoderStreamCheck {}
+
+    priv peer_settings: Option<Settings> = .None
+    priv local_goaway_id: Option<u64> = .None
+    priv peer_goaway_id: Option<u64> = .None
+    priv peer_max_push_id: Option<u64> = .None
+    /// Next expected client-initiated bidi stream ID on client (used as a fast GOAWAY pre-check).
+    priv next_request_id: u64 = 0
+
+    /// Peer-opened streams parsing their initial type/prefix (capped at `config.max_pending_streams`).
+    priv pending: std.SecureMap<u64, PendingStream>
+    /// Pre-stream PRIORITY_UPDATE entries buffered for not-yet-opened request streams (capped at `config.max_pending_priorities`).
+    priv pending_priorities: std.SecureMap<u64, Priority>
+    /// Active HTTP/3 request/response streams indexed by stream ID into `stream_slots`.
+    priv stream_map: std.SecureMap<u64, u64>
+    priv stream_slots: Vec<HttpStream> = []
+    priv stream_free: Vec<u64> = []
+
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+    /// Reusable scratch buffer for varint reads, skipped frames, QPACK streams, and datagrams.
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Creates a new HTTP/3 `Session` for `role` with an explicit 16-byte hash key for peer-keyed maps.
+pub fn Session.new(role: bquic.Role, config: Config, key: [u8; 16]) -> Session needs {} fails { BadConfig } {
+    let (eff, encoded_settings) = normalize_config(config)?
+    let sip = std.crypto.SipKey.from_bytes(key)
+    Session {
+        role,
+        config: eff,
+        control_out: encoded_settings,
+        pending: std.SecureMap.with_key(sip),
+        pending_priorities: std.SecureMap.with_key(sip),
+        stream_map: std.SecureMap.with_key(sip),
+    }
+}
+
+/// Creates a client-role HTTP/3 `Session`.
+pub fn Session.client(config: Config, key: [u8; 16]) -> Session needs {} fails { BadConfig } {
+    Session.new(.Client, config, key)?
+}
+
+/// Creates a server-role HTTP/3 `Session`.
+pub fn Session.server(config: Config, key: [u8; 16]) -> Session needs {} fails { BadConfig } {
+    Session.new(.Server, config, key)?
+}
+
+/// The session's role (`Client` or `Server`).
+pub fn Session.role(h: Session) -> bquic.Role needs {} { h.role }
+
+/// The effective `Config` used by this session.
+pub fn Session.config(h: Session) -> view Config needs {} { h.config }
+
+/// The local `Settings` advertised on our control stream.
+pub fn Session.local_settings(h: Session) -> view Settings needs {} { h.config.settings }
+
+/// The peer's `Settings`, once received on its control stream.
+pub fn Session.peer_settings(h: Session) -> Option<view Settings> needs {} {
+    if h.peer_settings is .Some(s) { .Some(s) } else { .None }
+}
+
+/// The last GOAWAY identifier we sent, if any.
+pub fn Session.local_goaway_id(h: Session) -> Option<u64> needs {} { h.local_goaway_id }
+
+/// The last GOAWAY identifier received from the peer, if any.
+pub fn Session.peer_goaway_id(h: Session) -> Option<u64> needs {} { h.peer_goaway_id }
+
+/// Whether the HTTP/3 session has closed.
+pub fn Session.is_closed(h: Session) -> bool needs {} { h.closed }
+
+/// The HTTP/3 error code that closed the session, if closed with an application error code.
+pub fn Session.close_code(h: Session) -> Option<u64> needs {} { h.close_code }
+
+/// Number of currently active HTTP/3 request/response streams tracked by this session.
+pub fn Session.active_stream_count(h: Session) -> u64 needs {} { h.stream_map.len() }
+
+/// Number of peer-opened streams currently parsing their initial prefix.
+pub fn Session.pending_stream_count(h: Session) -> u64 needs {} { h.pending.len() }
+
+/// Whether `Session.event` currently has an event queued.
+pub fn Session.has_events(h: Session) -> bool needs {} { !h.events.is_empty() }
+
+/// Dequeues the next HTTP/3 `Event`, if any.
+pub fn Session.event(mut h: Session) -> Option<Event> needs {} { h.events.pop_front() }
+
+/// Opens the local unidirectional control stream (RFC 9114 section 6.2.1) and queues our SETTINGS frame.
+/// Safe to call multiple times; also invoked automatically inside `Session.handle` on `Connected` and
+/// `StreamsAvailable(.Uni)`. We omit QPACK encoder/decoder streams since dynamic table capacity is 0 (RFC 9204 section 4.2).
+pub fn Session.start(mut h: Session, mut c: bquic.Connection) needs {} {
+    if h.closed || h.local_control is .Some(_) { return }
+    let prefix: [u8; 1] = [STREAM_CONTROL.to_u8()]
+    let opened: Option<bquic.Stream> = try c.open_with(.Uni, prefix)
+    let .Some(ctrl) = opened else { return }
+    h.local_control = .Some(ctrl)
+    flush_control(mut h, mut c)
+}
+
+/// Closes the HTTP/3 session and underlying QUIC connection with `code` and `reason` (RFC 9114 section 8).
+pub fn Session.close(mut h: Session, mut c: bquic.Connection, code: u64, reason: str) needs {} {
+    close_error(mut h, mut c, code, reason)
+}
+
+/// Closes the session on a connection-level HTTP/3 error without double-closing.
+priv fn close_error(mut s: Session, mut c: bquic.Connection, code: u64, reason: str) needs {} {
+    if s.closed { return }
+    let safe_code = std.num.min<u64>(code, bquic.MAX_VARINT)
+    s.closed = true
+    s.close_code = .Some(safe_code)
+    c.disconnect(safe_code, reason, std.time.Instant { ns: 0 })
+    s.events.push_back(.Closed { code: .Some(safe_code), cause: .Local })
+}
+
+/// Flushes unwritten bytes in `control_out` to our local control stream.
+priv fn flush_control(mut s: Session, mut c: bquic.Connection) needs {} {
+    if s.closed { return }
+    let .Some(ctrl) = s.local_control else { return }
+    while s.control_out_pos < s.control_out.len() {
+        let slice = s.control_out.view_of()[s.control_out_pos..]
+        let wrote = c.write(ctrl, slice) catch {
+            bquic.StreamStopped { .. } => {
+                close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream stopped")
+                return
+            }
+            bquic.Closed {} => return
+        }
+        if wrote == 0 { return }
+        s.control_out_pos += wrote
+    }
+    s.control_out.clear()
+    s.control_out_pos = 0
+}
+
+/// Appends an encoded control frame to `control_out` if within `config.max_control_frame`, then flushes.
+priv fn queue_control_frame(mut s: Session, mut c: bquic.Connection, frame: [u8]) needs {} fails { SessionError } {
+    let buffered = s.control_out.len() - s.control_out_pos
+    let total = buffered.checked_add(frame.len()) ?? fail .ControlBufferFull
+    if total > s.config.max_control_frame { fail .ControlBufferFull }
+    if s.control_out_pos > 0 && s.control_out_pos == s.control_out.len() {
+        s.control_out.clear()
+        s.control_out_pos = 0
+    }
+    s.control_out.push_bytes(frame)
+    flush_control(mut s, mut c)
+}
+
+/// Sends a GOAWAY frame on our control stream (RFC 9114 sections 5.2 and 7.2.6).
+/// On a server, `id` must be a client-initiated bidirectional stream ID (`id % 4 == 0`); on a client, `id` is a push ID.
+/// Subsequent calls must not increase `id`.
+pub fn Session.send_goaway(mut h: Session, mut c: bquic.Connection, id: u64) needs {} fails { SessionError } {
+    if h.closed { fail .Closed }
+    if id > bquic.MAX_VARINT { fail .InvalidGoawayId }
+    if h.role is .Server && id % 4 != 0 { fail .InvalidGoawayId }
+    if h.local_goaway_id is .Some(prev) && id > prev { fail .InvalidGoawayId }
+    h.start(mut c)
+    let buf = std.bytes.Bytes.new()
+    encode_id_frame(FRAME_GOAWAY, id, mut buf) catch { _ => fail .InvalidGoawayId }
+    queue_control_frame(mut h, mut c, buf.view_of())?
+    h.local_goaway_id = .Some(id)
+}
+
+/// Sends a PRIORITY_UPDATE frame for request stream `s` on the client's control stream (RFC 9218 section 7.1).
+pub fn Session.send_priority_update(mut h: Session, mut c: bquic.Connection, s: bquic.Stream, priority: Priority) needs {} fails { SessionError } {
+    if !(h.role is .Client) { fail .WrongRole }
+    if h.closed { fail .Closed }
+    h.start(mut c)
+    let buf = std.bytes.Bytes.new()
+    encode_priority_update(PriorityUpdate { stream_id: s.id(), priority }, mut buf) catch { _ => fail .InvalidPriorityStream }
+    queue_control_frame(mut h, mut c, buf.view_of())?
+}
+
+/// Maximum payload length for an HTTP/3 datagram on `stream_id` (RFC 9297 section 2.1), or `.None` if datagrams
+/// are not negotiated or cannot currently be sent.
+pub fn Session.max_datagram_payload(h: Session, c: bquic.Connection, stream_id: u64) -> Option<u64> needs {} {
+    if h.closed || !h.config.settings.h3_datagram { return .None }
+    let .Some(ps) = h.peer_settings else { return .None }
+    if !ps.h3_datagram { return .None }
+    let .Ok(prefix_len) = try h3_datagram_prefix_len(stream_id) else { return .None }
+    let .Some(max_msg) = c.max_message() else { return .None }
+    if max_msg < prefix_len { return .None }
+    .Some(max_msg - prefix_len)
+}
+
+/// Encodes a quarter-stream-ID varint into a stack buffer with zero heap allocation.
+priv fn encode_varint_stack(value: u64, mut out: [u8; 8]) -> u64 needs {} {
+    if value < 0x40 {
+        out[0] = value.to_u8()
+        return 1
+    }
+    if value < 0x4000 {
+        out[0] = (0x40 | (value >> 8)).to_u8()
+        out[1] = (value & 0xff).to_u8()
+        return 2
+    }
+    if value < 0x4000_0000 {
+        out[0] = (0x80 | (value >> 24)).to_u8()
+        out[1] = ((value >> 16) & 0xff).to_u8()
+        out[2] = ((value >> 8) & 0xff).to_u8()
+        out[3] = (value & 0xff).to_u8()
+        return 4
+    }
+    out[0] = (0xc0 | (value >> 56)).to_u8()
+    out[1] = ((value >> 48) & 0xff).to_u8()
+    out[2] = ((value >> 40) & 0xff).to_u8()
+    out[3] = ((value >> 32) & 0xff).to_u8()
+    out[4] = ((value >> 24) & 0xff).to_u8()
+    out[5] = ((value >> 16) & 0xff).to_u8()
+    out[6] = ((value >> 8) & 0xff).to_u8()
+    out[7] = (value & 0xff).to_u8()
+    8
+}
+
+/// Sends an HTTP/3 datagram associated with client-initiated bidi stream `stream_id` without copying `payload`
+/// (RFC 9297 section 2.1). Returns false if QUIC's outgoing message queue is full (`Event.DatagramsWritable` will follow).
+pub fn Session.send_datagram(h: Session, mut c: bquic.Connection, stream_id: u64, payload: [u8]) -> bool needs {} fails { SessionError } {
+    if h.closed { fail .Closed }
+    if !h.config.settings.h3_datagram { fail .DatagramsDisabled }
+    let .Some(ps) = h.peer_settings else { fail .DatagramsDisabled }
+    if !ps.h3_datagram { fail .DatagramsDisabled }
+    let prefix_len = h3_datagram_prefix_len(stream_id) catch { error => fail .Datagram { error } }
+    let prefix: [u8; 8] = [0; 8]
+    let written = encode_varint_stack(stream_id / 4, mut prefix)
+    c.send_message_prefixed(prefix[..written], payload) catch {
+        bquic.MessageTooLarge { max } => {
+            let avail: Option<u64> = if max is .Some(m) && m >= prefix_len { .Some(m - prefix_len) } else { .None }
+            fail .DatagramTooLarge { max: avail }
+        }
+        bquic.Closed {} => fail .Closed
+    }
+}
+
+/// Processes one `bquic.Event` from the underlying QUIC `Connection`.
+/// Events for streams not tracked by this `Session` (such as streams handed off to WebTransport or already closed)
+/// are ignored cleanly.
+pub fn Session.handle(mut h: Session, mut c: bquic.Connection, ev: bquic.Event) needs {} {
+    if h.closed { return }
+    match ev {
+        .Connected => h.start(mut c)
+        .StreamsAvailable { dir } => {
+            if dir is .Uni && h.local_control is .None { h.start(mut c) }
+            h.events.push_back(.StreamsAvailable { dir })
+        }
+        .Opened { stream } => handle_opened(mut h, mut c, stream)
+        .Readable { stream } => handle_readable(mut h, mut c, stream)
+        .Writable { stream } => handle_writable(mut h, mut c, stream)
+        .MessagesReadable => handle_messages_readable(mut h, mut c)
+        .MessagesWritable => h.events.push_back(.DatagramsWritable)
+        .Closed { cause } => {
+            h.closed = true
+            let code: Option<u64> = if cause is .Application { code, .. } { .Some(code) } else { .None }
+            h.close_code = code
+            h.events.push_back(.Closed { code, cause: cause.clone() })
+        }
+    }
+}
+
+/// Handles a newly peer-opened stream (`bquic.Event.Opened`).
+priv fn handle_opened(mut s: Session, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    if stream.dir() is .Uni {
+        if s.pending.len() >= s.config.max_pending_streams {
+            close_error(mut s, mut c, H3_EXCESSIVE_LOAD, "too many pending streams")
+            return
+        }
+        s.pending.insert(stream.id(), PendingStream { stream, kind: .UniType })
+        return
+    }
+    // Bidirectional stream opened by the peer.
+    if s.role is .Client {
+        // Server-initiated bidi streams are forbidden in HTTP/3 (RFC 9114 section 6.1), unless WebTransport is enabled.
+        if !s.config.allow_webtransport {
+            close_error(mut s, mut c, H3_STREAM_CREATION_ERROR, "server opened bidirectional stream")
+            return
+        }
+        if s.pending.len() >= s.config.max_pending_streams {
+            close_error(mut s, mut c, H3_EXCESSIVE_LOAD, "too many pending streams")
+            return
+        }
+        s.pending.insert(stream.id(), PendingStream { stream, kind: .ServerBidiPrefix })
+        return
+    }
+    // Server receiving client-initiated bidi stream.
+    // Without WebTransport, post-GOAWAY requests can be rejected immediately (RFC 9114 section 5.2).
+    // With WebTransport enabled, we must peek the first varint first because 0x41 WT streams are allowed after GOAWAY.
+    if !s.config.allow_webtransport {
+        if s.local_goaway_id is .Some(goaway) && stream.id() >= goaway {
+            c.abandon(stream, H3_REQUEST_REJECTED)
+            return
+        }
+    }
+    if s.pending.len() >= s.config.max_pending_streams {
+        close_error(mut s, mut c, H3_EXCESSIVE_LOAD, "too many pending streams")
+        return
+    }
+    s.pending.insert(stream.id(), PendingStream { stream, kind: .ClientBidiPrefix })
+}
+
+/// Routes `bquic.Event.Readable` to the owning critical stream, pending prefix reader, or HTTP/3 stream.
+priv fn handle_readable(mut s: Session, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    if s.peer_control == .Some(stream) {
+        read_peer_control(mut s, mut c, stream)
+        return
+    }
+    if s.peer_qpack_encoder == .Some(stream) {
+        read_qpack_encoder(mut s, mut c, stream)
+        return
+    }
+    if s.peer_qpack_decoder == .Some(stream) {
+        read_qpack_decoder(mut s, mut c, stream)
+        return
+    }
+    if s.pending.contains(stream.id()) {
+        advance_pending(mut s, mut c, stream)
+        return
+    }
+    if s.stream_map.get_cloned(stream.id()) is .Some(slot) {
+        handle_http_readable(mut s, mut c, slot)
+    }
+}
+
+/// Routes `bquic.Event.Writable` to our local control stream or active HTTP/3 stream.
+priv fn handle_writable(mut s: Session, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    if s.local_control == .Some(stream) {
+        flush_control(mut s, mut c)
+        if !s.closed && s.control_out.is_empty() {
+            // Probe for peer STOP_SENDING on an otherwise idle control stream (RFC 9114 section 6.2.1).
+            let _: u64 = c.writable(stream) catch {
+                bquic.StreamStopped { .. } => {
+                    close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream stopped")
+                    0u64
+                }
+                bquic.Closed {} => 0u64
+            }
+        }
+        return
+    }
+    if s.stream_map.get_cloned(stream.id()) is .Some(slot) {
+        handle_http_writable(mut s, mut c, slot)
+    }
+}
+
+/// Drains incoming QUIC DATAGRAM frames as HTTP/3 datagrams (RFC 9297 section 2.1).
+priv fn handle_messages_readable(mut s: Session, mut c: bquic.Connection) needs {} {
+    while !s.closed {
+        s.scratch.clear()
+        let .Some(_) = c.read_message(mut s.scratch) else { return }
+        if !s.config.settings.h3_datagram {
+            close_error(mut s, mut c, H3_DATAGRAM_ERROR, "unexpected HTTP/3 datagram")
+            return
+        }
+        let dg = decode_h3_datagram(s.scratch.view_of()) catch {
+            err => {
+                close_error(mut s, mut c, err.code(), "malformed HTTP/3 datagram")
+                return
+            }
+        }
+        let data = s.scratch.view_of()[dg.payload_at..].to_vec()
+        s.events.push_back(.Datagram { stream_id: dg.stream_id, data })
+    }
+}
+
+/// Advances a peer-opened stream that is parsing its leading varint(s) without over-reading past them.
+priv fn advance_pending(mut s: Session, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    let .Some(p) = s.pending.remove(stream.id()) else { return }
+    loop {
+        let step = read_varint(mut p.varint, mut c, stream, mut s.scratch) catch {
+            bquic.StreamReset { .. } => return
+            bquic.Closed {} => return
+        }
+        match p.kind {
+            .UniType => match step {
+                .NeedMore => {
+                    s.pending.insert(stream.id(), p)
+                    return
+                }
+                .Eof | .Truncated => return
+                .Done { value } => {
+                    if value == STREAM_CONTROL {
+                        if s.peer_control is .Some(_) {
+                            close_error(mut s, mut c, H3_STREAM_CREATION_ERROR, "duplicate control stream")
+                            return
+                        }
+                        s.peer_control = .Some(stream)
+                        read_peer_control(mut s, mut c, stream)
+                        return
+                    }
+                    if value == STREAM_PUSH {
+                        if s.role is .Server {
+                            close_error(mut s, mut c, H3_STREAM_CREATION_ERROR, "client opened push stream")
+                        } else {
+                            // Client never sent MAX_PUSH_ID (RFC 9114 section 7.2.7).
+                            close_error(mut s, mut c, H3_ID_ERROR, "unexpected push stream")
+                        }
+                        return
+                    }
+                    if value == STREAM_QPACK_ENCODER {
+                        if s.peer_qpack_encoder is .Some(_) {
+                            close_error(mut s, mut c, H3_STREAM_CREATION_ERROR, "duplicate QPACK encoder stream")
+                            return
+                        }
+                        s.peer_qpack_encoder = .Some(stream)
+                        read_qpack_encoder(mut s, mut c, stream)
+                        return
+                    }
+                    if value == STREAM_QPACK_DECODER {
+                        if s.peer_qpack_decoder is .Some(_) {
+                            close_error(mut s, mut c, H3_STREAM_CREATION_ERROR, "duplicate QPACK decoder stream")
+                            return
+                        }
+                        s.peer_qpack_decoder = .Some(stream)
+                        read_qpack_decoder(mut s, mut c, stream)
+                        return
+                    }
+                    if s.config.allow_webtransport && value == STREAM_WEBTRANSPORT_UNI {
+                        p.kind = .WtSession { is_bidi: false }
+                        continue
+                    }
+                    // Unknown or GREASE unidirectional stream (RFC 9114 section 6.2.3).
+                    c.stop(stream, H3_NO_ERROR)
+                    return
+                }
+            }
+            .ServerBidiPrefix => match step {
+                .NeedMore => {
+                    s.pending.insert(stream.id(), p)
+                    return
+                }
+                .Eof | .Truncated => {
+                    close_error(mut s, mut c, H3_STREAM_CREATION_ERROR, "invalid server bidi stream")
+                    return
+                }
+                .Done { value } => {
+                    if value != FRAME_WEBTRANSPORT_BIDI {
+                        close_error(mut s, mut c, H3_STREAM_CREATION_ERROR, "non-WebTransport server bidi stream")
+                        return
+                    }
+                    p.kind = .WtSession { is_bidi: true }
+                    continue
+                }
+            }
+            .ClientBidiPrefix => match step {
+                .NeedMore => {
+                    s.pending.insert(stream.id(), p)
+                    return
+                }
+                .Eof => {
+                    c.abandon(stream, H3_REQUEST_INCOMPLETE)
+                    return
+                }
+                .Truncated => {
+                    close_error(mut s, mut c, H3_FRAME_ERROR, "truncated request frame header")
+                    return
+                }
+                .Done { value } => {
+                    if s.config.allow_webtransport && value == FRAME_WEBTRANSPORT_BIDI {
+                        p.kind = .WtSession { is_bidi: true }
+                        continue
+                    }
+                    // Normal HTTP/3 request stream: enforce GOAWAY now (RFC 9114 section 5.2).
+                    if s.local_goaway_id is .Some(goaway) && stream.id() >= goaway {
+                        c.abandon(stream, H3_REQUEST_REJECTED)
+                        return
+                    }
+                    enter_server_request_stream(mut s, mut c, stream, value)
+                    return
+                }
+            }
+            .WtSession { is_bidi } => match step {
+                .NeedMore => {
+                    s.pending.insert(stream.id(), p)
+                    return
+                }
+                .Eof | .Truncated => {
+                    if is_bidi { c.abandon(stream, H3_NO_ERROR) } else { c.stop(stream, H3_NO_ERROR) }
+                    return
+                }
+                .Done { value } => {
+                    // Hand off immediately without reading another byte from `stream`.
+                    if is_bidi {
+                        s.events.push_back(.WebTransportBidi { stream, session_id: value })
+                    } else {
+                        s.events.push_back(.WebTransportUni { stream, session_id: value })
+                    }
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Validates incoming bytes on the peer's QPACK encoder stream (RFC 9204 section 4.3).
+priv fn read_qpack_encoder(mut s: Session, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    while !s.closed {
+        s.scratch.clear()
+        let rd = c.read(stream, mut s.scratch, DRAIN_CHUNK) catch {
+            bquic.StreamReset { .. } => {
+                close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "QPACK encoder stream reset")
+                return
+            }
+            bquic.Closed {} => return
+        }
+        if rd.len > 0 {
+            check_encoder_stream(s.scratch.view_of()) catch {
+                err => {
+                    close_error(mut s, mut c, err.code(), "invalid QPACK encoder instruction")
+                    return
+                }
+            }
+        }
+        if rd.fin {
+            close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "QPACK encoder stream closed")
+            return
+        }
+        if rd.len == 0 { return }
+    }
+}
+
+/// Validates incoming bytes on the peer's QPACK decoder stream (RFC 9204 section 4.4).
+priv fn read_qpack_decoder(mut s: Session, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    while !s.closed {
+        s.scratch.clear()
+        let rd = c.read(stream, mut s.scratch, DRAIN_CHUNK) catch {
+            bquic.StreamReset { .. } => {
+                close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "QPACK decoder stream reset")
+                return
+            }
+            bquic.Closed {} => return
+        }
+        if rd.len > 0 {
+            s.qpack_decoder_check.receive(s.scratch.view_of()) catch {
+                err => {
+                    close_error(mut s, mut c, err.code(), "invalid QPACK decoder instruction")
+                    return
+                }
+            }
+        }
+        if rd.fin {
+            close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "QPACK decoder stream closed")
+            return
+        }
+        if rd.len == 0 { return }
+    }
+}
+
+/// Reads and dispatches frames on the peer's control stream (RFC 9114 section 6.2.1).
+priv fn read_peer_control(mut s: Session, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    while !s.closed {
+        match s.control_rx {
+            .Header { reader } => {
+                let r = reader
+                let step = read_frame_header(mut r, mut c, stream, mut s.scratch) catch {
+                    bquic.StreamReset { .. } => {
+                        close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream reset")
+                        return
+                    }
+                    bquic.Closed {} => return
+                }
+                match step {
+                    .NeedMore => {
+                        s.control_rx = .Header { reader: r }
+                        return
+                    }
+                    .Eof | .Truncated => {
+                        close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream closed")
+                        return
+                    }
+                    .Done { header } => begin_control_frame(mut s, mut c, header)
+                }
+            }
+            .Payload { kind, remaining } => {
+                let left = remaining
+                if left > 0 {
+                    let rd = c.read(stream, mut s.control_in, left) catch {
+                        bquic.StreamReset { .. } => {
+                            close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream reset")
+                            return
+                        }
+                        bquic.Closed {} => return
+                    }
+                    left -= rd.len
+                    if left > 0 {
+                        if rd.fin {
+                            close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream closed mid-frame")
+                            return
+                        }
+                        s.control_rx = .Payload { kind, remaining: left }
+                        return
+                    }
+                }
+                s.control_rx = .Header { reader: FrameHeaderReader {} }
+                dispatch_control_frame(mut s, mut c, kind)
+                s.control_in.clear()
+            }
+            .Skip { remaining } => {
+                let left = remaining
+                while left > 0 {
+                    s.scratch.clear()
+                    let want = std.num.min<u64>(left, DRAIN_CHUNK)
+                    let rd = c.read(stream, mut s.scratch, want) catch {
+                        bquic.StreamReset { .. } => {
+                            close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream reset")
+                            return
+                        }
+                        bquic.Closed {} => return
+                    }
+                    left -= rd.len
+                    if rd.len == 0 {
+                        if rd.fin {
+                            close_error(mut s, mut c, H3_CLOSED_CRITICAL_STREAM, "control stream closed mid-frame")
+                            return
+                        }
+                        s.control_rx = .Skip { remaining: left }
+                        return
+                    }
+                }
+                s.control_rx = .Header { reader: FrameHeaderReader {} }
+            }
+        }
+    }
+}
+
+/// Validates a control stream frame header and transitions `control_rx` to `.Payload` or `.Skip`.
+priv fn begin_control_frame(mut s: Session, mut c: bquic.Connection, fh: FrameHeader) needs {} {
+    // First frame on the control stream must be SETTINGS (RFC 9114 section 6.2.1).
+    if s.peer_settings is .None && fh.kind != FRAME_SETTINGS {
+        close_error(mut s, mut c, H3_MISSING_SETTINGS, "first control frame was not SETTINGS")
+        return
+    }
+    if s.peer_settings is .Some(_) && fh.kind == FRAME_SETTINGS {
+        close_error(mut s, mut c, H3_FRAME_UNEXPECTED, "duplicate SETTINGS")
+        return
+    }
+    // Frames forbidden on the control stream (RFC 9114 section 7.2, 7.2.8).
+    let forbidden = fh.kind is FRAME_DATA | FRAME_HEADERS | FRAME_PUSH_PROMISE | FRAME_WEBTRANSPORT_BIDI
+        || is_reserved_h2_frame(fh.kind)
+    if forbidden {
+        close_error(mut s, mut c, H3_FRAME_UNEXPECTED, "forbidden frame on control stream")
+        return
+    }
+    if s.role is .Client && fh.kind is FRAME_MAX_PUSH_ID | FRAME_PRIORITY_UPDATE_REQUEST | FRAME_PRIORITY_UPDATE_PUSH {
+        close_error(mut s, mut c, H3_FRAME_UNEXPECTED, "server sent client-only control frame")
+        return
+    }
+    let is_known = fh.kind is FRAME_SETTINGS | FRAME_GOAWAY | FRAME_CANCEL_PUSH | FRAME_MAX_PUSH_ID
+        | FRAME_PRIORITY_UPDATE_REQUEST | FRAME_PRIORITY_UPDATE_PUSH
+    if !is_known {
+        s.control_rx = .Skip { remaining: fh.len }
+        return
+    }
+    if fh.len > s.config.max_control_frame {
+        close_error(mut s, mut c, H3_EXCESSIVE_LOAD, "control frame exceeds limit")
+        return
+    }
+    if fh.kind is FRAME_GOAWAY | FRAME_CANCEL_PUSH | FRAME_MAX_PUSH_ID && fh.len > 8 {
+        close_error(mut s, mut c, H3_FRAME_ERROR, "ID frame payload too long")
+        return
+    }
+    s.control_in.clear()
+    s.control_rx = .Payload { kind: fh.kind, remaining: fh.len }
+}
+
+/// Decodes and applies one buffered known control frame from `s.control_in`.
+priv fn dispatch_control_frame(mut s: Session, mut c: bquic.Connection, kind: u64) needs {} {
+    let payload = s.control_in.view_of()
+    if kind == FRAME_SETTINGS {
+        let settings = decode_settings(payload) catch {
+            err => {
+                close_error(mut s, mut c, err.code(), "invalid SETTINGS")
+                return
+            }
+        }
+        s.peer_settings = .Some(settings.clone())
+        s.events.push_back(.PeerSettings { settings })
+        return
+    }
+    if kind == FRAME_GOAWAY {
+        let id = decode_id(payload) catch {
+            err => {
+                close_error(mut s, mut c, err.code(), "invalid GOAWAY")
+                return
+            }
+        }
+        // Server->client GOAWAY carries a client-initiated bidi stream ID (RFC 9114 section 7.2.6).
+        if s.role is .Client && id % 4 != 0 {
+            close_error(mut s, mut c, H3_ID_ERROR, "GOAWAY ID is not a client bidi stream")
+            return
+        }
+        if s.peer_goaway_id is .Some(prev) && id > prev {
+            close_error(mut s, mut c, H3_ID_ERROR, "GOAWAY ID increased")
+            return
+        }
+        s.peer_goaway_id = .Some(id)
+        s.events.push_back(.Goaway { id })
+        return
+    }
+    if kind == FRAME_CANCEL_PUSH {
+        let _ = decode_id(payload) catch {
+            err => {
+                close_error(mut s, mut c, err.code(), "invalid CANCEL_PUSH")
+                return
+            }
+        }
+        return
+    }
+    if kind == FRAME_MAX_PUSH_ID {
+        let id = decode_id(payload) catch {
+            err => {
+                close_error(mut s, mut c, err.code(), "invalid MAX_PUSH_ID")
+                return
+            }
+        }
+        if s.peer_max_push_id is .Some(prev) && id < prev {
+            close_error(mut s, mut c, H3_ID_ERROR, "MAX_PUSH_ID decreased")
+            return
+        }
+        s.peer_max_push_id = .Some(id)
+        return
+    }
+    if kind == FRAME_PRIORITY_UPDATE_REQUEST {
+        let update = decode_priority_update(payload) catch {
+            err => {
+                close_error(mut s, mut c, err.code(), "invalid PRIORITY_UPDATE")
+                return
+            }
+        }
+        if s.stream_map.get_cloned(update.stream_id) is .Some(slot) {
+            if s.stream_slots[slot].active {
+                c.set_priority(s.stream_slots[slot].stream, update.priority.to_quic_priority(update.stream_id / 4))
+            }
+            return
+        }
+        // Stream not opened yet: buffer up to `max_pending_priorities` (RFC 9218 section 7.1).
+        if s.pending_priorities.contains(update.stream_id) || s.pending_priorities.len() < s.config.max_pending_priorities {
+            s.pending_priorities.insert(update.stream_id, update.priority)
+        }
+        return
+    }
+    if kind == FRAME_PRIORITY_UPDATE_PUSH {
+        // Server never promises pushes; any push priority update exceeds max_push_id or has no valid push ID (RFC 9218 section 7.2).
+        close_error(mut s, mut c, H3_ID_ERROR, "unexpected push PRIORITY_UPDATE")
+    }
+}

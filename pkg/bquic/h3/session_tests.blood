@@ -1,0 +1,1270 @@
+/// End-to-end tests for the pull-based sans-I/O `bquic.h3.Session` over in-memory `bquic.Connection` and
+/// `bquic.Endpoint` pairs.
+namespace bquic.h3
+
+priv const KEY_CLIENT: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+priv const KEY_SERVER: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+priv const CLIENT_ADDR: std.sys.SocketAddr = std.sys.SocketAddr.localhost(10_000)
+priv const SERVER_ADDR: std.sys.SocketAddr = std.sys.SocketAddr.localhost(4433)
+
+/// Linear QUIC transport endpoints for an in-memory client <-> server test pair.
+priv linear struct QuicPair {
+    priv client: bquic.Connection
+    priv server: bquic.Endpoint
+    priv conn_id: Option<bquic.ConnId> = .None
+    priv now_ms: u64 = 0
+}
+
+/// Non-linear HTTP/3 session state kept separate from `QuicPair` so `server.with` never aliases `ss`.
+priv struct H3PairState {
+    priv cs: Session
+    priv ss: Session
+    priv client_events: Vec<Event> = []
+    priv server_events: Vec<Event> = []
+}
+
+priv fn at_ms(ms: u64) -> std.time.Instant { std.time.Instant { ns: 1_000_000_000 + ms * 1_000_000 } }
+
+priv fn wipe_quic(move q: QuicPair) {
+    let QuicPair { client, server, .. } = move q
+    client.wipe()
+    server.wipe()
+}
+
+/// Creates a connected QUIC pair with ALPN `"h3"` and attached HTTP/3 sessions.
+priv fn new_pair(
+    client_cfg: Config,
+    server_cfg: Config,
+    client_limits: bquic.Limits = bquic.Limits {},
+    server_limits: bquic.Limits = bquic.Limits {},
+    exchange_settings: bool = true,
+) -> (QuicPair, H3PairState) needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.BadClientConfig, bquic.BadServerConfig, BadConfig } {
+    let hash = bquic.tls.pinned_hash()?
+    let identity = bquic.tls.pinned_identity()?
+    let server = bquic.Endpoint.new(bquic.ServerConfig {
+        identities: [move identity],
+        alpn: [ALPN],
+        limits: server_limits,
+        retry: .Never,
+    }, [0x22; 32])?
+    errdefer server.wipe()
+    let name = tls.ServerName.parse("other.test") ?? fail bquic.tls.PlanFailed {}
+    let client = bquic.Connection.client(bquic.ClientConfig {
+        server_name: name,
+        trust: .CertificateHashes([hash]),
+        alpn: [ALPN],
+        limits: client_limits,
+    }, SERVER_ADDR, [0x11; 32], at_ms(0), bquic.tls.wall_time(), .None)?
+    errdefer client.wipe()
+    let cs = Session.client(client_cfg, KEY_CLIENT)?
+    let ss = Session.server(server_cfg, KEY_SERVER)?
+    let q = QuicPair { client, server }
+    let h = H3PairState { cs, ss }
+    if exchange_settings {
+        for _ in 0..40 {
+            pump(mut q, mut h, 10)
+            if h.cs.peer_settings() is .Some(_) && h.ss.peer_settings() is .Some(_) { break }
+            advance_timers(mut q, 30)
+        }
+        assert q.conn_id is .Some(_)
+        assert h.cs.peer_settings() is .Some(_) && h.ss.peer_settings() is .Some(_)
+    } else {
+        pump_raw_handshake(mut q)
+        assert q.conn_id is .Some(_)
+    }
+    (q, h)
+}
+
+/// Completes only the QUIC handshake without invoking `Session.handle` (useful for raw peer framing tests).
+priv fn pump_raw_handshake(mut q: QuicPair) {
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    let client_connected = false
+    for _ in 0..30 {
+        let now = at_ms(q.now_ms)
+        while q.client.transmit(mut out, now) {
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+            }
+            q.client.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.server.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.server.event() is .Some((id, ev)) {
+            if ev is .Connected { q.conn_id = .Some(id) }
+        }
+        while q.server.transmit(mut out, now) {
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.client.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.client.event() is .Some(ev) {
+            if ev is .Connected { client_connected = true }
+        }
+        if client_connected && q.conn_id is .Some(_) { break }
+        q.now_ms += 10
+    }
+}
+
+/// Drives QUIC datagrams and feeds all QUIC events into both `Session`s for up to `rounds` rounds.
+priv fn pump(mut q: QuicPair, mut h: H3PairState, rounds: u64 = 20) {
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    for _ in 0..rounds {
+        let progressed = false
+        let now = at_ms(q.now_ms)
+        while q.client.transmit(mut out, now) {
+            progressed = true
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+            }
+            q.client.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.server.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.server.event() is .Some((id, ev)) {
+            progressed = true
+            if ev is .Connected { q.conn_id = .Some(id) }
+            let _ = q.server.with(id) { mut c => h.ss.handle(mut c, ev) }
+        }
+        while h.ss.event() is .Some(he) { h.server_events.push(move he) }
+
+        while q.server.transmit(mut out, now) {
+            progressed = true
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.client.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.client.event() is .Some(ev) {
+            progressed = true
+            h.cs.handle(mut q.client, ev)
+        }
+        while h.cs.event() is .Some(he) { h.client_events.push(move he) }
+
+        if !progressed { break }
+        q.now_ms += 10
+    }
+}
+
+/// Advances monotonic time by `ms` and runs QUIC timers on both endpoints (needed for delayed ACKs when
+/// tiny send buffers allow only 1 packet in flight at a time).
+priv fn advance_timers(mut q: QuicPair, ms: u64) {
+    q.now_ms += ms
+    let now = at_ms(q.now_ms)
+    q.client.expire(now)
+    q.server.expire(now)
+}
+
+/// Pumps packets while feeding events ONLY into the server's `Session` (raw client writes).
+priv fn pump_to_server(mut q: QuicPair, mut h: H3PairState, rounds: u64 = 10) {
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    for _ in 0..rounds {
+        let progressed = false
+        let now = at_ms(q.now_ms)
+        while q.client.transmit(mut out, now) {
+            progressed = true
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+            }
+            q.client.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.server.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.server.event() is .Some((id, ev)) {
+            progressed = true
+            if ev is .Connected { q.conn_id = .Some(id) }
+            let _ = q.server.with(id) { mut c => h.ss.handle(mut c, ev) }
+        }
+        while h.ss.event() is .Some(he) { h.server_events.push(move he) }
+        while q.server.transmit(mut out, now) {
+            progressed = true
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.client.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.client.event() is .Some(_) {}
+        if !progressed { break }
+        q.now_ms += 10
+    }
+}
+
+/// Pumps packets while feeding events ONLY into the client's `Session` (raw server writes).
+priv fn pump_to_client(mut q: QuicPair, mut h: H3PairState, rounds: u64 = 10) {
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    for _ in 0..rounds {
+        let progressed = false
+        let now = at_ms(q.now_ms)
+        while q.server.transmit(mut out, now) {
+            progressed = true
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.client.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.client.event() is .Some(ev) {
+            progressed = true
+            h.cs.handle(mut q.client, ev)
+        }
+        while h.cs.event() is .Some(he) { h.client_events.push(move he) }
+        while q.client.transmit(mut out, now) {
+            progressed = true
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+            }
+            q.client.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if !incoming.items.is_empty() {
+            q.server.receive(mut incoming, now)
+            incoming.clear()
+        }
+        while q.server.event() is .Some(_) {}
+        if !progressed { break }
+        q.now_ms += 10
+    }
+}
+
+priv fn get_headers(path: str) -> Vec<Header> {
+    [
+        Header.new(":method", "GET"),
+        Header.new(":scheme", "https"),
+        Header.new(":authority", "other.test"),
+        Header.new(":path", path),
+    ]
+}
+
+priv fn post_headers(path: str, cl: Option<u64>) -> Vec<Header> {
+    let h: Vec<Header> = [
+        Header.new(":method", "POST"),
+        Header.new(":scheme", "https"),
+        Header.new(":authority", "other.test"),
+        Header.new(":path", path),
+    ]
+    if cl is .Some(n) { h.push(Header.new("content-length", "$n")) }
+    h
+}
+
+priv fn ok_headers(cl: Option<u64>) -> Vec<Header> {
+    let h: Vec<Header> = [Header.new(":status", "200")]
+    if cl is .Some(n) { h.push(Header.new("content-length", "$n")) }
+    h
+}
+
+priv fn pattern_bytes(len: u64, salt: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(((i * 31 + salt.to_u64()) & 0xff).to_u8()) }
+    out
+}
+
+priv fn encode_headers_bytes(headers: Vec<Header>) -> std.bytes.Bytes fails { bquic.VarintTooLarge } {
+    let block = std.bytes.Bytes.new()
+    encode_field_section(headers, mut block)
+    let out = std.bytes.Bytes.new()
+    encode_frame(FRAME_HEADERS, block.view_of(), mut out)?
+    out
+}
+
+priv fn drain_ss_events(mut h: H3PairState) {
+    while h.ss.event() is .Some(he) { h.server_events.push(move he) }
+}
+
+priv fn drain_cs_events(mut h: H3PairState) {
+    while h.cs.event() is .Some(he) { h.client_events.push(move he) }
+}
+
+// =========================================================================
+// 0. Config validation
+// =========================================================================
+
+test "config rejects dynamic QPACK and syncs max_field_section_size" {
+    let bad_table = Config { settings: Settings { qpack_max_table_capacity: 1024 } }
+    assert (try Session.client(bad_table, KEY_CLIENT)).err() == .Some(.DynamicTableUnsupported)
+
+    let bad_blocked = Config { settings: Settings { qpack_blocked_streams: 1 } }
+    assert (try Session.server(bad_blocked, KEY_SERVER)).err() == .Some(.DynamicTableUnsupported)
+
+    let bad_limit = Config { max_control_frame: 0 }
+    assert (try Config.check(bad_limit)).err() == .Some(.InvalidLimit)
+
+    let synced = Session.client(Config { max_field_section_size: 16_384 }, KEY_CLIENT)?
+    assert synced.config().max_field_section_size == 16_384
+    assert synced.local_settings().max_field_section_size == 16_384
+}
+
+// =========================================================================
+// 1. Full GET/POST request-response round trip with headers, body, trailers
+// =========================================================================
+
+test "GET and POST round trip with headers, body, and trailers" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.client_events.clear()
+    h.server_events.clear()
+
+    // 1) Simple GET with fin=true
+    let s_get = h.cs.send_request(mut q.client, get_headers("/hello"), true)?
+    pump(mut q, mut h)
+    assert h.server_events.len() == 1
+    let .Request { stream: srv_get, head: get_head, fin: get_fin, .. } = h.server_events[0] else { assert false; return }
+    assert srv_get == s_get && get_head.method == "GET" && get_head.path == "/hello" && get_fin
+
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, srv_get, ok_headers(.Some(5)), false)?
+        assert h.ss.write_body(mut c, srv_get, b"world")? == 5
+        h.ss.finish(mut c, srv_get)?
+    }?
+    pump(mut q, mut h)
+    assert h.client_events.len() == 2
+    assert h.client_events[0] is .Response { head: ResponseHead { status: 200, .. }, fin: false, .. }
+    assert h.client_events[1] is .BodyReadable { stream } && stream == s_get
+    let body = std.bytes.Bytes.new()
+    let rd = h.cs.read_body(mut q.client, s_get, mut body, 1024)?
+    assert rd == bquic.Read { len: 5, fin: true } && body.view_of().eq(b"world")
+    assert h.cs.active_stream_count() == 0 && h.ss.active_stream_count() == 0
+
+    // 2) POST with request body + request trailers, and response body + response trailers
+    h.client_events.clear()
+    h.server_events.clear()
+    let s_post = h.cs.send_request(mut q.client, post_headers("/upload", .Some(11)), false)?
+    assert h.cs.write_body(mut q.client, s_post, b"hello ")? == 6
+    assert h.cs.write_body(mut q.client, s_post, b"h3!!!")? == 5
+    h.cs.send_trailers(mut q.client, s_post, [Header.new("x-checksum", "abc123")])?
+    pump(mut q, mut h)
+
+    let got_req = false
+    for ev in h.server_events {
+        if ev is .Request { stream, head, fin, .. } {
+            assert stream == s_post && head.method == "POST" && head.content_length == .Some(11) && !fin
+            got_req = true
+        }
+    }
+    assert got_req
+    let req_body = std.bytes.Bytes.new()
+    let req_rd = q.server.with(id) { mut c => h.ss.read_body(mut c, s_post, mut req_body, 1024)? }? ?? fail SessionError.Closed
+    assert req_rd == bquic.Read { len: 11, fin: true } && req_body.view_of().eq(b"hello h3!!!")
+    drain_ss_events(mut h)
+    let got_req_trailers = false
+    for ev in h.server_events {
+        if ev is .Trailers { stream, headers } {
+            assert stream == s_post && headers == [Header.new("x-checksum", "abc123")]
+            got_req_trailers = true
+        }
+    }
+    assert got_req_trailers
+
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s_post, ok_headers(.Some(4)), false)?
+        assert h.ss.write_body(mut c, s_post, b"done")? == 4
+        h.ss.send_trailers(mut c, s_post, [Header.new("x-sig", "ok")])?
+    }?
+    pump(mut q, mut h)
+    let resp_body = std.bytes.Bytes.new()
+    let resp_rd = h.cs.read_body(mut q.client, s_post, mut resp_body, 1024)?
+    assert resp_rd == bquic.Read { len: 4, fin: true } && resp_body.view_of().eq(b"done")
+    drain_cs_events(mut h)
+    let got_resp_trailers = false
+    for ev in h.client_events {
+        if ev is .Trailers { stream, headers } {
+            assert stream == s_post && headers == [Header.new("x-sig", "ok")]
+            got_resp_trailers = true
+        }
+    }
+    assert got_resp_trailers
+    assert h.cs.active_stream_count() == 0 && h.ss.active_stream_count() == 0
+}
+
+// =========================================================================
+// 2. Pull-based backpressure & tight room=1/2/66 varint boundaries
+// =========================================================================
+
+test "pull-based backpressure stays bounded and handles tight room=1/2/66 writes" {
+    let client_limits = bquic.Limits { stream_window: 512, connection_window: 2048, max_window: 0 }
+    let server_limits = bquic.Limits { stream_send_buffer: 66, connection_send_buffer: 128, max_window: 0 }
+    let (q, h) = new_pair(Config {}, Config {}, client_limits, server_limits)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    let total_len: u64 = 12_000
+    let payload = pattern_bytes(total_len, 7)
+    let s = h.cs.send_request(mut q.client, get_headers("/big"), true)?
+    pump(mut q, mut h)
+
+    let _ = q.server.with(id) { mut c => h.ss.send_response(mut c, s, ok_headers(.Some(total_len)), false)? }?
+    let sent: u64 = 0
+    let received = std.bytes.Bytes.new()
+    let finished_send = false
+    let finished_recv = false
+    let paused_rounds: u64 = 0
+    let saw_backpressure = false
+    let saw_body_writable = false
+    let headers_flushed = false
+
+    for step in 0..800 {
+        if !finished_send {
+            let _ = q.server.with(id) { mut c =>
+                while sent < total_len {
+                    let n = h.ss.write_body(mut c, s, payload.view_of()[sent..])?
+                    if n == 0 {
+                        saw_backpressure = true
+                        break
+                    }
+                    headers_flushed = true
+                    sent += n
+                }
+                if sent == total_len && !finished_send {
+                    h.ss.finish(mut c, s)?
+                    finished_send = true
+                }
+            }?
+            if headers_flushed && h.ss.stream_map.get_cloned(s.id()) is .Some(slot) {
+                let pending_tx = h.ss.stream_slots[slot].tx_buf.len() - h.ss.stream_slots[slot].tx_pos
+                // Once headers have flushed, tight-DATA buffering is at most 2 bytes!
+                assert pending_tx <= 2
+            }
+        }
+        pump(mut q, mut h, 4)
+        advance_timers(mut q, 30)
+        pump(mut q, mut h, 4)
+        for ev in h.server_events {
+            if ev is .BodyWritable { stream } && stream == s { saw_body_writable = true }
+        }
+        h.server_events.clear()
+        // Deliberately pause reading for the first 8 steps to prove QUIC flow control stalls the sender!
+        if step < 8 {
+            paused_rounds += 1
+            continue
+        }
+        if !finished_recv {
+            let rd = h.cs.read_body(mut q.client, s, mut received, 257)?
+            if rd.fin { finished_recv = true }
+        }
+        if finished_send && finished_recv { break }
+    }
+    assert paused_rounds == 8 && saw_backpressure && saw_body_writable && finished_send && finished_recv
+    assert received.len() == total_len && received.view_of().eq(payload.view_of())
+    assert h.cs.active_stream_count() == 0 && h.ss.active_stream_count() == 0
+
+    // Extreme 1-byte connection_send_buffer forces room = 1 every step!
+    let (tq, th) = new_pair(
+        Config {},
+        Config {},
+        bquic.Limits { stream_window: 256, connection_window: 512, max_window: 0 },
+        bquic.Limits { stream_send_buffer: 1, connection_send_buffer: 1, max_window: 0 },
+    )?
+    defer wipe_quic(move tq)
+    let tid = tq.conn_id ?? fail SessionError.InvalidState
+    let tiny_payload = pattern_bytes(150, 99)
+    let ts = th.cs.send_request(mut tq.client, get_headers("/tiny"), true)?
+    pump(mut tq, mut th, 20)
+    let _ = tq.server.with(tid) { mut c => th.ss.send_response(mut c, ts, ok_headers(.Some(150)), false)? }?
+    let tsent: u64 = 0
+    let trecv = std.bytes.Bytes.new()
+    let tfin_s = false
+    let tfin_r = false
+    for _ in 0..800 {
+        if !tfin_s {
+            let _ = tq.server.with(tid) { mut c =>
+                while tsent < 150 {
+                    let n = th.ss.write_body(mut c, ts, tiny_payload.view_of()[tsent..])?
+                    if n == 0 { break }
+                    tsent += n
+                }
+                if tsent == 150 && !tfin_s {
+                    th.ss.finish(mut c, ts)?
+                    tfin_s = true
+                }
+            }?
+        }
+        pump(mut tq, mut th, 4)
+        advance_timers(mut tq, 30)
+        pump(mut tq, mut th, 4)
+        if !tfin_r {
+            let rd = th.cs.read_body(mut tq.client, ts, mut trecv, 64)?
+            if rd.fin { tfin_r = true }
+        }
+        if tfin_s && tfin_r { break }
+    }
+    assert tfin_s && tfin_r && trecv.view_of().eq(tiny_payload.view_of())
+}
+
+// =========================================================================
+// 3. 1-byte fragmentation on control, request, and WT 0x54 / 0x41 streams
+// =========================================================================
+
+test "1-byte fragmentation on control, request, and WebTransport prefix streams" {
+    let cfg = Config { allow_webtransport: true }
+    let (q, h) = new_pair(cfg, cfg, bquic.Limits {}, bquic.Limits {}, false)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    let _ = q.server.with(id) { mut c => h.ss.start(mut c) }
+
+    // 1) Client control stream (0x00 + SETTINGS) sent 1 byte at a time.
+    let ctrl = q.client.open(.Uni)?
+    let ctrl_wire = std.bytes.Bytes.new()
+    ctrl_wire.push_byte(STREAM_CONTROL.to_u8())
+    encode_settings(Settings { max_field_section_size: 8192 }, mut ctrl_wire)?
+    for b in ctrl_wire.view_of() {
+        assert q.client.write(ctrl, [b])? == 1
+        pump_to_server(mut q, mut h, 3)
+    }
+    assert h.ss.peer_settings() is .Some(ps) && ps.max_field_section_size == 8192
+
+    // 2) Client HTTP/3 request (HEADERS + DATA) sent 1 byte at a time.
+    let req_s = q.client.open(.Bidi)?
+    let req_wire = encode_headers_bytes(post_headers("/frag", .Some(4)))?
+    encode_frame(FRAME_DATA, b"frag", mut req_wire)?
+    for b in req_wire.view_of() {
+        assert q.client.write(req_s, [b])? == 1
+        pump_to_server(mut q, mut h, 3)
+    }
+    q.client.finish(req_s)
+    pump_to_server(mut q, mut h, 5)
+    let req_body = std.bytes.Bytes.new()
+    let rd = q.server.with(id) { mut c => h.ss.read_body(mut c, req_s, mut req_body, 64)? }? ?? fail SessionError.Closed
+    assert rd == bquic.Read { len: 4, fin: true } && req_body.view_of().eq(b"frag")
+
+    // 3) Client WT uni stream (0x54 + multi-byte session_id 1000 + payload) sent 1 byte at a time.
+    let wt_uni = q.client.open(.Uni)?
+    let wt_uni_wire = std.bytes.Bytes.new()
+    bquic.encode_varint(STREAM_WEBTRANSPORT_UNI, mut wt_uni_wire)?
+    bquic.encode_varint(1000, mut wt_uni_wire)?
+    wt_uni_wire.push_bytes(b"\x00uni-ok")
+    for b in wt_uni_wire.view_of() {
+        assert q.client.write(wt_uni, [b])? == 1
+        pump_to_server(mut q, mut h, 3)
+    }
+    let got_wt_uni = false
+    for ev in h.server_events {
+        if ev is .WebTransportUni { stream, session_id } {
+            assert stream == wt_uni && session_id == 1000
+            got_wt_uni = true
+        }
+    }
+    assert got_wt_uni
+    let wt_uni_buf = std.bytes.Bytes.new()
+    let _ = q.server.with(id) { mut c =>
+        let _ = c.read(wt_uni, mut wt_uni_buf, 64)?
+    }?
+    assert wt_uni_buf.view_of().eq(b"\x00uni-ok")
+
+    // 4) Client WT bidi stream (0x41 + multi-byte session_id 4096 + payload) sent 1 byte at a time.
+    let wt_bidi = q.client.open(.Bidi)?
+    let wt_bidi_wire = std.bytes.Bytes.new()
+    bquic.encode_varint(FRAME_WEBTRANSPORT_BIDI, mut wt_bidi_wire)?
+    bquic.encode_varint(4096, mut wt_bidi_wire)?
+    wt_bidi_wire.push_bytes(b"\x00bidi-ok")
+    for b in wt_bidi_wire.view_of() {
+        assert q.client.write(wt_bidi, [b])? == 1
+        pump_to_server(mut q, mut h, 3)
+    }
+    let got_wt_bidi = false
+    for ev in h.server_events {
+        if ev is .WebTransportBidi { stream, session_id } {
+            assert stream == wt_bidi && session_id == 4096
+            got_wt_bidi = true
+        }
+    }
+    assert got_wt_bidi
+    let wt_bidi_buf = std.bytes.Bytes.new()
+    let _ = q.server.with(id) { mut c =>
+        let _ = c.read(wt_bidi, mut wt_bidi_buf, 64)?
+    }?
+    assert wt_bidi_buf.view_of().eq(b"\x00bidi-ok")
+}
+
+// =========================================================================
+// 4. HEAD response with Content-Length > 0 & Content-Length mismatch errors
+// =========================================================================
+
+test "HEAD response ignores Content-Length while normal Content-Length mismatch fails with H3_MESSAGE_ERROR" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.client_events.clear()
+    h.server_events.clear()
+
+    // HEAD request -> 200 with Content-Length: 9999 and 0 body bytes + FIN -> accepted!
+    let s_head = h.cs.send_request(mut q.client, [
+        Header.new(":method", "HEAD"),
+        Header.new(":scheme", "https"),
+        Header.new(":authority", "other.test"),
+        Header.new(":path", "/info"),
+    ], true)?
+    pump(mut q, mut h)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s_head, ok_headers(.Some(9999)), true)?
+    }?
+    pump(mut q, mut h)
+    let got_head_ok = false
+    for ev in h.client_events {
+        if ev is .Response { stream, head, fin, .. } {
+            assert stream == s_head && head.status == 200 && head.content_length == .Some(9999) && fin
+            got_head_ok = true
+        }
+    }
+    assert got_head_ok && !h.cs.is_closed()
+
+    // Short body at FIN (declares 10, sends 3 + FIN) -> H3_MESSAGE_ERROR stream error (connection stays open!).
+    h.client_events.clear()
+    let s_short = h.cs.send_request(mut q.client, get_headers("/short"), true)?
+    pump(mut q, mut h)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s_short, ok_headers(.Some(10)), false)?
+        let _ = h.ss.write_body(mut c, s_short, b"abc")?
+        h.ss.finish(mut c, s_short)?
+    }?
+    pump(mut q, mut h)
+    let out = std.bytes.Bytes.new()
+    assert (try h.cs.read_body(mut q.client, s_short, mut out, 64)).err() == .Some(.Protocol { code: H3_MESSAGE_ERROR })
+    assert !h.cs.is_closed()
+
+    // Excess bytes (declares 3, sends 5) -> H3_MESSAGE_ERROR stream error (connection stays open!).
+    h.client_events.clear()
+    let s_excess = h.cs.send_request(mut q.client, get_headers("/excess"), true)?
+    pump(mut q, mut h)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s_excess, ok_headers(.Some(3)), false)?
+        let _ = h.ss.write_body(mut c, s_excess, b"12345")?
+        h.ss.finish(mut c, s_excess)?
+    }?
+    pump(mut q, mut h)
+    let saw_reset = false
+    for ev in h.client_events {
+        if ev is .StreamReset { stream, code } && stream == s_excess && code == H3_MESSAGE_ERROR {
+            saw_reset = true
+        }
+    }
+    assert saw_reset && !h.cs.is_closed()
+}
+
+// =========================================================================
+// 5. Informational 103 Early Hints followed by 200 OK (+ 1xx with FIN rejected)
+// =========================================================================
+
+test "informational 103 Early Hints precedes 200 OK and 1xx with FIN fails with H3_MESSAGE_ERROR" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.client_events.clear()
+
+    let s = h.cs.send_request(mut q.client, get_headers("/page"), true)?
+    pump(mut q, mut h)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s, [
+            Header.new(":status", "103"),
+            Header.new("link", "</style.css>; rel=preload; as=style"),
+        ], false)?
+        h.ss.send_response(mut c, s, ok_headers(.Some(2)), false)?
+        let _ = h.ss.write_body(mut c, s, b"ok")?
+        h.ss.finish(mut c, s)?
+    }?
+    pump(mut q, mut h)
+    assert h.client_events.len() >= 2
+    assert h.client_events[0] is .Informational { head: ResponseHead { status: 103, .. }, .. }
+    assert h.client_events[1] is .Response { head: ResponseHead { status: 200, .. }, fin: false, .. }
+    let body = std.bytes.Bytes.new()
+    assert h.cs.read_body(mut q.client, s, mut body, 64)? == bquic.Read { len: 2, fin: true }
+    assert body.view_of().eq(b"ok")
+
+    // Raw server sends 103 + FIN -> client rejects stream with H3_MESSAGE_ERROR.
+    h.client_events.clear()
+    let s2 = h.cs.send_request(mut q.client, get_headers("/bad-103"), true)?
+    pump(mut q, mut h)
+    let raw_103 = encode_headers_bytes([Header.new(":status", "103")])?
+    let _ = q.server.with(id) { mut c =>
+        let _ = c.write(s2, raw_103.view_of())?
+        c.finish(s2)
+    }?
+    pump_to_client(mut q, mut h)
+    let saw_bad_103 = false
+    for ev in h.client_events {
+        if ev is .StreamReset { stream, code } && stream == s2 && code == H3_MESSAGE_ERROR {
+            saw_bad_103 = true
+        }
+    }
+    assert saw_bad_103 && !h.cs.is_closed()
+}
+
+// =========================================================================
+// 6. PRIORITY_UPDATE (open & pre-stream) + Priority request header -> QUIC set_priority
+// =========================================================================
+
+test "PRIORITY_UPDATE and Priority request header drive QUIC stream scheduling" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // 1) Open stream 0 with low urgency u=7 in its Priority header.
+    let low_headers = get_headers("/low")
+    low_headers.push(Header.new("priority", "u=7"))
+    let s_low = h.cs.send_request(mut q.client, low_headers, true)?
+    assert s_low.id() == 0
+
+    // Send a pre-stream PRIORITY_UPDATE for future stream 4 (high urgency u=0) BEFORE stream 4 is opened!
+    let pre_update = std.bytes.Bytes.new()
+    encode_priority_update(PriorityUpdate { stream_id: 4, priority: Priority { urgency: 0, incremental: false } }, mut pre_update)?
+    let ctrl = h.cs.local_control ?? fail SessionError.InvalidState
+    assert q.client.write(ctrl, pre_update.view_of())? == pre_update.len()
+    pump(mut q, mut h)
+    assert h.ss.pending_priorities.contains(4)
+
+    // Now open stream 4 (no Priority header — server applies buffered u=0 priority!).
+    let s_high = h.cs.send_request(mut q.client, get_headers("/high"), true)?
+    assert s_high.id() == 4
+    pump(mut q, mut h)
+    assert !h.ss.pending_priorities.contains(4)
+
+    // Server queues large bodies on BOTH s_low (u=7) and s_high (u=0) before transmitting!
+    let big = pattern_bytes(30_000, 3)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s_low, ok_headers(.Some(30_000)), false)?
+        let _ = h.ss.write_body(mut c, s_low, big.view_of())?
+        h.ss.finish(mut c, s_low)?
+        h.ss.send_response(mut c, s_high, ok_headers(.Some(30_000)), false)?
+        let _ = h.ss.write_body(mut c, s_high, big.view_of())?
+        h.ss.finish(mut c, s_high)?
+    }?
+
+    // Deliver ONLY the very first server datagram: s_high (u=0) must arrive before s_low (u=7)!
+    h.client_events.clear()
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    let now = at_ms(q.now_ms)
+    assert q.server.transmit(mut out, now)
+    let d0 = out.items[0]
+    incoming.push(out.bytes.view_of()[d0.at..d0.at + d0.len], SERVER_ADDR)
+    q.server.sent(mut out, out.items.len(), now)
+    q.client.receive(mut incoming, now)
+    while q.client.event() is .Some(ev) { h.cs.handle(mut q.client, ev) }
+    drain_cs_events(mut h)
+    let first_resp: Option<bquic.Stream> = .None
+    for ev in h.client_events {
+        if ev is .Response { stream, .. } {
+            first_resp = .Some(stream)
+            break
+        }
+    }
+    assert first_resp == .Some(s_high)
+
+    // 2) Also verify PRIORITY_UPDATE on an already-open stream via Session.send_priority_update!
+    let s_rep = h.cs.send_request(mut q.client, get_headers("/reprio"), true)?
+    pump(mut q, mut h)
+    h.cs.send_priority_update(mut q.client, s_rep, Priority { urgency: 1, incremental: true })?
+    pump(mut q, mut h)
+    assert !h.cs.is_closed() && !h.ss.is_closed()
+}
+
+// =========================================================================
+// 7. GOAWAY validation & post-GOAWAY rejection
+// =========================================================================
+
+test "GOAWAY enforces monotonicity, bidi IDs, and rejects post-GOAWAY HTTP requests" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.client_events.clear()
+
+    let _ = q.server.with(id) { mut c =>
+        assert (try h.ss.send_goaway(mut c, 3)).err() == .Some(.InvalidGoawayId)
+        h.ss.send_goaway(mut c, 4)?
+        assert (try h.ss.send_goaway(mut c, 8)).err() == .Some(.InvalidGoawayId)
+    }?
+    pump(mut q, mut h)
+    assert h.cs.peer_goaway_id() == .Some(4)
+    let saw_goaway = false
+    for ev in h.client_events {
+        if ev is .Goaway { id: gid } && gid == 4 { saw_goaway = true }
+    }
+    assert saw_goaway
+
+    // Stream 0 (< 4) succeeds; stream 4 (>= 4) is refused locally with .Goaway!
+    let s0 = h.cs.send_request(mut q.client, get_headers("/ok"), true)?
+    assert s0.id() == 0
+    assert (try h.cs.send_request(mut q.client, get_headers("/blocked"), true)).err() == .Some(.Goaway)
+
+    // Raw client opens stream 4 anyway -> server rejects with H3_REQUEST_REJECTED!
+    let raw_s4 = q.client.open(.Bidi)?
+    assert raw_s4.id() == 4
+    let req_bytes = encode_headers_bytes(get_headers("/late"))?
+    let _ = q.client.write(raw_s4, req_bytes.view_of())?
+    q.client.finish(raw_s4)
+    pump(mut q, mut h)
+    let tmp = std.bytes.Bytes.new()
+    let reset_code: Option<u64> = try {
+        let _ = q.client.read(raw_s4, mut tmp, 16)?
+        .None
+    } catch {
+        bquic.StreamReset { code } => .Some(code)
+        bquic.Closed {} => .None
+    }
+    assert reset_code == .Some(H3_REQUEST_REJECTED)
+
+    // Rogue server sending non-bidi GOAWAY ID (e.g. 5) -> client closes with H3_ID_ERROR!
+    let (q2, h2) = new_pair(Config {}, Config {}, bquic.Limits {}, bquic.Limits {}, false)?
+    defer wipe_quic(move q2)
+    let id2 = q2.conn_id ?? fail SessionError.InvalidState
+    h2.cs.start(mut q2.client)
+    let _ = q2.server.with(id2) { mut c =>
+        let ctrl = c.open_with(.Uni, [STREAM_CONTROL.to_u8()])?
+        let wire = std.bytes.Bytes.new()
+        encode_settings(Settings {}, mut wire)?
+        encode_id_frame(FRAME_GOAWAY, 5, mut wire)?
+        let _ = c.write(ctrl, wire.view_of())?
+    }?
+    pump_to_client(mut q2, mut h2)
+    assert h2.cs.is_closed() && h2.cs.close_code() == .Some(H3_ID_ERROR)
+
+    // Rogue server sending increasing GOAWAY (4 then 8) -> client closes with H3_ID_ERROR!
+    let (q3, h3) = new_pair(Config {}, Config {}, bquic.Limits {}, bquic.Limits {}, false)?
+    defer wipe_quic(move q3)
+    let id3 = q3.conn_id ?? fail SessionError.InvalidState
+    h3.cs.start(mut q3.client)
+    let _ = q3.server.with(id3) { mut c =>
+        let ctrl = c.open_with(.Uni, [STREAM_CONTROL.to_u8()])?
+        let wire = std.bytes.Bytes.new()
+        encode_settings(Settings {}, mut wire)?
+        encode_id_frame(FRAME_GOAWAY, 4, mut wire)?
+        encode_id_frame(FRAME_GOAWAY, 8, mut wire)?
+        let _ = c.write(ctrl, wire.view_of())?
+    }?
+    pump_to_client(mut q3, mut h3)
+    assert h3.cs.is_closed() && h3.cs.close_code() == .Some(H3_ID_ERROR)
+}
+
+// =========================================================================
+// 8. Critical stream errors, duplicate streams, missing/dup SETTINGS, forbidden frames
+// =========================================================================
+
+test "protocol errors produce exact RFC 9114 and RFC 9204 error codes" {
+    // (a) Missing SETTINGS (first control frame is GOAWAY) -> H3_MISSING_SETTINGS
+    let (q1, h1) = new_pair(Config {}, Config {}, bquic.Limits {}, bquic.Limits {}, false)?
+    defer wipe_quic(move q1)
+    let ctrl1 = q1.client.open_with(.Uni, [STREAM_CONTROL.to_u8()])?
+    let w1 = std.bytes.Bytes.new()
+    encode_id_frame(FRAME_GOAWAY, 0, mut w1)?
+    let _ = q1.client.write(ctrl1, w1.view_of())?
+    pump_to_server(mut q1, mut h1)
+    assert h1.ss.close_code() == .Some(H3_MISSING_SETTINGS)
+
+    // (b) Duplicate SETTINGS -> H3_FRAME_UNEXPECTED
+    let (q2, h2) = new_pair(Config {}, Config {}, bquic.Limits {}, bquic.Limits {}, false)?
+    defer wipe_quic(move q2)
+    let ctrl2 = q2.client.open_with(.Uni, [STREAM_CONTROL.to_u8()])?
+    let w2 = std.bytes.Bytes.new()
+    encode_settings(Settings {}, mut w2)?
+    encode_settings(Settings {}, mut w2)?
+    let _ = q2.client.write(ctrl2, w2.view_of())?
+    pump_to_server(mut q2, mut h2)
+    assert h2.ss.close_code() == .Some(H3_FRAME_UNEXPECTED)
+
+    // (c) Duplicate control stream -> H3_STREAM_CREATION_ERROR
+    let (q3, h3) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q3)
+    let _ = q3.client.open_with(.Uni, [STREAM_CONTROL.to_u8()])?
+    pump_to_server(mut q3, mut h3)
+    assert h3.ss.close_code() == .Some(H3_STREAM_CREATION_ERROR)
+
+    // (d) Duplicate QPACK encoder stream -> H3_STREAM_CREATION_ERROR
+    let (q4, h4) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q4)
+    let _ = q4.client.open_with(.Uni, [STREAM_QPACK_ENCODER.to_u8()])?
+    let _ = q4.client.open_with(.Uni, [STREAM_QPACK_ENCODER.to_u8()])?
+    pump_to_server(mut q4, mut h4)
+    assert h4.ss.close_code() == .Some(H3_STREAM_CREATION_ERROR)
+
+    // (e) Control stream closed with FIN -> H3_CLOSED_CRITICAL_STREAM
+    let (q5, h5) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q5)
+    let c_ctrl = h5.cs.local_control ?? fail SessionError.InvalidState
+    q5.client.finish(c_ctrl)
+    pump_to_server(mut q5, mut h5)
+    assert h5.ss.close_code() == .Some(H3_CLOSED_CRITICAL_STREAM)
+
+    // (f) DATA before HEADERS on request stream -> H3_FRAME_UNEXPECTED
+    let (q6, h6) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q6)
+    let bad_req = q6.client.open(.Bidi)?
+    let w6 = std.bytes.Bytes.new()
+    encode_frame(FRAME_DATA, b"oops", mut w6)?
+    let _ = q6.client.write(bad_req, w6.view_of())?
+    pump_to_server(mut q6, mut h6)
+    assert h6.ss.close_code() == .Some(H3_FRAME_UNEXPECTED)
+
+    // (g) Forbidden frame (DATA) on control stream -> H3_FRAME_UNEXPECTED
+    let (q7, h7) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q7)
+    let c_ctrl7 = h7.cs.local_control ?? fail SessionError.InvalidState
+    let w7 = std.bytes.Bytes.new()
+    encode_frame(FRAME_DATA, b"", mut w7)?
+    let _ = q7.client.write(c_ctrl7, w7.view_of())?
+    pump_to_server(mut q7, mut h7)
+    assert h7.ss.close_code() == .Some(H3_FRAME_UNEXPECTED)
+
+    // (h) Invalid QPACK encoder instruction -> QPACK_ENCODER_STREAM_ERROR
+    let (q8, h8) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q8)
+    let enc8 = q8.client.open_with(.Uni, [STREAM_QPACK_ENCODER.to_u8()])?
+    let _ = q8.client.write(enc8, b"\x21")?
+    pump_to_server(mut q8, mut h8)
+    assert h8.ss.close_code() == .Some(QPACK_ENCODER_STREAM_ERROR)
+
+    // (i) Invalid QPACK decoder instruction -> QPACK_DECODER_STREAM_ERROR
+    let (q9, h9) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q9)
+    let dec9 = q9.client.open_with(.Uni, [STREAM_QPACK_DECODER.to_u8()])?
+    let _ = q9.client.write(dec9, b"\x80")?
+    pump_to_server(mut q9, mut h9)
+    assert h9.ss.close_code() == .Some(QPACK_DECODER_STREAM_ERROR)
+
+    // (j) Peer STOP_SENDING on our idle local control stream -> H3_CLOSED_CRITICAL_STREAM
+    let (q10, h10) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q10)
+    let id10 = q10.conn_id ?? fail SessionError.InvalidState
+    let _ = q10.server.with(id10) { mut c =>
+        let peer_ctrl = h10.ss.peer_control ?? fail SessionError.InvalidState
+        c.stop(peer_ctrl, H3_NO_ERROR)
+    }?
+    pump(mut q10, mut h10)
+    assert h10.cs.is_closed() && h10.cs.close_code() == .Some(H3_CLOSED_CRITICAL_STREAM)
+
+    // (k) Server sending PRIORITY_UPDATE to client -> H3_FRAME_UNEXPECTED (RFC 9218 section 7.1)
+    let (q11, h11) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q11)
+    let id11 = q11.conn_id ?? fail SessionError.InvalidState
+    let _ = q11.server.with(id11) { mut c =>
+        let s_ctrl = h11.ss.local_control ?? fail SessionError.InvalidState
+        let bad_pu = std.bytes.Bytes.new()
+        encode_priority_update(PriorityUpdate { stream_id: 0, priority: Priority { urgency: 0, incremental: false } }, mut bad_pu)?
+        let _ = c.write(s_ctrl, bad_pu.view_of())?
+    }?
+    pump_to_client(mut q11, mut h11)
+    assert h11.cs.is_closed() && h11.cs.close_code() == .Some(H3_FRAME_UNEXPECTED)
+
+    // (l) Oversized HEADERS frame -> H3_EXCESSIVE_LOAD stream error (connection stays open!),
+    //     oversized SETTINGS frame -> H3_EXCESSIVE_LOAD connection error!
+    let tight_cfg = Config { max_field_section_size: 64, max_control_frame: 64 }
+    let (q12, h12) = new_pair(Config {}, tight_cfg)?
+    defer wipe_quic(move q12)
+    h12.server_events.clear()
+    let big_req = q12.client.open(.Bidi)?
+    let big_hdr = std.bytes.Bytes.new()
+    encode_frame_header(FRAME_HEADERS, 10_000, mut big_hdr)?
+    let _ = q12.client.write(big_req, big_hdr.view_of())?
+    pump_to_server(mut q12, mut h12)
+    assert !h12.ss.is_closed()
+    let saw_excess = false
+    for ev in h12.server_events {
+        if ev is .StreamReset { stream, code } && stream == big_req && code == H3_EXCESSIVE_LOAD {
+            saw_excess = true
+        }
+    }
+    assert saw_excess
+
+    let (q13, h13) = new_pair(Config {}, Config { max_control_frame: 64 }, bquic.Limits {}, bquic.Limits {}, false)?
+    defer wipe_quic(move q13)
+    let ctrl13 = q13.client.open_with(.Uni, [STREAM_CONTROL.to_u8()])?
+    let big_settings = std.bytes.Bytes.new()
+    encode_frame_header(FRAME_SETTINGS, 500, mut big_settings)?
+    let _ = q13.client.write(ctrl13, big_settings.view_of())?
+    pump_to_server(mut q13, mut h13)
+    assert h13.ss.is_closed() && h13.ss.close_code() == .Some(H3_EXCESSIVE_LOAD)
+
+    // (m) Truncated QUIC DATAGRAM when h3_datagram is enabled -> H3_DATAGRAM_ERROR
+    let dg_cfg = Config { settings: Settings { max_field_section_size: 65_536, h3_datagram: true } }
+    let dg_lim = bquic.Limits { message_buffer: 4096 }
+    let (q14, h14) = new_pair(dg_cfg, dg_cfg, dg_lim, dg_lim)?
+    defer wipe_quic(move q14)
+    assert q14.client.send_message(b"")?
+    pump_to_server(mut q14, mut h14)
+    assert h14.ss.is_closed() && h14.ss.close_code() == .Some(H3_DATAGRAM_ERROR)
+}
+
+// =========================================================================
+// 9. Unknown / GREASE frames and unknown uni streams ignored/stopped cleanly
+// =========================================================================
+
+test "unknown and GREASE frames and uni streams are skipped/stopped without error" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // 1) GREASE frame (0x21) with 4096 bytes on control stream, followed by valid GOAWAY(0).
+    let ctrl = h.cs.local_control ?? fail SessionError.InvalidState
+    let grease = std.bytes.Bytes.new()
+    encode_frame(0x21, pattern_bytes(4096, 5).view_of(), mut grease)?
+    encode_id_frame(FRAME_GOAWAY, 0, mut grease)?
+    let _ = q.client.write(ctrl, grease.view_of())?
+
+    // 2) Unknown GREASE uni stream (0x21) -> server sends STOP_SENDING(H3_NO_ERROR) and stays open.
+    let unk_uni = q.client.open_with(.Uni, [0x21])?
+    let _ = q.client.write(unk_uni, pattern_bytes(256, 1).view_of())?
+
+    // 3) Request stream interleaved with GREASE frames before HEADERS and between DATA frames.
+    let req_s = q.client.open(.Bidi)?
+    let wire = std.bytes.Bytes.new()
+    encode_frame(0x40, b"grease-before", mut wire)?
+    let hdr = encode_headers_bytes(post_headers("/grease", .Some(4)))?
+    wire.push_bytes(hdr.view_of())
+    encode_frame(0x21, b"grease-mid", mut wire)?
+    encode_frame(FRAME_DATA, b"ab", mut wire)?
+    encode_frame(0x5f, b"grease-between", mut wire)?
+    encode_frame(FRAME_DATA, b"cd", mut wire)?
+    let _ = q.client.write(req_s, wire.view_of())?
+    q.client.finish(req_s)
+
+    pump(mut q, mut h)
+    assert !h.ss.is_closed() && !h.cs.is_closed()
+    assert h.ss.peer_goaway_id() == .Some(0)
+    let stopped_code: Option<u64> = try {
+        let _ = q.client.writable(unk_uni)?
+        .None
+    } catch {
+        bquic.StreamStopped { code } => .Some(code)
+        bquic.Closed {} => .None
+    }
+    assert stopped_code == .Some(H3_NO_ERROR)
+    let out = std.bytes.Bytes.new()
+    let rd = q.server.with(id) { mut c => h.ss.read_body(mut c, req_s, mut out, 64)? }? ?? fail SessionError.Closed
+    assert rd == bquic.Read { len: 4, fin: true } && out.view_of().eq(b"abcd")
+}
+
+// =========================================================================
+// 10. Extended CONNECT (:protocol = "webtransport") + DATA capsules + RFC 9297 datagrams
+// =========================================================================
+
+test "Extended CONNECT webtransport stream and RFC 9297 datagrams work end to end" {
+    let wt_settings = Settings {
+        max_field_section_size: 65_536,
+        enable_connect_protocol: true,
+        h3_datagram: true,
+    }
+    let cfg = Config { settings: wt_settings, allow_webtransport: true }
+    let limits = bquic.Limits { message_buffer: 65_536 }
+    let (q, h) = new_pair(cfg, cfg, limits, limits)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.client_events.clear()
+    h.server_events.clear()
+
+    let connect_s = h.cs.send_request(mut q.client, [
+        Header.new(":method", "CONNECT"),
+        Header.new(":protocol", "webtransport"),
+        Header.new(":scheme", "https"),
+        Header.new(":authority", "other.test"),
+        Header.new(":path", "/wt"),
+        Header.new("origin", "https://example.com"),
+    ], false)?
+    pump(mut q, mut h)
+    assert h.server_events.len() == 1
+    let .Request { stream: srv_s, head, fin, .. } = h.server_events[0] else { assert false; return }
+    assert srv_s == connect_s && head.method == "CONNECT" && head.protocol == .Some("webtransport")
+        && head.origin == .Some("https://example.com") && !fin
+
+    // Server accepts with 200 OK (open tunnel, fin=false) and exchanges DATA frames (capsules).
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, srv_s, ok_headers(.None), false)?
+        assert h.ss.write_body(mut c, srv_s, b"capsule-down")? == 12
+    }?
+    assert h.cs.write_body(mut q.client, connect_s, b"capsule-up")? == 10
+    pump(mut q, mut h)
+
+    let c_cap = std.bytes.Bytes.new()
+    assert h.cs.read_body(mut q.client, connect_s, mut c_cap, 64)? == bquic.Read { len: 12, fin: false }
+    assert c_cap.view_of().eq(b"capsule-down")
+    let s_cap = std.bytes.Bytes.new()
+    let s_rd = q.server.with(id) { mut c => h.ss.read_body(mut c, srv_s, mut s_cap, 64)? }? ?? fail SessionError.Closed
+    assert s_rd == bquic.Read { len: 10, fin: false } && s_cap.view_of().eq(b"capsule-up")
+
+    // Bidirectional RFC 9297 HTTP/3 datagrams associated with `connect_s.id()`.
+    h.client_events.clear()
+    h.server_events.clear()
+    assert h.cs.max_datagram_payload(q.client, connect_s.id()) is .Some(m) && m > 1000
+    assert h.cs.send_datagram(mut q.client, connect_s.id(), b"ping-dgram")?
+    let _ = q.server.with(id) { mut c =>
+        assert h.ss.send_datagram(mut c, srv_s.id(), b"pong-dgram")?
+    }?
+    pump(mut q, mut h)
+    assert h.server_events == [.Datagram { stream_id: connect_s.id(), data: b"ping-dgram".to_vec() }]
+    assert h.client_events == [.Datagram { stream_id: srv_s.id(), data: b"pong-dgram".to_vec() }]
+
+    // Non-request stream ID rejected by send_datagram.
+    assert (try h.cs.send_datagram(mut q.client, 3, b"bad")).err() == .Some(.Datagram { error: .NotRequestStream { id: 3 } })
+}
+
+// =========================================================================
+// 11. WebTransport stream handoff (0x54 uni, 0x41 bidi post-GOAWAY, server bidi)
+// =========================================================================
+
+test "WebTransport uni and bidi stream handoff preserves every payload byte including post-GOAWAY" {
+    let cfg = Config { allow_webtransport: true }
+    let (q, h) = new_pair(cfg, cfg)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.client_events.clear()
+    h.server_events.clear()
+
+    // Server sends GOAWAY(0) BEFORE client opens WebTransport streams!
+    let _ = q.server.with(id) { mut c => h.ss.send_goaway(mut c, 0)? }?
+    pump(mut q, mut h)
+    h.client_events.clear()
+    h.server_events.clear()
+
+    // (a) Client-opened WT uni 0x54 + session_id=0 + immediate payload in the same packet.
+    let uni_prefix = std.bytes.Bytes.new()
+    bquic.encode_varint(STREAM_WEBTRANSPORT_UNI, mut uni_prefix)?
+    bquic.encode_varint(0, mut uni_prefix)?
+    let wt_uni = q.client.open_with(.Uni, uni_prefix.view_of())?
+    let _ = q.client.write(wt_uni, b"\x00exact-uni-payload")?
+    q.client.finish(wt_uni)
+
+    // (b) Client-opened WT bidi 0x41 + session_id=0 + payload starting with 0x00, AFTER GOAWAY(0)!
+    let bidi_prefix = std.bytes.Bytes.new()
+    bquic.encode_varint(FRAME_WEBTRANSPORT_BIDI, mut bidi_prefix)?
+    bquic.encode_varint(0, mut bidi_prefix)?
+    let wt_bidi = q.client.open_with(.Bidi, bidi_prefix.view_of())?
+    let _ = q.client.write(wt_bidi, b"\x00\x01\x02exact-bidi")?
+
+    // (c) Server-opened WT bidi 0x41 + session_id=0 -> handed off on client!
+    let srv_wt_s = q.server.with(id) { mut c =>
+        let s = c.open_with(.Bidi, bidi_prefix.view_of())?
+        let _ = c.write(s, b"\x00from-server")?
+        s
+    }? ?? fail SessionError.Closed
+
+    pump(mut q, mut h)
+    let got_uni = false
+    let got_bidi = false
+    for ev in h.server_events {
+        match ev {
+            .WebTransportUni { stream, session_id } => {
+                assert stream == wt_uni && session_id == 0
+                got_uni = true
+            }
+            .WebTransportBidi { stream, session_id } => {
+                assert stream == wt_bidi && session_id == 0
+                got_bidi = true
+            }
+            _ => {}
+        }
+    }
+    assert got_uni && got_bidi
+
+    // Server reads handed-off streams directly from `bquic` — ZERO bytes lost!
+    let ubuf = std.bytes.Bytes.new()
+    let bbuf = std.bytes.Bytes.new()
+    let _ = q.server.with(id) { mut c =>
+        let ur = c.read(wt_uni, mut ubuf, 64)?
+        assert ur.fin && ubuf.view_of().eq(b"\x00exact-uni-payload")
+        let br = c.read(wt_bidi, mut bbuf, 64)?
+        assert !br.fin && bbuf.view_of().eq(b"\x00\x01\x02exact-bidi")
+        let _ = c.write(wt_bidi, b"reply")?
+    }?
+
+    // Client received server-opened WT bidi handoff with ZERO bytes lost!
+    let got_srv_bidi = false
+    for ev in h.client_events {
+        if ev is .WebTransportBidi { stream, session_id } {
+            assert stream == srv_wt_s && session_id == 0
+            got_srv_bidi = true
+        }
+    }
+    assert got_srv_bidi
+    let sbuf = std.bytes.Bytes.new()
+    let sr = q.client.read(srv_wt_s, mut sbuf, 64)?
+    assert sr.len == 12 && sbuf.view_of().eq(b"\x00from-server")
+    pump(mut q, mut h)
+    assert !h.cs.is_closed() && !h.ss.is_closed()
+
+    // (d) When allow_webtransport == false, server-opened bidi triggers H3_STREAM_CREATION_ERROR!
+    let (q_no_wt, h_no_wt) = new_pair(Config { allow_webtransport: false }, Config { allow_webtransport: false })?
+    defer wipe_quic(move q_no_wt)
+    let id_no_wt = q_no_wt.conn_id ?? fail SessionError.InvalidState
+    let _ = q_no_wt.server.with(id_no_wt) { mut c =>
+        let s = c.open_with(.Bidi, bidi_prefix.view_of())?
+        let _ = c.write(s, b"nope")?
+    }?
+    pump_to_client(mut q_no_wt, mut h_no_wt)
+    assert h_no_wt.cs.is_closed() && h_no_wt.cs.close_code() == .Some(H3_STREAM_CREATION_ERROR)
+}
+
+// =========================================================================
+// 12. Fuzz / corrupt peer input on control, request, and uni streams: never traps
+// =========================================================================
+
+test "corrupt peer input on control, request, and uni streams never traps" {
+    verify.property(.{ seed: 42, trials: 40, name: "h3_corrupt_peer_input" }) { mut t =>
+        let allow_wt = t.bool()
+        let cfg = Config {
+            max_field_section_size: 256,
+            max_headers: 8,
+            max_control_frame: 256,
+            max_pending_streams: 8,
+            max_pending_priorities: 4,
+            allow_webtransport: allow_wt,
+        }
+        let res: Option<bool> = try {
+            let (q, h) = new_pair(cfg, cfg, bquic.Limits {}, bquic.Limits {}, false)?
+            defer wipe_quic(move q)
+            let id = q.conn_id ?? fail SessionError.InvalidState
+            let _ = q.server.with(id) { mut c => h.ss.start(mut c) }
+            let n_streams = 1 + t.pick(4)
+            for _ in 0..n_streams {
+                let is_uni = t.bool()
+                let s_opt: Option<bquic.Stream> = try q.client.open(if is_uni { .Uni } else { .Bidi })
+                let .Some(s) = s_opt else { break }
+                let len = t.pick(48)
+                let junk: Vec<u8> = Vec.with_capacity(len)
+                for _ in 0..len { junk.push(t.pick(256).to_u8()) }
+                let _: Option<u64> = try q.client.write(s, junk.view_of())
+                if t.bool() { q.client.finish(s) }
+                if t.pick(5) == 0 { q.client.reset(s, t.pick(1024)) }
+            }
+            pump_to_server(mut q, mut h, 8)
+            true
+        }
+        res == .Some(true)
+    }
+}
