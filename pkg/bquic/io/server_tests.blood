@@ -271,6 +271,12 @@ test "what a server knows of a client, and how it closes a connection" {
     } }
 }
 
+/// Wakes `waker` shortly after, so the server has time to block waiting.
+priv fn wake_soon(waker: Waker) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(30))
+    waker.wake()
+}
+
 test "a server waits no longer than it is told, and wakes when it is told" {
     provide { Real } { provide { CertificateClock } {
         let server = local_server()?
@@ -281,10 +287,7 @@ test "a server waits no longer than it is told, and wakes when it is told" {
         let waker = server.waker()?
         defer waker.release()
         scope {
-            let other = fork {
-                std.sys.Clock.sleep(std.time.millis(30))
-                waker.wake()
-            }
+            let other = fork { wake_soon(waker) }
             assert soon(mut server) == .Some(.Wake)
             other.join_ok()
         }

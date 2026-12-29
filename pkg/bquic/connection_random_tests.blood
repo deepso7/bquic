@@ -483,8 +483,14 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
                 // What anyone on the path can forge, once it must be ignored.
                 if c.peer_id is .Some(_) {
                     match t.pick(3) {
-                        0 => c.receive(mut retry_for(c, id_of(b"imposter"), b"token", 0)?, at_ms(ms))
-                        1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))
+                        0 => {
+                            let retry = retry_for(c, id_of(b"imposter"), b"token", 0)?
+                            c.receive(mut retry, at_ms(ms))
+                        }
+                        1 => {
+                            let vn = version_negotiation(c.local_id, c.original_id, [7])?
+                            c.receive(mut vn, at_ms(ms))
+                        }
                         _ => c.receive(mut stateless_reset([1; 16], 21 + t.pick(60)), at_ms(ms))
                     }
                 }
@@ -554,8 +560,14 @@ priv fn random_run(mut t: std.Tape, hostile: bool, steps: u64) -> Vec<str>
             }
             24 => c.disconnect(t.pick(100), "going away", at_ms(ms))
             25 => match t.pick(4) {
-                0 => c.receive(mut retry_for(c, id_of(b"imposter"), Vec.filled(1 + t.pick(1000), 3u8), 0)?, at_ms(ms))
-                1 => c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(ms))
+                0 => {
+                    let retry = retry_for(c, id_of(b"imposter"), Vec.filled(1 + t.pick(1000), 3u8), 0)?
+                    c.receive(mut retry, at_ms(ms))
+                }
+                1 => {
+                    let vn = version_negotiation(c.local_id, c.original_id, [7])?
+                    c.receive(mut vn, at_ms(ms))
+                }
                 2 => c.receive(mut stateless_reset(RESET_TOKEN, 21 + t.pick(60)), at_ms(ms))
                 _ => server_turn(mut w, mut s, mut air, ms)
             }

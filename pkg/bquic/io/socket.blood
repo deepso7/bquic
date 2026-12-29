@@ -136,7 +136,7 @@ priv fn add_outlet(mut s: Socket, move fd: std.os.Fd, size: u64) needs { std.sys
 priv fn may_pass(kind: std.sys.IoKind) -> bool {
     match kind {
         // A firewall's answer.
-        .Denied | .TimedOut => true
+        .Denied | .NotPermitted | .TimedOut => true
         .Other(code) => is_unreachable(kind) || code == std.os.ECONNRESET || code == std.os.EADDRNOTAVAIL
             || code == std.os.ENOBUFS || code == std.os.ENOMEM || code == std.os.EMSGSIZE
         _ => false

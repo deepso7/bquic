@@ -406,12 +406,13 @@ test "random payloads never trap, and what they parse to stays inside them" {
             let bytes = std.bytes.Bytes.new()
             let _ = detach(frame, payload, mut bytes)
             if frame is .Ack { largest, ranges, .. } {
+                let ack = ranges
                 let below = largest + 1
-                while next_ack_range(payload, mut ranges) is .Some(r) {
+                while next_ack_range(payload, mut ack) is .Some(r) {
                     if r.smallest > r.largest || r.largest >= below { return false }
                     below = r.smallest
                 }
-                if ranges.left != 0 { return false }
+                if ack.left != 0 { return false }
             }
         }
     }
@@ -431,7 +432,8 @@ priv fn read_without_allocating(datagram: [u8]) -> (u64, u64) fails { FrameError
         while next_frame(payload, mut at, p.kind)? is .Some(frame) {
             if frame is .Stream { data, .. } { bytes += chunk_bytes(payload, data).len() }
             if frame is .Ack { ranges, .. } {
-                while next_ack_range(payload, mut ranges) is .Some(_) { ranges_seen += 1 }
+                let ack = ranges
+                while next_ack_range(payload, mut ack) is .Some(_) { ranges_seen += 1 }
             }
         }
     }
