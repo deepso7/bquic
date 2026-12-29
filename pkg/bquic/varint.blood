@@ -5,22 +5,22 @@ namespace bquic
 /// application (section 20.2).
 pub const MAX_VARINT: u64 = 0x3fff_ffff_ffff_ffff
 
-/// A value over `MAX_VARINT`, which has no encoding.
+/// A value over `MAX_VARINT`, which has no encoding (RFC 9000 section 16).
 @derive(Copy, Eq, Show)
-priv struct VarintTooLarge {
+pub struct VarintTooLarge {
     pub value: u64
 }
 
-/// A decoded varint and the number of bytes it took.
+/// A decoded varint and the number of bytes it took (RFC 9000 section 16).
 @derive(Copy, Eq, Show)
-priv struct Varint {
+pub struct Varint {
     pub value: u64
     pub len: u64
 }
 
 /// The length of the shortest encoding of `value`: 1, 2, 4 or 8 (RFC 9000 section 16, table 4).
 @inline(always)
-priv fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
+pub fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
     if value < 0x40 { return 1 }
     if value < 0x4000 { return 2 }
     if value < 0x4000_0000 { return 4 }
@@ -31,7 +31,7 @@ priv fn varint_len(value: u64) -> u64 fails { VarintTooLarge } {
 /// Appends the shortest encoding of `value` to `out` (RFC 9000 section 16). On failure `out` is
 /// unchanged.
 @inline(always)
-priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) fails { VarintTooLarge } {
+pub fn encode_varint(value: u64, mut out: std.bytes.Bytes) fails { VarintTooLarge } {
     match varint_len(value)? {
         1 => out.push_byte(value.to_u8())
         2 => out.push_u16_be(0x4000 | value.to_u16())
@@ -40,10 +40,10 @@ priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) fails { VarintTooLar
     }
 }
 
-/// Decodes the varint at the start of `src`, ignoring anything after it. `.None` means `src` ends
-/// too soon. Longer encodings than necessary are valid (RFC 9000 section 16); frame types are the
-/// exception, and their reader must check `len` (RFC 9000 section 12.4).
-priv fn decode_varint(src: [u8]) -> Option<Varint> {
+/// Decodes the varint at the start of `src`, ignoring anything after it. `.None` means truncated
+/// input. Overlong encodings are accepted (RFC 9000 section 16). Compare `len` with `varint_len(value)`
+/// to reject them, as required for frame types (RFC 9000 section 12.4).
+pub fn decode_varint(src: [u8]) -> Option<Varint> {
     if src.is_empty() { return .None }
     let len: u64 = 1 << (src[0] >> 6).to_u64()
     if src.len() < len { return .None }

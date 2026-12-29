@@ -239,6 +239,8 @@ pub linear struct Connection {
     priv ping: bool = false
     priv sizes: SizeSearch
 
+    // A server applies the peer's parameters before the handshake authenticates them.
+    priv local_idle_timeout: std.time.Duration
     priv idle_timeout: std.time.Duration
     /// When the idle timer was last restarted.
     priv active_at: std.time.Instant
@@ -316,6 +318,7 @@ priv fn new_connection(
     ids.push(PeerId { sequence: 0, id: original_id })
     // Initial and Handshake packets are acknowledged at once (RFC 9000 section 13.2.1).
     let at_once = std.time.Duration { ns: 0 }
+    let local_idle_timeout = std.time.Duration { ns: idle_timeout.ns / 1_000_000 * 1_000_000 }
     Connection {
         path,
         clock: now,
@@ -341,8 +344,8 @@ priv fn new_connection(
         streams: new_streams(role, limits),
         messages: new_messages(limits),
         sizes: new_search(max_datagram),
-        // As the peer hears of it.
-        idle_timeout: std.time.Duration { ns: idle_timeout.ns / 1_000_000 * 1_000_000 },
+        local_idle_timeout,
+        idle_timeout: local_idle_timeout,
         active_at: now,
     }
 }
@@ -420,6 +423,14 @@ pub fn Connection.client_info(c: Connection) -> Option<view bquic.tls.ClientInfo
 
 /// Where the peer is. A client that is behind a NAT can move (RFC 9000 section 9).
 pub fn Connection.peer_address(c: Connection) -> std.sys.SocketAddr { c.path.address }
+
+/// The shorter nonzero idle timeout (RFC 9000 section 10.1). Until the handshake completes, or
+/// if the peer advertises zero, this is our configured timeout truncated to whole milliseconds.
+/// The timer may run longer to allow three probe timeouts (PTOs). Use this lower bound to
+/// schedule keepalives well before expiry.
+pub fn Connection.idle_timeout(c: Connection) -> std.time.Duration needs {} {
+    if c.connected { c.idle_timeout } else { c.local_idle_timeout }
+}
 
 /// How the connection is doing.
 pub fn Connection.stats(c: Connection) -> Stats {

@@ -260,6 +260,13 @@ pub fn Server.peer_address(v: Server, connection: bquic.ConnId) -> Option<std.sy
     .Some(c.peer_address())
 }
 
+/// The negotiated idle timeout before the dynamic three-PTO floor (RFC 9000 section 10.1).
+/// Schedule keepalives well within this interval. `.None` if the connection is gone.
+pub fn Server.idle_timeout(v: Server, connection: bquic.ConnId) -> Option<std.time.Duration> {
+    let c = v.driver.engine.connection(connection)?
+    .Some(c.idle_timeout())
+}
+
 /// How a connection is doing. `.None` if it is gone.
 pub fn Server.stats(v: Server, connection: bquic.ConnId) -> Option<bquic.Stats> {
     let c = v.driver.engine.connection(connection)?

@@ -16,7 +16,7 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 
 | Package | Path | Description |
 |---|---|---|
-| `bquic` | [`pkg/bquic`](pkg/bquic) | Sans-I/O QUIC engine (`needs {}`: no sockets, clock, or randomness) |
+| `bquic` | [`pkg/bquic`](pkg/bquic) | Sans-I/O QUIC engine (`needs {}`: no sockets, clock, or randomness) and RFC 9000 section 16 helpers `varint_len`, `encode_varint`, `decode_varint` |
 | `bquic.io` | [`pkg/bquic/io`](pkg/bquic/io) | UDP `Client`, `Server`, and `Listener` |
 | `bquic.cores` | [`pkg/bquic/cores`](pkg/bquic/cores) | Multi-core server runner (one `Server` per CPU core on Linux) |
 

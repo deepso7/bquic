@@ -227,7 +227,9 @@ priv fn opened(mut server: Server, id: bquic.ConnId) -> Stream { server.open(id,
 
 test "what a server knows of a client, and how it closes a connection" {
     provide { Real } { provide { CertificateClock } {
-        let server = local_server()?
+        let config = server_config()?
+        config.idle_timeout = std.time.seconds(60)
+        let server = listen(v4(), move config)?
         defer server.close()
         let at = server.local_address()
         scope {
@@ -236,6 +238,7 @@ test "what a server knows of a client, and how it closes a connection" {
             assert first is .Some(.Connected(_))
             let id = connected_id(first)
             assert server.alpn(id) == .Some("echo") && server.connection_count() == 1
+            assert server.idle_timeout(id) == .Some(std.time.seconds(30))
             let name: Option<str> = if server.peer(id) is .Some(p) { p.server_name.clone() } else { .None }
             assert name == .Some("example.test")
             let from = server.peer_address(id)
@@ -264,6 +267,7 @@ test "what a server knows of a client, and how it closes a connection" {
             while server.connection_count() > 0 && now_ms() < give_up { let _ = server.next_within(std.time.millis(20)) ?? .None }
             assert server.connection_count() == 0
             assert failure(try server.open(id, .Uni)) == .Some(.Gone) && failure(try server.writable(s)) == .Some(.Gone)
+            assert server.idle_timeout(id) is .None
             assert server.alpn(id) is .None && server.stats(id) is .None && server.peer(id) is .None && server.peer_address(id) is .None
             server.abandon(s, 1)
             server.disconnect(id, 1, "")

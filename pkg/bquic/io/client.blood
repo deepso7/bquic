@@ -198,6 +198,10 @@ pub fn Client.peer_address(c: Client) -> std.sys.SocketAddr { c.driver.engine.pe
 /// What the system granted to the socket.
 pub fn Client.tuning(c: Client) -> Tuning { c.driver.socket.tuning }
 
+/// The negotiated idle timeout before the dynamic three-PTO floor (RFC 9000 section 10.1).
+/// Schedule keepalives well within this interval.
+pub fn Client.idle_timeout(c: Client) -> std.time.Duration { c.driver.engine.idle_timeout() }
+
 /// How the connection is doing.
 pub fn Client.stats(c: Client) -> bquic.Stats { c.driver.engine.stats() }
 
