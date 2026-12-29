@@ -1,0 +1,77 @@
+namespace bquic.h3
+
+priv fn priority(urgency: u8, incremental: bool) -> Priority { Priority { urgency, incremental } }
+
+test "a priority is read as RFC 9218 section 4 says" {
+    for (value, want) in [
+        ("", priority(3, false)), ("u=0", priority(0, false)), ("u=7, i", priority(7, true)), ("i,u=5", priority(5, true)),
+        ("  u=1 \t,\t i=?1  ", priority(1, true)), ("i=?0", priority(3, false)), ("u=2;x=1;y, i;q=\"a\\\"b\"", priority(2, true)),
+        // Unknown, out of range, or of the wrong type.
+        ("u=8", priority(3, false)), ("u=-1", priority(3, false)), ("u=2.0, i=1", priority(3, false)), ("u=\"1\", i=yes", priority(3, false)),
+        ("u, i=(1 2)", priority(3, false)), ("new=(1 tok;a \"x\");b, bin=:aGk=:, *k.-_=1.5, u=4", priority(4, false)),
+        // The last one counts.
+        ("u=1, u=6", priority(6, false)), ("u=1, u=9, i, i=?0", priority(3, false)),
+        ("u=999999999999999", priority(3, false)),
+    ] {
+        assert Priority.parse(value) == .Some(want)
+    }
+}
+
+test "what isn't a dictionary is no priority" {
+    for value in [
+        "u=", "u=1,", "u=1 i", ",", "U=1", "u =1", "=1", "u=1;", "u=1;=2", "i=?2", "i=?", "u=-", "u=1.", "u=1.2345", "u=1234567890123.1",
+        "u=1000000000000000", "a=\"x", "a=\"\\n\"", "a=\"\\", "a=:x", "a=:?:", "a=(1", "a=(1,2)", "a=(1\"b\")", "a=(1;)", "\tu=1", "u=1\n", "u=\u{e9}",
+    ] {
+        assert Priority.parse(value) is .None
+    }
+    assert Priority.parse(b"\xff\x00") is .None && Priority.parse(b"u=1\x00") is .None
+}
+
+test "a priority is written short and read back" {
+    assert Priority {}.encode() == "" && priority(3, true).encode() == "i" && priority(0, false).encode() == "u=0" && priority(5, true).encode() == "u=5, i"
+    for urgency in 0u8..8 {
+        for incremental in [false, true] {
+            let p = priority(urgency, incremental)
+            assert Priority.parse(p.encode()) == .Some(p)
+        }
+    }
+    assert priority(200, false).encode() == "u=7"
+}
+
+test "urgency goes first, then the order of requests, then those that share" {
+    let last: u64 = (1 << 60) - 1
+    let order: Vec<i64> = [0]
+    for urgency in 0u8..8 {
+        for index in [0u64, 1, 2, 1000, last - 1] { order.push(priority(urgency, false).to_quic_priority(index)) }
+        let shared = priority(urgency, true).to_quic_priority(0)
+        for index in [1u64, 1000, last, std.u64.MAX] { assert priority(urgency, true).to_quic_priority(index) == shared }
+        order.push(shared)
+    }
+    // From the 0 that control streams have down to the least that there is.
+    for i in 1..order.len() { assert order[i] < order[i - 1] }
+    assert order[order.len() - 1] == std.i64.MIN
+    // Fields can hold what a priority can't.
+    assert priority(255, true).to_quic_priority(0) == std.i64.MIN
+    assert priority(0, false).to_quic_priority(std.u64.MAX) == priority(0, false).to_quic_priority(last)
+}
+
+test "a list of strings is read whole or not at all" {
+    assert parse_text_list("\"a\", \"b c\";v=1 ,\"\\\\\\\"\"", 9) == .Some(["a", "b c", "\\\""])
+    assert parse_text_list("", 9) == .Some([])
+    assert parse_text_list("\"a\", \"b\", \"c\"", 2) == .Some(["a", "b"])
+    for bad in ["a", "\"a\", b", "\"a\" \"b\"", "\"a\",", "(\"a\")", "\"a\", 1", "\"\u{e9}\"", "\"a\", \"b\", c"] {
+        assert parse_text_list(bad, 2) is .None
+    }
+}
+
+test "no structured field traps" {
+    // Mostly what means something, so that most values get past the start.
+    let alphabet = b"ui=?01,;. \t\"\\()-:*a9\x00\xff"
+    verify.property(seed: 9218, trials: 5000) { mut t =>
+        let data = std.bytes.Bytes.new()
+        for _ in 0..t.uint_span(0, 24) { data.push_byte(alphabet[t.uint_span(0, alphabet.len() - 1)]) }
+        let _ = parse_text_list(data, 4)
+        let .Some(p) = Priority.parse(data) else { return true }
+        p.urgency <= 7 && Priority.parse(p.encode()) == .Some(p)
+    }
+}

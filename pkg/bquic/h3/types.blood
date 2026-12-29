@@ -1,0 +1,295 @@
+/// The numbers, settings and errors of HTTP/3 (RFC 9114), QPACK (RFC 9204) and HTTP/3 datagrams (RFC 9297).
+///
+/// Adapted from `pkg/http/h3/types.blood` in Blood: see THIRD-PARTY-NOTICES.md.
+///
+/// Nothing here knows of a connection. An error that means that the peer broke a rule has a `code` to close the
+/// connection with, or to reset the stream if `is_stream_error` says so.
+namespace bquic.h3
+
+/// The protocol's name in ALPN (RFC 9114 section 3.1).
+pub const ALPN: str = "h3"
+
+/// Closed without an error (RFC 9114 section 8.1), as are the codes that follow.
+pub const H3_NO_ERROR: u64 = 0x0100
+/// A broken rule that has no code of its own.
+pub const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x0101
+/// A fault of our own.
+pub const H3_INTERNAL_ERROR: u64 = 0x0102
+/// A stream that the peer may not open.
+pub const H3_STREAM_CREATION_ERROR: u64 = 0x0103
+/// The control stream or a QPACK stream ended.
+pub const H3_CLOSED_CRITICAL_STREAM: u64 = 0x0104
+/// A frame that may not come now, or not on this stream.
+pub const H3_FRAME_UNEXPECTED: u64 = 0x0105
+/// A frame whose payload doesn't have its layout or size.
+pub const H3_FRAME_ERROR: u64 = 0x0106
+/// The peer makes too much work.
+pub const H3_EXCESSIVE_LOAD: u64 = 0x0107
+/// A stream ID or push ID that is out of bounds or used wrongly.
+pub const H3_ID_ERROR: u64 = 0x0108
+/// A SETTINGS frame with a mistake in what it says.
+pub const H3_SETTINGS_ERROR: u64 = 0x0109
+/// The control stream didn't start with SETTINGS.
+pub const H3_MISSING_SETTINGS: u64 = 0x010a
+/// The server didn't look at the request, so it can be sent again.
+pub const H3_REQUEST_REJECTED: u64 = 0x010b
+/// The request or its response isn't wanted any more.
+pub const H3_REQUEST_CANCELLED: u64 = 0x010c
+/// The client's stream ended before the request was complete.
+pub const H3_REQUEST_INCOMPLETE: u64 = 0x010d
+/// A malformed message.
+pub const H3_MESSAGE_ERROR: u64 = 0x010e
+/// The connection behind a CONNECT request was reset or closed abnormally.
+pub const H3_CONNECT_ERROR: u64 = 0x010f
+/// The request can't be served over HTTP/3, and should be tried over HTTP/1.1.
+pub const H3_VERSION_FALLBACK: u64 = 0x0110
+/// An HTTP/3 datagram that can't be read (RFC 9297 section 5.2).
+pub const H3_DATAGRAM_ERROR: u64 = 0x33
+/// A field section that can't be decoded (RFC 9204 section 6).
+pub const QPACK_DECOMPRESSION_FAILED: u64 = 0x0200
+/// A wrong instruction on the encoder stream (RFC 9204 section 6).
+pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201
+/// A wrong instruction on the decoder stream (RFC 9204 section 6).
+pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202
+
+/// A unidirectional stream starts with its type (RFC 9114 section 6.2). This one carries SETTINGS and what else is
+/// about the whole connection (section 6.2.1).
+pub const STREAM_CONTROL: u64 = 0x00
+/// A pushed response (RFC 9114 section 6.2.2).
+pub const STREAM_PUSH: u64 = 0x01
+/// Instructions for the peer's dynamic table (RFC 9204 section 4.2).
+pub const STREAM_QPACK_ENCODER: u64 = 0x02
+/// What the peer's decoder tells our encoder (RFC 9204 section 4.2).
+pub const STREAM_QPACK_DECODER: u64 = 0x03
+/// A unidirectional stream of a WebTransport session, whose ID follows (draft-ietf-webtrans-http3 section 4.2).
+pub const STREAM_WEBTRANSPORT_UNI: u64 = 0x54
+
+/// The body of a message (RFC 9114 section 7.2.1).
+pub const FRAME_DATA: u64 = 0x00
+/// An encoded field section (RFC 9114 section 7.2.2).
+pub const FRAME_HEADERS: u64 = 0x01
+/// Holds a push ID (RFC 9114 section 7.2.3).
+pub const FRAME_CANCEL_PUSH: u64 = 0x03
+/// The first frame of each control stream (RFC 9114 section 7.2.4).
+pub const FRAME_SETTINGS: u64 = 0x04
+/// A push ID and the field section of a request (RFC 9114 section 7.2.5).
+pub const FRAME_PUSH_PROMISE: u64 = 0x05
+/// Holds the first stream ID or push ID that won't be served (RFC 9114 section 7.2.6).
+pub const FRAME_GOAWAY: u64 = 0x07
+/// Holds a push ID (RFC 9114 section 7.2.7).
+pub const FRAME_MAX_PUSH_ID: u64 = 0x0d
+/// A new priority for a request stream (RFC 9218 section 7.2).
+pub const FRAME_PRIORITY_UPDATE_REQUEST: u64 = 0xf0700
+/// A new priority for a push stream (RFC 9218 section 7.2).
+pub const FRAME_PRIORITY_UPDATE_PUSH: u64 = 0xf0701
+/// Not a frame, though it stands where the type of one would: the rest of this bidirectional stream belongs to the
+/// WebTransport session whose ID follows (draft-ietf-webtrans-http3 section 4.3). There is no length, so look for it
+/// before `decode_frame_header`.
+pub const FRAME_WEBTRANSPORT_BIDI: u64 = 0x41
+
+/// `Settings.qpack_max_table_capacity` (RFC 9204 section 5).
+pub const SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01
+/// `Settings.max_field_section_size` (RFC 9114 section 7.2.4.1).
+pub const SETTING_MAX_FIELD_SECTION_SIZE: u64 = 0x06
+/// `Settings.qpack_blocked_streams` (RFC 9204 section 5).
+pub const SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07
+/// `Settings.enable_connect_protocol` (RFC 9220 section 3).
+pub const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08
+/// `Settings.h3_datagram` (RFC 9297 section 2.1.1).
+pub const SETTING_H3_DATAGRAM: u64 = 0x33
+
+/// The most settings that `Settings.extra` can hold, in either direction.
+pub const MAX_EXTRA_SETTINGS: u64 = 32
+
+/// One line of a header or trailer section, or a pseudo-header field (RFC 9114 section 4.2).
+///
+/// HTTP allows any byte from 0x80 up in a value (RFC 9110 section 5.5). Here a value is text, so one that isn't UTF-8
+/// is refused when it is decoded.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+    /// Whether nobody on the way may put it in a compression table, as for a password (RFC 9204 section 7.1.3). Who
+    /// forwards a message has to keep this.
+    pub never_indexed: bool = false
+}
+
+/// A field that may be put in compression tables.
+pub fn Header.new(name: str, value: str) -> Header { Header { name: name.clone(), value: value.clone() } }
+
+/// A setting that this package gives no meaning to.
+@derive(Copy, Eq, Show)
+pub struct Setting {
+    pub id: u64
+    pub value: u64
+}
+
+/// What one side tells the other in its SETTINGS frame (RFC 9114 section 7.2.4). `Settings {}` is what holds for a
+/// peer that says nothing.
+@derive(Eq, Show)
+pub struct Settings {
+    /// The largest dynamic table that the peer's encoder may use. The decoder here has none, so it has to stay 0 in
+    /// what we send.
+    pub qpack_max_table_capacity: u64 = 0
+    /// The largest field section that this side takes, as `field_section_size` counts. `bquic.MAX_VARINT` is no limit.
+    pub max_field_section_size: u64 = bquic.MAX_VARINT
+    /// How many streams may wait for the dynamic table.
+    pub qpack_blocked_streams: u64 = 0
+    /// Whether a server takes Extended CONNECT (RFC 9220 section 3).
+    pub enable_connect_protocol: bool = false
+    /// Whether this side takes HTTP/3 datagrams (RFC 9297 section 2.1.1).
+    pub h3_datagram: bool = false
+    /// All others, such as those of WebTransport, and those that only test that they are ignored (RFC 9114 section
+    /// 7.2.4.1). At most `MAX_EXTRA_SETTINGS`.
+    pub extra: Vec<Setting> = []
+}
+
+/// The value of a setting in `extra`.
+pub fn Settings.get_extra(s: Settings, id: u64) -> Option<u64> {
+    for e in s.extra {
+        if e.id == id { return .Some(e.value) }
+    }
+    .None
+}
+
+/// Adds a setting to `extra`, or changes it. `encode_settings` refuses an ID that has a field of its own.
+pub fn Settings.set_extra(mut s: Settings, id: u64, value: u64) {
+    for i in 0..s.extra.len() {
+        if s.extra[i].id == id {
+            s.extra[i].value = value
+            return
+        }
+    }
+    s.extra.push(Setting { id, value })
+}
+
+/// What is wrong with a frame other than SETTINGS.
+@derive(Copy, Eq, Show)
+pub enum FrameError {
+    /// The payload ends inside a field, or goes on after the last (RFC 9114 section 7.1).
+    Malformed
+    /// The frame is about a stream that can't be a request (RFC 9218 section 7.2).
+    NotRequestStream { id: u64 }
+    /// The priority isn't a dictionary of structured fields (RFC 9218 section 7).
+    BadPriority
+}
+
+/// The code to close the connection with.
+pub fn FrameError.code(e: FrameError) -> u64 {
+    match e {
+        .Malformed => H3_FRAME_ERROR
+        .NotRequestStream(_) => H3_ID_ERROR
+        .BadPriority => H3_GENERAL_PROTOCOL_ERROR
+    }
+}
+
+/// What is wrong with the settings that came, or with those to be sent (RFC 9114 section 7.2.4).
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    /// The payload ends inside a setting.
+    Malformed
+    /// The same ID twice.
+    Duplicate { id: u64 }
+    /// An ID of HTTP/2 that has no meaning in HTTP/3 (RFC 9114 section 7.2.4.1).
+    Forbidden { id: u64 }
+    /// A value that the setting can't have. When sending also an ID or a value over `bquic.MAX_VARINT`.
+    BadValue { id: u64, value: u64 }
+    /// More than `MAX_EXTRA_SETTINGS`.
+    TooMany
+}
+
+/// The code to close the connection with.
+pub fn SettingsError.code(e: SettingsError) -> u64 {
+    match e {
+        .Malformed => H3_FRAME_ERROR
+        .Duplicate(_) | .Forbidden(_) | .BadValue { .. } => H3_SETTINGS_ERROR
+        .TooMany => H3_EXCESSIVE_LOAD
+    }
+}
+
+/// What is wrong with an HTTP/3 datagram (RFC 9297 section 2.1).
+@derive(Copy, Eq, Show)
+pub enum DatagramError {
+    /// It is too short for the stream's ID.
+    Truncated
+    /// The ID isn't that of a stream that a client opens in both directions, or no stream can have it.
+    NotRequestStream { id: u64 }
+}
+
+/// The code to close the connection with.
+pub fn DatagramError.code(e: DatagramError) -> u64 { H3_DATAGRAM_ERROR }
+
+/// What is wrong with a field section or an instruction (RFC 9204).
+@derive(Copy, Eq, Show)
+pub enum QpackError {
+    /// It can't be decoded: truncated, an unknown index, a number that is too large, or bad Huffman code.
+    Malformed
+    /// It needs a dynamic table, which we never allow.
+    DynamicTable
+    /// It is over `FieldLimits.max_size`.
+    TooLarge
+    /// It has more fields than `FieldLimits.max_headers`.
+    TooManyHeaders
+    /// A name or value isn't UTF-8. See `Header`.
+    NotUtf8
+    /// The encoder stream has an instruction that makes no sense without a dynamic table (RFC 9204 section 4.3).
+    EncoderStream
+    /// So does the decoder stream (RFC 9204 section 4.4).
+    DecoderStream
+}
+
+/// Whether only the one message is lost. Otherwise the connection has to be closed (RFC 9204 section 2.2.3).
+pub fn QpackError.is_stream_error(e: QpackError) -> bool { e is .TooLarge | .TooManyHeaders | .NotUtf8 }
+
+/// The code to reset the stream or close the connection with. A server can answer `TooLarge` and `TooManyHeaders` with
+/// status 431 instead (RFC 9114 section 4.2.2).
+pub fn QpackError.code(e: QpackError) -> u64 {
+    match e {
+        .Malformed | .DynamicTable => QPACK_DECOMPRESSION_FAILED
+        .TooLarge | .TooManyHeaders => H3_EXCESSIVE_LOAD
+        .NotUtf8 => H3_MESSAGE_ERROR
+        .EncoderStream => QPACK_ENCODER_STREAM_ERROR
+        .DecoderStream => QPACK_DECODER_STREAM_ERROR
+    }
+}
+
+/// Why a message is malformed (RFC 9114 section 4.1.2).
+@derive(Copy, Eq, Show)
+pub enum HeaderError {
+    /// A pseudo-header field that has to be there isn't.
+    MissingPseudo
+    /// The same pseudo-header field twice.
+    DuplicatePseudo
+    /// One that HTTP/3 doesn't have, or not in this kind of message.
+    UnknownPseudo
+    /// One after a regular field, or in trailers.
+    MisplacedPseudo
+    /// `:scheme` or `:path` with a plain CONNECT, or `:protocol` where Extended CONNECT isn't allowed.
+    UnexpectedPseudo
+    BadMethod
+    BadScheme
+    BadAuthority
+    BadPath
+    BadProtocol
+    /// Not three digits from 100 to 599, or 101, which HTTP/3 doesn't have (RFC 9114 section 4.5).
+    BadStatus
+    /// A name that isn't a token in lowercase (RFC 9114 section 4.2).
+    BadName
+    /// A value with a control character, or with space around it (RFC 9110 section 5.5).
+    BadValue
+    /// `host` isn't a host, comes twice, or isn't the same as `:authority` (RFC 9114 section 4.3.1).
+    BadHost
+    /// More than one `origin`.
+    DuplicateOrigin
+    /// `content-length` isn't a number, has two values, or can't go with this status (RFC 9110 section 8.6).
+    BadContentLength
+    /// `te` with anything but `trailers`, or in a response (RFC 9114 section 4.2).
+    BadTe
+    /// A field that is about an HTTP/1.1 connection (RFC 9114 section 4.2).
+    ConnectionField
+    /// A field that can't be a trailer (RFC 9110 section 6.5.1).
+    ForbiddenTrailer
+}
+
+/// The code to reset the stream with (RFC 9114 section 4.1.2).
+pub fn HeaderError.code(e: HeaderError) -> u64 { H3_MESSAGE_ERROR }

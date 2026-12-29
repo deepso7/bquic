@@ -1,0 +1,369 @@
+/// The rules for the fields of a message (RFC 9114 sections 4.1 to 4.4, RFC 9110 and RFC 9220).
+///
+/// Adapted from `pkg/http/h3/validate.blood` in Blood, with the small functions that it used from `pkg/http`: see
+/// THIRD-PARTY-NOTICES.md.
+///
+/// Whatever passes can be written into an HTTP/1.1 message without changing where its lines end. The functions serve
+/// for what is to be sent as well.
+namespace bquic.h3
+
+/// What a request asks for (RFC 9114 section 4.3.1).
+@derive(Eq, Show)
+pub struct RequestHead {
+    pub method: str
+    /// Empty for a plain CONNECT, as is `path`.
+    pub scheme: str
+    /// From `:authority`, or `host` if there is none. Empty if there is neither, which only schemes other than `http`
+    /// and `https` allow.
+    pub authority: str
+    pub path: str
+    /// What an Extended CONNECT wants to speak, such as `webtransport` (RFC 9220 section 3). `.None` for all other
+    /// requests, so `method` alone doesn't tell.
+    pub protocol: Option<str>
+    /// The site whose page made the request (RFC 6454 section 7), as it was sent. A server that browsers can reach has
+    /// to check it before it accepts a WebTransport session.
+    pub origin: Option<str>
+    pub content_length: Option<u64>
+}
+
+/// What a response says about itself (RFC 9114 section 4.3.2).
+@derive(Copy, Eq, Show)
+pub struct ResponseHead {
+    pub status: u16
+    pub content_length: Option<u64>
+}
+
+/// Whether another response follows on the same stream (RFC 9114 section 4.1).
+pub fn ResponseHead.is_interim(r: ResponseHead) -> bool { r.status < 200 }
+
+/// The bytes of a token (RFC 9110 section 5.6.2), a bit for each from 0 to 63 and from 64 to 127.
+priv const TCHARS: [u64; 2] = [0x03ff_6cfa_0000_0000, 0x57ff_ffff_c7ff_fffe]
+
+/// The bytes of a host's name other than `%` (RFC 3986 section 3.2.2), in the same way. Without the comma, because
+/// several `host` fields could be joined by one.
+priv const HOST_BYTES: [u64; 2] = [0x2bff_6fd2_0000_0000, 0x47ff_fffe_87ff_fffe]
+
+priv fn is_in(b: u8, set: [u64; 2]) -> bool { b < 128 && (set[(b >> 6).to_u64()] >> (b & 63).to_u64()) & 1 == 1 }
+
+priv fn is_tchar(b: u8) -> bool { is_in(b, TCHARS) }
+
+/// A method or a protocol (RFC 9110 sections 5.6.2 and 9.1, RFC 8441 section 4).
+priv fn is_token(s: [u8]) -> bool {
+    for b in s {
+        if !is_tchar(b) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Whether a field can have this name: a token without capital letters (RFC 9114 section 4.2).
+pub fn is_valid_name(name: [u8]) -> bool {
+    for b in name {
+        if b >= 'A' && b <= 'Z' { return false }
+    }
+    is_token(name)
+}
+
+/// Whether a field can have this value: no control characters but tabs, and no space or tab at either end (RFC 9110
+/// section 5.5, RFC 9114 section 10.3).
+pub fn is_valid_value(value: [u8]) -> bool {
+    if value.is_empty() { return true }
+    if value[0] is ' ' | '\t' || value[value.len() - 1] is ' ' | '\t' { return false }
+    for b in value {
+        if (b < 0x20 && b != '\t') || b == 0x7f { return false }
+    }
+    true
+}
+
+/// ASCII without spaces or control characters.
+priv fn is_visible(s: [u8]) -> bool {
+    for b in s {
+        if b <= 0x20 || b >= 0x7f { return false }
+    }
+    true
+}
+
+/// RFC 3986 section 3.1.
+priv fn is_valid_scheme(s: [u8]) -> bool {
+    for b in s {
+        if !is_alpha(b) && !is_digit(b) && !(b is '+' | '-' | '.') { return false }
+    }
+    !s.is_empty() && is_alpha(s[0])
+}
+
+/// Whether the scheme is one whose rules we know (RFC 9114 section 4.3.1).
+priv fn is_http(scheme: str) -> bool {
+    std.text.eq_ignore_ascii_case(scheme, "https") || std.text.eq_ignore_ascii_case(scheme, "http")
+}
+
+/// A host's name, which can hold bytes as `%` and two digits (RFC 3986 section 3.2.2). With `colons` also what may
+/// stand before an `@` (section 3.2.1).
+priv fn is_reg_name(s: [u8], colons: bool) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        if s[at] == '%' {
+            if s.len() - at < 3 || std.enc.HEX_VALUES[s[at + 1].to_u64()] > 15 || std.enc.HEX_VALUES[s[at + 2].to_u64()] > 15 {
+                return false
+            }
+            at += 3
+        } else {
+            if !is_in(s[at], HOST_BYTES) && !(colons && s[at] == ':') { return false }
+            at += 1
+        }
+    }
+    true
+}
+
+/// A port from 1 to 65535 (RFC 3986 section 3.2.3).
+priv fn is_valid_port(s: [u8]) -> bool {
+    let port: u64 = 0
+    for b in s {
+        if !is_digit(b) { return false }
+        port = port * 10 + (b - '0').to_u64()
+        if port > 65_535 { return false }
+    }
+    port > 0
+}
+
+/// A host, and after a colon its port, which only has to be there if `needs_port` (RFC 9110 section 7.2).
+priv fn is_valid_host(s: [u8], needs_port: bool) -> bool {
+    let end: u64 = 0
+    if !s.is_empty() && s[0] == '[' {
+        let close = std.bytes.find_byte(s, 1, s.len(), ']')
+        if close >= s.len() || !(try std.sys.Ipv6Addr.parse_bytes(s[1..close])).is_ok() { return false }
+        end = close + 1
+    } else {
+        end = std.bytes.find_byte(s, 0, s.len(), ':')
+        if end == 0 || !is_reg_name(s[..end], false) { return false }
+    }
+    if end == s.len() { return !needs_port }
+    s[end] == ':' && is_valid_port(s[end + 1..])
+}
+
+/// The authority of a scheme that we don't know, which can start with a user's name and `@` (RFC 3986 section 3.2).
+priv fn is_valid_authority(s: [u8]) -> bool {
+    let at = std.bytes.find_byte(s, 0, s.len(), '@')
+    if at >= s.len() { return is_valid_host(s, false) }
+    is_reg_name(s[..at], true) && is_valid_host(s[at + 1..], false)
+}
+
+/// RFC 9114 section 4.3.1. `*` is for a whole server, and only OPTIONS can ask about one (RFC 9110 section 7.1).
+priv fn is_valid_path(path: str, http: bool, method: str) -> bool {
+    if !is_visible(path) { return false }
+    if !http { return true }
+    path.starts_with("/") || (path == "*" && method == "OPTIONS")
+}
+
+/// Three digits from 100 to 599, but not 101 (RFC 9110 section 15, RFC 9114 section 4.5).
+priv fn parse_status(value: [u8]) -> Option<u16> {
+    if value.len() != 3 { return .None }
+    let status: u16 = 0
+    for b in value {
+        if !is_digit(b) { return .None }
+        status = status * 10 + (b - '0').to_u16()
+    }
+    if status < 100 || status > 599 || status == 101 { .None } else { .Some(status) }
+}
+
+/// RFC 9110 section 8.6.
+priv fn parse_content_length(value: [u8]) -> Option<u64> {
+    if value.is_empty() { return .None }
+    let length: u64 = 0
+    for b in value {
+        if !is_digit(b) { return .None }
+        let digit = (b - '0').to_u64()
+        // No stream can hold more (RFC 9000 section 4.5).
+        if length > (bquic.MAX_VARINT - digit) / 10 { return .None }
+        length = length * 10 + digit
+    }
+    .Some(length)
+}
+
+/// Fields that a trailer section can't have, since they are about framing, routing or authentication, or are needed
+/// before the body (RFC 9110 section 6.5.1).
+priv fn is_forbidden_trailer(name: str) -> bool {
+    match name {
+        "authorization" | "cache-control" | "connection" | "content-encoding" | "content-language" | "content-length"
+            | "content-location" | "content-range" | "content-type" | "cookie" | "expect" | "host" | "if-match"
+            | "if-modified-since" | "if-none-match" | "if-range" | "if-unmodified-since" | "keep-alive" | "location"
+            | "max-forwards" | "proxy-authenticate" | "proxy-authorization" | "proxy-connection" | "range"
+            | "retry-after" | "set-cookie" | "te" | "transfer-encoding" | "upgrade" | "vary" | "www-authenticate" => true
+        _ => false
+    }
+}
+
+/// What the regular fields of a message say about it.
+priv struct Fields {
+    priv content_length: Option<u64> = .None
+    priv host: Option<str> = .None
+    priv origin: Option<str> = .None
+}
+
+/// Checks a regular field of a request or response (RFC 9114 section 4.2).
+priv fn check_field(h: Header, is_request: bool, mut seen: Fields) fails { HeaderError } {
+    if !is_valid_name(h.name) { fail .BadName }
+    if !is_valid_value(h.value) { fail .BadValue }
+    match h.name {
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => fail .ConnectionField
+        "te" => {
+            if !is_request || !std.text.eq_ignore_ascii_case(h.value, "trailers") { fail .BadTe }
+        }
+        "content-length" => {
+            let .Some(length) = parse_content_length(h.value) else { fail .BadContentLength }
+            if seen.content_length is .Some(before) && before != length { fail .BadContentLength }
+            seen.content_length = .Some(length)
+        }
+        "host" if is_request => {
+            if seen.host is .Some(_) { fail .BadHost }
+            seen.host = .Some(h.value.clone())
+        }
+        "origin" if is_request => {
+            if seen.origin is .Some(_) { fail .DuplicateOrigin }
+            seen.origin = .Some(h.value.clone())
+        }
+        _ => {}
+    }
+}
+
+priv fn set_pseudo(mut slot: Option<str>, value: str) fails { HeaderError } {
+    if slot is .Some(_) { fail .DuplicatePseudo }
+    slot = .Some(value.clone())
+}
+
+/// Checks the header section of a request (RFC 9114 section 4.3.1), and takes it apart. Extended CONNECT (RFC 9220) is
+/// refused unless `extended_connect`, which on a server is what its own `Settings.enable_connect_protocol` said.
+///
+/// - A plain CONNECT has only `:method` and `:authority`, with a port (RFC 9114 section 4.4).
+/// - An Extended CONNECT has all five pseudo-header fields (RFC 8441 section 4).
+/// - All others have `:method`, `:scheme` and `:path`. With `http` and `https` either `:authority` or `host` has to say
+///   where they go, without a user's name.
+pub fn validate_request(headers: Vec<Header>, extended_connect: bool) -> RequestHead fails { HeaderError } {
+    let method_field: Option<str> = .None
+    let scheme_field: Option<str> = .None
+    let authority_field: Option<str> = .None
+    let path_field: Option<str> = .None
+    let protocol: Option<str> = .None
+    let fields = Fields {}
+    let in_fields = false
+    for h in headers {
+        if !h.name.starts_with(":") {
+            in_fields = true
+            check_field(h, true, mut fields)?
+            continue
+        }
+        if in_fields { fail .MisplacedPseudo }
+        match h.name {
+            ":method" => set_pseudo(mut method_field, h.value)?
+            ":scheme" => set_pseudo(mut scheme_field, h.value)?
+            ":authority" => set_pseudo(mut authority_field, h.value)?
+            ":path" => set_pseudo(mut path_field, h.value)?
+            ":protocol" => set_pseudo(mut protocol, h.value)?
+            _ => fail .UnknownPseudo
+        }
+    }
+
+    let .Some(method) = method_field else { fail .MissingPseudo }
+    if !is_token(method) { fail .BadMethod }
+    if protocol is .Some(p) {
+        if !extended_connect || method != "CONNECT" { fail .UnexpectedPseudo }
+        if !is_token(p) { fail .BadProtocol }
+    }
+    if fields.host is .Some(host) {
+        if !host.is_empty() && !is_valid_host(host, false) { fail .BadHost }
+        if authority_field is .Some(a) && !std.text.eq_ignore_ascii_case(a, host) { fail .BadHost }
+    }
+
+    if method == "CONNECT" && protocol is .None {
+        if scheme_field is .Some(_) || path_field is .Some(_) { fail .UnexpectedPseudo }
+        let .Some(authority) = authority_field else { fail .MissingPseudo }
+        if !is_valid_host(authority, true) { fail .BadAuthority }
+        return RequestHead {
+            method, scheme: "", authority, path: "", protocol,
+            origin: fields.origin, content_length: fields.content_length,
+        }
+    }
+
+    let .Some(scheme) = scheme_field else { fail .MissingPseudo }
+    if !is_valid_scheme(scheme) { fail .BadScheme }
+    let http = is_http(scheme)
+    let .Some(path) = path_field else { fail .MissingPseudo }
+    if !is_valid_path(path, http, method) { fail .BadPath }
+    if protocol is .Some(_) && authority_field is .None { fail .MissingPseudo }
+    let authority = ""
+    if authority_field is .Some(a) {
+        let strict = http || protocol is .Some(_)
+        let valid = if strict { is_valid_host(a, false) } else { a.is_empty() || is_valid_authority(a) }
+        if !valid { fail .BadAuthority }
+        authority = a.clone()
+    } else if fields.host is .Some(host) {
+        if http && host.is_empty() { fail .BadHost }
+        authority = host.clone()
+    } else if http {
+        fail .MissingPseudo
+    }
+    RequestHead {
+        method, scheme, authority, path, protocol,
+        origin: fields.origin, content_length: fields.content_length,
+    }
+}
+
+/// Checks the header section of a response (RFC 9114 section 4.3.2). `content_length` says nothing about how much
+/// follows if the request was HEAD or the status is 304, and nothing at all if it was CONNECT and the status is 2xx (RFC
+/// 9110 section 8.6).
+pub fn validate_response(headers: Vec<Header>) -> ResponseHead fails { HeaderError } {
+    let status_field: Option<u16> = .None
+    let fields = Fields {}
+    let in_fields = false
+    for h in headers {
+        if !h.name.starts_with(":") {
+            in_fields = true
+            check_field(h, false, mut fields)?
+            continue
+        }
+        if in_fields { fail .MisplacedPseudo }
+        if h.name != ":status" { fail .UnknownPseudo }
+        if status_field is .Some(_) { fail .DuplicatePseudo }
+        let .Some(status) = parse_status(h.value) else { fail .BadStatus }
+        status_field = .Some(status)
+    }
+    let .Some(status) = status_field else { fail .MissingPseudo }
+    if fields.content_length is .Some(length) {
+        // RFC 9110 sections 8.6 and 15.3.6.
+        if status < 200 || status == 204 || (status == 205 && length != 0) { fail .BadContentLength }
+    }
+    ResponseHead { status, content_length: fields.content_length }
+}
+
+/// Checks a trailer section, which has no pseudo-header fields (RFC 9114 section 4.3).
+pub fn validate_trailers(headers: Vec<Header>) fails { HeaderError } {
+    for h in headers {
+        if h.name.starts_with(":") { fail .MisplacedPseudo }
+        if is_forbidden_trailer(h.name) { fail .ForbiddenTrailer }
+        let seen = Fields {}
+        check_field(h, false, mut seen)?
+    }
+}
+
+/// The value of a field, or if it is there several times all of them, with a comma and a space in between (RFC 9110
+/// section 5.3). That is only right for fields that are lists, such as `priority`.
+pub fn joined_header(headers: Vec<Header>, name: str) -> Option<str> {
+    let out = ""
+    let found = false
+    for h in headers {
+        if h.name != name { continue }
+        if found { out.push(", ") }
+        out.push(h.value)
+        found = true
+    }
+    if found { .Some(move out) } else { .None }
+}
+
+/// The most protocols that `available_protocols` returns.
+pub const MAX_AVAILABLE_PROTOCOLS: u64 = 64
+
+/// What a client offers to speak inside a WebTransport session, the one it likes best first: `wt-available-protocols`
+/// (draft-ietf-webtrans-http3 section 3.3). Those after the first `MAX_AVAILABLE_PROTOCOLS` are left out. A field that
+/// isn't a list of strings counts as absent, as the draft wants.
+pub fn available_protocols(headers: Vec<Header>) -> Vec<str> {
+    let .Some(value) = joined_header(headers, "wt-available-protocols") else { return [] }
+    parse_text_list(value, MAX_AVAILABLE_PROTOCOLS) ?? []
+}

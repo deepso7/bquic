@@ -1,0 +1,185 @@
+namespace bquic.h3
+
+priv fn encoded_fields(headers: Vec<Header>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    encode_field_section(headers, mut out)
+    out
+}
+
+priv fn section_error(src: [u8]) -> Option<QpackError> { (try decode_field_section(src, FieldLimits {})).err() }
+
+test "RFC 9204 appendix B.1" {
+    assert decode_field_section(b"\x00\x00\x51\x0b/index.html", FieldLimits {})? == [Header.new(":path", "/index.html")]
+}
+
+test "each static entry takes one line, and is found by its name too" {
+    for index in 0..STATIC_TABLE_LEN {
+        let .Some(entry) = static_entry(index) else { assert false; return }
+        let wire = encoded_fields([entry.clone()])
+        assert wire.len() == if index < 63 { 3 } else { 4 }
+        assert decode_field_section(wire, FieldLimits {})? == [entry.clone()]
+
+        let other = Header.new(entry.name, "another value")
+        let named = encoded_fields([other.clone()])
+        assert named.view_of()[2] & 0xf0 == 0x50
+        assert decode_field_section(named, FieldLimits {})? == [other]
+    }
+    assert static_entry(STATIC_TABLE_LEN) is .None && static_entry(std.u64.MAX) is .None
+    // Entries from all over the table (RFC 9204 appendix A).
+    for (index, name, value) in [
+        (0u64, ":authority", ""), (17, ":method", "GET"), (25, ":status", "200"), (47, "content-type", "application/x-www-form-urlencoded"),
+        (63, ":status", "100"), (71, ":status", "500"), (85, "content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'"),
+        (98, "x-frame-options", "sameorigin"),
+    ] {
+        assert static_entry(index) == .Some(Header.new(name, value))
+    }
+}
+
+test "fields survive with and without Huffman code, in order" {
+    let long = "~".repeat(300)
+    let headers: Vec<Header> = [
+        Header.new(":method", "CONNECT"), Header.new(":protocol", "webtransport"), Header.new(":path", "/wt?a=b"),
+        Header.new("x", ""), Header.new("x-long", long), Header.new("x-text", "gr\u{fc}\u{df}e"), Header.new("x-tabs", "a\tb"),
+        Header.new("a-name-that-is-longer-than-all-in-the-static-table", "1"),
+        Header { name: "authorization", value: "secret", never_indexed: true },
+        Header { name: ":method", value: "GET", never_indexed: true },
+        Header { name: "x-secret", value: "secret", never_indexed: true },
+    ]
+    let wire = encoded_fields(headers)
+    assert decode_field_section(wire, FieldLimits {})? == headers
+    // Whatever is cut off, it is either whole fields or an error.
+    for n in 0..wire.len() {
+        match try decode_field_section(wire.view_of()[..n], FieldLimits {}) {
+            .Ok(some) => assert some.len() < headers.len() && some == headers.slice(0, some.len())
+            .Err(e) => assert e == .Malformed
+        }
+    }
+}
+
+test "nothing may refer to a dynamic table" {
+    for bad in [
+        // Required Insert Count, Delta Base, and its sign.
+        b"\x01\x00\xd1"[..], b"\xff\x00\x00"[..], b"\x00\x01\xd1"[..], b"\x00\x80\xd1"[..], b"\x00\x7f\x00"[..],
+        // Indexed, name indexed, and both after the Base.
+        b"\x00\x00\x80"[..], b"\x00\x00\xbf\x00"[..], b"\x00\x00\x40\x00"[..], b"\x00\x00\x60\x00"[..], b"\x00\x00\x10"[..], b"\x00\x00\x00\x00"[..], b"\x00\x00\x08\x00"[..],
+    ] {
+        assert section_error(bad) == .Some(.DynamicTable)
+    }
+    assert QpackError.DynamicTable.code() == 0x200 && !QpackError.DynamicTable.is_stream_error()
+}
+
+test "what is truncated, out of range or badly coded is refused" {
+    for bad in [
+        b"\x00"[..],
+        // Index 99, and one of 2^62 and more.
+        b"\x00\x00\xff\x24"[..], b"\x00\x00\x5f\x54\x00"[..], b"\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f"[..],
+        b"\x00\x00\xff\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00"[..], b"\x00\x00\xff"[..], b"\x00\x00\xff\x80"[..],
+        // No value, a length past the end, and one of 2^62 - 1.
+        b"\x00\x00\x51"[..], b"\x00\x00\x51\x02a"[..], b"\x00\x00\x51\x7f\x80\xff\xff\xff\xff\xff\xff\xff\x3f"[..], b"\x00\x00\x21a"[..],
+        // Huffman code with bad padding.
+        b"\x00\x00\x51\x81\x00"[..], b"\x00\x00\x29\x00\x00"[..],
+    ] {
+        assert section_error(bad) == .Some(.Malformed)
+    }
+}
+
+test "an empty payload is no field section" { assert section_error(b"") == .Some(.Malformed) }
+
+test "bytes that aren't text cost only the message" {
+    assert section_error(b"\x00\x00\x51\x01\xff") == .Some(.NotUtf8)
+    assert section_error(b"\x00\x00\x21\xe9\x00") == .Some(.NotUtf8)
+    let coded = std.bytes.Bytes.new()
+    coded.push_bytes(b"\x00\x00\x51")
+    coded.push_byte(0x80 | huffman_len(b"\xc3\x28").to_u8())
+    huffman_encode(b"\xc3\x28", mut coded)
+    assert section_error(coded) == .Some(.NotUtf8)
+    assert QpackError.NotUtf8.is_stream_error() && QpackError.NotUtf8.code() == H3_MESSAGE_ERROR
+}
+
+test "the size of a section is limited to the byte, however it is coded" {
+    let headers: Vec<Header> = [
+        Header.new(":method", "GET"), Header.new(":path", "/00000000"), Header.new("x-a", "00000000"), Header.new("x-b", "~~~~"),
+    ]
+    let size = field_section_size(headers)
+    assert size == 42 + 46 + 43 + 39
+    let wire = encoded_fields(headers)
+    assert decode_field_section(wire, .{ max_size: size })? == headers
+    for max_size in 0..size { assert (try decode_field_section(wire, .{ max_size })) == .Err(.TooLarge) }
+    assert QpackError.TooLarge.is_stream_error()
+}
+
+test "the number of fields is limited, since each costs a byte on the wire and much more here" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(b"\x00\x00")
+    for _ in 0..128 { wire.push_byte(0xd1) }
+    assert decode_field_section(wire, FieldLimits {})?.len() == 128
+    wire.push_byte(0xd1)
+    assert section_error(wire) == .Some(.TooManyHeaders)
+    assert (try decode_field_section(b"\x00\x00\xd1", .{ max_headers: 0 })) == .Err(.TooManyHeaders)
+}
+
+test "RFC 7541 appendix C.1 numbers, and the largest" {
+    for (value, prefix, wire) in [
+        (10u64, 5u64, b"\x0a"[..]), (1337, 5, b"\x1f\x9a\x0a"[..]), (42, 8, b"\x2a"[..]), (31, 5, b"\x1f\x00"[..]), (30, 5, b"\x1e"[..]),
+        (bquic.MAX_VARINT, 6, b"\x3f\xc0\xff\xff\xff\xff\xff\xff\xff\x3f"[..]),
+    ] {
+        let out = std.bytes.Bytes.new()
+        encode_int(value, prefix, 0, mut out)
+        assert out.view_of().eq(wire)
+        let at: u64 = 0
+        assert decode_int(wire, mut at, prefix)? == value && at == wire.len()
+    }
+    let at: u64 = 0
+    assert (try decode_int(b"\x3f\xc1\xff\xff\xff\xff\xff\xff\xff\x3f", mut at, 6)) == .Err(.Malformed)
+}
+
+test "the encoder stream can only set the capacity to 0" {
+    check_encoder_stream(b"")?
+    check_encoder_stream(b"\x20\x20")?
+    // A capacity of 1 and of 31 and more, both insertions, and a duplicate.
+    for bad in [b"\x21"[..], b"\x20\x3f"[..], b"\xc1"[..], b"\x41"[..], b"\x00"[..]] { assert (try check_encoder_stream(bad)) == .Err(.EncoderStream) }
+    assert QpackError.EncoderStream.code() == 0x201
+}
+
+test "the decoder stream can only cancel streams, in pieces of any size" {
+    let good = b"\x44\x7f\x00\x7f\x81\x01\x40\x7f\xc0\xff\xff\xff\xff\xff\xff\xff\x3f\x7e"
+    let whole = DecoderStreamCheck {}
+    whole.receive(good)?
+    let pieces = DecoderStreamCheck {}
+    for b in good { pieces.receive([b])? }
+    assert whole == DecoderStreamCheck {} && pieces == whole
+    // An acknowledgement, an increment, one of 0, and an ID that doesn't end.
+    for bad in [b"\x84"[..], b"\x01"[..], b"\x00"[..], b"\x44\x80"[..], b"\x7f\x80\x80\x80\x80\x80\x80\x80\x80\x80"[..]] {
+        let c = DecoderStreamCheck {}
+        assert (try c.receive(bad)) == .Err(.DecoderStream)
+    }
+    assert QpackError.DecoderStream.code() == 0x202
+}
+
+test "no field section traps or gets past its limits, and what is accepted survives being sent on" {
+    let seeds = encoded_fields([
+        Header.new(":method", "GET"), Header.new(":path", "/index.html"), Header.new("user-agent", "~~~"), Header.new("x-name", "a value"),
+        Header { name: "cookie", value: "a=b", never_indexed: true },
+    ])
+    let limits = FieldLimits { max_size: 400, max_headers: 6 }
+    verify.property(seed: 9204, trials: 5000) { mut t =>
+        let data = std.bytes.Bytes.new()
+        if t.pick(2) == 0 {
+            // A good one with some bytes changed.
+            data.push_bytes(seeds)
+            for _ in 0..t.uint_span(1, 3) { data.set(t.uint_span(0, data.len() - 1), t.draw<u8>()) }
+        } else {
+            data.push_bytes(b"\x00\x00")
+            for _ in 0..t.uint_span(0, 40) { data.push_byte(t.draw<u8>()) }
+        }
+        let c = DecoderStreamCheck {}
+        let _ = try c.receive(data)
+        let .Ok(headers) = try decode_field_section(data, limits) else { return true }
+        // Nor do the rules for messages trap on what comes out.
+        let _ = try validate_request(headers, true)
+        let _ = try validate_response(headers)
+        let _ = try validate_trailers(headers)
+        let _ = available_protocols(headers)
+        headers.len() <= 6 && field_section_size(headers) <= 400 && (try decode_field_section(encoded_fields(headers), limits)) == .Ok(headers)
+    }
+}

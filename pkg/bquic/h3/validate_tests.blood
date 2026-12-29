@@ -1,0 +1,248 @@
+namespace bquic.h3
+
+/// Fields from lines of `name=value`, where the name ends at the first `=` after the first byte.
+priv fn fields(lines: [str]) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for line in lines {
+        let at = std.bytes.find_byte(line, 0, line.len(), '=')
+        out.push(Header.new(line[..at].clone(), line[at + 1..].clone()))
+    }
+    out
+}
+
+/// A valid GET with more fields after it.
+priv fn get_with(lines: [str]) -> Vec<Header> {
+    let out = fields([":method=GET", ":scheme=https", ":authority=example.com", ":path=/"])
+    for h in fields(lines) { out.push(h.clone()) }
+    out
+}
+
+/// The error for a request on a connection that allows Extended CONNECT.
+priv fn request_error(headers: Vec<Header>) -> Option<HeaderError> { (try validate_request(headers, true)).err() }
+priv fn response_error(lines: [str]) -> Option<HeaderError> { (try validate_response(fields(lines))).err() }
+priv fn trailer_error(lines: [str]) -> Option<HeaderError> { (try validate_trailers(fields(lines))).err() }
+
+/// The error for a request with this scheme and authority.
+priv fn authority_error(scheme: str, authority: str) -> Option<HeaderError> {
+    request_error([Header.new(":method", "GET"), Header.new(":scheme", scheme), Header.new(":authority", authority), Header.new(":path", "/")])
+}
+
+test "a request is taken apart" {
+    let r = validate_request(fields([
+        ":method=POST", ":scheme=https", ":authority=Example.com:8443", ":path=/a?b=c", "host=example.COM:8443", "content-length=42",
+        "te=Trailers", "origin=https://a.example", "x-empty=",
+    ]), false)?
+    assert r == RequestHead {
+        method: "POST", scheme: "https", authority: "Example.com:8443", path: "/a?b=c", protocol: .None,
+        origin: .Some("https://a.example"), content_length: .Some(42),
+    }
+    // Without `:authority`, `host` stands in for it.
+    assert validate_request(fields([":method=GET", ":scheme=http", ":path=/", "host=example.com"]), false)?.authority == "example.com"
+}
+
+test "each pseudo-header field comes once, before the others, and only those of requests" {
+    for (lines, error) in [
+        ([":method=GET", ":scheme=https", ":path=/", "x=1", ":authority=a"], HeaderError.MisplacedPseudo),
+        ([":method=GET", ":scheme=https", ":path=/", ":authority=a", ":method=GET"], .DuplicatePseudo),
+        ([":method=GET", ":scheme=https", ":path=/", ":authority=a", ":path=/"], .DuplicatePseudo),
+        ([":method=GET", ":scheme=https", ":path=/", ":authority=a", ":status=200"], .UnknownPseudo),
+        ([":method=GET", ":scheme=https", ":path=/", ":authority=a", ":Path=/"], .UnknownPseudo),
+        ([":method=GET", ":scheme=https", ":path=/", ":authority=a", ":=/"], .UnknownPseudo),
+        ([":scheme=https", ":path=/", ":authority=a", "x=1", "y=1"], .MissingPseudo),
+        ([":method=GET", ":path=/", ":authority=a", "x=1", "y=1"], .MissingPseudo),
+        ([":method=GET", ":scheme=https", ":authority=a", "x=1", "y=1"], .MissingPseudo),
+        ([":method=GET", ":scheme=https", ":path=/", "x=1", "y=1"], .MissingPseudo),
+    ] {
+        assert request_error(fields(lines)) == .Some(error)
+    }
+    assert request_error([]) == .Some(.MissingPseudo)
+}
+
+test "a method is a token, and a scheme and a path have their syntax" {
+    for (method, scheme, path, error) in [
+        ("", "https", "/", HeaderError.BadMethod), ("G ET", "https", "/", .BadMethod), ("GET\r\n", "https", "/", .BadMethod),
+        ("GET", "", "/", .BadScheme), ("GET", "1http", "/", .BadScheme), ("GET", "ht!tp", "/", .BadScheme),
+        ("GET", "https", "", .BadPath), ("GET", "HTTP", "", .BadPath), ("GET", "https", "a", .BadPath), ("GET", "https", "*", .BadPath),
+        ("OPTIONS", "https", "*a", .BadPath), ("GET", "https", "/a b", .BadPath), ("GET", "https", "/\r\nx: y", .BadPath), ("GET", "https", "/\u{e9}", .BadPath),
+        ("GET", "foo", "a\x00", .BadPath),
+    ] {
+        assert request_error([Header.new(":method", method), Header.new(":scheme", scheme), Header.new(":authority", "a"), Header.new(":path", path)]) == .Some(error)
+    }
+    for lines in [[":method=OPTIONS", ":scheme=https", ":authority=a", ":path=*"], [":method=get", ":scheme=a+b-c.1", ":authority=", ":path="]] {
+        assert request_error(fields(lines)) is .None
+    }
+    // A scheme that we don't know needs no authority.
+    assert request_error(fields([":method=GET", ":scheme=foo", ":path=x"])) is .None
+}
+
+test "an authority is a host and maybe a port" {
+    for good in ["a", "a%20b.example", "example.com:080", "127.0.0.1:65535", "[::1]", "[2001:db8::1]:8443", "[::ffff:192.0.2.1]:443"] {
+        assert authority_error("https", good) is .None && authority_error("foo", good) is .None
+    }
+    for bad in [
+        "a/b", "a?b", "a#b", "a,b", "a\\b", "a b", ":80", "a:", "a:x", "a:0", "a:65536", "a:99999999999999999999999", "a:80:80", "[::1", "[::1]x", "[::1]:",
+        "[::1::2]", "[::1%25eth0]", "[]", "[", "]", "a%2g", "a%2", "a%", "\u{e9}", "a\r\n",
+    ] {
+        assert authority_error("https", bad) == .Some(.BadAuthority) && authority_error("foo", bad) == .Some(.BadAuthority)
+        assert request_error([Header.new(":method", "GET"), Header.new(":scheme", "foo"), Header.new(":path", "/"), Header.new("host", bad)]) is .Some(_)
+    }
+    assert authority_error("https", "") == .Some(.BadAuthority)
+}
+
+test "a user's name is refused for http, and has its own syntax elsewhere" {
+    for good in ["user@a", "@a", "u:p%40ss@a:8443", "a:b!$$&'()*+;=@a"] {
+        assert authority_error("HTTPS", good) == .Some(.BadAuthority) && authority_error("foo", good) is .None
+    }
+    for bad in ["u@@a", "u,v@a", "u[1]@a", "u%@a", "u%zz@a", "user@", "@", "u@a:x"] { assert authority_error("foo", bad) == .Some(.BadAuthority) }
+}
+
+test "host agrees with :authority" {
+    for bad in ["host=other", "host=example.com:443", "host=u@example.com", "host=", "host=a b"] { assert request_error(get_with([bad.clone()])) == .Some(.BadHost) }
+    assert request_error(get_with(["host=example.com", "host=example.com"])) == .Some(.BadHost)
+    assert request_error(fields([":method=GET", ":scheme=https", ":path=/", "host="])) == .Some(.BadHost)
+}
+
+test "CONNECT has a host with a port and nothing else" {
+    let r = validate_request(fields([":method=CONNECT", ":authority=[::1]:443"]), false)?
+    assert r.method == "CONNECT" && r.authority == "[::1]:443" && r.protocol is .None && r.scheme.is_empty() && r.path.is_empty()
+    for bad in ["", "a", "[::1]", "a:", "u@a:443"] { assert request_error([Header.new(":method", "CONNECT"), Header.new(":authority", bad)]) == .Some(.BadAuthority) }
+    assert request_error(fields([":method=CONNECT", "host=a:443"])) == .Some(.MissingPseudo)
+    for more in [":scheme=https", ":path=/"] { assert request_error(fields([":method=CONNECT", ":authority=a:443", more.clone()])) == .Some(.UnexpectedPseudo) }
+}
+
+test "an Extended CONNECT for WebTransport is taken apart" {
+    let headers = fields([
+        ":method=CONNECT", ":protocol=webtransport", ":scheme=https", ":authority=wt.example", ":path=/chat", "origin=https://a.example",
+        "wt-available-protocols=\"chat-2\", \"chat-1\";q=1", "wt-available-protocols=\"a\\\"b\"",
+    ])
+    let r = validate_request(headers, true)?
+    assert r.protocol == .Some("webtransport") && r.path == "/chat" && r.authority == "wt.example" && r.origin == .Some("https://a.example")
+    assert available_protocols(headers) == ["chat-2", "chat-1", "a\"b"]
+    assert (try validate_request(headers, false)) == .Err(.UnexpectedPseudo)
+}
+
+test "an Extended CONNECT needs all of its fields" {
+    let all = [":method=CONNECT", ":protocol=webtransport", ":scheme=https", ":authority=a", ":path=/"]
+    for skipped in 2..5 {
+        let some: Vec<str> = []
+        for i in 0..5 { if i != skipped { some.push(all[i].clone()) } }
+        assert request_error(fields(some)) == .Some(.MissingPseudo)
+        // `host` can't stand in.
+        some.push("host=a")
+        assert request_error(fields(some)) == .Some(.MissingPseudo)
+    }
+    assert request_error(get_with([])) is .None
+    assert request_error(fields([":method=GET", ":protocol=webtransport", ":scheme=https", ":authority=a", ":path=/"])) == .Some(.UnexpectedPseudo)
+    for bad in ["", "web transport", "a/1", "a,"] {
+        assert request_error([Header.new(":method", "CONNECT"), Header.new(":protocol", bad), Header.new(":scheme", "https"), Header.new(":authority", "a"), Header.new(":path", "/")]) == .Some(.BadProtocol)
+    }
+    for scheme in ["https", "foo"] {
+        assert request_error([Header.new(":method", "CONNECT"), Header.new(":protocol", "p"), Header.new(":scheme", scheme), Header.new(":authority", ""), Header.new(":path", "/")]) == .Some(.BadAuthority)
+    }
+}
+
+test "a list of protocols that isn't one counts as absent" {
+    for value in ["chat", "\"a\", 1", "\"a\"; ", "\"a\" \"b\"", ""] { assert available_protocols([Header.new("wt-available-protocols", value)]).is_empty() }
+    assert available_protocols([]).is_empty()
+    let many: Vec<Header> = []
+    for i in 0..MAX_AVAILABLE_PROTOCOLS + 5 { many.push(Header.new("wt-available-protocols", "\"$i\"")) }
+    let kept = available_protocols(many)
+    assert kept.len() == MAX_AVAILABLE_PROTOCOLS && kept[63] == "63"
+}
+
+test "names are tokens in lowercase, and values can't end a line" {
+    let tchars = b"!#$$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz"
+    for i in 0..256 {
+        let b = i.to_u8()
+        let listed = std.bytes.find_byte(tchars, 0, tchars.len(), b) < tchars.len()
+        assert is_valid_name([b]) == listed && is_valid_name(['a', b]) == listed
+        assert is_token([b]) == (listed || (b >= 'A' && b <= 'Z'))
+        assert is_valid_value(['a', b, 'a']) == (b == '\t' || (b >= 0x20 && b != 0x7f))
+        assert is_valid_value([b, 'a']) == (b > 0x20 && b != 0x7f) && is_valid_value(['a', b]) == is_valid_value([b, 'a'])
+    }
+    assert !is_valid_name(b"") && is_valid_value(b"") && !is_valid_value(b" ")
+    for (name, value, error) in [
+        ("X-Bad", "1", HeaderError.BadName), ("", "1", .BadName), ("a b", "1", .BadName), ("a:", "1", .BadName), ("a\r\n", "1", .BadName),
+        ("a", "1\r\nb: 2", .BadValue), ("a", "\x00", .BadValue), ("a", " 1", .BadValue), ("a", "1\t", .BadValue),
+    ] {
+        let headers = get_with([])
+        headers.push(Header.new(name, value))
+        assert request_error(headers) == .Some(error)
+        assert (try validate_response([Header.new(":status", "200"), Header.new(name, value)])) == .Err(error)
+        assert (try validate_trailers([Header.new(name, value)])) == .Err(error)
+    }
+}
+
+test "fields about an HTTP/1.1 connection are refused everywhere" {
+    for name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"] {
+        assert request_error(get_with(["$name=x"])) == .Some(.ConnectionField)
+        assert response_error([":status=200", "$name=x"]) == .Some(.ConnectionField)
+        assert trailer_error(["$name=x"]) == .Some(.ForbiddenTrailer)
+    }
+    assert request_error(get_with(["te=gzip"])) == .Some(.BadTe) && request_error(get_with(["te=trailers, gzip"])) == .Some(.BadTe)
+    assert response_error([":status=200", "te=trailers"]) == .Some(.BadTe)
+    assert HeaderError.ConnectionField.code() == 0x10e
+}
+
+test "a content-length is one number" {
+    assert validate_request(get_with(["content-length=7", "content-length=7"]), false)?.content_length == .Some(7)
+    assert validate_request(get_with(["content-length=4611686018427387903"]), false)?.content_length == .Some(bquic.MAX_VARINT)
+    for bad in ["", "+1", "-1", "1,1", "0x1", "1 1", "4611686018427387904", "99999999999999999999999999"] {
+        assert request_error(get_with(["content-length=$bad"])) == .Some(.BadContentLength)
+    }
+    assert request_error(get_with(["content-length=7", "content-length=8"])) == .Some(.BadContentLength)
+    assert request_error(get_with(["origin=null", "origin=null"])) == .Some(.DuplicateOrigin)
+}
+
+test "a response has one status of three digits, but not 101" {
+    let r = validate_response(fields([":status=200", "content-length=5", "host=not checked in a response"]))?
+    assert r == ResponseHead { status: 200, content_length: .Some(5) } && !r.is_interim()
+    assert validate_response(fields([":status=103"]))?.is_interim() && validate_response(fields([":status=599"]))?.status == 599
+    for bad in ["", "20", "2000", "099", "600", "101", "2/0", "20:", "+20", "\u{e9}0"] { assert response_error([":status=$bad"]) == .Some(.BadStatus) }
+    assert response_error([":status=200", ":status=200"]) == .Some(.DuplicatePseudo)
+    assert response_error([":status=200", ":path=/"]) == .Some(.UnknownPseudo)
+    assert response_error(["a=b", ":status=200"]) == .Some(.MisplacedPseudo)
+    assert response_error(["a=b"]) == .Some(.MissingPseudo)
+}
+
+test "statuses without a body have no content-length" {
+    for status in ["100", "103", "204"] { assert response_error([":status=$status", "content-length=0"]) == .Some(.BadContentLength) }
+    assert response_error([":status=205", "content-length=5"]) == .Some(.BadContentLength)
+    for good in [":status=205", ":status=304", ":status=200"] { assert response_error([good.clone(), "content-length=0"]) is .None }
+    assert response_error([":status=304", "content-length=5"]) is .None
+}
+
+test "trailers have no pseudo-header fields, and none that matter before the body" {
+    for good in ["grpc-status=0", "server-timing=a", "etag=x", "x="] { assert trailer_error([good.clone()]) is .None }
+    for bad in ["content-length=0", "host=a", "te=trailers", "authorization=x", "set-cookie=a", "content-type=a", "www-authenticate=x"] {
+        assert trailer_error([bad.clone()]) == .Some(.ForbiddenTrailer)
+    }
+    assert trailer_error([":status=200"]) == .Some(.MisplacedPseudo) && trailer_error([":x=1"]) == .Some(.MisplacedPseudo)
+}
+
+test "a field that comes several times is joined" {
+    let headers = fields(["priority=u=1", "a=b", "priority=i", "empty=", "empty=x"])
+    assert joined_header(headers, "priority") == .Some("u=1, i") && joined_header(headers, "empty") == .Some(", x")
+    assert joined_header(headers, "none") is .None
+    assert Priority.parse(joined_header(headers, "priority") ?? "") == .Some(Priority { urgency: 1, incremental: true })
+}
+
+test "no message traps, and one that passes has no line break anywhere" {
+    let names = [":method", ":scheme", ":authority", ":path", ":protocol", ":status", "host", "content-length", "te", "origin", "wt-available-protocols"]
+    let values = ["CONNECT", "GET", "https", "example.com", "a:443", "/", "webtransport", "200", "5", "trailers", "\"a\"", "[::1]:1", "u@a", "%", "a%4", "[", "@"]
+    verify.property(seed: 9110, trials: 5000) { mut t =>
+        let headers: Vec<Header> = []
+        for _ in 0..t.uint_span(0, 7) {
+            let value = values[t.uint_span(0, values.len() - 1)].clone()
+            if t.pick(4) == 0 { value.push_byte(t.draw<u8>() & 0x7f) }
+            headers.push(Header.new(names[t.uint_span(0, names.len() - 1)], value))
+        }
+        let _ = available_protocols(headers)
+        let passed = (try validate_request(headers, true)).is_ok() || (try validate_response(headers)).is_ok() || (try validate_trailers(headers)).is_ok()
+        if !passed { return true }
+        for h in headers {
+            if h.value.contains("\r") || h.value.contains("\n") || h.value.contains("\x00") { return false }
+        }
+        true
+    }
+}

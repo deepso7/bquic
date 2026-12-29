@@ -1,0 +1,64 @@
+/// Priorities of requests (RFC 9218).
+namespace bquic.h3
+
+/// How soon the response to a request is wanted (RFC 9218 section 4).
+@derive(Copy, Eq, Show)
+pub struct Priority {
+    /// From 0, the most urgent, to 7 (RFC 9218 section 4.1).
+    pub urgency: u8 = 3
+    /// Whether the client can use a part of the response before the rest is there (RFC 9218 section 4.2).
+    pub incremental: bool = false
+}
+
+/// How many request streams a connection can have (RFC 9000 section 2.1), and so how far apart two urgencies are.
+priv const STREAMS_PER_URGENCY: i64 = 1 << 60
+
+/// Reads the value of a `priority` field or of a PRIORITY_UPDATE frame (RFC 9218 section 4). Parameters that are
+/// unknown, out of range or of another type are ignored. `.None` if it isn't a dictionary at all: then a field counts
+/// as absent. If there are several `priority` fields, read what `joined_header` makes of them.
+pub fn Priority.parse(value: [u8]) -> Option<Priority> {
+    let p = Priority {}
+    let at: u64 = 0
+    skip_spaces(value, mut at)
+    while at < value.len() {
+        let key = parse_key(value, mut at)?
+        let item: BareItem = if byte_at(value, at) == '=' {
+            at += 1
+            parse_member(value, mut at)?
+        } else {
+            if !parse_parameters(value, mut at) { return .None }
+            .Boolean(true)
+        }
+        // Of two members with the same key the last one counts, so a useless one brings the default back.
+        if key.eq(b"u") {
+            p.urgency = if item is .Integer(n) && n >= 0 && n <= 7 { n.to_u8() } else { 3 }
+        } else if key.eq(b"i") {
+            p.incremental = item is .Boolean(true)
+        }
+        if !next_member(value, mut at) { return .None }
+    }
+    .Some(p)
+}
+
+/// The value of a `priority` field (RFC 9218 section 5). Defaults are left out, so it can be empty.
+pub fn Priority.encode(p: Priority) -> str {
+    let urgency = std.num.min<u8>(p.urgency, 7)
+    let out = ""
+    if urgency != 3 { out.push("u=$urgency") }
+    if p.incremental { out.push(if out.is_empty() { "i" } else { ", i" }) }
+    out
+}
+
+/// What to give `bquic.Connection.set_priority` for the response on the `stream_index`th request stream, which is its
+/// ID divided by 4 (RFC 9218 section 10).
+///
+/// The more urgent go first. Of the equally urgent, those that aren't incremental go one after the other, in the order
+/// of the requests. Then the incremental ones share what is left. The result is always below 0, the priority that a
+/// stream starts with, so that the control stream and those of QPACK go ahead of all responses.
+pub fn Priority.to_quic_priority(p: Priority, stream_index: u64) -> i64 {
+    let last = STREAMS_PER_URGENCY - 1
+    let rank: i64 = if p.incremental { 0 } else { last - std.num.min<u64>(stream_index, last.to_u64()).to_i64() }
+    let urgency = std.num.min<u8>(p.urgency, 7).to_i64()
+    // In this order, since 8 times that many doesn't fit.
+    rank - STREAMS_PER_URGENCY - urgency * STREAMS_PER_URGENCY
+}
