@@ -1,5 +1,8 @@
 /// Use one router per UDP server, including inside a bquic.cores worker. Pass each
-/// transport event to handle and drain event() before waiting on the socket again.
+/// transport event from v.next(mut q) to handle and drain event() before waiting
+/// again. Use q.stop_after(limit) for standalone graceful shutdown, or Listener.stop
+/// for workers. Keep dispatching until None (RFC 9114 section 5.2).
+/// WebTransport requires raw stream access. Use bquic.wt directly.
 namespace bquic.h3.io
 
 pub struct Server {
@@ -18,11 +21,25 @@ priv struct Entry {
 }
 
 pub fn Server.new(config: bquic.h3.Config) -> Server needs { std.sys.Random } fails { bquic.h3.BadConfig, bquic.io.Error } {
+    if config.allow_webtransport { fail .WebTransportUnsupported }
     config.check()?
     Server { config: config.clone(), sessions: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(random_key()?)) }
 }
 
 pub fn Server.session_count(v: Server) -> u64 { v.sessions.len() }
+
+/// Like q.next, preserving HTTP/3 writes during a graceful listener stop.
+pub fn Server.next(v: Server, mut q: bquic.io.Server, limit: Option<std.time.Duration> = .None) -> Option<bquic.io.ServerEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
+    q.next_draining(limit) { => v.has_pending_writes() }?
+}
+
+pub fn Server.has_pending_writes(v: Server) -> bool {
+    for entry in v.sessions.values_view() {
+        if entry.session.has_pending_writes() { return true }
+    }
+    false
+}
 
 pub fn Server.peer_settings(v: Server, id: bquic.ConnId) -> Option<view bquic.h3.Settings> {
     let entry = v.sessions.get_view(id)?
@@ -69,7 +86,7 @@ pub fn Server.handle(mut v: Server, mut q: bquic.io.Server, e: bquic.io.ServerEv
     let live = q.with(id) { mut c => entry.session.handle(mut c, event) }
     if event is .Closed(cause) {
         if entry.session.event() is .Some(last) {
-            v.closed = .Some(server_event(id, move last))
+            v.closed = server_event(id, move last)
         } else if live is .None && !entry.session.is_closed() {
             let code: Option<u64> = if cause is .Application { code, .. } { .Some(code) } else { .None }
             v.closed = .Some(.Closed { connection: id, code, cause: cause.clone() })
@@ -92,7 +109,7 @@ pub fn Server.event(mut v: Server) -> Option<ServerEvent> {
         let event = entry.session.event()
         put_back(mut v, id, move entry)
         let .Some(e) = event else { continue }
-        return .Some(server_event(id, move e))
+        if server_event(id, move e) is .Some(result) { return .Some(result) }
     }
     .None
 }

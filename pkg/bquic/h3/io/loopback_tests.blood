@@ -349,7 +349,7 @@ test "request times out independently of idle timeout and reports a peer close o
     } }
 }
 
-priv fn send_then_shutdown(at: std.sys.SocketAddr) -> bool
+priv fn send_then_shutdown(at: std.sys.SocketAddr, stopped: bool = false) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
     fails { bquic.io.Error, bquic.h3.BadConfig, bquic.h3.SessionError } {
     let cfg = config()?
@@ -359,8 +359,11 @@ priv fn send_then_shutdown(at: std.sys.SocketAddr) -> bool
     let s = x.send_request(post("/blocked"), false)?
     x.send_trailers(s, tail())?
     assert x.session.has_pending_writes()
-    x.shutdown()?
-    true
+    x.shutdown() catch {
+        bquic.io.Error.StreamStopped(code) => return stopped && code == 42
+        _ => ?
+    }
+    !stopped
 }
 
 test "shutdown delivers HEADERS and trailers still buffered above QUIC" {
@@ -370,17 +373,119 @@ test "shutdown delivers HEADERS and trailers still buffered above QUIC" {
         let at = q.local_address()
         let v = Server.new(.{})?
         let trailers = false
+        let clean = false
         scope {
             let t = fork { send_then_shutdown(at) ?? false }
             defer { assert t.join_ok() }
             while q.next_within(std.time.seconds(8))? is .Some(ev) {
                 assert v.handle(mut q, ev)?
                 while v.event() is .Some(e) {
+                    if e is .Closed { code, .. } { clean = code == .Some(bquic.h3.H3_NO_ERROR) }
                     if e is .Trailers { headers, .. } { trailers = headers == tail() }
                 }
                 if v.session_count() == 0 { break }
             }
         }
-        assert trailers && v.session_count() == 0
+        assert clean && trailers && v.session_count() == 0
     } }
+}
+
+test "shutdown reports STOP_SENDING from the turn that discards buffered trailers" {
+    provide { Real } { provide { CertificateClock } {
+        let q = listen()?
+        defer q.close()
+        let at = q.local_address()
+        let v = Server.new(.{})?
+        scope {
+            let t = fork { send_then_shutdown(at, true) ?? false }
+            defer { assert t.join_ok() }
+            while q.next_within(std.time.seconds(8))? is .Some(ev) {
+                if ev is .Opened(s) && s.id() == 0 { q.stop(s, 42) }
+                assert v.handle(mut q, ev)?
+                while v.event() is .Some(_) {}
+                if v.session_count() == 0 { break }
+            }
+        }
+    } }
+}
+
+test "client rejects WebTransport before opening a socket" {
+    provide { Real } {
+        let x = Client.connect_addr(std.sys.SocketAddr.localhost(0), "", .{ alpn: [] }, .{ allow_webtransport: true }) catch {
+            bquic.h3.BadConfig.WebTransportUnsupported => return
+            _ => ?
+        }
+        x.close()
+        fail NotFound {}
+    }
+}
+
+test "server rejects WebTransport before accepting connections" {
+    provide { Real } {
+        let _ = Server.new(.{ allow_webtransport: true }) catch {
+            bquic.h3.BadConfig.WebTransportUnsupported => return
+            _ => ?
+        }
+        fail NotFound {}
+    }
+}
+
+priv fn sequential(at: std.sys.SocketAddr, buffer: u64, payload: u64, status: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { bquic.io.Error, bquic.h3.BadConfig, bquic.h3.SessionError } {
+    let cfg = config()?
+    cfg.limits.stream_send_buffer = buffer
+    cfg.limits.max_window = 0
+    let x = Client.connect_addr(at, "example.test", move cfg, .{})?
+    defer x.close()
+    let r = x.request("POST", "/", [], Vec.filled(payload, 42u8), 0)?
+    assert r.head.status == status && x.session.active_stream_count() == 0
+    x.request("GET", "/", [], [], 0)?.head.status == 200
+}
+
+priv fn early_reply(buffer: u64, payload: u64, reject: bool, credit: u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { bquic.io.Error, bquic.h3.BadConfig, bquic.h3.SessionError, bquic.tls.PlanFailed } {
+    let q = bquic.io.listen(std.sys.SocketAddr.localhost(0), .{ identities: [bquic.tls.test_identity()?],
+        alpn: ["h3"], limits: .{ bidi_streams: credit } })?
+    defer q.close()
+    let at = q.local_address()
+    let v = Server.new(.{})?
+    let buf = std.bytes.Bytes.new()
+    let requests: u64 = 0
+    scope {
+        let t = fork { sequential(at, buffer, payload, if reject { 413 } else { 200 }) ?? false }
+        defer { assert t.join_ok() }
+        while q.next_within(std.time.seconds(8))? is .Some(ev) {
+            assert v.handle(mut q, ev)?
+            while v.event() is .Some(e) {
+                match e {
+                    .Request { stream, .. } => {
+                        requests += 1
+                        if reject && requests == 1 {
+                            q.stop(stream, bquic.h3.H3_NO_ERROR)
+                            v.send_response(mut q, stream, [bquic.h3.Header.new(":status", "413")], true)?
+                        } else { v.send_response(mut q, stream, ok(), true)? }
+                    }
+                    .BodyReadable(s) if !reject => { let _ = v.read_body(mut q, s, mut buf, 1024)? }
+                    _ => {}
+                }
+            }
+            if v.session_count() == 0 { break }
+        }
+    }
+    assert requests == 2
+    if !reject { assert buf.view_of().eq(Vec.filled(payload, 42u8)) }
+}
+
+test "a stopped large upload returns the complete 413 and allows reuse" {
+    provide { Real } { provide { CertificateClock } { early_reply(1024, 65_536, true, 2)? } }
+}
+
+test "one-shot requests wait for renewed bidirectional credit after response FIN" {
+    provide { Real } { provide { CertificateClock } { early_reply(1024, 0, false, 1)? } }
+}
+
+test "an early final response waits for DATA and FIN behind a two-byte send buffer" {
+    provide { Real } { provide { CertificateClock } { early_reply(2, 3, false, 2)? } }
 }

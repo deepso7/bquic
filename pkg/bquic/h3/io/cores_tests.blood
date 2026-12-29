@@ -6,7 +6,7 @@ priv fn worker(mut q: bquic.io.Server, port: std.sync.Atomic<u64>, closed: std.s
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let v = Server.new(.{}) ?? fail .Cancelled
     port.store(q.local_address().port().to_u64(), .Release)
-    while q.next_within(std.time.seconds(10))? is .Some(ev) {
+    while v.next(mut q, .Some(std.time.seconds(10)))? is .Some(ev) {
         let handled = v.handle(mut q, ev) ?? fail .Cancelled
         assert handled
         while v.event() is .Some(e) {
@@ -48,6 +48,50 @@ test "cores.serve gives each worker its own HTTP/3 router for concurrent clients
             for t in move clients { if t.join_ok() { successes += 1 } }
             result?
             assert successes == CLIENTS && closed.load(.Acquire) == CLIENTS
+        }
+    } }
+}
+
+priv fn receive_before_close(at: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { bquic.io.Error, bquic.h3.BadConfig, bquic.h3.SessionError } {
+    let x = Client.connect_addr(at, "example.test", config()?, .{})?
+    defer x.close()
+    let r = x.request("GET", "/", [], [], 0)?
+    assert r.head.status == 200 && r.headers == ok()
+    while x.next()? is .Some(e) {
+        if e is .Closed { .. } { return true }
+    }
+    false
+}
+
+test "listener and standalone stops dispatch Writable until the response HEADERS and FIN drain" {
+    provide { Real } { provide { CertificateClock } {
+        for standalone in [false, true] {
+            let cfg = bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["h3"],
+                limits: .{ stream_send_buffer: 2, connection_send_buffer: 2, max_window: 0 } }
+            let l = bquic.io.Listener.new(std.sys.SocketAddr.localhost(0), move cfg, 1)?
+            defer l.close()
+            let q = l.server()?
+            defer q.close()
+            let at = q.local_address()
+            let v = Server.new(.{})?
+            scope {
+                let t = fork { receive_before_close(at) ?? false }
+                defer { assert t.join_ok() }
+                while v.next(mut q, .Some(std.time.seconds(8)))? is .Some(ev) {
+                    let _ = v.handle(mut q, ev)?
+                    while v.event() is .Some(e) {
+                        if e is .Request { stream, .. } {
+                            v.send_response(mut q, stream, ok(), true)?
+                            assert v.has_pending_writes()
+                            if standalone { q.stop_after(std.time.seconds(5)) }
+                            else { l.stop(std.time.seconds(5)) }
+                        }
+                    }
+                }
+            }
+            assert v.session_count() == 0
         }
     } }
 }

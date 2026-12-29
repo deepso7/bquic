@@ -16,13 +16,11 @@ pub enum Event {
     DatagramsReadable
     DatagramsWritable
     StreamsAvailable { dir: bquic.Dir }
-    WebTransportUni { stream: bquic.io.Stream, session_id: u64 }
-    WebTransportBidi { stream: bquic.io.Stream, session_id: u64 }
     Closed { code: Option<u64>, cause: bquic.CloseCause }
 }
 
-priv fn client_event(move e: bquic.h3.Event) -> Event {
-    match move e {
+priv fn client_event(move e: bquic.h3.Event) -> Option<Event> {
+    .Some(match move e {
         .PeerSettings { settings } => .PeerSettings { settings }
         .Goaway { id } => .Goaway { id }
         .Request { stream, head, headers, fin } => .Request { stream: bquic.io.Stream.for_client(stream), head, headers, fin }
@@ -36,10 +34,9 @@ priv fn client_event(move e: bquic.h3.Event) -> Event {
         .DatagramsReadable => .DatagramsReadable
         .DatagramsWritable => .DatagramsWritable
         .StreamsAvailable { dir } => .StreamsAvailable { dir }
-        .WebTransportUni { stream, session_id } => .WebTransportUni { stream: bquic.io.Stream.for_client(stream), session_id }
-        .WebTransportBidi { stream, session_id } => .WebTransportBidi { stream: bquic.io.Stream.for_client(stream), session_id }
+        .WebTransportUni { .. } | .WebTransportBidi { .. } => return .None
         .Closed { code, cause } => .Closed { code, cause }
-    }
+    })
 }
 
 @derive(Eq, Show)
@@ -57,13 +54,11 @@ pub enum ServerEvent {
     DatagramsReadable { connection: bquic.ConnId }
     DatagramsWritable { connection: bquic.ConnId }
     StreamsAvailable { connection: bquic.ConnId, dir: bquic.Dir }
-    WebTransportUni { stream: bquic.io.Stream, session_id: u64 }
-    WebTransportBidi { stream: bquic.io.Stream, session_id: u64 }
     Closed { connection: bquic.ConnId, code: Option<u64>, cause: bquic.CloseCause }
 }
 
-priv fn server_event(connection: bquic.ConnId, move e: bquic.h3.Event) -> ServerEvent {
-    match move e {
+priv fn server_event(connection: bquic.ConnId, move e: bquic.h3.Event) -> Option<ServerEvent> {
+    .Some(match move e {
         .PeerSettings { settings } => .PeerSettings { connection, settings }
         .Goaway { id } => .Goaway { connection, id }
         .Request { stream, head, headers, fin } => .Request { stream: bquic.io.Stream.for_server(connection, stream), head, headers, fin }
@@ -77,8 +72,7 @@ priv fn server_event(connection: bquic.ConnId, move e: bquic.h3.Event) -> Server
         .DatagramsReadable => .DatagramsReadable { connection }
         .DatagramsWritable => .DatagramsWritable { connection }
         .StreamsAvailable { dir } => .StreamsAvailable { connection, dir }
-        .WebTransportUni { stream, session_id } => .WebTransportUni { stream: bquic.io.Stream.for_server(connection, stream), session_id }
-        .WebTransportBidi { stream, session_id } => .WebTransportBidi { stream: bquic.io.Stream.for_server(connection, stream), session_id }
+        .WebTransportUni { .. } | .WebTransportBidi { .. } => return .None
         .Closed { code, cause } => .Closed { connection, code, cause }
-    }
+    })
 }
