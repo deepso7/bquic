@@ -367,3 +367,10 @@ pub fn available_protocols(headers: Vec<Header>) -> Vec<str> {
     let .Some(value) = joined_header(headers, "wt-available-protocols") else { return [] }
     parse_text_list(value, MAX_AVAILABLE_PROTOCOLS) ?? []
 }
+
+/// What a server chose from `available_protocols`: `wt-protocol` (draft-ietf-webtrans-http3 section 3.3). A field that
+/// isn't a single string counts as absent. The caller has to ignore one that it didn't offer.
+pub fn selected_protocol(headers: Vec<Header>) -> Option<str> {
+    let found = parse_text_list(joined_header(headers, "wt-protocol")?, 2)?
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}

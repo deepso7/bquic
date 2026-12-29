@@ -1,0 +1,73 @@
+/// The numbers and settings of WebTransport over HTTP/3 (draft-ietf-webtrans-http3).
+///
+/// Browsers speak different drafts, which differ mostly in the setting that says so. We send those of drafts 02, 07 and
+/// 13, and take any of them. Later drafts depend on RESET_STREAM_AT, which `bquic` doesn't have.
+namespace bquic.wt
+
+/// The `:protocol` of the Extended CONNECT request that starts a session (draft-ietf-webtrans-http3-13 section 3.2).
+pub const PROTOCOL: str = "webtransport"
+
+/// SETTINGS_ENABLE_WEBTRANSPORT (draft-ietf-webtrans-http3-02 section 3.1).
+pub const SETTING_ENABLE_WEBTRANSPORT_DRAFT02: u64 = 0x2b603742
+/// SETTINGS_WEBTRANSPORT_MAX_SESSIONS (draft-ietf-webtrans-http3-07 section 3.1).
+pub const SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07: u64 = 0xc671706a
+/// SETTINGS_WT_MAX_SESSIONS (draft-ietf-webtrans-http3-13 section 9.2).
+pub const SETTING_WEBTRANSPORT_MAX_SESSIONS: u64 = 0x14e9cd29
+
+/// Resets the streams of a session that has ended (draft-ietf-webtrans-http3-13 section 6).
+pub const WT_SESSION_GONE: u64 = 0x170d7b68
+/// Refuses a stream whose session isn't there yet, or was refused itself (draft-ietf-webtrans-http3-13 section 4.5).
+pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994bd84
+/// The HTTP/3 code for the application's code 0 (draft-ietf-webtrans-http3-13 section 4.3).
+pub const WT_APPLICATION_ERROR_FIRST: u64 = 0x52e4a40fa8db
+/// The HTTP/3 code for the application's code `u32.MAX` (draft-ietf-webtrans-http3-13 section 4.3).
+pub const WT_APPLICATION_ERROR_LAST: u64 = 0x52e5ac983162
+
+/// Every setting that says how many sessions its sender takes, or that it takes any.
+priv const SESSION_SETTINGS: [u64; 3] = [
+    SETTING_ENABLE_WEBTRANSPORT_DRAFT02,
+    SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07,
+    SETTING_WEBTRANSPORT_MAX_SESSIONS,
+]
+
+/// `base` with what WebTransport needs turned on, for one session (draft-ietf-webtrans-http3-13 section 3.1).
+pub fn h3_config(base: bquic.h3.Config) -> bquic.h3.Config needs {} {
+    let config = base.clone()
+    config.allow_webtransport = true
+    config.settings.enable_connect_protocol = true
+    config.settings.h3_datagram = true
+    config.settings.qpack_max_table_capacity = 0
+    config.settings.qpack_blocked_streams = 0
+    for id in SESSION_SETTINGS { config.settings.set_extra(id, 1) }
+    config
+}
+
+/// `h3_config` of the usual `bquic.h3.Config`.
+pub fn default_h3_config() -> bquic.h3.Config needs {} { h3_config(bquic.h3.Config {}) }
+
+/// Whether a peer that is the connection's `peer` and sent these settings speaks WebTransport.
+///
+/// Only a server has to send SETTINGS_ENABLE_CONNECT_PROTOCOL (draft-ietf-webtrans-http3-13 section 3.1), so
+/// a client may leave it out.
+pub fn peer_supports_webtransport(settings: bquic.h3.Settings, peer: bquic.Role) -> bool needs {} {
+    if !settings.h3_datagram || (peer is .Server && !settings.enable_connect_protocol) { return false }
+    for id in SESSION_SETTINGS {
+        if settings.get_extra(id) is .Some(value) && value >= 1 { return true }
+    }
+    false
+}
+
+/// The HTTP/3 code to reset or stop a stream with, for a code of the application's. It leaves out the codes that HTTP/3
+/// reserves, `0x1f * N + 0x21` (draft-ietf-webtrans-http3-13 section 4.3).
+pub fn app_error_to_http(code: u32) -> u64 needs {} {
+    let n = code.to_u64()
+    WT_APPLICATION_ERROR_FIRST + n + n / 0x1e
+}
+
+/// The application's code that a peer reset or stopped a stream with. `.None` if it isn't one, such as
+/// `WT_SESSION_GONE` (draft-ietf-webtrans-http3-13 section 4.3).
+pub fn http_error_to_app(code: u64) -> Option<u32> needs {} {
+    if code < WT_APPLICATION_ERROR_FIRST || code > WT_APPLICATION_ERROR_LAST || (code - 0x21) % 0x1f == 0 { return .None }
+    let shifted = code - WT_APPLICATION_ERROR_FIRST
+    .Some((shifted - shifted / 0x1f).to_u32())
+}

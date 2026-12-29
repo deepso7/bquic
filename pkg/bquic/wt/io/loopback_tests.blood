@@ -1,0 +1,209 @@
+/// One server on one UDP port for browsers and for native clients, over real UDP on this machine.
+namespace bquic.wt.io
+
+/// The same protocol inside WebTransport and directly on QUIC.
+priv const MOQ: str = "moq-lite-04"
+
+/// The certificate is of another time.
+priv layer CertificateClock: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { bquic.tls.wall_time() }
+    ..
+}
+
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native }
+
+priv const LIMITS: bquic.Limits = bquic.Limits { message_buffer: 65_536 }
+
+priv fn new_key() -> [u8; 16] needs { std.sys.Random } fails { bquic.io.Error } {
+    let random = std.sys.Random.bytes(16) ?? fail .Gone
+    if random.len() != 16 { fail .Gone }
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = random[i] }
+    key
+}
+
+/// Sends back what the client sent on a stream, once it is all here. What came on a stream that only the client can write
+/// to goes back on `reply`.
+priv fn echo(mut c: bquic.Connection, s: bquic.Stream, reply: bquic.Stream) fails { bquic.StreamReset, bquic.StreamStopped, bquic.Closed } {
+    let data = std.bytes.Bytes.new()
+    // The tests send so little that it comes in one packet, with its end.
+    if c.read(s, mut data, 1000)?.fin {
+        let _ = c.write(reply, data)?
+        c.finish(reply)
+    }
+}
+
+/// Serves until this many connections have ended. Returns the ALPN of each.
+priv fn serve(mut server: bquic.io.Server, connections: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
+    let transports: Map<bquic.ConnId, bquic.wt.Transport> = Map.new()
+    let served: Vec<str> = []
+    let ended: u64 = 0
+    while ended < connections && server.next_within(std.time.seconds(20))? is .Some(e) {
+        match e {
+            .Connected(id) => {
+                let alpn = server.alpn(id) ?? ""
+                if alpn == bquic.h3.ALPN {
+                    let t = bquic.wt.Transport.server(bquic.wt.Config {}, new_key()?) catch { _ => fail bquic.io.Error.Gone }
+                    transports.insert(id, move t)
+                }
+                served.push(alpn)
+            }
+            .Closed { connection, .. } => {
+                let _ = transports.remove(connection)
+                ended += 1
+            }
+            _ => {}
+        }
+        let .Some((id, event)) = engine_event(e) else { continue }
+        if transports.remove(id) is .Some(t) {
+            let _ = server.with(id) { mut c => serve_web(mut t, mut c, event) }
+            transports.insert(id, move t)
+        } else {
+            let _ = server.with(id) { mut c => serve_native(mut c, event) }
+        }
+    }
+    served
+}
+
+/// The connection's own event.
+priv fn engine_event(e: bquic.io.ServerEvent) -> Option<(bquic.ConnId, bquic.Event)> {
+    match e {
+        .Connected(id) => .Some((id, .Connected))
+        .Opened(s) => .Some((s.connection()?, .Opened(s.engine())))
+        .Readable(s) => .Some((s.connection()?, .Readable(s.engine())))
+        .Writable(s) => .Some((s.connection()?, .Writable(s.engine())))
+        .StreamsAvailable { connection, dir } => .Some((connection, .StreamsAvailable(dir)))
+        .MessagesReadable(id) => .Some((id, .MessagesReadable))
+        .MessagesWritable(id) => .Some((id, .MessagesWritable))
+        .Closed { .. } | .Wake => .None
+    }
+}
+
+priv fn serve_web(mut t: bquic.wt.Transport, mut c: bquic.Connection, event: bquic.Event) {
+    t.handle(mut c, event)
+    while t.event() is .Some(e) {
+        match e {
+            .SessionRequest { session, protocols, origin, .. } => {
+                if origin == .Some("https://site.test") && protocols.contains(MOQ) {
+                    t.accept(mut c, session, .Some(MOQ), []) ?? ()
+                } else {
+                    t.reject(mut c, session, 403, []) ?? ()
+                }
+            }
+            .StreamReadable { session, stream } => {
+                if stream.dir() is .Bidi {
+                    echo(mut c, stream, stream) ?? ()
+                } else {
+                    let reply = t.open_stream(mut c, session, .Uni) ?? continue
+                    echo(mut c, stream, reply) ?? ()
+                }
+            }
+            .DatagramsReadable => {
+                let data = std.bytes.Bytes.new()
+                while t.read_datagram(mut c, mut data) is .Some(session) {
+                    let _ = t.send_datagram(mut c, session, data) ?? false
+                    data.clear()
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn serve_native(mut c: bquic.Connection, event: bquic.Event) {
+    if event is .Readable(s) { echo(mut c, s, s) ?? () }
+}
+
+/// What a client of either kind connects with. The name isn't that of the certificate.
+priv fn connect(address: std.sys.SocketAddr, alpn: str) -> bquic.io.Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    bquic.io.connect_addr(address, "example.test", bquic.io.ClientConfig {
+        alpn: [alpn.clone()], trust: .CertificateHashes([bquic.tls.pinned_hash() ?? fail .Gone]), limits: LIMITS, timeout: std.time.seconds(10),
+    })?
+}
+
+/// Has a stream of each kind and a datagram echoed over WebTransport. Returns all that came back, sorted.
+priv fn visit_web(address: std.sys.SocketAddr) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    let client = connect(address, bquic.h3.ALPN)?
+    defer client.close()
+    let t = bquic.wt.Transport.client(bquic.wt.Config {}, new_key()?) catch { _ => fail bquic.io.Error.Gone }
+    let _ = client.with { mut c => t.start(mut c) }
+    let got: Vec<str> = []
+    while got.len() < 4 {
+        let e = client.next_within(std.time.seconds(10))? ?? fail .Gone
+        let event: bquic.Event = match e {
+            .Opened(s) => .Opened(s.engine())
+            .Readable(s) => .Readable(s.engine())
+            .Writable(s) => .Writable(s.engine())
+            .StreamsAvailable(dir) => .StreamsAvailable(dir)
+            .MessagesReadable => .MessagesReadable
+            .MessagesWritable => .MessagesWritable
+            .Closed(_) => fail .Gone
+            .Wake => continue
+        }
+        client.with { mut c =>
+            t.handle(mut c, event)
+            while t.event() is .Some(e) { use_web(mut t, mut c, e, mut got) ?? fail bquic.io.Error.Gone }
+        }?
+    }
+    // It says why it goes, and stays until the server has that.
+    client.with { mut c => if t.session() is .Some(id) { t.close_session(mut c, id, 0, "done") ?? () } }
+    client.shutdown(std.time.seconds(10))?
+    got.sort()
+    got
+}
+
+priv fn use_web(mut t: bquic.wt.Transport, mut c: bquic.Connection, e: bquic.wt.Event, mut got: Vec<str>)
+    fails { bquic.wt.Error, bquic.StreamReset, bquic.StreamStopped, bquic.Closed, std.Malformed } {
+    match e {
+        .PeerReady { supported: true } => { let _ = t.connect(mut c, "example.test", "/moq", .Some("https://site.test"), ["other", MOQ])? }
+        .SessionReady { session, protocol, .. } => {
+            got.push("session ${protocol ?? ""}")
+            for (dir, data) in [(bquic.Dir.Uni, "\0uni"), (.Bidi, "\0bidi")] {
+                let s = t.open_stream(mut c, session, dir)?
+                let _ = c.write(s, data)?
+                c.finish(s)
+            }
+            let _ = t.send_datagram(mut c, session, "datagram")?
+        }
+        .StreamReadable { stream, .. } => {
+            let data = std.bytes.Bytes.new()
+            if c.read(stream, mut data, 1000)?.fin { got.push(data.to_str()?) }
+        }
+        .DatagramsReadable => {
+            let data = std.bytes.Bytes.new()
+            if t.read_datagram(mut c, mut data) is .Some(_) { got.push(data.to_str()?) }
+        }
+        _ => {}
+    }
+}
+
+priv fn visit_native(address: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { bquic.io.Error } {
+    let client = connect(address, MOQ)?
+    defer client.close()
+    let reply = client.request("native", 100)?
+    client.shutdown(std.time.seconds(10))?
+    client.alpn() == MOQ && reply.view_of().eq("native")
+}
+
+test "one port serves WebTransport and raw QUIC by ALPN, to clients that pin its certificate" {
+    provide { Real } { provide { CertificateClock } {
+        let server = bquic.io.listen(std.sys.SocketAddr.localhost(0), bquic.ServerConfig {
+            identities: [bquic.tls.pinned_identity()?], alpn: [bquic.h3.ALPN, MOQ], limits: LIMITS,
+        })?
+        defer server.close()
+        let address = server.local_address()
+        scope {
+            let web = fork { visit_web(address)? }
+            let native = fork { visit_native(address)? }
+            let served = serve(mut server, 2) ?? []
+            served.sort()
+            let echoed: Option<Vec<str>> = web.join().ok()
+            assert native.join().ok() == .Some(true) && served == [bquic.h3.ALPN, MOQ]
+            assert echoed == .Some(["\0bidi", "\0uni", "datagram", "session $MOQ"])
+        }
+    } }
+}

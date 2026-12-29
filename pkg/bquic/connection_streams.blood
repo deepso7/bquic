@@ -220,6 +220,22 @@ pub fn Connection.read(mut c: Connection, s: Stream, mut out: std.bytes.Bytes, m
     Read { len, fin }
 }
 
+/// Whether `read` has something to say now: bytes, the end, or the peer's reset (RFC 9000 section 3.2).
+///
+/// Whoever takes over a stream of which someone else read the start can ask this, because `Readable` only comes again
+/// when more arrives.
+pub fn Connection.has_readable(c: Connection, s: Stream) -> bool needs {} {
+    let .Some(i) = find_slot(c.streams, s) else { return false }
+    if c.streams.slots[i].receive.over || c.streams.slots[i].receive.stopped is .Some(_) { return false }
+    c.streams.slots[i].receive.reset is .Some(_)
+        || readable_len(c.streams.slots[i].receive.data) > 0
+        || has_everything(c.streams.slots[i].receive)
+}
+
+/// Whether the stream still counts as open. Once both its directions have ended there are no more events about it
+/// (RFC 9000 section 3.4).
+pub fn Connection.has_stream(c: Connection, s: Stream) -> bool needs {} { find_slot(c.streams, s) is .Some(_) }
+
 /// The application knows how the peer's side ended.
 priv fn end_reading(mut c: Connection, i: u64) {
     c.streams.slots[i].receive.over = true

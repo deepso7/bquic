@@ -21,6 +21,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.26 is pre-alpha and it
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
 | `bquic.io` | `Client`, `Server` and `Listener` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` for four C functions |
 | `bquic.h3` | HTTP/3's codecs, message rules, and pull-based sans-I/O `Session` & stream router (with WebTransport handoff hooks) | nothing |
+| `bquic.wt` | WebTransport over HTTP/3: `Transport`, one session at a time on each connection | nothing |
 | `bquic.cores` | `serve`: a handler on every CPU core | the same without `Dns` and `TlsRoots`, and `Tasks` |
 
 `bquic` and `bquic.tls` are namespaces of one package. In Blood `priv` hides an item from other namespaces, also of the same package, but not from its own file. So the few functions that one keeps from everybody but the other are passed on by a file with a part in both, such as `keys.blood`.
@@ -216,6 +217,14 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 - **Datagram size.** It starts at 1200 bytes, and grows to what the path carries, the peer takes and `max_datagram` allows, which is 1452 unless it is set. See [Datagram size](#datagram-size).
 - **Fairness.** The driver reads until the socket is empty or it hits a per-turn limit, then sends.
 - `Connection` is `linear`, because the TLS key types in `pkg/tls` are. Hash keys come from the seed through `SecureMap.with_key`.
+
+## WebTransport
+
+`bquic.wt.Transport` gets every event of a connection whose ALPN is `h3`, and borrows the connection for each call. A server can serve browsers and native clients on one port by looking at the ALPN: `pkg/bquic/wt/io` tests that.
+
+- **Streams are `bquic`'s own.** Only the prefix is read, so nothing is copied or held. `Readable` for the packet with the prefix is used up by then, so `StreamReadable` comes with `StreamOpened` if `Connection.has_readable` says that there is more, or if the stream has ended.
+- **Early streams** wait unread in `bquic` for their session, up to `Config.max_buffered_streams`. A request that comes before the client's SETTINGS waits for them too.
+- **Drafts.** The settings of drafts 02, 07 and 13 are sent, and any of them accepted. Later drafts need RESET_STREAM_AT, which bquic doesn't have. Without it the peer may never hear of a stream that is reset right after it was opened.
 
 ## Several cores
 

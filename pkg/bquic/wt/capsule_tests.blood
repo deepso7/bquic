@@ -1,0 +1,99 @@
+/// Capsules in whole and in pieces.
+namespace bquic.wt
+
+/// Everything in `data`, given to the reader `step` bytes at a time.
+priv fn read_all(data: [u8], step: u64) -> Vec<Capsule> needs { std.test.Asserts } fails { CapsuleError } {
+    let r = CapsuleReader {}
+    let out: Vec<Capsule> = []
+    let from: u64 = 0
+    while from < data.len() {
+        let end = std.num.min<u64>(from + step, data.len())
+        let piece = data[from..end]
+        let at: u64 = 0
+        while r.next(piece, mut at)? is .Some(capsule) { out.push(capsule) }
+        assert at == piece.len() && r.held.len() <= CLOSE_CODE_LEN + MAX_CLOSE_MESSAGE_LEN
+        from = end
+    }
+    r.finish()?
+    out
+}
+
+priv fn failure(data: [u8]) -> Option<CapsuleError> needs { std.test.Asserts } { (try read_all(data, data.len())).err() }
+
+/// A capsule's type and length.
+priv fn capsule_header(kind: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_varint(mut out, kind)
+    push_varint(mut out, len)
+    out
+}
+
+test "capsules come back whole, in pieces of any size, and unknown ones are skipped" {
+    let longest = std.text.from_utf8(Vec.filled(MAX_CLOSE_MESSAGE_LEN, 'x'))?
+    let data = std.bytes.Bytes.new()
+    encode_drain_capsule(mut data)
+    // Longer than anything that is held, and one without a value.
+    data.push_bytes(capsule_header(0x1234_5678, 5000))
+    data.push_bytes(Vec.filled(5000, 0x28u8))
+    data.push_bytes(capsule_header(0x17, 0))
+    encode_close_capsule(0xdead_beef, "bye ✓", mut data)?
+    encode_close_capsule(0, "", mut data)?
+    encode_close_capsule(1, longest, mut data)?
+    let want: Vec<Capsule> = [
+        .DrainSession, .CloseSession { code: 0xdead_beef, message: "bye ✓" }, .CloseSession { code: 0, message: "" },
+        .CloseSession { code: 1, message: longest },
+    ]
+    for step in [1u64, 2, 3, 7, 1000, 100_000] { assert read_all(data, step)? == want }
+}
+
+test "the bytes of a close capsule are those of the draft" {
+    let data = std.bytes.Bytes.new()
+    encode_close_capsule(0x0102_0304, "hi", mut data)?
+    assert data.view_of().eq(b"\x68\x43\x06\x01\x02\x03\x04hi")
+    data.clear()
+    encode_drain_capsule(mut data)
+    assert data.view_of().eq(b"\x80\x00\x78\xae\x00")
+}
+
+test "capsules with a wrong length or text are refused, before their value is held" {
+    let too_long = std.text.from_utf8(Vec.filled(MAX_CLOSE_MESSAGE_LEN + 1, 'x'))?
+    let out = std.bytes.Bytes.new()
+    assert (try encode_close_capsule(0, too_long, mut out)).err() == .Some(.MessageTooLong) && out.is_empty()
+
+    assert failure(capsule_header(CAPSULE_CLOSE_WEBTRANSPORT_SESSION, 1029)) == .Some(.MessageTooLong)
+    assert failure(capsule_header(CAPSULE_CLOSE_WEBTRANSPORT_SESSION, bquic.MAX_VARINT)) == .Some(.MessageTooLong)
+    assert failure(capsule_header(CAPSULE_CLOSE_WEBTRANSPORT_SESSION, 3)) == .Some(.InvalidLength)
+    assert failure(capsule_header(CAPSULE_DRAIN_WEBTRANSPORT_SESSION, 1)) == .Some(.InvalidLength)
+    let bad_text = capsule_header(CAPSULE_CLOSE_WEBTRANSPORT_SESSION, 6)
+    bad_text.push_bytes(b"\x00\x00\x00\x00\xc3\x28")
+    assert failure(bad_text) == .Some(.InvalidUtf8)
+
+    // An end at any place but between two capsules.
+    let whole = std.bytes.Bytes.new()
+    encode_close_capsule(7, "hi", mut whole)?
+    for len in 1..whole.len() { assert failure(whole.view_of()[..len]) == .Some(.Truncated) }
+    assert failure(capsule_header(0x17, 1)) == .Some(.Truncated)
+}
+
+test "no input traps the reader, and pieces don't change what it says" {
+    verify.property(.{ seed: 11, trials: 3000, name: "wt_capsules" }) { mut t =>
+        let data = std.bytes.Bytes.new()
+        for _ in 0..t.pick(4) {
+            match t.pick(4) {
+                0 => encode_drain_capsule(mut data)
+                1 => encode_close_capsule(t.pick(1000).to_u32(), "message", mut data) ?? ()
+                2 => data.push_bytes(capsule_header(if t.bool() { CAPSULE_CLOSE_WEBTRANSPORT_SESSION } else { t.pick(100) }, t.pick(40)))
+                _ => for _ in 0..t.pick(20) { data.push_byte(t.pick(256).to_u8()) }
+            }
+        }
+        if !data.is_empty() && t.bool() {
+            let at = t.pick(data.len())
+            let b = t.pick(256).to_u8()
+            let cell = data.slice_mut(at, at + 1)
+            cell[0] = b
+        }
+        let whole = try read_all(data, 100_000)
+        let pieces = try read_all(data, 1 + t.pick(5))
+        whole == pieces
+    }
+}

@@ -1,0 +1,16 @@
+/// EXPERIMENTAL and UNAUDITED. Do not use in production.
+///
+/// `bquic.wt.io`: only the test of `bquic.wt` over real UDP, so that `bquic.wt` doesn't depend on `bquic.io`.
+Package {
+    name: "bquic.wt.io"
+    caps: [.Fs, .Net, .Clock, .Random]
+    test_caps: [.Scheduler]
+    // A test can only provide `bquic.io.Native` if this is here.
+    deps: [Dep { name: "bquic.io", caps: [.Fs, .Net, .Clock, .Random], allow_ffi: true }]
+    test_deps: [
+        Dep { name: "bquic", caps: [.Fs] }
+        Dep { name: "bquic.h3", caps: [.Fs] }
+        Dep { name: "bquic.wt", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

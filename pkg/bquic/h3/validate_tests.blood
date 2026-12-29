@@ -285,3 +285,10 @@ test "no message traps, and one that passes has no line break anywhere" {
         true
     }
 }
+
+test "the protocol that a server chose is a single string" {
+    assert selected_protocol([Header.new("wt-protocol", "\"moq\";v=1")]) == .Some("moq")
+    for value in ["moq", "1", "\"a\", \"b\"", "\"a", "", "(\"a\")"] { assert selected_protocol([Header.new("wt-protocol", value)]) is .None }
+    assert selected_protocol([Header.new("wt-protocol", "\"a\""), Header.new("wt-protocol", "\"b\"")]) is .None
+    assert selected_protocol([]) is .None
+}

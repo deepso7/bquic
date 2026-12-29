@@ -1212,3 +1212,34 @@ test "large buffers shrink while there is still much in them" {
     assert p.client.streams.slots[j].receive.data.ring.bytes.len() == full / 2
     assert p.client.read(THEIRS, mut buf, full)? == Read { len: left, fin: true } && buf.view_of().eq(flow_bytes(THEIRS, 0, full))
 }
+
+test "a stream says whether there is something to read, also after its event was used up" {
+    let p = stream_pair(Limits {}, 100_000, 100_000, 5)?
+    defer wipe_pair(move p)
+    let ours = p.client.open(.Uni)?
+    assert !p.client.has_readable(THEIR_UNI) && !p.client.has_stream(THEIR_UNI)
+    assert !p.client.has_readable(ours) && p.client.has_stream(ours)
+
+    let out = std.bytes.Bytes.new()
+    // What is behind a gap can't be read yet.
+    tell_frames(mut p, [data_frame(THEIR_UNI, 5, 5, false)])?
+    assert !p.client.has_readable(THEIR_UNI) && p.client.has_stream(THEIR_UNI)
+    tell_frames(mut p, [data_frame(THEIR_UNI, 0, 5, false)])?
+    all_events(mut p.client)
+    assert p.client.read(THEIR_UNI, mut out, 4)?.len == 4 && p.client.has_readable(THEIR_UNI)
+    assert p.client.read(THEIR_UNI, mut out, 100)?.len == 6 && !p.client.has_readable(THEIR_UNI)
+    // Only the end, until that was read too.
+    tell_frames(mut p, [data_frame(THEIR_UNI, 10, 0, true)])?
+    assert p.client.has_readable(THEIR_UNI)
+    assert p.client.read(THEIR_UNI, mut out, 100)?.fin && !p.client.has_readable(THEIR_UNI) && !p.client.has_stream(THEIR_UNI)
+
+    // A reset, and a stop.
+    tell_frames(mut p, [.ResetStream { stream: THEIRS, code: 7, final_size: 40 }])?
+    assert p.client.has_readable(THEIRS)
+    let failed: Option<Read> = try p.client.read(THEIRS, mut out, 100)
+    assert failed is .None && !p.client.has_readable(THEIRS) && p.client.has_stream(THEIRS)
+    let next = Stream { id: 5 }
+    tell_frames(mut p, [data_frame(next, 0, 5, false)])?
+    p.client.stop(next, 1)
+    assert !p.client.has_readable(next)
+}
