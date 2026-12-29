@@ -1,0 +1,712 @@
+/// A client and a server that talk WebTransport over connections in memory.
+namespace bquic.wt
+
+priv const CLIENT_KEY: [u8; 16] = [1; 16]
+priv const SERVER_KEY: [u8; 16] = [2; 16]
+priv const CLIENT_ADDRESS: std.sys.SocketAddr = std.sys.SocketAddr.localhost(10_000)
+priv const SERVER_ADDRESS: std.sys.SocketAddr = std.sys.SocketAddr.localhost(4433)
+
+/// The connections.
+priv linear struct Link {
+    priv client: bquic.Connection
+    priv server: bquic.Endpoint
+    priv id: Option<bquic.ConnId> = .None
+    priv ms: u64 = 0
+}
+
+/// WebTransport on both ends, apart from `Link` so that `Link.server.with` can use it.
+priv struct Ends {
+    priv client: Transport
+    priv server: Transport
+    /// Whether the test writes the client's bytes itself, so that `client` hears of nothing.
+    priv is_raw: bool = false
+    priv client_events: Vec<Event> = []
+    priv server_events: Vec<Event> = []
+}
+
+priv fn at_ms(ms: u64) -> std.time.Instant { std.time.Instant { ns: 1_000_000_000 + ms * 1_000_000 } }
+
+priv fn wipe_link(move l: Link) {
+    let Link { client, server, .. } = move l
+    client.wipe()
+    server.wipe()
+}
+
+/// Two ends that haven't exchanged anything yet.
+priv fn new_link(config: Config, is_raw: bool) -> (Link, Ends) fails { bquic.tls.PlanFailed, bquic.BadClientConfig, bquic.BadServerConfig, bquic.h3.BadConfig } {
+    let limits = bquic.Limits { message_buffer: 65_536 }
+    let server = bquic.Endpoint.new(bquic.ServerConfig {
+        identities: [bquic.tls.pinned_identity()?], alpn: [bquic.h3.ALPN], limits, retry: .Never,
+    }, [0x22; 32])?
+    errdefer server.wipe()
+    let client = bquic.Connection.client(bquic.ClientConfig {
+        server_name: tls.ServerName.parse("other.test") ?? fail bquic.tls.PlanFailed {},
+        trust: .CertificateHashes([bquic.tls.pinned_hash()?]), alpn: [bquic.h3.ALPN], limits,
+    }, SERVER_ADDRESS, [0x11; 32], at_ms(0), bquic.tls.wall_time(), .None)?
+    errdefer client.wipe()
+    let ends = Ends { client: Transport.client(Config {}, CLIENT_KEY)?, server: Transport.server(config, SERVER_KEY)?, is_raw }
+    (Link { client, server }, ends)
+}
+
+priv fn take_events(mut e: Ends) {
+    while e.client.event() is .Some(ev) { e.client_events.push(ev) }
+    while e.server.event() is .Some(ev) { e.server_events.push(ev) }
+}
+
+/// Lets both sides send until neither has more to say.
+priv fn pump(mut l: Link, mut e: Ends) {
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    take_events(mut e)
+    let quiet: u64 = 0
+    for _ in 0..200 {
+        let now = at_ms(l.ms)
+        let is_busy = false
+        while l.client.transmit(mut out, now) {
+            is_busy = true
+            for d in out.items { incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDRESS) }
+            l.client.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        l.server.receive(mut incoming, now)
+        incoming.clear()
+        while l.server.event() is .Some((id, ev)) {
+            l.id = .Some(id)
+            let _ = l.server.with(id) { mut c => e.server.handle(mut c, ev) }
+            take_events(mut e)
+        }
+        while l.server.transmit(mut out, now) {
+            is_busy = true
+            for d in out.items { incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDRESS) }
+            l.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        l.client.receive(mut incoming, now)
+        incoming.clear()
+        while l.client.event() is .Some(ev) {
+            if !e.is_raw { e.client.handle(mut l.client, ev) }
+            take_events(mut e)
+        }
+        // Late acknowledgements and pacing need time.
+        quiet = if is_busy { 0 } else { quiet + 1 }
+        if quiet > 3 { return }
+        l.ms += 10
+        l.client.expire(at_ms(l.ms))
+        l.server.expire(at_ms(l.ms))
+    }
+}
+
+priv fn clear_events(mut e: Ends) {
+    e.client_events.clear()
+    e.server_events.clear()
+}
+
+/// Two ends that have each other's SETTINGS.
+priv fn ready_link(config: Config) -> (Link, Ends)
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.BadClientConfig, bquic.BadServerConfig, bquic.h3.BadConfig } {
+    let (l, e) = new_link(config, false)?
+    pump(mut l, mut e)
+    assert e.client_events == [.PeerReady { supported: true }] && e.server_events == [.PeerReady { supported: true }]
+    clear_events(mut e)
+    (l, e)
+}
+
+/// The same with a session, and nothing left in the events.
+priv fn session_link(config: Config) -> (Link, Ends, SessionId)
+    needs { std.test.Asserts } fails { bquic.tls.PlanFailed, bquic.BadClientConfig, bquic.BadServerConfig, bquic.h3.BadConfig, Error } {
+    let (l, e) = ready_link(config)?
+    errdefer wipe_link(move l)
+    let session = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    pump(mut l, mut e)
+    accept(mut l, mut e, session, .None)?
+    pump(mut l, mut e)
+    assert e.client_events.len() == 1 && e.client_events[0] is .SessionReady { .. }
+    clear_events(mut e)
+    (l, e, session)
+}
+
+priv fn conn_id(l: Link) -> bquic.ConnId fails { Error } { l.id ?? fail .Closed }
+
+priv fn accept(mut l: Link, mut e: Ends, session: SessionId, protocol: Option<str>) fails { Error } {
+    let _ = l.server.with(conn_id(l)?) { mut c => e.server.accept(mut c, session, protocol, [])? }?
+}
+
+priv fn close_server(mut l: Link, mut e: Ends, session: SessionId, code: u32, message: str) fails { Error } {
+    let _ = l.server.with(conn_id(l)?) { mut c => e.server.close_session(mut c, session, code, message)? }?
+}
+
+/// What a stream ended with.
+@derive(Copy, Eq, Show)
+priv enum End {
+    Open
+    Fin
+    Reset { code: u64 }
+}
+
+priv fn read_end(mut c: bquic.Connection, s: bquic.Stream, mut out: std.bytes.Bytes) -> End {
+    let r = c.read(s, mut out, 10_000_000) catch {
+        bquic.StreamReset { code } => return .Reset { code }
+        bquic.Closed {} => return .Open
+    }
+    if r.fin { .Fin } else { .Open }
+}
+
+priv fn client_end(mut l: Link, s: bquic.Stream) -> End {
+    let ignored = std.bytes.Bytes.new()
+    read_end(mut l.client, s, mut ignored)
+}
+
+priv fn server_read(mut l: Link, s: bquic.Stream) -> (Vec<u8>, End) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let end = l.server.with(conn_id(l)?) { mut c => read_end(mut c, s, mut out) } ?? .Open
+    (out.into_vec(), end)
+}
+
+/// The code of the server's STOP_SENDING.
+priv fn client_stop_code(mut l: Link, s: bquic.Stream) -> Option<u64> {
+    let _ = l.client.writable(s) catch {
+        bquic.StreamStopped { code } => return .Some(code)
+        bquic.Closed {} => 0u64
+    }
+    .None
+}
+
+priv fn stream_prefix(dir: bquic.Dir, session: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_varint(mut out, if dir is .Uni { 0x54 } else { 0x41 })
+    push_varint(mut out, session)
+    out.into_vec()
+}
+
+/// What a browser sends to ask for a session.
+priv fn connect_frame(extra: Vec<bquic.h3.Header>) -> Vec<u8> fails { bquic.VarintTooLarge } {
+    let headers: Vec<bquic.h3.Header> = [
+        bquic.h3.Header.new(":method", "CONNECT"), bquic.h3.Header.new(":protocol", "webtransport"), bquic.h3.Header.new(":scheme", "https"),
+        bquic.h3.Header.new(":authority", "other.test"), bquic.h3.Header.new(":path", "/raw"),
+    ]
+    for h in extra { headers.push(h.clone()) }
+    let block = std.bytes.Bytes.new()
+    bquic.h3.encode_field_section(headers, mut block)
+    let out = std.bytes.Bytes.new()
+    bquic.h3.encode_frame(bquic.h3.FRAME_HEADERS, block, mut out)?
+    out.into_vec()
+}
+
+/// Sends a client's SETTINGS.
+priv fn send_settings(mut l: Link, settings: bquic.h3.Settings) fails { bquic.StreamLimit, bquic.StreamStopped, bquic.Closed, bquic.h3.SettingsError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0)
+    bquic.h3.encode_settings(settings, mut bytes)?
+    let s = l.client.open(.Uni)?
+    let _ = l.client.write(s, bytes)?
+}
+
+test "a session agrees on a protocol, and tells the server who asks" {
+    let (l, e) = ready_link(Config {})?
+    defer wipe_link(move l)
+    let session = e.client.connect(mut l.client, "other.test", "/chat?x=1", .Some("https://site.test"), ["moq-lite-04", "o\"t\\her"])?
+    assert (try e.client.connect(mut l.client, "other.test", "/", .None, [])).err() == .Some(.SessionLimit)
+    assert (try e.client.open_stream(mut l.client, session, .Uni)).err() == .Some(.InvalidState)
+    pump(mut l, mut e)
+    assert e.server_events.len() == 1
+    let .SessionRequest { session: asked, authority, path, origin, protocols, .. } = e.server_events[0] else { assert false; return }
+    assert asked == session && authority == "other.test" && path == "/chat?x=1" && origin == .Some("https://site.test")
+    assert protocols == ["moq-lite-04", "o\"t\\her"]
+    assert (try accept(mut l, mut e, session, .Some("h2"))).err() == .Some(.BadProtocol)
+    accept(mut l, mut e, session, .Some("o\"t\\her"))?
+    pump(mut l, mut e)
+    assert e.client_events.len() == 1
+    assert e.client_events[0] is .SessionReady { session: ready, protocol, .. } && ready == session && protocol == .Some("o\"t\\her")
+    assert (try accept(mut l, mut e, session, .None)).err() == .Some(.InvalidState)
+}
+
+test "calls that can't work say why" {
+    let (l, e) = new_link(Config {}, false)?
+    defer wipe_link(move l)
+    let nobody = SessionId { id: 0 }
+    assert (try e.client.connect(mut l.client, "other.test", "/", .None, [])).err() == .Some(.NotReady)
+    assert (try e.client.accept(mut l.client, nobody, .None, [])).err() == .Some(.WrongRole)
+    assert (try e.client.open_stream(mut l.client, nobody, .Bidi)).err() == .Some(.UnknownSession)
+    assert (try e.client.close_session(mut l.client, nobody, 0, "")).err() == .Some(.UnknownSession)
+    pump(mut l, mut e)
+    assert (try e.client.connect(mut l.client, "other.test", "/", .None, ["é"])).err() == .Some(.BadProtocol)
+    assert (try e.client.connect(mut l.client, "not a host", "/", .None, [])).err() is .Some(.Http { .. })
+    // Neither took the place of a session.
+    let session = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    pump(mut l, mut e)
+    let _ = l.server.with(conn_id(l)?) { mut c =>
+        assert (try e.server.connect(mut c, "other.test", "/", .None, [])).err() == .Some(.WrongRole)
+        assert (try e.server.reject(mut c, session, 200, [])).err() == .Some(.BadStatus)
+    }
+    let other = l.client.open(.Uni)?
+    assert (try e.client.reset_stream(mut l.client, other, 1)).err() == .Some(.UnknownStream)
+}
+
+test "a second session is refused, and the first goes on" {
+    let (l, e, session) = session_link(Config {})?
+    defer wipe_link(move l)
+    let second = l.client.open(.Bidi)?
+    l.client.write(second, connect_frame([])?)?
+    pump(mut l, mut e)
+    assert client_end(mut l, second) == .Reset { code: bquic.h3.H3_REQUEST_REJECTED }
+    assert e.server_events == [] && e.client_events == []
+    let s = e.client.open_stream(mut l.client, session, .Bidi)?
+    pump(mut l, mut e)
+    assert e.server_events == [.StreamOpened { session, stream: s, dir: .Bidi }]
+}
+
+test "after a session ends the connection can have another" {
+    let (l, e, first) = session_link(Config {})?
+    defer wipe_link(move l)
+    e.client.close_session(mut l.client, first, 1, "next")?
+    let second = e.client.connect(mut l.client, "other.test", "/2", .None, [])?
+    pump(mut l, mut e)
+    assert e.server_events[0] == .SessionClosed { session: first, code: .Some(1), reason: "next" }
+    assert e.server_events[1] is .SessionRequest { session, .. } && session == second
+    accept(mut l, mut e, second, .None)?
+    pump(mut l, mut e)
+    assert e.client_events.len() == 1 && e.client_events[0] is .SessionReady { .. }
+    // Nothing is kept of the first.
+    assert e.client.closing is .None && e.server.closing is .None
+    assert e.client.h3.active_stream_count() == 1 && e.server.h3.active_stream_count() == 1
+    clear_events(mut e)
+    // Too late for the first session.
+    let late = l.client.open_with(.Uni, stream_prefix(.Uni, first.id))?
+    pump(mut l, mut e)
+    assert client_stop_code(mut l, late) == .Some(WT_SESSION_GONE) && e.server_events == []
+}
+
+test "streams carry every byte both ways, whichever side opens them" {
+    let (l, e, session) = session_link(Config {})?
+    defer wipe_link(move l)
+    let id = conn_id(l)?
+    for (dir, data) in [(bquic.Dir.Uni, "\0uni"), (.Bidi, "\0\x01bidi")] {
+        // All in one packet, so there is no other `Readable` for it.
+        let s = e.client.open_stream(mut l.client, session, dir)?
+        assert e.client.owns_stream(s)
+        assert l.client.write(s, data)? == data.len()
+        l.client.finish(s)
+        pump(mut l, mut e)
+        assert e.server_events == [.StreamOpened { session, stream: s, dir }, .StreamReadable { session, stream: s }]
+        assert server_read(mut l, s)? == (std.bytes.of_str(data), .Fin)
+
+        let s = l.server.with(id) { mut c =>
+            let s = e.server.open_stream(mut c, session, dir)?
+            c.write(s, data) ?? 0
+            s
+        }? ?? fail Error.Closed
+        pump(mut l, mut e)
+        assert e.client_events == [.StreamOpened { session, stream: s, dir }, .StreamReadable { session, stream: s }]
+        let got = std.bytes.Bytes.new()
+        assert read_end(mut l.client, s, mut got) == .Open && got.view_of().eq(data)
+        clear_events(mut e)
+        // More comes with events of its own.
+        let _ = l.server.with(id) { mut c => c.write(s, "more") ?? 0 }
+        pump(mut l, mut e)
+        assert e.client_events == [.StreamReadable { session, stream: s }]
+        clear_events(mut e)
+    }
+}
+
+test "a stream without data has no needless wakeup, and one that ends at once has its own" {
+    let (l, e, session) = session_link(Config {})?
+    defer wipe_link(move l)
+    let quiet = e.client.open_stream(mut l.client, session, .Uni)?
+    let empty = e.client.open_stream(mut l.client, session, .Uni)?
+    l.client.finish(empty)
+    let empty_bidi = e.client.open_stream(mut l.client, session, .Bidi)?
+    l.client.finish(empty_bidi)
+    pump(mut l, mut e)
+    let about: Vec<Event> = []
+    for ev in e.server_events { if ev is .StreamReadable { .. } { about.push(ev.clone()) } }
+    assert about.len() == 2
+    assert about.contains(.StreamReadable { session, stream: empty }) && about.contains(.StreamReadable { session, stream: empty_bidi })
+    assert server_read(mut l, empty)? == ([], .Fin) && server_read(mut l, quiet)? == ([], .Open)
+}
+
+test "large data gets through with writable events" {
+    let (l, e, session) = session_link(Config {})?
+    defer wipe_link(move l)
+    let data = Vec.filled(3_000_000, 0x5au8)
+    let s = e.client.open_stream(mut l.client, session, .Uni)?
+    let sent = l.client.write(s, data)?
+    assert sent < data.len()
+    let got: u64 = 0
+    for _ in 0..500 {
+        clear_events(mut e)
+        pump(mut l, mut e)
+        if e.server_events.contains(.StreamReadable { session, stream: s }) {
+            let (bytes, end) = server_read(mut l, s)?
+            got += bytes.len()
+            if end is .Fin { break }
+        }
+        if e.client_events.contains(.StreamWritable { session, stream: s }) {
+            sent += l.client.write(s, data.view_of()[sent..])?
+            if sent == data.len() { l.client.finish(s) }
+        }
+    }
+    assert got == data.len()
+}
+
+test "resets and stops carry the application's codes" {
+    let (l, e, session) = session_link(Config {})?
+    defer wipe_link(move l)
+    let s = e.client.open_stream(mut l.client, session, .Bidi)?
+    pump(mut l, mut e)
+    clear_events(mut e)
+    e.client.reset_stream(mut l.client, s, 0x1e)?
+    e.client.stop_stream(mut l.client, s, std.u32.MAX)?
+    pump(mut l, mut e)
+    assert e.server_events.contains(.StreamReadable { session, stream: s }) && e.server_events.contains(.StreamWritable { session, stream: s })
+    let (_, end) = server_read(mut l, s)?
+    let .Reset { code } = end else { assert false; return }
+    assert http_error_to_app(code) == .Some(0x1e)
+    let stopped = l.server.with(conn_id(l)?) { mut c =>
+        c.writable(s) catch {
+            bquic.StreamStopped { code } => return http_error_to_app(code)
+            bquic.Closed {} => return .None
+        }
+        .None
+    }
+    assert stopped == .Some(.Some(std.u32.MAX))
+}
+
+test "streams that come before their session wait for it, up to a limit" {
+    let (l, e) = ready_link(Config { max_buffered_streams: 2 })?
+    defer wipe_link(move l)
+    // The client's first request will be stream 0.
+    let early: Vec<bquic.Stream> = []
+    for i in 0..3 {
+        let s = l.client.open_with(.Uni, stream_prefix(.Uni, 0))?
+        l.client.write(s, "early $i")?
+        // There is nothing to refuse about a stream that is here in full.
+        if i < 2 { l.client.finish(s) }
+        early.push(s)
+    }
+    pump(mut l, mut e)
+    assert e.server_events == [] && e.server.pending.len() == 2
+    assert client_stop_code(mut l, early[0]) is .None && client_stop_code(mut l, early[1]) is .None
+    assert client_stop_code(mut l, early[2]) == .Some(WT_BUFFERED_STREAM_REJECTED)
+
+    let session = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    pump(mut l, mut e)
+    assert e.server_events.len() == 1 && e.server_events[0] is .SessionRequest { .. }
+    clear_events(mut e)
+    accept(mut l, mut e, session, .None)?
+    take_events(mut e)
+    assert e.server_events == [
+        .StreamOpened { session, stream: early[0], dir: .Uni }, .StreamReadable { session, stream: early[0] },
+        .StreamOpened { session, stream: early[1], dir: .Uni }, .StreamReadable { session, stream: early[1] },
+    ]
+    assert server_read(mut l, early[1])? == (std.bytes.of_str("early 1"), .Fin)
+}
+
+test "a server's streams can overtake its response" {
+    let (l, e) = ready_link(Config {})?
+    defer wipe_link(move l)
+    let session = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    pump(mut l, mut e)
+    // By hand, since only this end can be made to answer late.
+    let s = l.server.with(conn_id(l)?) { mut c =>
+        let s = c.open_with(.Uni, stream_prefix(.Uni, session.id)) catch { _ => fail Error.Closed }
+        c.write(s, "first") ?? 0
+        s
+    }? ?? fail Error.Closed
+    pump(mut l, mut e)
+    assert e.client_events == []
+    accept(mut l, mut e, session, .None)?
+    pump(mut l, mut e)
+    assert e.client_events.len() == 3 && e.client_events[0] is .SessionReady { .. }
+    assert e.client_events[1] == .StreamOpened { session, stream: s, dir: .Uni } && e.client_events[2] == .StreamReadable { session, stream: s }
+}
+
+test "a session that is refused takes its streams along" {
+    let (l, e) = ready_link(Config {})?
+    defer wipe_link(move l)
+    let session = e.client.connect(mut l.client, "other.test", "/", .Some("https://bad.test"), [])?
+    let early = l.client.open_with(.Bidi, stream_prefix(.Bidi, session.id))?
+    pump(mut l, mut e)
+    let _ = l.server.with(conn_id(l)?) { mut c => e.server.reject(mut c, session, 403, [bquic.h3.Header.new("x-why", "origin")])? }?
+    pump(mut l, mut e)
+    assert client_end(mut l, early) == .Reset { code: WT_BUFFERED_STREAM_REJECTED }
+    let .SessionRejected { session: which, status, headers } = e.client_events[0] else { assert false; return }
+    assert which == session && status == 403 && bquic.h3.joined_header(headers, "x-why") == .Some("origin")
+    assert e.client.h3.active_stream_count() == 0 && e.server.h3.active_stream_count() == 0
+    // Another try may be welcome.
+    let again = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    pump(mut l, mut e)
+    accept(mut l, mut e, again, .None)?
+}
+
+test "datagrams go both ways, and wait for the session" {
+    let (l, e) = ready_link(Config {})?
+    defer wipe_link(move l)
+    let id = conn_id(l)?
+    let session = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    // This one goes with the request.
+    assert l.client.send_message(b"\x00early")?
+    pump(mut l, mut e)
+    let got = std.bytes.Bytes.new()
+    let none = l.server.with(id) { mut c => e.server.read_datagram(mut c, mut got) }
+    assert none == .Some(.None) && !e.server_events.contains(.DatagramsReadable)
+    accept(mut l, mut e, session, .None)?
+    take_events(mut e)
+    assert e.server_events[e.server_events.len() - 1] == .DatagramsReadable
+    let first = l.server.with(id) { mut c => e.server.read_datagram(mut c, mut got) }
+    assert first == .Some(.Some(session)) && got.view_of().eq("early")
+
+    pump(mut l, mut e)
+    clear_events(mut e)
+    assert e.client.max_datagram_payload(l.client, session) is .Some(most) && most > 1000
+    assert e.client.send_datagram(mut l.client, session, "up")? && e.client.send_datagram(mut l.client, session, "")?
+    let _ = l.server.with(id) { mut c => e.server.send_datagram(mut c, session, "down")? }?
+    pump(mut l, mut e)
+    assert e.server_events == [.DatagramsReadable] && e.client_events == [.DatagramsReadable]
+    got.clear()
+    let read = l.server.with(id) { mut c => [e.server.read_datagram(mut c, mut got), e.server.read_datagram(mut c, mut got), e.server.read_datagram(mut c, mut got)] }
+    assert read == .Some([.Some(session), .Some(session), .None]) && got.view_of().eq("up")
+    got.clear()
+    assert e.client.read_datagram(mut l.client, mut got) == .Some(session) && got.view_of().eq("down")
+}
+
+test "draining only asks, and closing takes all streams along" {
+    let (l, e, session) = session_link(Config {})?
+    defer wipe_link(move l)
+    let id = conn_id(l)?
+    let theirs = e.client.open_stream(mut l.client, session, .Bidi)?
+    let kept = e.client.open_stream(mut l.client, session, .Bidi)?
+    e.client.release_stream(kept)
+    let _ = l.server.with(id) { mut c =>
+        e.server.drain_session(mut c, session)?
+        e.server.drain_session(mut c, session)?
+    }?
+    pump(mut l, mut e)
+    assert e.client_events == [.SessionDraining { session }]
+    clear_events(mut e)
+
+    let ours = l.server.with(id) { mut c => e.server.open_stream(mut c, session, .Uni)? }? ?? fail Error.Closed
+    pump(mut l, mut e)
+    clear_events(mut e)
+    let long = std.text.from_utf8(Vec.filled(MAX_CLOSE_MESSAGE_LEN + 1, 'x'))?
+    assert (try close_server(mut l, mut e, session, 1, long)).err() == .Some(.MessageTooLong)
+    close_server(mut l, mut e, session, 77, "bye")?
+    let too_late = l.server.with(id) { mut c => (try e.server.open_stream(mut c, session, .Uni)).err() }
+    assert too_late == .Some(.Some(.UnknownSession))
+    pump(mut l, mut e)
+    // The resets of the streams go ahead of the reason.
+    assert e.client_events[e.client_events.len() - 1] == .SessionClosed { session, code: .Some(77), reason: "bye" }
+    assert e.server_events == []
+    // The client has given up its side of them, and what it reads is what the server said.
+    assert client_end(mut l, kept) == .Reset { code: WT_SESSION_GONE }
+    assert e.client.closing is .None && e.client.h3.active_stream_count() == 0 && e.server.h3.active_stream_count() == 0
+    assert !e.client.owns_stream(theirs) && !e.client.owns_stream(ours) && !l.client.has_stream(theirs) && !l.client.has_stream(ours)
+}
+
+test "a session ends with its CONNECT stream" {
+    // The peer finishes it, resets it, or sends something that isn't a capsule.
+    for (how, ended) in [("finish", End.Fin), ("reset", .Reset { code: bquic.h3.H3_REQUEST_CANCELLED }), ("junk", .Reset { code: bquic.h3.H3_MESSAGE_ERROR })] {
+        let (l, e) = new_link(Config {}, true)?
+        defer wipe_link(move l)
+        pump(mut l, mut e)
+        send_settings(mut l, default_h3_config().settings)?
+        let connect = l.client.open(.Bidi)?
+        l.client.write(connect, connect_frame([])?)?
+        pump(mut l, mut e)
+        let session = SessionId { id: connect.id() }
+        accept(mut l, mut e, session, .None)?
+        let s = l.client.open_with(.Bidi, stream_prefix(.Bidi, session.id))?
+        pump(mut l, mut e)
+        clear_events(mut e)
+        match how {
+            "finish" => l.client.finish(connect)
+            "reset" => l.client.reset(connect, 5)
+            // DATA with a DRAIN that has a value.
+            _ => { l.client.write(connect, b"\x00\x06\x80\x00\x78\xae\x01\x00")? }
+        }
+        pump(mut l, mut e)
+        assert e.server_events == [.SessionClosed { session, code: .None, reason: "" }]
+        assert client_end(mut l, s) == .Reset { code: WT_SESSION_GONE } && client_end(mut l, connect) == ended
+        assert e.server.h3.active_stream_count() == 0 && e.server.closing is .None && !e.server.is_closed()
+    }
+}
+
+test "nothing may follow the capsule that ends a session" {
+    for is_same_frame in [true, false] {
+        let (l, e, session) = session_link(Config {})?
+        defer wipe_link(move l)
+        let data = std.bytes.Bytes.new()
+        encode_close_capsule(1, "", mut data)?
+        let .Some(stream) = e.client.connect else { assert false; return }
+        if is_same_frame { data.push_byte(0) }
+        assert e.client.h3.write_body(mut l.client, stream, data)? == data.len()
+        if !is_same_frame { assert e.client.h3.write_body(mut l.client, stream, "x")? == 1 }
+        pump(mut l, mut e)
+        assert e.server_events == [.SessionClosed { session, code: .Some(1), reason: "" }]
+        assert e.server.h3.active_stream_count() == 0 && e.server.closing is .None
+        // The server's reset, or the end if that was sent first.
+        assert e.client_events.len() == 1 && e.client_events[0] is .SessionClosed { code: .None, .. }
+    }
+}
+
+test "a client can give up before there is an answer" {
+    // With the end of the stream, or by closing.
+    let (l, e) = ready_link(Config {})?
+    defer wipe_link(move l)
+    let session = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    pump(mut l, mut e)
+    let .Some(stream) = e.client.connect else { assert false; return }
+    e.client.h3.finish(mut l.client, stream)?
+    pump(mut l, mut e)
+    assert e.server_events.len() == 2 && e.server_events[1] == .SessionClosed { session, code: .None, reason: "" }
+    assert (try accept(mut l, mut e, session, .None)).err() == .Some(.UnknownSession)
+    assert e.client_events == [.SessionClosed { session, code: .None, reason: "" }]
+    assert e.server.h3.active_stream_count() == 0 && e.client.h3.active_stream_count() == 0
+    clear_events(mut e)
+
+    let session = e.client.connect(mut l.client, "other.test", "/", .None, [])?
+    pump(mut l, mut e)
+    e.client.close_session(mut l.client, session, 0, "")?
+    pump(mut l, mut e)
+    assert e.server_events.len() == 2 && e.server_events[1] == .SessionClosed { session, code: .None, reason: "" } && e.client_events == []
+    assert e.server.h3.active_stream_count() == 0 && e.client.h3.active_stream_count() == 0
+}
+
+test "a request that overtakes the client's SETTINGS waits for them" {
+    for is_supported in [true, false] {
+        let (l, e) = new_link(Config {}, true)?
+        defer wipe_link(move l)
+        pump(mut l, mut e)
+        let connect = l.client.open(.Bidi)?
+        l.client.write(connect, connect_frame([])?)?
+        // A capsule too, whose event is long gone when the SETTINGS come.
+        l.client.write(connect, b"\x00\x05\x80\x00\x78\xae\x00")?
+        let early = l.client.open_with(.Uni, stream_prefix(.Uni, connect.id()))?
+        pump(mut l, mut e)
+        assert e.server_events == []
+        let settings = default_h3_config().settings
+        // As of a client, which needn't take Extended CONNECT itself.
+        settings.enable_connect_protocol = false
+        if !is_supported { settings.extra = [] }
+        send_settings(mut l, settings)?
+        pump(mut l, mut e)
+        assert e.server_events[0] == .PeerReady { supported: is_supported }
+        let session = SessionId { id: connect.id() }
+        if is_supported {
+            assert e.server_events.len() == 3 && e.server_events[1] is .SessionRequest { path, .. } && path == "/raw"
+            assert e.server_events[2] == .SessionDraining { session }
+        } else {
+            assert e.server_events.len() == 1 && client_stop_code(mut l, early) == .Some(WT_BUFFERED_STREAM_REJECTED)
+            // The status, and the end.
+            assert client_end(mut l, connect) is .Fin
+            assert (try accept(mut l, mut e, session, .None)).err() == .Some(.UnknownSession)
+        }
+    }
+}
+
+test "a client doesn't ask a server that has no WebTransport" {
+    let (l, e) = new_link(Config {}, false)?
+    defer wipe_link(move l)
+    // Another HTTP/3 server.
+    let plain = bquic.h3.Session.server(bquic.h3.Config { settings: bquic.h3.Settings { h3_datagram: true, enable_connect_protocol: true } }, SERVER_KEY)?
+    e.server.h3 = move plain
+    pump(mut l, mut e)
+    assert e.client_events == [.PeerReady { supported: false }]
+    assert (try e.client.connect(mut l.client, "other.test", "/", .None, [])).err() == .Some(.Unsupported)
+}
+
+test "requests for anything else are answered with 404, and leave nothing" {
+    let (l, e) = ready_link(Config {})?
+    defer wipe_link(move l)
+    let s = e.client.h3.send_request(mut l.client, [
+        bquic.h3.Header.new(":method", "GET"), bquic.h3.Header.new(":scheme", "https"),
+        bquic.h3.Header.new(":authority", "other.test"), bquic.h3.Header.new(":path", "/"),
+    ], true)?
+    e.is_raw = true
+    pump(mut l, mut e)
+    let got = std.bytes.Bytes.new()
+    assert read_end(mut l.client, s, mut got) == .Fin
+    let at: u64 = 0
+    assert bquic.h3.decode_frame_header(got, mut at) is .Some(_)
+    let fields = bquic.h3.decode_field_section(got.view_of()[at..], bquic.h3.FieldLimits {})?
+    assert fields == [bquic.h3.Header.new(":status", "404")]
+    assert e.server_events == [] && e.server.h3.active_stream_count() == 0
+}
+
+test "a stream for an ID that no session can have ends the connection" {
+    let (l, e, _) = session_link(Config {})?
+    defer wipe_link(move l)
+    let _ = l.client.open_with(.Uni, stream_prefix(.Uni, 3))?
+    pump(mut l, mut e)
+    assert e.server.is_closed()
+    let closed: Vec<Event> = []
+    for ev in e.client_events { if ev is .Closed { .. } { closed.push(ev.clone()) } }
+    assert closed.len() == 1 && closed[0] is .Closed { code, .. } && code == .Some(bquic.h3.H3_ID_ERROR)
+}
+
+test "many short streams leave nothing behind" {
+    let (l, e, session) = session_link(Config {})?
+    defer wipe_link(move l)
+    for i in 0..1000 {
+        let s = e.client.open_stream(mut l.client, session, .Uni)?
+        l.client.write(s, "x")?
+        l.client.finish(s)
+        if i % 10 == 9 {
+            pump(mut l, mut e)
+            for ev in e.server_events.clone() { if ev is .StreamReadable { stream, .. } { assert server_read(mut l, stream)? == (std.bytes.of_str("x"), .Fin) } }
+            clear_events(mut e)
+        }
+    }
+    assert e.client.streams.len() <= MIN_PRUNE && e.server.streams.len() <= MIN_PRUNE
+}
+
+/// Something that an application may do at any time.
+priv fn act(mut w: Transport, mut c: bquic.Connection, session: SessionId, choice: u64) {
+    let ignored = std.bytes.Bytes.new()
+    match choice {
+        0 | 1 | 2 => w.accept(mut c, session, .None, []) ?? ()
+        3 => w.drain_session(mut c, session) ?? ()
+        4 => w.close_session(mut c, session, 1, "x") ?? ()
+        _ => { let _ = w.read_datagram(mut c, mut ignored) }
+    }
+}
+
+test "no input of a peer's traps" {
+    verify.property(.{ seed: 5, trials: 150, name: "wt_peer_input" }) { mut t =>
+        let done: Option<bool> = try {
+            let (l, e) = new_link(Config { max_buffered_streams: 2 }, true)?
+            defer wipe_link(move l)
+            pump(mut l, mut e)
+            if t.pick(4) > 0 { send_settings(mut l, default_h3_config().settings)? }
+            let connect = l.client.open(.Bidi)?
+            l.client.write(connect, connect_frame([bquic.h3.Header.new("wt-available-protocols", ["\"a\"", "\"", "1", ""][t.pick(4)])])?)?
+            for _ in 0..t.pick(8) {
+                let s = connect
+                let data = std.bytes.Bytes.new()
+                if t.bool() {
+                    // DATA on the CONNECT stream, with capsules that may be broken.
+                    let body = std.bytes.Bytes.new()
+                    push_varint(mut body, [CAPSULE_CLOSE_WEBTRANSPORT_SESSION, CAPSULE_DRAIN_WEBTRANSPORT_SESSION, 9][t.pick(3)])
+                    for _ in 0..t.pick(12) { body.push_byte(t.pick(256).to_u8()) }
+                    push_varint(mut data, 0)
+                    push_varint(mut data, body.len())
+                    data.push_bytes(body)
+                } else {
+                    let dir: bquic.Dir = if t.bool() { .Uni } else { .Bidi }
+                    s = l.client.open_with(dir, stream_prefix(dir, if t.pick(8) == 0 { t.pick(9) } else { 4 * t.pick(3) })) catch { bquic.StreamLimit {} | bquic.Closed {} => break }
+                    for _ in 0..t.pick(12) { data.push_byte(t.pick(256).to_u8()) }
+                }
+                l.client.write(s, data) ?? 0
+                if t.pick(4) == 0 { l.client.finish(s) }
+                if t.pick(6) == 0 { l.client.reset(s, t.pick(100)) }
+                let _ = l.client.send_message([t.pick(256).to_u8(), t.pick(256).to_u8()]) ?? false
+                if t.bool() { pump(mut l, mut e) }
+                let session = SessionId { id: connect.id() }
+                let choice = t.pick(8)
+                let _ = l.server.with(conn_id(l)?) { mut c => act(mut e.server, mut c, session, choice) }
+            }
+            pump(mut l, mut e)
+            e.server.pending.len() <= 2 && e.server.h3.active_stream_count() <= 2
+        }
+        done == .Some(true)
+    }
+}

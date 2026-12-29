@@ -1,0 +1,144 @@
+/// The capsules that a session's CONNECT stream carries (RFC 9297 section 3.2, draft-ietf-webtrans-http3-13 section 6).
+namespace bquic.wt
+
+/// Ends a session, with a code and a message (draft-ietf-webtrans-http3-13 section 6).
+pub const CAPSULE_CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843
+/// Asks the peer to end the session soon (draft-ietf-webtrans-http3-13 section 4.6).
+pub const CAPSULE_DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae
+/// The longest message that can go with the end of a session, in bytes (draft-ietf-webtrans-http3-13 section 6).
+pub const MAX_CLOSE_MESSAGE_LEN: u64 = 1024
+
+/// The application's code in front of the message.
+priv const CLOSE_CODE_LEN: u64 = 4
+
+/// A capsule that means something to a session.
+@derive(Eq, Show)
+pub enum Capsule {
+    CloseSession { code: u32, message: str }
+    DrainSession
+}
+
+/// What is wrong with a capsule. The CONNECT stream is then malformed (RFC 9297 section 3.3).
+@derive(Copy, Eq, Show)
+pub enum CapsuleError {
+    /// The stream ended inside a capsule.
+    Truncated
+    /// A length that this type can't have.
+    InvalidLength
+    InvalidUtf8
+    /// Over `MAX_CLOSE_MESSAGE_LEN`.
+    MessageTooLong
+}
+
+/// Where a `CapsuleReader` is.
+@derive(Copy, Eq, Show)
+priv enum CapsulePart {
+    Type
+    Length { kind: u64 }
+    /// The value of a CLOSE_WEBTRANSPORT_SESSION, of which this much is missing.
+    Close { left: u64 }
+    /// The value of a capsule that we don't know, which must be ignored (RFC 9297 section 3.2).
+    Skip { left: u64 }
+}
+
+/// Reads capsules from a stream in pieces of any size. It holds at most the value of one CLOSE_WEBTRANSPORT_SESSION,
+/// 1028 bytes.
+pub struct CapsuleReader {
+    priv part: CapsulePart = .Type
+    /// The start of a varint, or of the value.
+    priv held: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Reads on in `data` from `at`, and moves that past what it took. Returns at the end of each capsule that isn't
+/// ignored, and `.None` once it has everything (RFC 9297 section 3.2). After a failure the reader is of no more use.
+pub fn CapsuleReader.next(mut r: CapsuleReader, data: [u8], mut at: u64) -> Option<Capsule> needs {} fails { CapsuleError } {
+    loop {
+        match r.part {
+            .Type => {
+                let .Some(kind) = take_varint(mut r.held, data, mut at) else { return .None }
+                r.part = .Length { kind }
+            }
+            .Length { kind } => {
+                let .Some(len) = take_varint(mut r.held, data, mut at) else { return .None }
+                r.part = .Type
+                if kind == CAPSULE_DRAIN_WEBTRANSPORT_SESSION {
+                    if len != 0 { fail .InvalidLength }
+                    return .Some(.DrainSession)
+                }
+                if kind == CAPSULE_CLOSE_WEBTRANSPORT_SESSION {
+                    if len < CLOSE_CODE_LEN { fail .InvalidLength }
+                    if len > CLOSE_CODE_LEN + MAX_CLOSE_MESSAGE_LEN { fail .MessageTooLong }
+                    r.part = .Close { left: len }
+                } else if len > 0 {
+                    r.part = .Skip { left: len }
+                }
+            }
+            .Close { left } => {
+                let taken = std.num.min<u64>(left, data.len().saturating_sub(at))
+                r.held.push_bytes(data[at..at + taken])
+                at += taken
+                r.part = .Close { left: left - taken }
+                if taken < left { return .None }
+                let capsule = decode_close(r.held)?
+                r.held.clear()
+                r.part = .Type
+                return .Some(move capsule)
+            }
+            .Skip { left } => {
+                let taken = std.num.min<u64>(left, data.len().saturating_sub(at))
+                at += taken
+                if taken < left {
+                    r.part = .Skip { left: left - taken }
+                    return .None
+                }
+                r.part = .Type
+            }
+        }
+    }
+}
+
+/// Fails if the stream can't end here, because it is inside a capsule (RFC 9297 section 3.3).
+pub fn CapsuleReader.finish(r: CapsuleReader) needs {} fails { CapsuleError } {
+    if !(r.part is .Type) || !r.held.is_empty() { fail .Truncated }
+}
+
+/// A varint (RFC 9000 section 16) that may come in pieces. `.None` if there is more to come.
+priv fn take_varint(mut held: std.bytes.Bytes, data: [u8], mut at: u64) -> Option<u64> needs {} {
+    while at < data.len() {
+        held.push_byte(data[at])
+        at += 1
+        if bquic.decode_varint(held) is .Some(v) {
+            held.clear()
+            return .Some(v.value)
+        }
+    }
+    .None
+}
+
+/// The value of a CLOSE_WEBTRANSPORT_SESSION (draft-ietf-webtrans-http3-13 section 6).
+priv fn decode_close(value: [u8]) -> Capsule needs {} fails { CapsuleError } {
+    if value.len() < CLOSE_CODE_LEN { fail .InvalidLength }
+    let code: u32 = 0
+    for b in value[..CLOSE_CODE_LEN] { code = (code << 8) | b.to_u32() }
+    let message = std.text.from_utf8_slice(value[CLOSE_CODE_LEN..]) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    .CloseSession { code, message }
+}
+
+/// Adds a CLOSE_WEBTRANSPORT_SESSION to `out` (draft-ietf-webtrans-http3-13 section 6). Fails with `MessageTooLong`, and
+/// adds nothing, if `message` has over `MAX_CLOSE_MESSAGE_LEN` bytes.
+pub fn encode_close_capsule(code: u32, message: str, mut out: std.bytes.Bytes) needs {} fails { CapsuleError } {
+    if message.len() > MAX_CLOSE_MESSAGE_LEN { fail .MessageTooLong }
+    push_varint(mut out, CAPSULE_CLOSE_WEBTRANSPORT_SESSION)
+    push_varint(mut out, CLOSE_CODE_LEN + message.len())
+    out.push_u32_be(code)
+    out.push_str(message)
+}
+
+/// Adds a DRAIN_WEBTRANSPORT_SESSION to `out` (draft-ietf-webtrans-http3-13 section 4.6).
+pub fn encode_drain_capsule(mut out: std.bytes.Bytes) needs {} {
+    push_varint(mut out, CAPSULE_DRAIN_WEBTRANSPORT_SESSION)
+    push_varint(mut out, 0)
+}
+
+/// Adds a number of ours, or a stream's ID, none of which is over `bquic.MAX_VARINT`.
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) needs {} { bquic.encode_varint(value, mut out) ?? () }

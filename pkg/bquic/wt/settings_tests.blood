@@ -1,0 +1,46 @@
+/// The settings and error codes.
+namespace bquic.wt
+
+test "the application's codes map to HTTP/3's as the draft says, and back" {
+    // The last before a reserved code, and the first after it.
+    for (app, http) in [
+        (0u32, WT_APPLICATION_ERROR_FIRST), (0x1d, 0x52e4a40fa8f8), (0x1e, 0x52e4a40fa8fa), (0x1f, 0x52e4a40fa8fb),
+        (std.u32.MAX, WT_APPLICATION_ERROR_LAST),
+    ] {
+        assert app_error_to_http(app) == http && http_error_to_app(http) == .Some(app)
+    }
+    // The reserved code in between, and those outside.
+    for http in [0x52e4a40fa8f9u64, WT_APPLICATION_ERROR_FIRST - 1, WT_APPLICATION_ERROR_LAST + 1, 0, WT_SESSION_GONE, std.u64.MAX] {
+        assert http_error_to_app(http) is .None
+    }
+}
+
+test "every code comes back, no two are the same, and none is one that HTTP/3 reserves" {
+    verify.property(.{ seed: 7, trials: 5000, name: "wt_error_codes" }) { mut t =>
+        let app = ((t.pick(1 << 16) << 16) | t.pick(1 << 16)).to_u32()
+        let http = app_error_to_http(app)
+        let is_next_higher = app == std.u32.MAX || app_error_to_http(app + 1) > http
+        (http - 0x21) % 0x1f != 0 && http_error_to_app(http) == .Some(app) && is_next_higher
+    }
+}
+
+test "a peer needs datagrams and any draft's setting, and a server Extended CONNECT too" {
+    let ours = default_h3_config().settings
+    assert peer_supports_webtransport(ours, .Server) && peer_supports_webtransport(ours, .Client)
+    for id in SESSION_SETTINGS {
+        assert ours.get_extra(id) == .Some(1)
+        let s = bquic.h3.Settings { h3_datagram: true, enable_connect_protocol: true }
+        assert !peer_supports_webtransport(s, .Server)
+        s.set_extra(id, 0)
+        assert !peer_supports_webtransport(s, .Server)
+        s.set_extra(id, 3)
+        assert peer_supports_webtransport(s, .Server)
+        s.enable_connect_protocol = false
+        assert !peer_supports_webtransport(s, .Server) && peer_supports_webtransport(s, .Client)
+        s.h3_datagram = false
+        assert !peer_supports_webtransport(s, .Client)
+    }
+    // What the application set stays.
+    let config = h3_config(bquic.h3.Config { max_headers: 9, settings: bquic.h3.Settings { extra: [bquic.h3.Setting { id: 0x21, value: 5 }] } })
+    assert config.max_headers == 9 && config.settings.get_extra(0x21) == .Some(5) && config.allow_webtransport
+}
