@@ -38,6 +38,8 @@ priv enum StreamTxPhase {
     ExpectHeaders
     /// Request or final response headers have been queued; DATA or trailers may follow.
     Body
+    /// Final response forbids body and trailers (HEAD, 204, 304); only `finish` is allowed.
+    NoContent
     /// Trailers queued or `finish` called; no more outgoing frames allowed.
     Finished
 }
@@ -52,10 +54,19 @@ priv struct HttpStream {
     priv rx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     priv rx_content_length: Option<u64> = .None
     priv rx_body_bytes: u64 = 0
+    priv rx_reset: Option<u64> = .None
     priv body_readable_emitted: bool = false
     priv fin_delivered: bool = false
+    /// True once the request is established (immediately after `send_request` on client; after `Event.Request` on server).
+    priv request_established: bool = false
     priv is_head: bool = false
     priv is_connect: bool = false
+    /// True once a CONNECT (plain or Extended) succeeds with a 2xx response (RFC 9114 section 4.4).
+    priv is_tunnel: bool = false
+    /// Whether trailing HEADERS frames are permitted on the receive side (false for tunnels, HEAD, 204, 304).
+    priv allow_rx_trailers: bool = true
+    /// Latest PRIORITY_UPDATE received while this stream slot was active (RFC 9218 section 7.1).
+    priv explicit_priority: Option<Priority> = .None
 
     priv tx_phase: StreamTxPhase = .ExpectHeaders
     /// Bounded buffer holding unwritten tail of HEADERS frames or at most 2 bytes of a tight 3-byte DATA frame.
@@ -101,7 +112,7 @@ priv fn insert_http_stream(mut s: Session, move st: HttpStream) -> u64 needs {} 
     slot
 }
 
-/// Marks a stream slot inactive, frees its buffers, and returns it to the free list.
+/// Marks a stream slot inactive, frees its buffers, retires client-bidi IDs on server, and returns it to the free list.
 priv fn remove_http_stream(mut s: Session, slot: u64) needs {} {
     if !s.stream_slots[slot].active { return }
     let id = s.stream_slots[slot].stream.id()
@@ -111,6 +122,30 @@ priv fn remove_http_stream(mut s: Session, slot: u64) needs {} {
     s.stream_slots[slot].tx_pos = 0
     let _ = s.stream_map.remove(id)
     s.stream_free.push(slot)
+    retire_client_bidi(mut s, id)
+}
+
+/// Handles a peer `RESET_STREAM` on an active HTTP/3 stream.
+/// A peer reset only closes the receive half: if the stream has been established (`request_established`), keep the slot
+/// alive while the send half is still open so the application can still respond, finish, or cancel. If the server has
+/// not yet delivered `Event.Request`, reset our local send half and drop the slot immediately so QUIC does not leak it.
+priv fn handle_peer_rx_reset(mut s: Session, mut c: bquic.Connection, slot: u64, code: u64) needs {} {
+    if !s.stream_slots[slot].active { return }
+    let stream = s.stream_slots[slot].stream
+    if s.role is .Server && !s.stream_slots[slot].request_established {
+        c.reset(stream, H3_REQUEST_CANCELLED)
+        remove_http_stream(mut s, slot)
+        return
+    }
+    if s.stream_slots[slot].rx_reset is .None {
+        s.stream_slots[slot].rx_phase = .Done
+        s.stream_slots[slot].rx_buf.clear()
+        s.stream_slots[slot].rx_reset = .Some(code)
+        s.stream_slots[slot].fin_delivered = true
+        s.stream_slots[slot].body_readable_emitted = false
+        s.events.push_back(.StreamReset { stream, code })
+    }
+    maybe_remove_stream(mut s, slot)
 }
 
 /// Frees the stream slot once both receive (with FIN delivered) and send halves are complete.
@@ -155,8 +190,7 @@ priv fn handle_http_readable(mut s: Session, mut c: bquic.Connection, slot: u64)
             // Zero-byte probe detects peer RESET_STREAM without consuming body bytes.
             let _ = c.read(stream, mut s.scratch, 0) catch {
                 bquic.StreamReset { code } => {
-                    remove_http_stream(mut s, slot)
-                    s.events.push_back(.StreamReset { stream, code })
+                    handle_peer_rx_reset(mut s, mut c, slot, code)
                     return
                 }
                 bquic.Closed {} => return
@@ -203,8 +237,7 @@ priv fn advance_http_rx_step(mut s: Session, mut c: bquic.Connection, slot: u64,
             let r = reader
             let step = read_frame_header(mut r, mut c, stream, mut s.scratch) catch {
                 bquic.StreamReset { code } => {
-                    remove_http_stream(mut s, slot)
-                    s.events.push_back(.StreamReset { stream, code })
+                    handle_peer_rx_reset(mut s, mut c, slot, code)
                     return .Reset { code }
                 }
                 bquic.Closed {} => return .Closed
@@ -227,8 +260,7 @@ priv fn advance_http_rx_step(mut s: Session, mut c: bquic.Connection, slot: u64,
             if left > 0 {
                 let rd = c.read(stream, mut s.stream_slots[slot].rx_buf, left) catch {
                     bquic.StreamReset { code } => {
-                        remove_http_stream(mut s, slot)
-                        s.events.push_back(.StreamReset { stream, code })
+                        handle_peer_rx_reset(mut s, mut c, slot, code)
                         return .Reset { code }
                     }
                     bquic.Closed {} => return .Closed
@@ -253,8 +285,7 @@ priv fn advance_http_rx_step(mut s: Session, mut c: bquic.Connection, slot: u64,
                 let want = std.num.min<u64>(left, DRAIN_CHUNK)
                 let rd = c.read(stream, mut s.scratch, want) catch {
                     bquic.StreamReset { code } => {
-                        remove_http_stream(mut s, slot)
-                        s.events.push_back(.StreamReset { stream, code })
+                        handle_peer_rx_reset(mut s, mut c, slot, code)
                         return .Reset { code }
                     }
                     bquic.Closed {} => return .Closed
@@ -286,6 +317,12 @@ priv fn advance_http_rx_step(mut s: Session, mut c: bquic.Connection, slot: u64,
 priv fn handle_stream_eof(mut s: Session, mut c: bquic.Connection, slot: u64) -> RxStepOutcome needs {} {
     if !s.stream_slots[slot].active { return .Closed }
     if s.stream_slots[slot].rx_phase is .ExpectHeaders {
+        if s.role is .Server && s.local_goaway_id is .Some(cutoff) && s.stream_slots[slot].stream.id() >= cutoff {
+            let stream = s.stream_slots[slot].stream
+            c.abandon(stream, H3_REQUEST_REJECTED)
+            remove_http_stream(mut s, slot)
+            return .Error { code: H3_REQUEST_REJECTED }
+        }
         let code = if s.role is .Server { H3_REQUEST_INCOMPLETE } else { H3_MESSAGE_ERROR }
         fail_http_stream(mut s, mut c, slot, code)
         return .Error { code }
@@ -301,6 +338,14 @@ priv fn handle_stream_eof(mut s: Session, mut c: bquic.Connection, slot: u64) ->
 /// Validates a request/response stream frame header (RFC 9114 section 4.1, 7.2) and updates `rx_frame`.
 priv fn begin_http_frame(mut s: Session, mut c: bquic.Connection, slot: u64, fh: FrameHeader) -> RxStepOutcome needs {} {
     if !s.stream_slots[slot].active { return .Closed }
+    if s.role is .Server && s.stream_slots[slot].rx_phase is .ExpectHeaders {
+        if s.local_goaway_id is .Some(cutoff) && s.stream_slots[slot].stream.id() >= cutoff {
+            let stream = s.stream_slots[slot].stream
+            c.abandon(stream, H3_REQUEST_REJECTED)
+            remove_http_stream(mut s, slot)
+            return .Error { code: H3_REQUEST_REJECTED }
+        }
+    }
     // Control-only and reserved HTTP/2 frames are forbidden on request streams.
     let forbidden = fh.kind is FRAME_SETTINGS | FRAME_GOAWAY | FRAME_MAX_PUSH_ID | FRAME_CANCEL_PUSH
         | FRAME_PRIORITY_UPDATE_REQUEST | FRAME_PRIORITY_UPDATE_PUSH | FRAME_WEBTRANSPORT_BIDI
@@ -340,6 +385,16 @@ priv fn begin_http_frame(mut s: Session, mut c: bquic.Connection, slot: u64, fh:
         if s.stream_slots[slot].rx_phase is .AfterTrailers {
             close_error(mut s, mut c, H3_FRAME_UNEXPECTED, "HEADERS after trailers")
             return .Error { code: H3_FRAME_UNEXPECTED }
+        }
+        if s.stream_slots[slot].rx_phase is .Body {
+            if s.stream_slots[slot].is_tunnel {
+                close_error(mut s, mut c, H3_FRAME_UNEXPECTED, "HEADERS on established CONNECT tunnel")
+                return .Error { code: H3_FRAME_UNEXPECTED }
+            }
+            if !s.stream_slots[slot].allow_rx_trailers {
+                fail_http_stream(mut s, mut c, slot, H3_MESSAGE_ERROR)
+                return .Error { code: H3_MESSAGE_ERROR }
+            }
         }
         // Cap buffered HEADERS payload before reading bytes from QUIC.
         let max_wire = std.num.max<u64>(s.config.max_field_section_size, 2)
@@ -387,14 +442,23 @@ priv fn finish_http_headers(mut s: Session, mut c: bquic.Connection, slot: u64, 
         return .Continue
     }
     if s.role is .Server {
+        // Recheck GOAWAY cutoff in case `send_goaway` was called while initial HEADERS was fragmented (RFC 9114 section 5.2).
+        if s.local_goaway_id is .Some(cutoff) && stream.id() >= cutoff {
+            c.abandon(stream, H3_REQUEST_REJECTED)
+            remove_http_stream(mut s, slot)
+            return .Error { code: H3_REQUEST_REJECTED }
+        }
         let head = validate_request(headers, s.config.settings.enable_connect_protocol) catch {
             err => {
                 fail_http_stream(mut s, mut c, slot, err.code())
                 return .Error { code: err.code() }
             }
         }
-        // Apply RFC 9218 priority: pre-stream PRIORITY_UPDATE takes precedence over request Priority header.
-        let prio = if s.pending_priorities.remove(stream.id()) is .Some(p) {
+        // Apply RFC 9218 priority: latest active PRIORITY_UPDATE > pre-stream PRIORITY_UPDATE > request Priority header > default.
+        let pending_prio = s.pending_priorities.remove(stream.id())
+        let prio = if s.stream_slots[slot].explicit_priority is .Some(p) {
+            p
+        } else if pending_prio is .Some(p) {
             p
         } else if joined_header(headers, "priority") is .Some(val) {
             Priority.parse(val) ?? Priority {}
@@ -403,17 +467,23 @@ priv fn finish_http_headers(mut s: Session, mut c: bquic.Connection, slot: u64, 
         }
         c.set_priority(stream, prio.to_quic_priority(stream.id() / 4))
 
+        s.stream_slots[slot].is_head = head.method == "HEAD"
+        s.stream_slots[slot].is_connect = head.method == "CONNECT"
         s.stream_slots[slot].rx_content_length = head.content_length
-        s.stream_slots[slot].rx_phase = .Body
-        // Zero-byte probe detects immediate FIN (e.g., GET with no body).
+        // Zero-byte probe detects immediate FIN (e.g., GET with no body) or peer RESET_STREAM before delivery.
         let rd = c.read(stream, mut s.scratch, 0) catch {
             bquic.StreamReset { code } => {
-                remove_http_stream(mut s, slot)
-                s.events.push_back(.StreamReset { stream, code })
+                handle_peer_rx_reset(mut s, mut c, slot, code)
                 return .Reset { code }
             }
             bquic.Closed {} => return .Closed
         }
+        let sid = stream.id()
+        if s.highest_delivered_request_id is .None || (s.highest_delivered_request_id is .Some(hi) && sid > hi) {
+            s.highest_delivered_request_id = .Some(sid)
+        }
+        s.stream_slots[slot].request_established = true
+        s.stream_slots[slot].rx_phase = .Body
         if rd.fin {
             if head.content_length is .Some(expected) && expected != 0 {
                 fail_http_stream(mut s, mut c, slot, H3_MESSAGE_ERROR)
@@ -436,8 +506,7 @@ priv fn finish_http_headers(mut s: Session, mut c: bquic.Connection, slot: u64, 
     }
     let rd = c.read(stream, mut s.scratch, 0) catch {
         bquic.StreamReset { code } => {
-            remove_http_stream(mut s, slot)
-            s.events.push_back(.StreamReset { stream, code })
+            handle_peer_rx_reset(mut s, mut c, slot, code)
             return .Reset { code }
         }
         bquic.Closed {} => return .Closed
@@ -451,13 +520,21 @@ priv fn finish_http_headers(mut s: Session, mut c: bquic.Connection, slot: u64, 
         s.events.push_back(.Informational { stream, head, headers })
         return .Continue
     }
-    // RFC 9110 section 8.6: HEAD, 204, 304 carry 0 body bytes regardless of Content-Length; 2xx CONNECT is a tunnel.
-    let expected_cl: Option<u64> = if s.stream_slots[slot].is_head || head.status == 204 || head.status == 304 {
-        .Some(0)
-    } else if s.stream_slots[slot].is_connect && head.status >= 200 && head.status < 300 {
+    // RFC 9110 section 9.3.6 & RFC 9114 section 4.4: check 2xx CONNECT tunnel BEFORE 204/304 no-content rules.
+    let is_connect_tunnel = s.stream_slots[slot].is_connect && head.status >= 200 && head.status < 300
+    let is_no_content = !is_connect_tunnel && (s.stream_slots[slot].is_head || head.status == 204 || head.status == 304)
+    let expected_cl: Option<u64> = if is_connect_tunnel {
         .None
+    } else if is_no_content {
+        .Some(0)
     } else {
         head.content_length
+    }
+    if is_connect_tunnel {
+        s.stream_slots[slot].is_tunnel = true
+        s.stream_slots[slot].allow_rx_trailers = false
+    } else if is_no_content {
+        s.stream_slots[slot].allow_rx_trailers = false
     }
     s.stream_slots[slot].rx_content_length = expected_cl
     s.stream_slots[slot].rx_phase = .Body
@@ -484,6 +561,9 @@ pub fn Session.read_body(mut h: Session, mut c: bquic.Connection, s: bquic.Strea
     let .Some(slot) = h.stream_map.get_cloned(s.id()) else {
         if h.closed { fail .Closed } else { fail .UnknownStream }
     }
+    if h.stream_slots[slot].rx_reset is .Some(code) {
+        fail .StreamReset { code }
+    }
     if h.stream_slots[slot].rx_phase is .Done {
         h.stream_slots[slot].fin_delivered = true
         maybe_remove_stream(mut h, slot)
@@ -498,13 +578,16 @@ pub fn Session.read_body(mut h: Session, mut c: bquic.Connection, s: bquic.Strea
         if !h.stream_slots[slot].active { fail .UnknownStream }
         if h.stream_slots[slot].rx_frame is .Data { remaining } && remaining > 0 {
             if total >= max {
+                if max > 0 && !h.stream_slots[slot].body_readable_emitted {
+                    h.stream_slots[slot].body_readable_emitted = true
+                    h.events.push_back(.BodyReadable { stream: s })
+                }
                 return bquic.Read { len: total, fin: false }
             }
             let want = std.num.min<u64>(remaining, max - total)
             let rd = c.read(s, mut out, want) catch {
                 bquic.StreamReset { code } => {
-                    remove_http_stream(mut h, slot)
-                    h.events.push_back(.StreamReset { stream: s, code })
+                    handle_peer_rx_reset(mut h, mut c, slot, code)
                     fail .StreamReset { code }
                 }
                 bquic.Closed {} => fail .Closed
@@ -600,9 +683,10 @@ priv fn handle_http_writable(mut s: Session, mut c: bquic.Connection, slot: u64)
     if s.stream_slots[slot].tx_pos < s.stream_slots[slot].tx_buf.len() {
         if !(flush_stream_tx(mut s, mut c, slot) is .Drained) { return }
     }
-    if !s.stream_slots[slot].active || s.stream_slots[slot].tx_done || !(s.stream_slots[slot].tx_phase is .Body) {
+    if !s.stream_slots[slot].active || s.stream_slots[slot].tx_done {
         return
     }
+    // Always probe `c.writable` in every unfinished send phase to catch peer STOP_SENDING.
     let room = c.writable(stream) catch {
         bquic.StreamStopped { code } => {
             mark_stream_stopped(mut s, slot, code)
@@ -610,8 +694,17 @@ priv fn handle_http_writable(mut s: Session, mut c: bquic.Connection, slot: u64)
         }
         bquic.Closed {} => return
     }
-    if room > 0 {
+    if room > 0 && s.stream_slots[slot].tx_phase is .Body {
         s.events.push_back(.BodyWritable { stream })
+    }
+}
+
+/// Enforces the peer's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` before sending a field section (RFC 9114 section 4.2.2).
+priv fn check_peer_field_section_size(h: Session, headers: Vec<Header>) needs {} fails { SessionError } {
+    if h.peer_settings is .Some(ps) {
+        if field_section_size(headers) > ps.max_field_section_size {
+            fail .FieldSectionTooLarge { limit: ps.max_field_section_size }
+        }
     }
 }
 
@@ -627,26 +720,28 @@ pub fn Session.send_request(mut h: Session, mut c: bquic.Connection, headers: Ve
     needs {} fails { SessionError } {
     if !(h.role is .Client) { fail .WrongRole }
     if h.closed { fail .Closed }
-    if h.peer_goaway_id is .Some(goaway) && h.next_request_id >= goaway { fail .Goaway }
+    // RFC 9114 section 5.2: upon receipt of GOAWAY, a client MUST NOT initiate new requests on the connection.
+    if h.peer_goaway_id is .Some(_) { fail .Goaway }
     let allow_ext = h.peer_settings is .Some(ps) && ps.enable_connect_protocol
     let head = validate_request(headers, allow_ext) catch { error => fail .InvalidHeaders { error } }
+    check_peer_field_section_size(h, headers)?
     let frame = std.bytes.Bytes.new()
     encode_headers_frame(headers, mut frame)?
 
-    h.start(mut c)
+    match ensure_control(mut h, mut c) {
+        .Closed => fail .Closed
+        .Protocol { code } => fail .Protocol { code }
+        .Ok | .Blocked => {}
+    }
     let stream = c.open(.Bidi) catch {
         bquic.StreamLimit {} => fail .StreamLimit
         bquic.Closed {} => fail .Closed
-    }
-    h.next_request_id = stream.id() + 4
-    if h.peer_goaway_id is .Some(goaway) && stream.id() >= goaway {
-        c.abandon(stream, H3_REQUEST_CANCELLED)
-        fail .Goaway
     }
 
     let st = HttpStream {
         stream,
         rx_phase: .ExpectHeaders,
+        request_established: true,
         is_head: head.method == "HEAD",
         is_connect: head.method == "CONNECT",
         tx_phase: if fin { .Finished } else { .Body },
@@ -668,6 +763,7 @@ pub fn Session.send_response(mut h: Session, mut c: bquic.Connection, s: bquic.S
     if !(h.stream_slots[slot].tx_phase is .ExpectHeaders) || h.stream_slots[slot].tx_done { fail .InvalidState }
     let head = validate_response(headers) catch { error => fail .InvalidHeaders { error } }
     if head.is_interim() && fin { fail .InvalidState }
+    check_peer_field_section_size(h, headers)?
 
     let frame = std.bytes.Bytes.new()
     encode_headers_frame(headers, mut frame)?
@@ -677,7 +773,19 @@ pub fn Session.send_response(mut h: Session, mut c: bquic.Connection, s: bquic.S
     }
     h.stream_slots[slot].tx_buf.push_bytes(frame.view_of())
     if !head.is_interim() {
-        h.stream_slots[slot].tx_phase = if fin { .Finished } else { .Body }
+        let is_connect_tunnel = h.stream_slots[slot].is_connect && head.status >= 200 && head.status < 300
+        if is_connect_tunnel {
+            h.stream_slots[slot].is_tunnel = true
+            h.stream_slots[slot].allow_rx_trailers = false
+        }
+        let no_content = !is_connect_tunnel && (h.stream_slots[slot].is_head || head.status == 204 || head.status == 304)
+        h.stream_slots[slot].tx_phase = if fin {
+            .Finished
+        } else if no_content {
+            .NoContent
+        } else {
+            .Body
+        }
         h.stream_slots[slot].tx_fin_pending = fin
     }
     match flush_stream_tx(mut h, mut c, slot) {
@@ -779,8 +887,11 @@ pub fn Session.send_trailers(mut h: Session, mut c: bquic.Connection, s: bquic.S
     needs {} fails { SessionError } {
     if h.closed { fail .Closed }
     let .Some(slot) = h.stream_map.get_cloned(s.id()) else { fail .UnknownStream }
-    if !(h.stream_slots[slot].tx_phase is .Body) || h.stream_slots[slot].tx_done { fail .InvalidState }
+    if !(h.stream_slots[slot].tx_phase is .Body) || h.stream_slots[slot].tx_done || h.stream_slots[slot].is_tunnel {
+        fail .InvalidState
+    }
     validate_trailers(trailers) catch { error => fail .InvalidHeaders { error } }
+    check_peer_field_section_size(h, trailers)?
 
     let frame = std.bytes.Bytes.new()
     encode_headers_frame(trailers, mut frame)?
@@ -817,7 +928,9 @@ pub fn Session.finish(mut h: Session, mut c: bquic.Connection, s: bquic.Stream) 
 pub fn Session.cancel(mut h: Session, mut c: bquic.Connection, s: bquic.Stream, code: u64) needs {} {
     let safe_code = std.num.min<u64>(code, bquic.MAX_VARINT)
     c.abandon(s, safe_code)
-    let _ = h.pending.remove(s.id())
+    if h.pending.remove(s.id()) is .Some(_) {
+        retire_client_bidi(mut h, s.id())
+    }
     if h.stream_map.get_cloned(s.id()) is .Some(slot) {
         remove_http_stream(mut h, slot)
     }

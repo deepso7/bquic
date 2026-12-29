@@ -331,6 +331,19 @@ test "config rejects dynamic QPACK and syncs max_field_section_size" {
     let synced = Session.client(Config { max_field_section_size: 16_384 }, KEY_CLIENT)?
     assert synced.config().max_field_section_size == 16_384
     assert synced.local_settings().max_field_section_size == 16_384
+
+    // Item 9: nested Settings with unset default (MAX_VARINT) preserves Config.max_field_section_size (64 KiB).
+    let ext_default = Session.server(Config { settings: Settings { enable_connect_protocol: true } }, KEY_SERVER)?
+    assert ext_default.config().max_field_section_size == DEFAULT_MAX_FIELD_SECTION_SIZE
+    assert ext_default.local_settings().max_field_section_size == DEFAULT_MAX_FIELD_SECTION_SIZE
+    assert ext_default.local_settings().enable_connect_protocol
+
+    let ext_custom = Session.server(Config {
+        settings: Settings { enable_connect_protocol: true },
+        max_field_section_size: 12_345,
+    }, KEY_SERVER)?
+    assert ext_custom.config().max_field_section_size == 12_345
+    assert ext_custom.local_settings().max_field_section_size == 12_345
 }
 
 // =========================================================================
@@ -806,23 +819,42 @@ test "GOAWAY enforces monotonicity, bidi IDs, and rejects post-GOAWAY HTTP reque
     defer wipe_quic(move q)
     let id = q.conn_id ?? fail SessionError.InvalidState
     h.client_events.clear()
+    h.server_events.clear()
+
+    // Open in-flight stream 0 BEFORE delivering GOAWAY(8) (RFC 9114 section 5.2).
+    let s0 = h.cs.send_request(mut q.client, get_headers("/ok"), true)?
+    assert s0.id() == 0
 
     let _ = q.server.with(id) { mut c =>
         assert (try h.ss.send_goaway(mut c, 3)).err() == .Some(.InvalidGoawayId)
-        h.ss.send_goaway(mut c, 4)?
-        assert (try h.ss.send_goaway(mut c, 8)).err() == .Some(.InvalidGoawayId)
+        h.ss.send_goaway(mut c, 8)?
+        assert (try h.ss.send_goaway(mut c, 12)).err() == .Some(.InvalidGoawayId)
     }?
     pump(mut q, mut h)
-    assert h.cs.peer_goaway_id() == .Some(4)
+    assert h.cs.peer_goaway_id() == .Some(8)
     let saw_goaway = false
     for ev in h.client_events {
-        if ev is .Goaway { id: gid } && gid == 4 { saw_goaway = true }
+        if ev is .Goaway { id: gid } && gid == 8 { saw_goaway = true }
     }
     assert saw_goaway
 
-    // Stream 0 (< 4) succeeds; stream 4 (>= 4) is refused locally with .Goaway!
-    let s0 = h.cs.send_request(mut q.client, get_headers("/ok"), true)?
-    assert s0.id() == 0
+    // Item 19: ANY new client send_request after receiving GOAWAY(8) fails unconditionally with .Goaway,
+    // even though the next stream ID (4) is strictly below the GOAWAY ID (8)!
+    assert (try h.cs.send_request(mut q.client, get_headers("/blocked-below-goaway"), true)).err() == .Some(.Goaway)
+
+    // In-flight stream 0 still receives its response cleanly.
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s0, ok_headers(.Some(2)), false)?
+        let _ = h.ss.write_body(mut c, s0, b"ok")?
+        h.ss.finish(mut c, s0)?
+        // Decreasing GOAWAY from 8 -> 4 is valid.
+        h.ss.send_goaway(mut c, 4)?
+    }?
+    pump(mut q, mut h)
+    assert h.cs.peer_goaway_id() == .Some(4)
+    let s0_body = std.bytes.Bytes.new()
+    assert h.cs.read_body(mut q.client, s0, mut s0_body, 64)? == bquic.Read { len: 2, fin: true }
+    assert s0_body.view_of().eq(b"ok")
     assert (try h.cs.send_request(mut q.client, get_headers("/blocked"), true)).err() == .Some(.Goaway)
 
     // Raw client opens stream 4 anyway -> server rejects with H3_REQUEST_REJECTED!
@@ -1012,13 +1044,19 @@ test "protocol errors produce exact RFC 9114 and RFC 9204 error codes" {
     pump_to_server(mut q13, mut h13)
     assert h13.ss.is_closed() && h13.ss.close_code() == .Some(H3_EXCESSIVE_LOAD)
 
-    // (m) Truncated QUIC DATAGRAM when h3_datagram is enabled -> H3_DATAGRAM_ERROR
+    // (m) Truncated QUIC DATAGRAM when h3_datagram is enabled -> H3_DATAGRAM_ERROR when pulled via read_datagram
     let dg_cfg = Config { settings: Settings { max_field_section_size: 65_536, h3_datagram: true } }
     let dg_lim = bquic.Limits { message_buffer: 4096 }
     let (q14, h14) = new_pair(dg_cfg, dg_cfg, dg_lim, dg_lim)?
     defer wipe_quic(move q14)
+    let id14 = q14.conn_id ?? fail SessionError.InvalidState
+    h14.server_events.clear()
     assert q14.client.send_message(b"")?
     pump_to_server(mut q14, mut h14)
+    assert h14.server_events == [.DatagramsReadable]
+    let dg_buf = std.bytes.Bytes.new()
+    let dg_res = q14.server.with(id14) { mut c => try h14.ss.read_datagram(mut c, mut dg_buf) }
+    assert dg_res is .Some(.Err(.Protocol { code })) && code == H3_DATAGRAM_ERROR
     assert h14.ss.is_closed() && h14.ss.close_code() == .Some(H3_DATAGRAM_ERROR)
 }
 
@@ -1118,7 +1156,7 @@ test "Extended CONNECT webtransport stream and RFC 9297 datagrams work end to en
     let s_rd = q.server.with(id) { mut c => h.ss.read_body(mut c, srv_s, mut s_cap, 64)? }? ?? fail SessionError.Closed
     assert s_rd == bquic.Read { len: 10, fin: false } && s_cap.view_of().eq(b"capsule-up")
 
-    // Bidirectional RFC 9297 HTTP/3 datagrams associated with `connect_s.id()`.
+    // Bidirectional RFC 9297 HTTP/3 datagrams associated with `connect_s.id()` using pull-based `read_datagram`.
     h.client_events.clear()
     h.server_events.clear()
     assert h.cs.max_datagram_payload(q.client, connect_s.id()) is .Some(m) && m > 1000
@@ -1127,8 +1165,17 @@ test "Extended CONNECT webtransport stream and RFC 9297 datagrams work end to en
         assert h.ss.send_datagram(mut c, srv_s.id(), b"pong-dgram")?
     }?
     pump(mut q, mut h)
-    assert h.server_events == [.Datagram { stream_id: connect_s.id(), data: b"ping-dgram".to_vec() }]
-    assert h.client_events == [.Datagram { stream_id: srv_s.id(), data: b"pong-dgram".to_vec() }]
+    assert h.server_events == [.DatagramsReadable]
+    assert h.client_events == [.DatagramsReadable]
+    let srv_dg = std.bytes.Bytes.new()
+    let srv_dg_id = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut srv_dg)? }? ?? .None
+    assert srv_dg_id == .Some(connect_s.id()) && srv_dg.view_of().eq(b"ping-dgram")
+    let srv_dg_none = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut srv_dg)? }? ?? .Some(999)
+    assert srv_dg_none is .None
+    let cli_dg = std.bytes.Bytes.new()
+    assert h.cs.read_datagram(mut q.client, mut cli_dg)? == .Some(srv_s.id())
+    assert cli_dg.view_of().eq(b"pong-dgram")
+    assert h.cs.read_datagram(mut q.client, mut cli_dg)? is .None
 
     // Non-request stream ID rejected by send_datagram.
     assert (try h.cs.send_datagram(mut q.client, 3, b"bad")).err() == .Some(.Datagram { error: .NotRequestStream { id: 3 } })
@@ -1267,4 +1314,839 @@ test "corrupt peer input on control, request, and uni streams never traps" {
         }
         res == .Some(true)
     }
+}
+
+// =========================================================================
+// 13. Greptile P1 regression tests (items 1..22)
+// =========================================================================
+
+// Item 1: Peer RESET_STREAM preserves open send half; pre-delivery reset resets local send half.
+test "peer RESET_STREAM preserves server send half after Request and resets send half before Request" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.client_events.clear()
+    h.server_events.clear()
+
+    // (a) Client sends POST headers + partial body, then resets its upload stream (code 42).
+    let s = h.cs.send_request(mut q.client, post_headers("/upload", .Some(100)), false)?
+    assert h.cs.write_body(mut q.client, s, b"part")? == 4
+    pump(mut q, mut h)
+    let got_req = false
+    for ev in h.server_events {
+        if ev is .Request { stream, fin, .. } && stream == s && !fin { got_req = true }
+    }
+    assert got_req
+    h.server_events.clear()
+
+    q.client.reset(s, 42)
+    pump(mut q, mut h)
+    let saw_srv_reset = false
+    for ev in h.server_events {
+        if ev is .StreamReset { stream, code } && stream == s && code == 42 { saw_srv_reset = true }
+    }
+    assert saw_srv_reset
+    // Send half is still open, so server keeps the slot and can report StreamReset on read_body AND still send a response!
+    assert h.ss.active_stream_count() == 1
+    let body_buf = std.bytes.Bytes.new()
+    let rb = q.server.with(id) { mut c => try h.ss.read_body(mut c, s, mut body_buf, 64) }
+    assert rb is .Some(.Err(.StreamReset { code: 42 }))
+    assert h.ss.active_stream_count() == 1
+
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s, [Header.new(":status", "400")], false)?
+        assert h.ss.write_body(mut c, s, b"aborted")? == 7
+        h.ss.finish(mut c, s)?
+    }?
+    assert h.ss.active_stream_count() == 0
+    pump(mut q, mut h)
+    let resp_buf = std.bytes.Bytes.new()
+    assert h.cs.read_body(mut q.client, s, mut resp_buf, 64)? == bquic.Read { len: 7, fin: true }
+    assert resp_buf.view_of().eq(b"aborted")
+
+    // (b) Peer resets while initial HEADERS is still fragmented (before Event.Request is delivered):
+    // server must reset its local send half (H3_REQUEST_CANCELLED) and drop the slot.
+    h.server_events.clear()
+    let raw_s = q.client.open(.Bidi)?
+    let hdr_bytes = encode_headers_bytes(get_headers("/frag-reset"))?
+    let _ = q.client.write(raw_s, hdr_bytes.view_of()[..hdr_bytes.len() - 1])?
+    pump_to_server(mut q, mut h)
+    assert h.ss.active_stream_count() == 1
+    q.client.reset(raw_s, 99)
+    pump_to_server(mut q, mut h)
+    assert h.ss.active_stream_count() == 0
+    let tmp = std.bytes.Bytes.new()
+    let cli_reset: Option<u64> = try {
+        let _ = q.client.read(raw_s, mut tmp, 16)?
+        .None
+    } catch {
+        bquic.StreamReset { code } => .Some(code)
+        bquic.Closed {} => .None
+    }
+    assert cli_reset == .Some(H3_REQUEST_CANCELLED)
+}
+
+// Item 2: Probe StreamStopped in ExpectHeaders without emitting BodyWritable.
+test "STOP_SENDING in ExpectHeaders surfaces StreamStopped without spurious BodyWritable" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    h.server_events.clear()
+
+    let s = h.cs.send_request(mut q.client, get_headers("/cancel-early"), true)?
+    pump(mut q, mut h)
+    assert h.ss.active_stream_count() == 1
+    h.server_events.clear()
+
+    // Client stops receiving BEFORE server sends response headers (tx_phase == .ExpectHeaders).
+    q.client.stop(s, H3_REQUEST_CANCELLED)
+    pump(mut q, mut h)
+    let saw_stopped = false
+    let saw_body_writable = false
+    for ev in h.server_events {
+        if ev is .StreamStopped { stream, code } && stream == s && code == H3_REQUEST_CANCELLED { saw_stopped = true }
+        if ev is .BodyWritable { .. } { saw_body_writable = true }
+    }
+    assert saw_stopped && !saw_body_writable
+    assert h.ss.active_stream_count() == 0
+}
+
+// Item 3: Compact consumed prefix in control_out under sustained partial writes.
+test "control_out compacts consumed prefix so allocation stays within max_control_frame" {
+    let cli_cfg = Config { max_control_frame: 48 }
+    let cli_lim = bquic.Limits { stream_send_buffer: 4, connection_send_buffer: 4, max_window: 0 }
+    let (q, h) = new_pair(cli_cfg, Config {}, cli_lim, bquic.Limits {})?
+    defer wipe_quic(move q)
+
+    let s = h.cs.send_request(mut q.client, get_headers("/prio"), true)?
+    for _ in 0..20 {
+        pump(mut q, mut h, 2)
+        advance_timers(mut q, 30)
+    }
+
+    // Repeatedly queue PRIORITY_UPDATE frames with partial drains so control_out_pos > 0 on append.
+    let saw_partial_prefix = false
+    for i in 0..15 {
+        let urg = (i % 8).to_u8()
+        loop {
+            if h.cs.control_out_pos > 0 && h.cs.control_out_pos < h.cs.control_out.len() {
+                saw_partial_prefix = true
+            }
+            let res = try h.cs.send_priority_update(mut q.client, s, Priority { urgency: urg, incremental: false })
+            if res.is_ok() { break }
+            assert res.err() == .Some(.ControlBufferFull)
+            pump(mut q, mut h, 2)
+            advance_timers(mut q, 30)
+            pump(mut q, mut h, 2)
+        }
+        assert h.cs.control_out.len() <= h.cs.config.max_control_frame
+        // Partially drain so the next append hits a non-zero consumed prefix.
+        pump(mut q, mut h, 1)
+    }
+    assert saw_partial_prefix
+    for _ in 0..40 {
+        pump(mut q, mut h, 4)
+        advance_timers(mut q, 30)
+    }
+    assert !h.cs.is_closed() && !h.ss.is_closed()
+}
+
+// Item 4: PRIORITY_UPDATE arriving while initial HEADERS is fragmented takes precedence over Priority header.
+test "PRIORITY_UPDATE during fragmented HEADERS overrides request Priority header" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // Stream 0 has Priority: u=7 in its HEADERS, sent fragmented.
+    let s0 = q.client.open(.Bidi)?
+    assert s0.id() == 0
+    let low_hdrs = get_headers("/frag-prio")
+    low_hdrs.push(Header.new("priority", "u=7"))
+    let s0_wire = encode_headers_bytes(low_hdrs)?
+    let split = s0_wire.len() / 2
+    let _ = q.client.write(s0, s0_wire.view_of()[..split])?
+    pump(mut q, mut h)
+    // Stream 0 is now active in stream_slots with fragmented HEADERS.
+    assert h.ss.active_stream_count() == 1
+
+    // Send PRIORITY_UPDATE(0, u=0) while stream 0's HEADERS is still incomplete!
+    h.cs.send_priority_update(mut q.client, s0, Priority { urgency: 0, incremental: false })?
+    pump(mut q, mut h)
+
+    // Finish stream 0's HEADERS and also open stream 4 with Priority: u=5.
+    let _ = q.client.write(s0, s0_wire.view_of()[split..])?
+    q.client.finish(s0)
+    let s4_hdrs = get_headers("/mid")
+    s4_hdrs.push(Header.new("priority", "u=5"))
+    let s4 = h.cs.send_request(mut q.client, s4_hdrs, true)?
+    assert s4.id() == 4
+    pump(mut q, mut h)
+
+    // Queue large bodies on s4 (u=5) first, then s0 (should have u=0 from PRIORITY_UPDATE, not u=7!).
+    let big = pattern_bytes(30_000, 11)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s4, ok_headers(.Some(30_000)), false)?
+        let _ = h.ss.write_body(mut c, s4, big.view_of())?
+        h.ss.finish(mut c, s4)?
+        h.ss.send_response(mut c, s0, ok_headers(.Some(30_000)), false)?
+        let _ = h.ss.write_body(mut c, s0, big.view_of())?
+        h.ss.finish(mut c, s0)?
+    }?
+
+    // First transmitted server datagram must carry s0 (u=0) before s4 (u=5)!
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    let now = at_ms(q.now_ms)
+    assert q.server.transmit(mut out, now)
+    let d0 = out.items[0]
+    incoming.push(out.bytes.view_of()[d0.at..d0.at + d0.len], SERVER_ADDR)
+    q.server.sent(mut out, out.items.len(), now)
+    q.client.receive(mut incoming, now)
+    let first_readable: Option<bquic.Stream> = .None
+    while q.client.event() is .Some(ev) {
+        if ev is .Readable { stream } && first_readable is .None {
+            first_readable = .Some(stream)
+        }
+    }
+    assert first_readable == .Some(s0)
+}
+
+// Item 5: BodyReadable rearms for single-pull-per-event callers (buffered & fragmented) and coalesces for loop-until-0 callers.
+test "BodyReadable rearms for single-pull-per-event callers and coalesces for loop-until-0 callers" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // (a) Single-pull-per-event caller with 64 bytes already buffered in QUIC.
+    let s1 = h.cs.send_request(mut q.client, get_headers("/single-buffered"), true)?
+    pump(mut q, mut h)
+    let payload1 = pattern_bytes(64, 5)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s1, ok_headers(.Some(64)), false)?
+        assert h.ss.write_body(mut c, s1, payload1.view_of())? == 64
+        h.ss.finish(mut c, s1)?
+    }?
+    // Deliver packets into client Session WITHOUT draining h.cs.event() into h.client_events!
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    for _ in 0..10 {
+        let now = at_ms(q.now_ms)
+        while q.server.transmit(mut out, now) {
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if incoming.items.is_empty() { break }
+        q.client.receive(mut incoming, now)
+        incoming.clear()
+        while q.client.event() is .Some(ev) { h.cs.handle(mut q.client, ev) }
+        q.now_ms += 10
+    }
+    let got1 = std.bytes.Bytes.new()
+    let done1 = false
+    for _ in 0..20 {
+        let .Some(ev) = h.cs.event() else { break }
+        if ev is .BodyReadable { stream } && stream == s1 {
+            let rd = h.cs.read_body(mut q.client, s1, mut got1, 16)?
+            if rd.fin { done1 = true }
+        }
+    }
+    assert done1 && got1.view_of().eq(payload1.view_of())
+
+    // (b) Single-pull-per-event caller when peer sends a 32-byte DATA frame split into two 16-byte network deliveries!
+    let s2 = h.cs.send_request(mut q.client, get_headers("/single-frag"), true)?
+    pump(mut q, mut h)
+    let payload2 = pattern_bytes(32, 9)
+    let raw_s2 = std.bytes.Bytes.new()
+    let resp_hdr = encode_headers_bytes(ok_headers(.Some(32)))?
+    raw_s2.push_bytes(resp_hdr.view_of())
+    encode_frame_header(FRAME_DATA, 32, mut raw_s2)?
+    raw_s2.push_bytes(payload2.view_of()[..16])
+    let _ = q.server.with(id) { mut c => let _ = c.write(s2, raw_s2.view_of())? }?
+    // Pump first half to client without draining h.cs.event().
+    for _ in 0..10 {
+        let now = at_ms(q.now_ms)
+        while q.server.transmit(mut out, now) {
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if incoming.items.is_empty() { break }
+        q.client.receive(mut incoming, now)
+        incoming.clear()
+        while q.client.event() is .Some(ev) { h.cs.handle(mut q.client, ev) }
+        q.now_ms += 10
+    }
+    let got2 = std.bytes.Bytes.new()
+    let done2 = false
+    while h.cs.event() is .Some(ev) {
+        if ev is .BodyReadable { stream } && stream == s2 {
+            let rd = h.cs.read_body(mut q.client, s2, mut got2, 16)?
+            if rd.fin { done2 = true }
+        }
+    }
+    assert !done2 && got2.len() == 16
+    // Now deliver remaining 16 bytes + FIN -> must emit BodyReadable again (no stall!).
+    let _ = q.server.with(id) { mut c =>
+        let _ = c.write(s2, payload2.view_of()[16..])?
+        c.finish(s2)
+    }?
+    for _ in 0..10 {
+        let now = at_ms(q.now_ms)
+        while q.server.transmit(mut out, now) {
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if incoming.items.is_empty() { break }
+        q.client.receive(mut incoming, now)
+        incoming.clear()
+        while q.client.event() is .Some(ev) { h.cs.handle(mut q.client, ev) }
+        q.now_ms += 10
+    }
+    while h.cs.event() is .Some(ev) {
+        if ev is .BodyReadable { stream } && stream == s2 {
+            let rd = h.cs.read_body(mut q.client, s2, mut got2, 16)?
+            if rd.fin { done2 = true }
+        }
+    }
+    assert done2 && got2.view_of().eq(payload2.view_of())
+
+    // (c) Loop-until-0 caller pulling 16 bytes at a time queues at most ONE coalesced BodyReadable (never duplicates).
+    let s3 = h.cs.send_request(mut q.client, get_headers("/loop-until-0"), true)?
+    pump(mut q, mut h)
+    let payload3 = pattern_bytes(64, 13)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s3, ok_headers(.Some(64)), false)?
+        assert h.ss.write_body(mut c, s3, payload3.view_of())? == 64
+        h.ss.finish(mut c, s3)?
+    }?
+    for _ in 0..10 {
+        let now = at_ms(q.now_ms)
+        while q.server.transmit(mut out, now) {
+            for i in 0..out.items.len() {
+                let d = out.items[i]
+                incoming.push(out.bytes.view_of()[d.at..d.at + d.len], SERVER_ADDR)
+            }
+            q.server.sent(mut out, out.items.len(), now)
+            out.clear()
+        }
+        if incoming.items.is_empty() { break }
+        q.client.receive(mut incoming, now)
+        incoming.clear()
+        while q.client.event() is .Some(ev) { h.cs.handle(mut q.client, ev) }
+        q.now_ms += 10
+    }
+    // Dequeue Response and first BodyReadable.
+    while h.cs.event() is .Some(_) {}
+    let got3 = std.bytes.Bytes.new()
+    loop {
+        let rd = h.cs.read_body(mut q.client, s3, mut got3, 16)?
+        if rd.fin || rd.len == 0 { break }
+    }
+    assert got3.view_of().eq(payload3.view_of())
+    let extra_br: u64 = 0
+    while h.cs.event() is .Some(ev) {
+        if ev is .BodyReadable { .. } { extra_br += 1 }
+    }
+    assert extra_br <= 1
+}
+
+// Items 6 & 21: Pull-based datagrams filter by stream state (RFC 9297 §2.1) and close immediately when disabled.
+test "read_datagram filters by stream state, coalesces DatagramsReadable, and closes immediately when disabled" {
+    let dg_cfg = Config { settings: Settings { h3_datagram: true } }
+    let lim = bquic.Limits { message_buffer: 4096 }
+    let (q, h) = new_pair(dg_cfg, dg_cfg, lim, lim)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // Stream 0: GET with fin=true (server receive side ends immediately).
+    // Stream 4: POST with fin=false (server receive side stays open).
+    // Stream 8: not opened yet.
+    let s0 = h.cs.send_request(mut q.client, get_headers("/rx-done"), true)?
+    let s4 = h.cs.send_request(mut q.client, post_headers("/rx-open", .None), false)?
+    assert s0.id() == 0 && s4.id() == 4
+    pump(mut q, mut h)
+    h.server_events.clear()
+
+    // Send 3 raw HTTP/3 datagrams: for stream 8 (not opened), stream 0 (rx done), and stream 4 (rx open).
+    let d8 = std.bytes.Bytes.new()
+    encode_h3_datagram(8, b"too-early", mut d8)?
+    let d0 = std.bytes.Bytes.new()
+    encode_h3_datagram(0, b"rx-closed", mut d0)?
+    let d4 = std.bytes.Bytes.new()
+    encode_h3_datagram(4, b"delivered", mut d4)?
+    assert q.client.send_message(d8.view_of())?
+    assert q.client.send_message(d0.view_of())?
+    assert q.client.send_message(d4.view_of())?
+    pump(mut q, mut h)
+
+    // Coalesced into a single DatagramsReadable event.
+    assert h.server_events == [.DatagramsReadable]
+    let out = std.bytes.Bytes.new()
+    let got_id = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut out)? }? ?? .None
+    assert got_id == .Some(4) && out.view_of().eq(b"delivered")
+    let none_id = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut out)? }? ?? .Some(999)
+    assert none_id is .None
+
+    // Unexpected datagram when h3_datagram == false closes connection immediately in Session.handle.
+    let no_dg_cfg = Config { settings: Settings { h3_datagram: false } }
+    let (q2, h2) = new_pair(no_dg_cfg, no_dg_cfg, lim, lim)?
+    defer wipe_quic(move q2)
+    let raw_dg = std.bytes.Bytes.new()
+    encode_h3_datagram(0, b"nope", mut raw_dg)?
+    assert q2.client.send_message(raw_dg.view_of())?
+    pump_to_server(mut q2, mut h2)
+    assert h2.ss.is_closed() && h2.ss.close_code() == .Some(H3_DATAGRAM_ERROR)
+}
+
+// Item 7: Late PRIORITY_UPDATE for retired (closed / GOAWAY-rejected / WT-handed-off) stream IDs is ignored.
+test "late PRIORITY_UPDATE for retired stream IDs is ignored and intervals merge" {
+    let cfg = Config { allow_webtransport: true }
+    let (q, h) = new_pair(cfg, cfg)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // 1) Stream 0: complete normally.
+    let s0 = h.cs.send_request(mut q.client, get_headers("/done"), true)?
+    assert s0.id() == 0
+    pump(mut q, mut h)
+    let _ = q.server.with(id) { mut c => h.ss.send_response(mut c, s0, ok_headers(.Some(0)), true)? }?
+    pump(mut q, mut h)
+    assert h.ss.active_stream_count() == 0
+
+    // 2) Stream 4: pre-stream PRIORITY_UPDATE queued, then handed off to WebTransport bidi (0x41) -> pending cleared & retired!
+    let ctrl = h.cs.local_control ?? fail SessionError.InvalidState
+    let pu4 = std.bytes.Bytes.new()
+    encode_priority_update(PriorityUpdate { stream_id: 4, priority: Priority { urgency: 1, incremental: false } }, mut pu4)?
+    let _ = q.client.write(ctrl, pu4.view_of())?
+    pump(mut q, mut h)
+    assert h.ss.pending_priorities.contains(4)
+
+    let wt_prefix = std.bytes.Bytes.new()
+    bquic.encode_varint(FRAME_WEBTRANSPORT_BIDI, mut wt_prefix)?
+    bquic.encode_varint(0, mut wt_prefix)?
+    let s4 = q.client.open_with(.Bidi, wt_prefix.view_of())?
+    assert s4.id() == 4
+    pump(mut q, mut h)
+    assert !h.ss.pending_priorities.contains(4)
+
+    // 3) Stream 8: rejected by GOAWAY(8) -> retired!
+    let _ = q.server.with(id) { mut c => h.ss.send_goaway(mut c, 8)? }?
+    let s8 = q.client.open(.Bidi)?
+    assert s8.id() == 8
+    let req8 = encode_headers_bytes(get_headers("/rej"))?
+    let _ = q.client.write(s8, req8.view_of())?
+    q.client.finish(s8)
+    pump(mut q, mut h)
+
+    // Streams 0, 4, 8 are contiguous indices 0..=2 -> merged into a single StreamRange!
+    assert h.ss.retired_client_bidi.len() == 1
+    assert h.ss.retired_client_bidi[0] == StreamRange { lo: 0, hi: 2 }
+
+    // Late PRIORITY_UPDATE for streams 0, 4, and 8 must all be ignored (not added to pending_priorities).
+    let late = std.bytes.Bytes.new()
+    encode_priority_update(PriorityUpdate { stream_id: 0, priority: Priority { urgency: 2, incremental: false } }, mut late)?
+    encode_priority_update(PriorityUpdate { stream_id: 4, priority: Priority { urgency: 2, incremental: false } }, mut late)?
+    encode_priority_update(PriorityUpdate { stream_id: 8, priority: Priority { urgency: 2, incremental: false } }, mut late)?
+    let _ = q.client.write(ctrl, late.view_of())?
+    pump(mut q, mut h)
+    assert h.ss.pending_priorities.len() == 0
+}
+
+// Item 8: Peer max_field_section_size enforced before opening streams or mutating send state.
+test "send_request, send_response, and send_trailers enforce peer max_field_section_size before mutating state" {
+    let small_cfg = Config { max_field_section_size: 200 }
+    let (q, h) = new_pair(small_cfg, small_cfg)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // Oversized request fails BEFORE opening stream 0!
+    let big_req = get_headers("/ok")
+    big_req.push(Header.new("x-big", "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"))
+    assert (try h.cs.send_request(mut q.client, big_req, true)).err() == .Some(.FieldSectionTooLarge { limit: 200 })
+    assert h.cs.active_stream_count() == 0
+
+    // Subsequent valid request still opens stream 0!
+    let s0 = h.cs.send_request(mut q.client, get_headers("/ok"), false)?
+    assert s0.id() == 0
+    pump(mut q, mut h)
+
+    // Oversized trailers on client fail without finishing send state.
+    let big_trailers: Vec<Header> = [
+        Header.new("x-t1", "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"),
+        Header.new("x-t2", "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"),
+    ]
+    assert (try h.cs.send_trailers(mut q.client, s0, big_trailers)).err() == .Some(.FieldSectionTooLarge { limit: 200 })
+    h.cs.send_trailers(mut q.client, s0, [Header.new("x-ok", "1")])?
+
+    // Oversized response on server fails without leaving ExpectHeaders, so valid response still succeeds!
+    let big_resp = ok_headers(.None)
+    big_resp.push(Header.new("x-big", "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"))
+    let _ = q.server.with(id) { mut c =>
+        assert (try h.ss.send_response(mut c, s0, big_resp, true)).err() == .Some(.FieldSectionTooLarge { limit: 200 })
+        h.ss.send_response(mut c, s0, ok_headers(.Some(0)), true)?
+    }?
+    pump(mut q, mut h)
+    assert !h.cs.is_closed() && !h.ss.is_closed()
+}
+
+// Item 10: CANCEL_PUSH rejected with H3_ID_ERROR on both server and client.
+test "CANCEL_PUSH closes connection with H3_ID_ERROR after payload validation" {
+    // Client sends CANCEL_PUSH(0) -> server closes with H3_ID_ERROR.
+    let (q1, h1) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q1)
+    let c_ctrl = h1.cs.local_control ?? fail SessionError.InvalidState
+    let w1 = std.bytes.Bytes.new()
+    encode_id_frame(FRAME_CANCEL_PUSH, 0, mut w1)?
+    let _ = q1.client.write(c_ctrl, w1.view_of())?
+    pump_to_server(mut q1, mut h1)
+    assert h1.ss.is_closed() && h1.ss.close_code() == .Some(H3_ID_ERROR)
+
+    // Server sends CANCEL_PUSH(0) -> client closes with H3_ID_ERROR.
+    let (q2, h2) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q2)
+    let id2 = q2.conn_id ?? fail SessionError.InvalidState
+    let _ = q2.server.with(id2) { mut c =>
+        let s_ctrl = h2.ss.local_control ?? fail SessionError.InvalidState
+        let w2 = std.bytes.Bytes.new()
+        encode_id_frame(FRAME_CANCEL_PUSH, 0, mut w2)?
+        let _ = c.write(s_ctrl, w2.view_of())?
+    }?
+    pump_to_client(mut q2, mut h2)
+    assert h2.cs.is_closed() && h2.cs.close_code() == .Some(H3_ID_ERROR)
+}
+
+// Items 11 & 18: send_datagram and max_datagram_payload gate on local SETTINGS sent AND active open-send stream.
+test "send_datagram and max_datagram_payload require local SETTINGS sent and open stream send side" {
+    let dg_cfg = Config { settings: Settings { h3_datagram: true } }
+    let lim = bquic.Limits { message_buffer: 4096 }
+    // Exchange raw QUIC handshake first, then feed ONLY server SETTINGS to client BEFORE client calls start().
+    let (q, h) = new_pair(dg_cfg, dg_cfg, lim, lim, false)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    let _ = q.server.with(id) { mut c => h.ss.start(mut c) }
+    pump_to_client(mut q, mut h)
+    // Client has peer_settings.h3_datagram == true, but has NOT sent local SETTINGS yet!
+    assert h.cs.peer_settings() is .Some(ps) && ps.h3_datagram
+    assert h.cs.max_datagram_payload(q.client, 0) is .None
+    assert (try h.cs.send_datagram(mut q.client, 0, b"early")).err() == .Some(.DatagramsDisabled)
+
+    // Now start client (sends local SETTINGS) and check stream state gating:
+    h.cs.start(mut q.client)
+    // Stream 0 does not exist yet -> UnknownStream / .None
+    assert h.cs.max_datagram_payload(q.client, 0) is .None
+    assert (try h.cs.send_datagram(mut q.client, 0, b"no-stream")).err() == .Some(.UnknownStream)
+
+    // Stream 0 opened with fin=true -> send side already finished -> InvalidState / .None
+    let s0 = h.cs.send_request(mut q.client, get_headers("/fin"), true)?
+    assert s0.id() == 0
+    assert h.cs.max_datagram_payload(q.client, 0) is .None
+    assert (try h.cs.send_datagram(mut q.client, 0, b"tx-closed")).err() == .Some(.InvalidState)
+
+    // Stream 4 opened with fin=false -> send side open -> allowed until finish()!
+    let s4 = h.cs.send_request(mut q.client, post_headers("/open", .None), false)?
+    assert s4.id() == 4
+    assert h.cs.max_datagram_payload(q.client, 4) is .Some(m) && m > 0
+    assert h.cs.send_datagram(mut q.client, 4, b"ok")?
+    h.cs.finish(mut q.client, s4)?
+    assert h.cs.max_datagram_payload(q.client, 4) is .None
+    assert (try h.cs.send_datagram(mut q.client, 4, b"after-fin")).err() == .Some(.InvalidState)
+}
+
+// Item 12: Peer reset on unclassified pending bidi stream resets local send half.
+test "peer reset on pending unclassified bidi stream resets server send half" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+
+    let s = q.client.open(.Bidi)?
+    // Write 1 byte of a 2-byte varint (0x40) so server keeps it in `pending` (ClientBidiPrefix).
+    let _ = q.client.write(s, b"\x40")?
+    pump_to_server(mut q, mut h)
+    assert h.ss.pending_stream_count() == 1
+
+    // Client resets its send half; server must drop pending AND reset its local send half!
+    q.client.reset(s, 77)
+    pump_to_server(mut q, mut h)
+    assert h.ss.pending_stream_count() == 0
+    let tmp = std.bytes.Bytes.new()
+    let reset_code: Option<u64> = try {
+        let _ = q.client.read(s, mut tmp, 16)?
+        .None
+    } catch {
+        bquic.StreamReset { code } => .Some(code)
+        bquic.Closed {} => .None
+    }
+    assert reset_code == .Some(H3_REQUEST_CANCELLED)
+}
+
+// Items 13 & 20: Established CONNECT tunnels (including 204 CONNECT) forbid trailers and allow DATA.
+test "CONNECT 204 enters tunnel mode and established tunnels reject trailers in both directions" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // Plain CONNECT -> server responds 204 (2xx CONNECT is a tunnel, NOT no-content!).
+    let s = h.cs.send_request(mut q.client, [
+        Header.new(":method", "CONNECT"),
+        Header.new(":authority", "target.test:443"),
+    ], false)?
+    pump(mut q, mut h)
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s, [Header.new(":status", "204")], false)?
+        // Server can write tunnel DATA on 204 CONNECT, but cannot send trailers!
+        assert h.ss.write_body(mut c, s, b"tun-down")? == 8
+        assert (try h.ss.send_trailers(mut c, s, [Header.new("x-tr", "no")])).err() == .Some(.InvalidState)
+    }?
+    pump(mut q, mut h)
+
+    // Client enters tunnel mode (does NOT reject DATA with H3_MESSAGE_ERROR) and rejects send_trailers!
+    let c_buf = std.bytes.Bytes.new()
+    assert h.cs.read_body(mut q.client, s, mut c_buf, 64)? == bquic.Read { len: 8, fin: false }
+    assert c_buf.view_of().eq(b"tun-down")
+    assert (try h.cs.send_trailers(mut q.client, s, [Header.new("x-tr", "no")])).err() == .Some(.InvalidState)
+
+    // Incoming raw HEADERS (trailers) from client on established tunnel -> server closes with H3_FRAME_UNEXPECTED!
+    let raw_tr = encode_headers_bytes([Header.new("x-tr", "bad")])?
+    let _ = q.client.write(s, raw_tr.view_of())?
+    pump_to_server(mut q, mut h)
+    assert h.ss.is_closed() && h.ss.close_code() == .Some(H3_FRAME_UNEXPECTED)
+
+    // Incoming raw HEADERS (trailers) from server on established tunnel -> client closes with H3_FRAME_UNEXPECTED!
+    let (q2, h2) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q2)
+    let id2 = q2.conn_id ?? fail SessionError.InvalidState
+    let s2 = h2.cs.send_request(mut q2.client, [
+        Header.new(":method", "CONNECT"),
+        Header.new(":authority", "target.test:443"),
+    ], false)?
+    pump(mut q2, mut h2)
+    let _ = q2.server.with(id2) { mut c =>
+        h2.ss.send_response(mut c, s2, ok_headers(.None), false)?
+    }?
+    pump(mut q2, mut h2)
+    let _ = q2.server.with(id2) { mut c =>
+        let _ = c.write(s2, raw_tr.view_of())?
+    }?
+    pump_to_client(mut q2, mut h2)
+    assert h2.cs.is_closed() && h2.cs.close_code() == .Some(H3_FRAME_UNEXPECTED)
+}
+
+// Item 14: Server enforces no-content send rules for HEAD, 204, and 304 responses.
+test "server forbids write_body and send_trailers on HEAD, 204, and 304 responses while allowing finish" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    let s_head = h.cs.send_request(mut q.client, [
+        Header.new(":method", "HEAD"),
+        Header.new(":scheme", "https"),
+        Header.new(":authority", "other.test"),
+        Header.new(":path", "/h"),
+    ], true)?
+    let s_204 = h.cs.send_request(mut q.client, get_headers("/204"), true)?
+    let s_304 = h.cs.send_request(mut q.client, get_headers("/304"), true)?
+    pump(mut q, mut h)
+
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s_head, ok_headers(.Some(500)), false)?
+        assert (try h.ss.write_body(mut c, s_head, b"x")).err() == .Some(.InvalidState)
+        assert (try h.ss.send_trailers(mut c, s_head, [Header.new("x-a", "1")])).err() == .Some(.InvalidState)
+        h.ss.finish(mut c, s_head)?
+
+        h.ss.send_response(mut c, s_204, [Header.new(":status", "204")], false)?
+        assert (try h.ss.write_body(mut c, s_204, b"x")).err() == .Some(.InvalidState)
+        assert (try h.ss.send_trailers(mut c, s_204, [Header.new("x-a", "1")])).err() == .Some(.InvalidState)
+        h.ss.finish(mut c, s_204)?
+
+        h.ss.send_response(mut c, s_304, [Header.new(":status", "304")], false)?
+        assert (try h.ss.write_body(mut c, s_304, b"x")).err() == .Some(.InvalidState)
+        assert (try h.ss.send_trailers(mut c, s_304, [Header.new("x-a", "1")])).err() == .Some(.InvalidState)
+        h.ss.finish(mut c, s_304)?
+    }?
+    pump(mut q, mut h)
+    assert h.ss.active_stream_count() == 0 && !h.cs.is_closed() && !h.ss.is_closed()
+}
+
+// Item 15: Terminal closure propagates from start/flush_control to send_goaway and send_priority_update without mutating local_goaway_id.
+test "send_goaway and send_priority_update propagate terminal closure and do not update local_goaway_id" {
+    // (a) QUIC connection disconnected before Session.handle observes Closed.
+    let (q1, h1) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q1)
+    let id1 = q1.conn_id ?? fail SessionError.InvalidState
+    let s0 = h1.cs.send_request(mut q1.client, get_headers("/x"), true)?
+    q1.client.disconnect(0, "bye", at_ms(q1.now_ms))
+    assert (try h1.cs.send_goaway(mut q1.client, 0)).err() == .Some(.Closed)
+    assert h1.cs.local_goaway_id() is .None
+    assert (try h1.cs.send_priority_update(mut q1.client, s0, Priority { urgency: 1, incremental: false })).err() == .Some(.Closed)
+    let now1 = at_ms(q1.now_ms)
+    let _ = q1.server.with(id1) { mut c =>
+        c.disconnect(0, "bye", now1)
+        assert (try h1.ss.send_goaway(mut c, 0)).err() == .Some(.Closed)
+    }
+    assert h1.ss.local_goaway_id() is .None
+
+    // (b) Peer sends STOP_SENDING on server's control stream -> next send_goaway fails .Protocol(H3_CLOSED_CRITICAL_STREAM)
+    //     and does NOT update local_goaway_id.
+    let (q2, h2) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q2)
+    let id2 = q2.conn_id ?? fail SessionError.InvalidState
+    let srv_peer_ctrl = h2.cs.peer_control ?? fail SessionError.InvalidState
+    q2.client.stop(srv_peer_ctrl, H3_NO_ERROR)
+    // Deliver STOP_SENDING packet to server QUIC without feeding Writable into h2.ss yet.
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    let now = at_ms(q2.now_ms)
+    while q2.client.transmit(mut out, now) {
+        for i in 0..out.items.len() {
+            let d = out.items[i]
+            incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+        }
+        q2.client.sent(mut out, out.items.len(), now)
+        out.clear()
+    }
+    q2.server.receive(mut incoming, now)
+    let _ = q2.server.with(id2) { mut c =>
+        assert (try h2.ss.send_goaway(mut c, 0)).err() == .Some(.Protocol { code: H3_CLOSED_CRITICAL_STREAM })
+    }
+    assert h2.ss.local_goaway_id() is .None
+    assert h2.ss.is_closed() && h2.ss.close_code() == .Some(H3_CLOSED_CRITICAL_STREAM)
+}
+
+// Item 16: Client rejects trailers on 204, 304, and HEAD responses.
+test "client rejects trailing HEADERS on 204, 304, and HEAD responses" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    let s_204 = h.cs.send_request(mut q.client, get_headers("/204-tr"), true)?
+    let s_304 = h.cs.send_request(mut q.client, get_headers("/304-tr"), true)?
+    let s_head = h.cs.send_request(mut q.client, [
+        Header.new(":method", "HEAD"),
+        Header.new(":scheme", "https"),
+        Header.new(":authority", "other.test"),
+        Header.new(":path", "/head-tr"),
+    ], true)?
+    pump(mut q, mut h)
+    h.client_events.clear()
+
+    let tr = encode_headers_bytes([Header.new("x-trail", "nope")])?
+    let r204 = encode_headers_bytes([Header.new(":status", "204")])?
+    r204.push_bytes(tr.view_of())
+    let r304 = encode_headers_bytes([Header.new(":status", "304")])?
+    r304.push_bytes(tr.view_of())
+    let rhead = encode_headers_bytes(ok_headers(.Some(10)))?
+    rhead.push_bytes(tr.view_of())
+
+    let _ = q.server.with(id) { mut c =>
+        let _ = c.write(s_204, r204.view_of())?
+        c.finish(s_204)
+        let _ = c.write(s_304, r304.view_of())?
+        c.finish(s_304)
+        let _ = c.write(s_head, rhead.view_of())?
+        c.finish(s_head)
+    }?
+    pump_to_client(mut q, mut h)
+
+    let reset_204 = false
+    let reset_304 = false
+    let reset_head = false
+    let saw_trailers = false
+    for ev in h.client_events {
+        if ev is .Trailers { .. } { saw_trailers = true }
+        if ev is .StreamReset { stream, code } && code == H3_MESSAGE_ERROR {
+            if stream == s_204 { reset_204 = true }
+            if stream == s_304 { reset_304 = true }
+            if stream == s_head { reset_head = true }
+        }
+    }
+    assert !saw_trailers && reset_204 && reset_304 && reset_head && !h.cs.is_closed()
+}
+
+// Item 17: Server send_goaway rejects IDs at or below highest delivered request ID (even after completion).
+test "server send_goaway rejects IDs at or below highest delivered request ID" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    let s0 = h.cs.send_request(mut q.client, get_headers("/r0"), true)?
+    let s4 = h.cs.send_request(mut q.client, get_headers("/r4"), true)?
+    assert s0.id() == 0 && s4.id() == 4
+    pump(mut q, mut h)
+    // Complete BOTH streams so stream_map is empty.
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_response(mut c, s0, ok_headers(.Some(0)), true)?
+        h.ss.send_response(mut c, s4, ok_headers(.Some(0)), true)?
+    }?
+    pump(mut q, mut h)
+    assert h.ss.active_stream_count() == 0
+
+    let _ = q.server.with(id) { mut c =>
+        assert (try h.ss.send_goaway(mut c, 0)).err() == .Some(.InvalidGoawayId)
+        assert (try h.ss.send_goaway(mut c, 4)).err() == .Some(.InvalidGoawayId)
+        h.ss.send_goaway(mut c, 8)?
+    }?
+    assert h.ss.local_goaway_id() == .Some(8)
+}
+
+// Item 22: Server rechecks local_goaway_id cutoff before emitting Event.Request for fragmented HEADERS.
+test "server rechecks local_goaway_id before emitting Request on fragmented HEADERS" {
+    let (q, h) = new_pair(Config {}, Config {})?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+    h.server_events.clear()
+
+    // Stream 0 completes cleanly; stream 4 sends only half its HEADERS + a pre-stream PRIORITY_UPDATE(4).
+    let s0 = h.cs.send_request(mut q.client, get_headers("/before"), true)?
+    assert s0.id() == 0
+    let ctrl = h.cs.local_control ?? fail SessionError.InvalidState
+    let pu4 = std.bytes.Bytes.new()
+    encode_priority_update(PriorityUpdate { stream_id: 4, priority: Priority { urgency: 1, incremental: false } }, mut pu4)?
+    let _ = q.client.write(ctrl, pu4.view_of())?
+    let s4 = q.client.open(.Bidi)?
+    assert s4.id() == 4
+    let s4_wire = encode_headers_bytes(get_headers("/mid-goaway"))?
+    let split = s4_wire.len() / 2
+    let _ = q.client.write(s4, s4_wire.view_of()[..split])?
+    pump(mut q, mut h)
+
+    // Only stream 0 was delivered so far; server sends GOAWAY(4) while stream 4's HEADERS is still fragmented!
+    let _ = q.server.with(id) { mut c =>
+        h.ss.send_goaway(mut c, 4)?
+    }?
+    h.server_events.clear()
+
+    // Client finishes sending stream 4's HEADERS -> server MUST abandon with H3_REQUEST_REJECTED, NOT emit Request!
+    let _ = q.client.write(s4, s4_wire.view_of()[split..])?
+    q.client.finish(s4)
+    pump(mut q, mut h)
+
+    let delivered_s4 = false
+    for ev in h.server_events {
+        if ev is .Request { stream, .. } && stream == s4 { delivered_s4 = true }
+    }
+    assert !delivered_s4
+    assert !h.ss.pending_priorities.contains(4)
+    // Stream 4 was marked retired, so a late PRIORITY_UPDATE(4) is ignored too.
+    let _ = q.client.write(ctrl, pu4.view_of())?
+    pump(mut q, mut h)
+    assert !h.ss.pending_priorities.contains(4)
+
+    let tmp = std.bytes.Bytes.new()
+    let rej_code: Option<u64> = try {
+        let _ = q.client.read(s4, mut tmp, 16)?
+        .None
+    } catch {
+        bquic.StreamReset { code } => .Some(code)
+        bquic.Closed {} => .None
+    }
+    assert rej_code == .Some(H3_REQUEST_REJECTED)
 }
