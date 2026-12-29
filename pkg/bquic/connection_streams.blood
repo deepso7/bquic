@@ -155,7 +155,8 @@ pub fn Connection.send_buffered(c: Connection, s: Stream) -> Option<u64> {
     // The slots stay after the end.
     if !(c.phase is .Open) { return .None }
     let i = find_slot(c.streams, s)?
-    if c.streams.slots[i].send.over { return .None }
+    // A stream that the peer stopped stays until the application has heard, but nothing more goes out.
+    if c.streams.slots[i].send.over || c.streams.slots[i].send.reset_acked { return .None }
     .Some(c.streams.slots[i].send.data.ring.end - c.streams.slots[i].send.data.ring.start)
 }
 

@@ -8,8 +8,8 @@
 /// 4. Call `transmit`, send the batch, and say how much of it went with `sent`, until `transmit` returns
 ///    false. If the socket was blocked, call `sent` with 0 before trying again.
 ///
-/// **Cost.** Only connections that something happened to are looked at. The others have a place in
-/// `Timers` and two in the table of connection IDs, however many there are.
+/// **Cost.** Only connections that something happened to are looked at. The others have up to two
+/// places in `Timers` and two in the table of connection IDs, however many there are.
 ///
 /// **Turns.** Connections with something to send stand in line, and each adds up to `DATAGRAMS_PER_TURN`
 /// at a time, or more if it is alone. So do those with events, for one event.
@@ -131,7 +131,11 @@ pub linear struct Endpoint {
     priv routes: std.SecureMap<bquic.tls.ConnectionId, u64>
     /// What all parts of the server count together.
     priv places: Places
+    /// When each connection needs `expire` or `transmit`: its `deadline`.
     priv timers: Timers = Timers {}
+    /// When those that aren't in `sending` can next send on their own: their `send_deadline`. `transmit` takes each
+    /// out once it is due, so that it needn't look at it again.
+    priv send_timers: Timers = Timers {}
     /// Slots with something to send, with events, and with a connection that is over.
     priv sending: Queue<u64> = Queue {}
     priv speaking: Queue<u64> = Queue {}
@@ -487,6 +491,7 @@ priv fn next_in_line(mut line: Queue<u64>) -> Option<u64> {
 priv fn line_up_to_send(mut e: Endpoint, i: u64) {
     if e.slots[i].is_sending { return }
     e.slots[i].is_sending = true
+    set_timer(mut e.send_timers, i, .None)
     e.sending.items.push(i)
 }
 
@@ -500,6 +505,7 @@ priv fn note_touch(mut e: Endpoint, i: u64) {
 priv fn heed(mut e: Endpoint, i: u64) {
     if e.slots[i].is_new && !e.slots[i].is_refused && e.slots[i].connection[0].connected { settle_connection(mut e, i) }
     set_timer(mut e.timers, i, e.slots[i].connection[0].deadline())
+    set_timer(mut e.send_timers, i, if e.slots[i].is_sending { .None } else { send_deadline(e.slots[i].connection[0]) })
     note_events(mut e, i)
 }
 
@@ -561,6 +567,7 @@ priv fn remove_connection(mut e: Endpoint, i: u64) {
     e.growth_left += e.slots[i].growth
     e.slots[i].growth = 0
     set_timer(mut e.timers, i, .None)
+    set_timer(mut e.send_timers, i, .None)
     e.free.push(i)
 }
 

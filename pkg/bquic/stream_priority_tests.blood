@@ -202,3 +202,38 @@ test "a priority goes with its stream, and is nothing to one that is gone" {
     p.client.set_priority(first, 3)
     assert p.client.event() is .Some(.Closed(.Local)) && p.server.faults == []
 }
+
+test "a stream that its limit held back goes behind what came to wait meanwhile" {
+    // The first datagram takes all that the limit allows, and has no room left for STREAM_DATA_BLOCKED.
+    let window: u64 = 1150
+    let p = stream_pair(Limits {}, window, 1_000_000, 2)?
+    defer wipe_pair(move p)
+    let a = waiting_stream(mut p, 0, 2 * window)?
+    let i = find_slot(p.client.streams, a) ?? fail NotFound {}
+    let batch = Batch.new()
+    add_datagrams(mut p.client, mut batch, 1, at_ms(1000))
+    assert batch.items.len() == 1 && p.client.streams.slots[i].send.data.next == window
+    assert p.client.streams.slots[i].line == .Some(URGENT) && is_blocked_unsaid(p.client.streams.slots[i].send)
+    server_receive(mut p.server, datagram_bytes(batch, 0), at_ms(1000))?
+    p.client.sent(mut batch, 1, at_ms(1000))
+
+    let b = waiting_stream(mut p, 0, 500)?
+    for s in 0..p.server.streams.all.len() { if p.server.streams.all[s].id == a { p.server.streams.all[s].allowed = 2 * window } }
+    tell_frames(mut p, [.MaxStreamData { stream: a, max: 2 * window }])?
+    assert turns_in(sent_now(mut p, 1000)?) == [b, a] && p.server.faults == []
+}
+
+test "data written while there is a limit to tell of goes before what is written later" {
+    let p = stream_pair(Limits { stream_window: 4000 }, 1_000_000, 1_000_000, 10)?
+    defer wipe_pair(move p)
+    server_opens(mut p.server, .Bidi, 0, 0)
+    tell_frames(mut p, [data_frame(THEIRS, 0, 2000, false)])?
+    p.client.read(THEIRS, mut std.bytes.Bytes.new(), 2000)?
+    let i = find_slot(p.client.streams, THEIRS) ?? fail NotFound {}
+    assert p.client.streams.slots[i].line == .Some(URGENT)
+    p.client.write(THEIRS, flow_bytes(THEIRS, 0, 500))?
+    let later = waiting_stream(mut p, 0, 500)?
+    let frames = sent_now(mut p, 1000)?
+    assert frames[0] is .MaxStreamData { stream, .. } && stream == THEIRS
+    assert turns_in(frames) == [THEIRS, later] && p.server.faults == []
+}

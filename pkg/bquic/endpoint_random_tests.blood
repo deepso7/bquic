@@ -29,8 +29,9 @@ priv fn check_endpoint(mut n: TestNet) {
     let crowds: Map<Vec<u8>, Crowd> = Map.new()
     for i in 0..e.slots.len_linear() {
         let timer: Option<u64> = if i < e.timers.places.len() { e.timers.places[i] } else { .None }
+        let send_timer: Option<u64> = if i < e.send_timers.places.len() { e.send_timers.places[i] } else { .None }
         if e.slots[i].connection.is_empty_linear() {
-            if timer is .Some(_) || !e.free.contains(i) { n.faults.push("something is left of a connection") }
+            if timer is .Some(_) || send_timer is .Some(_) || !e.free.contains(i) { n.faults.push("something is left of a connection") }
             continue
         }
         let c = connection_at(e, i)
@@ -47,6 +48,12 @@ priv fn check_endpoint(mut n: TestNet) {
         } else if c.deadline() is .Some(_) {
             n.faults.push("no timer")
         }
+        if send_timer is .Some(place) {
+            if e.slots[i].is_sending || e.send_timers.heap[place].slot != i || send_deadline(c) != .Some(e.send_timers.heap[place].at) { n.faults.push("the wrong send timer") }
+        } else if !e.slots[i].is_sending && send_deadline(c) is .Some(_) && !(expire_deadline(c) is .Some(due) && due <= at_ms(n.ms)) {
+            // Only one that waits for `expire` may be without.
+            n.faults.push("no send timer")
+        }
         check_sizes(mut w, c)
         grown += growth(c.streams)
         if c.path.validated { n.ledgers.push(Ledger { address: c.path.address, proven: true }) }
@@ -54,6 +61,7 @@ priv fn check_endpoint(mut n: TestNet) {
         if c.validation is .Some(v) { n.ledgers.push(Ledger { address: v.before, proven: true }) }
     }
     for i in 1..e.timers.heap.len() { if e.timers.heap[i].at < e.timers.heap[(i - 1) / 2].at { n.faults.push("timers out of order") } }
+    for i in 1..e.send_timers.heap.len() { if e.send_timers.heap[i].at < e.send_timers.heap[(i - 1) / 2].at { n.faults.push("send timers out of order") } }
     if e.growth_left + grown != n.max_growth { n.faults.push("growth miscounted") }
     if taken_places(e.places) != (Taken { connections: count, handshakes }) { n.faults.push("places miscounted") }
     if crowd_count(e) != crowds.len() { n.faults.push("an address without connections") }

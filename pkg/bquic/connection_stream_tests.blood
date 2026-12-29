@@ -1156,7 +1156,7 @@ test "a peer that stops a stream ends what is held for it, also after finish" {
         assert p.client.is_all_delivered()
         if !finishes {
             // It stays until the application has heard.
-            assert p.client.send_buffered(s) == .Some(0) && room_failure(mut p.client, s) == .Some(.Stopped(8))
+            assert p.client.send_buffered(s) is .None && room_failure(mut p.client, s) == .Some(.Stopped(8))
         }
         assert find_slot(p.client.streams, s) is .Some(_) && p.client.send_buffered(s) is .None
     }

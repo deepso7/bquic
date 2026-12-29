@@ -496,6 +496,11 @@ priv fn send_deadline(c: Connection) -> Option<std.time.Instant> {
 ///
 /// It doesn't cover what `transmit` could send already, so call that first.
 pub fn Connection.deadline(c: Connection) -> Option<std.time.Instant> {
+    .Some(earliest(send_deadline(c), expire_deadline(c)?))
+}
+
+/// When `expire` itself next has something to do. `transmit` does none of that, and what it sends could put it off.
+priv fn expire_deadline(c: Connection) -> Option<std.time.Instant> {
     match c.phase {
         .Over => return .None
         .Closing(until) | .Draining(until) => return .Some(until)
@@ -505,7 +510,6 @@ pub fn Connection.deadline(c: Connection) -> Option<std.time.Instant> {
     if c.validation is .Some(v) { at = std.num.min<std.time.Instant>(at, std.num.min<std.time.Instant>(v.until, v.again_at)) }
     if !c.probing && c.recovery.timer is .Some(timer) { at = std.num.min<std.time.Instant>(at, timer) }
     if c.updates.old_until is .Some(due) { at = std.num.min<std.time.Instant>(at, due) }
-    if send_deadline(c) is .Some(due) { at = std.num.min<std.time.Instant>(at, due) }
     .Some(at)
 }
 
