@@ -232,6 +232,24 @@ test "pinning offers only the signature schemes its key rules allow" {
     let offered: Vec<u16> = []
     while left(r) > 0 { offered.push(take_u16(mut r, out)?) }
     assert offered == [tls.SigScheme.EcdsaP256Sha256.code(), tls.SigScheme.Ed25519.code()]
+
+    // Certificate-chain signatures stay unrestricted in `signature_algorithms_cert` (RFC 8446 section 4.2.3).
+    let ext = hello.extensions
+    let cert_offered: Vec<u16> = []
+    let saw_cert_sigs = false
+    while left(ext) > 0 {
+        let kind = take_u16(mut ext, out)?
+        let body = take_vec(mut ext, out, 2)?
+        if kind == EXT_SIGNATURE_ALGORITHMS_CERT {
+            saw_cert_sigs = true
+            let list = take_vec(mut body, out, 2)?
+            while left(list) > 0 { cert_offered.push(take_u16(mut list, out)?) }
+        }
+    }
+    let expected_cert: Vec<u16> = []
+    for s in tls.SIG_SCHEMES { expected_cert.push(s.code()) }
+    for code in tls.SIG_CERT_ONLY { expected_cert.push(code) }
+    assert saw_cert_sigs && cert_offered == expected_cert
 }
 
 /// For the tests of `bquic.io`: a server for another name than example.test, valid for 14 days, and the hash of its certificate.

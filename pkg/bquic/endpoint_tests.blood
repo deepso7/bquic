@@ -1456,6 +1456,47 @@ test "unvisited due connections keep their timers when a transmit batch fills BA
     assert n.faults == []
 }
 
+test "due send timers do not starve a response already queued in sending" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let paced_count: u64 = 5
+    for _ in 0..paced_count + 1 { join(mut n, App {}, Limits { stream_window: 500_000, connection_window: 500_000 }, 0)? }
+    assert run_net(mut no_chance(), mut n, 5000) == []
+    pass_time(mut n, 100)
+    assert n.host.connected.len() == paced_count + 1
+    let now = at_ms(n.ms)
+    let responder = n.host.connected[paced_count]
+    for k in 0..paced_count {
+        let id = n.host.connected[k]
+        n.server.slots[id.slot].connection[0].recovery.window.size = 500_000
+        let _ = n.server.with(id) { mut c =>
+            let s: Option<Stream> = try c.open(.Uni)
+            if s is .Some(s) { c.write(s, Vec.filled(200_000, 1u8)) ?? 0 } else { 0 }
+        }
+    }
+    let batch = Batch.new()
+    while n.server.transmit(mut batch, now) { n.server.sent(mut batch, batch.items.len(), now) }
+    let wake_at = now
+    for k in 0..paced_count {
+        let id = n.host.connected[k]
+        let .Some(due) = pacing_deadline(connection_at(n.server, id.slot)) else { assert false; return }
+        if due > wake_at { wake_at = due }
+    }
+    // Queue a fresh response on `responder` right as all 5 paced connections become due.
+    let _ = n.server.with(responder) { mut c =>
+        let s: Option<Stream> = try c.open(.Uni)
+        if s is .Some(s) { c.write(s, b"reply") ?? 0 } else { 0 }
+    }
+    assert n.server.transmit(mut batch, wake_at) && !batch.items.is_empty()
+    let responder_peer = connection_at(n.server, responder.slot).peer_address()
+    let served = false
+    for d in batch.items { if d.peer == responder_peer { served = true } }
+    assert served
+    n.server.sent(mut batch, batch.items.len(), wake_at)
+    check_endpoint(mut n)
+    assert n.faults == []
+}
+
 test "transmit doesn't idle out a late connection before receive reads a waiting packet, and doesn't spin" {
     let config = test_server_config()?
     config.idle_timeout = std.time.seconds(5)
