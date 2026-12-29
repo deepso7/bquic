@@ -472,6 +472,18 @@ pub fn Connection.ping(mut c: Connection) { c.ping = true }
 /// time, and when the peer does it.
 pub fn Connection.update_keys(mut c: Connection) { c.update_asked = true }
 
+/// When `transmit` next has something to send on its own, without `expire` or anything arriving.
+priv fn send_deadline(c: Connection) -> Option<std.time.Instant> {
+    if !(c.phase is .Open) { return .None }
+    let at: Option<std.time.Instant> = .None
+    for s in c.seen {
+        if s.ack_at is .Some(due) && due > c.looked_at { at = .Some(earliest(at, due)) }
+    }
+    if c.update_asked && update_opens(c.updates, three_ptos(c)) is .Some(due) && due > c.looked_at { at = .Some(earliest(at, due)) }
+    if pacing_deadline(c) is .Some(due) && due > c.looked_at { at = .Some(earliest(at, due)) }
+    at
+}
+
 /// When to call `expire`, if nothing else happens first. `.None` means the connection is over.
 ///
 /// It doesn't cover what `transmit` could send already, so call that first.
@@ -484,12 +496,8 @@ pub fn Connection.deadline(c: Connection) -> Option<std.time.Instant> {
     let at = earliest(c.connect_by, idle_deadline(c))
     if c.validation is .Some(v) { at = std.num.min<std.time.Instant>(at, std.num.min<std.time.Instant>(v.until, v.again_at)) }
     if !c.probing && c.recovery.timer is .Some(timer) { at = std.num.min<std.time.Instant>(at, timer) }
-    for s in c.seen {
-        if s.ack_at is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
-    }
     if c.updates.old_until is .Some(due) { at = std.num.min<std.time.Instant>(at, due) }
-    if c.update_asked && update_opens(c.updates, three_ptos(c)) is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
-    if pacing_deadline(c) is .Some(due) && due > c.looked_at { at = std.num.min<std.time.Instant>(at, due) }
+    if send_deadline(c) is .Some(due) { at = std.num.min<std.time.Instant>(at, due) }
     .Some(at)
 }
 

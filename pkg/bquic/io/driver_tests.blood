@@ -79,3 +79,119 @@ test "answers wait for up to 64 events, or 16 if the application is slow" {
     assert !is_turn_due(63, since, soon) && is_turn_due(64, since, soon)
     assert !is_turn_due(15, since, late) && is_turn_due(16, since, late)
 }
+
+/// A monotonic clock under the test's control, with the test certificates' wall time.
+priv shareable service TestClock {
+    fn get() -> u64
+    fn set(ns: u64)
+    fn advance(delta_ns: u64)
+}
+
+priv layer TestClock.Live(start: u64): TestClock {
+    let ns: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(start)
+    defer release_clock(move ns)
+    fn get() -> u64 { std.sync.Shared.with_mutex(ns, { mut t => t }) }
+    fn set(at: u64) { std.sync.Shared.with_mutex(ns, { mut t => t = at }) }
+    fn advance(delta: u64) { std.sync.Shared.with_mutex(ns, { mut t => t += delta }) }
+}
+
+priv fn release_clock(move ns: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move ns) }
+
+priv layer ManualClock: std.sys.Clock needs { std.sys.Clock, TestClock } {
+    fn now() -> u64 { TestClock.get() }
+    fn wall() -> std.time.Timestamp { bquic.tls.wall_time() }
+    ..
+}
+
+/// Sends every datagram `c` has ready over a connected UDP socket `fd`.
+priv fn client_send_udp(mut c: bquic.Connection, fd: std.os.Fd, now: std.time.Instant) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let batch = bquic.Batch.new()
+    let sent: u64 = 0
+    while c.transmit(mut batch, now) {
+        let count = batch.items.len()
+        for d in 0..count {
+            let item = batch.items[d]
+            std.sys.Net.send(fd, batch.bytes.view_of()[item.at..item.at + item.len])?
+        }
+        c.sent(mut batch, count, now)
+        sent += count
+    }
+    sent
+}
+
+/// Reads waiting UDP datagrams on `s` into `c`, optionally waiting up to 50 ms for the first one.
+priv fn client_recv_udp(mut c: bquic.Connection, mut s: Socket, wait: bool, now: std.time.Instant) -> u64
+    needs { std.sys.Net, std.sys.Poll, Native } fails { std.sys.IoError } {
+    let woken = wait_for_socket(mut s, .Some(if wait { 50_000_000 } else { 0 }))?
+    if !woken.readable || !read_arrived(mut s)? { return 0 }
+    let count = s.arrived.items.len()
+    c.receive(mut s.arrived, now)
+    count
+}
+
+/// Creates a `bquic.Connection` client aimed at `server` with `limits`.
+priv fn test_driver_client(server: Server, limits: bquic.Limits) -> bquic.Connection
+    needs { std.sys.Clock } fails { bquic.tls.PlanFailed, bquic.BadClientConfig } {
+    let config = bquic.ClientConfig {
+        server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
+        roots: bquic.tls.trusted_roots()?,
+        alpn: ["echo"],
+        idle_timeout: std.time.seconds(30),
+        limits,
+    }
+    bquic.Connection.client(move config, server.local_address(), [7; 32], instant(), bquic.tls.wall_time())?
+}
+
+/// Completes a handshake between `client` (on `sock`) and `server` over loopback UDP using `TestClock` with 20 ms hops.
+priv fn handshake_driver_pair(mut server: Server, mut client: bquic.Connection, mut sock: Socket) -> bquic.ConnId
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TestClock, Native, std.test.Asserts }
+    fails { Error, std.sys.IoError } {
+    let id: Option<bquic.ConnId> = .None
+    for _ in 0..10 {
+        let sent = client_send_udp(mut client, sock.fd, instant())?
+        TestClock.advance(20_000_000)
+        // Wait briefly for the loopback packet when the client just sent one.
+        let wait_until = std.time.Instant { ns: instant().ns + (if sent > 0 { 50_000_000 } else { 0 }) }
+        take_turn(mut server.driver, .Some(wait_until))?
+        let _ = send_batches(mut server.driver)?
+        while server.driver.engine.event() is .Some((who, e)) { if e is .Connected { id = .Some(who) } }
+        TestClock.advance(20_000_000)
+        let _ = client_recv_udp(mut client, mut sock, true, instant())?
+        while client.event() is .Some(_) {}
+        if id is .Some(_) && client.stats().confirmed { break }
+    }
+    assert id is .Some(_) && client.stats().confirmed
+    id ?? fail .Gone
+}
+
+test "take_turn reads a waiting UDP packet before running an overdue idle timer" {
+    provide { Real } { provide { TestClock.Live(1_000_000_000) } { provide { ManualClock } {
+        let server = listen(v4(), bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["echo"], idle_timeout: std.time.seconds(5) })?
+        defer server.close()
+        let sock = open_socket(server.local_address())?
+        defer close_socket(move sock)
+        let client = test_driver_client(server, bquic.Limits {})?
+        defer client.wipe()
+        let id = handshake_driver_pair(mut server, mut client, mut sock)?
+        // Flush any remaining handshake ACK so only the idle timeout remains.
+        for _ in 0..3 {
+            TestClock.advance(30_000_000)
+            let sent = client_send_udp(mut client, sock.fd, instant())?
+            let wait_until = std.time.Instant { ns: instant().ns + (if sent > 0 { 50_000_000 } else { 0 }) }
+            take_turn(mut server.driver, .Some(wait_until))?
+            let _ = client_recv_udp(mut client, mut sock, false, instant())?
+        }
+        let .Some(idle_at) = server.driver.engine.deadline() else { assert false; return }
+        assert idle_at.ns > instant().ns + 1_000_000_000
+        // Client sends a packet and we wait until it is sitting in the server's UDP socket buffer.
+        client.ping()
+        assert client_send_udp(mut client, sock.fd, instant())? == 1
+        assert wait_for_socket(mut server.driver.socket, .Some(50_000_000))?.readable
+        // Server returns well past its idle deadline.
+        TestClock.set(idle_at.ns + 1_000_000_000)
+        take_turn(mut server.driver, .Some(instant()))?
+        assert server.driver.engine.connection(id) is .Some(c) && c.close_cause() is .None
+        assert server.driver.engine.deadline() is .Some(after) && after > instant()
+    } } }
+}
