@@ -4,8 +4,9 @@
 /// freed once both parts are over. Of a closed stream nothing is left but that its index is below
 /// `StreamKind.opened`, which is enough to know a late frame for it.
 ///
-/// A stream with something to send stands in one of two lines, where they take turns. `settle_stream` or
-/// `settle_line` must follow whatever may have changed that.
+/// A stream with something to send stands in one of three lines. `URGENT` is for the small frames that steer a stream,
+/// and goes first. `LOST` and `FRESH` are for data, and there the highest priority goes first, and those with the same
+/// take turns. `settle_stream` or `settle_line` must follow whatever may have changed what a stream has to send.
 namespace bquic
 
 /// How much a connection takes in at once, and holds (RFC 9000 section 4).
@@ -57,8 +58,14 @@ priv struct StreamState {
     pub stream: Stream
     pub send: SendPart
     pub receive: ReceivePart
-    /// The line it stands in, `URGENT` or `FRESH`, and its neighbours there.
+    /// What the application gave to `Connection.set_priority`.
+    priv priority: i64 = 0
+    /// When its data came to wait, as `Streams.turn` counts. It keeps this while it stands in `URGENT`: a peer that
+    /// makes us send it many limits would otherwise put its data behind that of the others each time.
+    priv turn: Option<u64> = .None
+    /// The line it stands in: `LOST`, `FRESH` or `URGENT`.
     priv line: Option<u64> = .None
+    /// Its neighbours, if it is `URGENT`.
     priv ahead: Option<u64> = .None
     priv behind: Option<u64> = .None
     /// Neighbours among writers waiting for connection room, independent of the sending lines.
@@ -69,12 +76,22 @@ priv struct StreamState {
     pub writable_at: Option<u64> = .None
 }
 
-/// Indices into `Streams.lines`: streams with something that needs no credit for the connection, and those
-/// that only have new data.
-priv const URGENT: u64 = 0
+/// The lines. These two are indices into `Streams.heaps`: streams with data to send again, or only their end, which
+/// need no credit for the connection, and those that only have new data.
+priv const LOST: u64 = 0
 priv const FRESH: u64 = 1
+/// Streams with a RESET_STREAM, STOP_SENDING, MAX_STREAM_DATA or STREAM_DATA_BLOCKED to send, whatever else they have.
+priv const URGENT: u64 = 2
 
-/// The slots at both ends of a line. Those between are linked to each other, so that joining and leaving
+/// A stream in one of the heaps, with all that decides who goes first, so that nobody has to look into its slot.
+@derive(Copy)
+priv struct Waiting {
+    priv priority: i64
+    priv turn: u64
+    priv slot: u64
+}
+
+/// The slots at both ends of `URGENT`. Those between are linked to each other, so that joining and leaving
 /// take as long among thousands as among two.
 @derive(Copy)
 priv struct Line {
@@ -119,8 +136,15 @@ priv struct Streams {
     pub first_limits: [u64; 4] = [0, 0, 0, 0]
     pub slots: Vec<StreamState> = []
     priv free: Vec<u64> = []
-    /// The streams with something to send, by `URGENT` and `FRESH`.
-    priv lines: [Line; 2] = [Line {}, Line {}]
+    /// The streams with something to send. `LOST` and `FRESH` are binary heaps: each stream goes before the two at
+    /// twice its index, plus 1 and 2.
+    priv urgent: Line = Line {}
+    priv heaps: [Vec<Waiting>; 2] = [[], []]
+    /// Where each slot is in its heap, if it is in one. Not in `slots`, which are so large that each step in a heap would
+    /// have to fetch another part of them.
+    priv places: Vec<u64> = []
+    /// The last turn that was given to a stream.
+    priv turn: u64 = 0
     /// Those that may keep a buffer over `SMALL_RING` with little in it: twice the slot, and one more if it is the
     /// buffer for sending.
     priv roomy: Vec<u64> = []
@@ -225,8 +249,12 @@ priv fn open_next(mut st: Streams, kind: u64) -> Stream {
         st.slots[slot] = move state
     } else {
         // Many connections never have two at once, and a push alone makes room for four.
-        if slot == 0 { st.slots = Vec.with_capacity(1) }
+        if slot == 0 {
+            st.slots = Vec.with_capacity(1)
+            st.places = Vec.with_capacity(1)
+        }
         st.slots.push(state)
+        st.places.push(0)
     }
     st.kinds[kind].open.push(OpenStream { index, slot: .Some(slot) })
     st.kinds[kind].opened += 1
@@ -360,35 +388,125 @@ priv fn announce_streams(mut st: Streams, mut events: EventQueue) {
 
 /// The line a stream belongs in, if any.
 priv fn wanted_line(s: StreamState) -> Option<u64> {
-    if s.send.reset_due || s.receive.stop_due || is_limit_due(s.receive) || is_blocked_unsaid(s.send) || has_stream_frame(s.send, 0) {
-        return .Some(URGENT)
-    }
+    if is_urgent(s) { return .Some(URGENT) }
+    if has_stream_frame(s.send, 0) { return .Some(LOST) }
     if has_stream_frame(s.send, 1) { .Some(FRESH) } else { .None }
 }
 
-/// Moves a stream to the end of the line it belongs in, unless it is there already.
+/// Whether a stream has a frame to send that isn't a STREAM frame.
+priv fn is_urgent(s: StreamState) -> bool { s.send.reset_due || s.receive.stop_due || is_limit_due(s.receive) || is_blocked_unsaid(s.send) }
+
+/// Moves a stream to the line it belongs in, unless it is there already. Its data goes behind that of the same
+/// priority, unless it has been waiting since before.
 priv fn settle_line(mut st: Streams, i: u64) {
     let wanted = wanted_line(st.slots[i])
+    // Whatever waits next is new.
+    if wanted is .None { st.slots[i].turn = .None }
     if wanted == st.slots[i].line { return }
     leave_line(mut st, i)
-    let .Some(line) = wanted else { return }
-    let last = st.lines[line].last
     st.slots[i].line = wanted
-    st.slots[i].ahead = last
-    if last is .Some(l) { st.slots[l].behind = .Some(i) } else { st.lines[line].first = .Some(i) }
-    st.lines[line].last = .Some(i)
+    let .Some(line) = wanted else { return }
+    if line == URGENT {
+        let last = st.urgent.last
+        st.slots[i].ahead = last
+        if last is .Some(l) { st.slots[l].behind = .Some(i) } else { st.urgent.first = .Some(i) }
+        st.urgent.last = .Some(i)
+        return
+    }
+    let turn = st.slots[i].turn ?? next_turn(mut st)
+    st.slots[i].turn = .Some(turn)
+    st.heaps[line].push(Waiting { priority: st.slots[i].priority, turn, slot: i })
+    sift(mut st.heaps[line], mut st.places, st.heaps[line].len() - 1)
+}
+
+/// The turn after all others. At a billion a second they last for 584 years, and then order is all that is lost.
+priv fn next_turn(mut st: Streams) -> u64 {
+    st.turn = st.turn.saturating_add(1)
+    st.turn
 }
 
 /// Takes a stream out of its line, wherever it stands.
 priv fn leave_line(mut st: Streams, i: u64) {
     let .Some(line) = st.slots[i].line else { return }
-    let ahead = st.slots[i].ahead
-    let behind = st.slots[i].behind
-    if ahead is .Some(a) { st.slots[a].behind = behind } else { st.lines[line].first = behind }
-    if behind is .Some(b) { st.slots[b].ahead = ahead } else { st.lines[line].last = ahead }
     st.slots[i].line = .None
-    st.slots[i].ahead = .None
-    st.slots[i].behind = .None
+    if line == URGENT {
+        let ahead = st.slots[i].ahead
+        let behind = st.slots[i].behind
+        if ahead is .Some(a) { st.slots[a].behind = behind } else { st.urgent.first = behind }
+        if behind is .Some(b) { st.slots[b].ahead = ahead } else { st.urgent.last = ahead }
+        st.slots[i].ahead = .None
+        st.slots[i].behind = .None
+        return
+    }
+    let last = st.heaps[line].len() - 1
+    let moved = st.heaps[line][last]
+    st.heaps[line].truncate(last)
+    if moved.slot == i { return }
+    let place = st.places[i]
+    st.heaps[line][place] = moved
+    sift(mut st.heaps[line], mut st.places, place)
+}
+
+/// Whether `a` sends before `b`, in the same line.
+@inline(always)
+priv fn goes_before(a: Waiting, b: Waiting) -> bool { a.priority > b.priority || (a.priority == b.priority && a.turn < b.turn) }
+
+/// Moves the stream at `place` in a heap up or down to where it belongs.
+///
+/// Mostly it is one that goes to the very end. So its place first sinks to the bottom, past whoever goes first of each two,
+/// and then it rises from there. That takes half the comparisons.
+priv fn sift(mut heap: Vec<Waiting>, mut places: Vec<u64>, place: u64) {
+    let one = heap[place]
+    let len = heap.len()
+    let at = place
+    while 2 * at + 1 < len {
+        let child = 2 * at + 1
+        let next = heap[child]
+        if child + 1 < len {
+            let other = heap[child + 1]
+            if goes_before(other, next) {
+                next = other
+                child += 1
+            }
+        }
+        heap[at] = next
+        places[next.slot] = at
+        at = child
+    }
+    while at > 0 {
+        let above = (at - 1) / 2
+        let next = heap[above]
+        if !goes_before(one, next) { break }
+        heap[at] = next
+        places[next.slot] = at
+        at = above
+    }
+    heap[at] = one
+    places[one.slot] = at
+}
+
+/// Stream `i` has sent some data, so it goes behind those of the same priority.
+priv fn end_turn(mut st: Streams, i: u64) {
+    let turn = next_turn(mut st)
+    st.slots[i].turn = .Some(turn)
+    let line = st.slots[i].line
+    if line is .Some(l) && l != URGENT && line == wanted_line(st.slots[i]) {
+        let place = st.places[i]
+        st.heaps[l][place].turn = turn
+        sift(mut st.heaps[l], mut st.places, place)
+    } else {
+        settle_line(mut st, i)
+    }
+}
+
+/// Changes the priority of stream `i`, also while it waits. It keeps its turn.
+priv fn change_priority(mut st: Streams, i: u64, priority: i64) {
+    st.slots[i].priority = priority
+    let .Some(line) = st.slots[i].line else { return }
+    if line == URGENT { return }
+    let place = st.places[i]
+    st.heaps[line][place].priority = priority
+    sift(mut st.heaps[line], mut st.places, place)
 }
 
 /// Call this when data has left a buffer of stream `i`: the one for sending, or the other. Gives back memory that
@@ -425,17 +543,19 @@ priv fn fit_kept(mut r: ByteRing) { if r.bytes.len() <= KEPT_RING { fit_ring(mut
 /// How much new data the peer's MAX_DATA still allows.
 priv fn send_credit(st: Streams) -> u64 { st.send_limit - st.sent }
 
-/// The next stream with a frame that can go out now.
-priv fn ready_stream(st: Streams) -> Option<u64> {
-    if st.lines[URGENT].first is .Some(i) { return .Some(i) }
-    if send_credit(st) > 0 { st.lines[FRESH].first } else { .None }
-}
+/// The first stream in one of the heaps.
+priv fn first_waiting(st: Streams, line: u64) -> Option<Waiting> { if st.heaps[line].is_empty() { .None } else { .Some(st.heaps[line][0]) } }
 
-/// Takes that out of its line. `settle_line` puts it behind the others again.
-priv fn take_ready_stream(mut st: Streams) -> Option<u64> {
-    let i = ready_stream(st)?
-    leave_line(mut st, i)
-    .Some(i)
+/// The next stream with a frame that can go out now. With the same priority, what was lost goes before new data.
+/// Without credit for new data it goes whatever its priority, for the peer may need it to give more.
+priv fn ready_stream(st: Streams) -> Option<u64> {
+    if st.urgent.first is .Some(i) { return .Some(i) }
+    let lost = first_waiting(st, LOST)
+    if send_credit(st) > 0 && first_waiting(st, FRESH) is .Some(fresh) {
+        if lost is .Some(l) && l.priority >= fresh.priority { return .Some(l.slot) }
+        return .Some(fresh.slot)
+    }
+    if lost is .Some(l) { .Some(l.slot) } else { .None }
 }
 
 /// What our MAX_DATA should be.
@@ -478,7 +598,7 @@ priv fn is_stream_block_unsaid(st: Streams, kind: u64) -> bool {
 
 /// Whether to say that the peer's MAX_DATA holds back data, once for each limit.
 priv fn is_data_block_unsaid(st: Streams) -> bool {
-    send_credit(st) == 0 && st.lines[FRESH].first is .Some(_) && st.blocked_at != .Some(st.send_limit)
+    send_credit(st) == 0 && !st.heaps[FRESH].is_empty() && st.blocked_at != .Some(st.send_limit)
 }
 
 /// Whether there is a frame about streams to send.
@@ -491,10 +611,14 @@ priv fn has_limit_frames(st: Streams) -> bool {
     false
 }
 
-/// The stream that has new data to send, if no other has anything to send. It has nothing else either.
-priv fn lone_stream(st: Streams) -> Option<u64> {
-    if st.lines[URGENT].first is .Some(_) || st.lines[FRESH].first != st.lines[FRESH].last { return .None }
-    st.lines[FRESH].first
+/// The stream whose new data goes before all that the others have to send, for as long as it has any. It has nothing
+/// else to send.
+priv fn leading_stream(st: Streams) -> Option<u64> {
+    if st.urgent.first is .Some(_) || !st.heaps[LOST].is_empty() { return .None }
+    let first = first_waiting(st, FRESH)?
+    // Nobody in the heap has a higher priority than both of these.
+    for k in 1..std.num.min<u64>(st.heaps[FRESH].len(), 3) { if st.heaps[FRESH][k].priority == first.priority { return .None } }
+    .Some(first.slot)
 }
 
 /// Counts data up to `end` against both limits, and checks it against the final size (RFC 9000

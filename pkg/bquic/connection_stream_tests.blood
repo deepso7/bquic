@@ -711,7 +711,7 @@ test "streams take turns, also with the credit of the connection" {
 
 /// What stands in the way of a transfer, or beside it.
 @derive(Copy, Eq, Show)
-priv enum Beside { None, End, StreamLimit, DataLimit, Neighbour, Window, Pacer, Ping, Loss, KeyWorn }
+priv enum Beside { None, End, StreamLimit, DataLimit, Neighbour, Lower, Higher, Window, Pacer, Ping, Loss, KeyWorn }
 
 /// All that a client sends of `len` bytes, with at most `most` datagrams built at a time, and how many datagrams that is.
 priv fn sent_with(o: Beside, len: u64, most: u64) -> (std.bytes.Bytes, u64)
@@ -722,9 +722,10 @@ priv fn sent_with(o: Beside, len: u64, most: u64) -> (std.bytes.Bytes, u64)
     let s = p.client.open(.Uni)?
     p.client.write(s, flow_bytes(s, 0, len))?
     if o is .End { p.client.finish(s) }
-    if o is .Neighbour {
+    if o is .Neighbour | .Lower | .Higher {
         let other = p.client.open(.Uni)?
         p.client.write(other, flow_bytes(other, 0, 40_000))?
+        p.client.set_priority(other, if o is .Lower { -1 } else if o is .Higher { 1 } else { 0 })
     }
     if o is .Ping { p.client.ping() }
     // A size probe goes at the start of a batch, wherever that is.
@@ -755,7 +756,7 @@ priv fn sent_with(o: Beside, len: u64, most: u64) -> (std.bytes.Bytes, u64)
 }
 
 test "datagrams that are built together are the same as those built one by one" {
-    for o in [Beside.None, .End, .StreamLimit, .DataLimit, .Neighbour, .Window, .Pacer, .Ping, .Loss, .KeyWorn] {
+    for o in [Beside.None, .End, .StreamLimit, .DataLimit, .Neighbour, .Lower, .Higher, .Window, .Pacer, .Ping, .Loss, .KeyWorn] {
         // With the second length, the last datagram is full too.
         for len in [150_000u64, 150_575] {
             let (alone, count) = sent_with(o, len, 1)?

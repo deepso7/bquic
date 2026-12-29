@@ -161,6 +161,14 @@ pub fn Client.read(mut c: Client, s: Stream, mut out: std.bytes.Bytes, max: u64)
 /// nothing.
 pub fn Client.finish(mut c: Client, s: Stream) { if s.connection is .None { c.driver.engine.finish(s.stream) } }
 
+/// Says how soon the stream's data goes out, compared to that of the other streams. The highest `priority` goes first,
+/// and streams that have the same take turns. It is 0 until this changes it, and can be negative.
+///
+/// **It is strict:** as long as a stream has data that the server lets it send, those with a lower priority send none.
+/// It can be called at any time, also after `finish`, and is for all that has yet to be sent, or sent again. The server
+/// isn't told. It does nothing if the stream is gone.
+pub fn Client.set_priority(mut c: Client, s: Stream, priority: i64) { if s.connection is .None { c.driver.engine.set_priority(s.stream, priority) } }
+
 /// Gives up sending, and tells the server so with a code of the application's. A code over `bquic.MAX_VARINT`
 /// traps. What the server doesn't have yet may never arrive. It does nothing if there is nothing to give up.
 pub fn Client.reset(mut c: Client, s: Stream, code: u64) requires code <= bquic.MAX_VARINT { if s.connection is .None { c.driver.engine.reset(s.stream, code) } }

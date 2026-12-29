@@ -222,20 +222,29 @@ priv fn check_streams(mut w: Watch, c: Connection) {
             if size > KEPT_RING && (sends || st.last_read != .Some(i)) && ring.end - ring.start <= size / 4 { blame(mut w, "a large buffer with little in it") }
         }
         if one.line != wanted_line(one) { blame(mut w, "a stream in the wrong line") }
-        if one.line is .Some(_) { in_line += 1 }
+        if one.line is .Some(_) { in_line += 1 } else if one.turn is .Some(_) { blame(mut w, "a turn without a line") }
     }
     if st.roomy.len() > MAX_ROOMY { blame(mut w, "too many roomy buffers") }
     if st.send_growth != grown || grown > st.limits.max_window || st.window > most_unread(st.limits) { blame(mut w, "grew too much") }
-    for line in [URGENT, FRESH] {
-        let ahead: Option<u64> = .None
-        let next = st.lines[line].first
-        while next is .Some(i) {
-            if st.slots[i].line != .Some(line) || st.slots[i].ahead != ahead || in_line == 0 { return blame(mut w, "a line with a broken link") }
+    let ahead: Option<u64> = .None
+    let next = st.urgent.first
+    while next is .Some(i) {
+        if st.slots[i].line != .Some(URGENT) || st.slots[i].ahead != ahead || in_line == 0 { return blame(mut w, "a line with a broken link") }
+        in_line -= 1
+        ahead = next
+        next = st.slots[i].behind
+    }
+    if st.urgent.last != ahead { blame(mut w, "a line that ends elsewhere") }
+    for line in [LOST, FRESH] {
+        for k in 0..st.heaps[line].len() {
+            let one = st.heaps[line][k]
+            // As each knows its place, none is there twice.
+            if st.slots[one.slot].line != .Some(line) || st.places[one.slot] != k || in_line == 0 { return blame(mut w, "a heap with a broken link") }
             in_line -= 1
-            ahead = next
-            next = st.slots[i].behind
+            if st.slots[one.slot].priority != one.priority || st.slots[one.slot].turn != .Some(one.turn) { blame(mut w, "a heap that is out of date") }
+            if one.turn > st.turn { blame(mut w, "a turn that nobody gave") }
+            if k > 0 && !goes_before(st.heaps[line][(k - 1) / 2], one) { blame(mut w, "a heap in the wrong order") }
         }
-        if st.lines[line].last != ahead { blame(mut w, "a line that ends elsewhere") }
     }
     if in_line != 0 { blame(mut w, "a stream that is wrong about being in line") }
     if unread != st.received - st.consumed { blame(mut w, "credit is lost") }

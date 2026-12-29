@@ -406,7 +406,7 @@ priv fn odd_echo(mut w: Watch, mut a: OddApp, mut c: Connection, n: u64) {
 }
 
 priv fn odd_acts(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connection, f: Foe) {
-    let action = t.pick(12)
+    let action = t.pick(13)
     if action == 0 {
         odd_event(mut t, mut w, mut a, mut c)
         return
@@ -427,6 +427,7 @@ priv fn odd_acts(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connection
         let took: Option<u64> = try c.write(id, b"abc")
         let room: Option<u64> = try c.writable(id)
         c.finish(id)
+        c.set_priority(id, 1)
         c.abandon(id, 3)
         // Once the connection has ended, that is what writing says.
         let none: Option<u64> = if c.close_cause() is .None { .Some(0) } else { .None }
@@ -436,6 +437,8 @@ priv fn odd_acts(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connection
     if a.streams.is_empty() { return }
     let n = t.pick(a.streams.len())
     let id = a.streams[n].id
+    // Few enough that many have the same.
+    if action == 12 { return c.set_priority(id, [0i64, 1, -1, std.i64.MAX, std.i64.MIN][t.pick(5)]) }
     if a.streams[n].echoes { return }
     match action {
         4 | 5 => { let _ = odd_writes(mut w, mut a, mut c, n, [1u64, 0, 10, 3000][t.pick(4)]) }
