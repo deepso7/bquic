@@ -71,12 +71,14 @@ priv fn next_by(mut x: Client, until: Option<u64>) -> Option<Event>
     }
 }
 
-priv fn pump(mut x: Client, until: Option<u64>) -> bool
+priv fn pump(mut x: Client, until: Option<u64>, delivering: bool = false) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
     let ev = if until is .Some(end) {
         let now = std.sys.Clock.now()
         if now >= end { fail .Timeout }
-        x.transport.next_within(std.time.Duration { ns: (end - now).to_i64() })?
+        let left = std.time.Duration { ns: (end - now).to_i64() }
+        if delivering { x.transport.next_during_delivery(left)? }
+        else { x.transport.next_within(left)? }
     } else { x.transport.next()? }
     let .Some(e) = ev else { return false }
     let event: bquic.Event = match e {
@@ -129,19 +131,20 @@ pub fn Client.max_datagram_payload(mut x: Client, s: bquic.io.Stream) -> Option<
 /// Wait for delivery up to the configured timeout. Still call close to free the socket.
 pub fn Client.shutdown(mut x: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
     let end = std.sys.Clock.now().saturating_add(std.num.max<i64>(x.timeout.ns, 0).to_u64())
-    errdefer x.transport.disconnect(bquic.h3.H3_NO_ERROR, "")
-    // QUIC can only wait for bytes it has accepted. Feed Writable back to HTTP/3
-    // first, even when it finishes a HEADERS frame without a BodyWritable event.
+    defer x.transport.disconnect(bquic.h3.H3_NO_ERROR, "")
+    // Keep handling STOP_SENDING even after QUIC accepts the last DATA.
+    // An acknowledged RESET_STREAM also counts as delivered (RFC 9000 section 3.5).
     loop {
         while x.session.event() is .Some(e) {
             if e is .Closed { cause, .. } { fail .Closed(cause.clone()) }
             if e is .StreamStopped { code, .. } { fail .StreamStopped(code) }
         }
-        if !x.session.has_pending_writes() { break }
-        if !pump(mut x, .Some(end))? { fail .Gone }
+        let delivering = !x.session.has_pending_writes()
+        if !pump(mut x, .Some(end), delivering)? {
+            if delivering { return }
+            fail .Gone
+        }
     }
-    let left = end.saturating_sub(std.sys.Clock.now())
-    x.transport.shutdown(std.time.Duration { ns: left.to_i64() }, bquic.h3.H3_NO_ERROR)?
 }
 
 pub fn Client.close(move x: Client, code: u64 = bquic.h3.H3_NO_ERROR, reason: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

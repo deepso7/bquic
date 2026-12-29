@@ -93,7 +93,13 @@ pub fn Client.next_within(mut c: Client, limit: std.time.Duration) -> Option<Eve
     next_by(mut c, .Some(time_limit(limit)))?
 }
 
-priv fn next_by(mut c: Client, until: Option<std.time.Instant>) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+/// Like next_within, returning None once all writes are delivered and queued
+/// events have been dispatched. The final ACK need not produce an event.
+pub fn Client.next_during_delivery(mut c: Client, limit: std.time.Duration) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+    next_by(mut c, .Some(time_limit(limit)), true)?
+}
+
+priv fn next_by(mut c: Client, until: Option<std.time.Instant>, delivering: bool = false) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     let had_turn = false
     loop {
         keep_pace(mut c.driver, mut had_turn)?
@@ -104,7 +110,15 @@ priv fn next_by(mut c: Client, until: Option<std.time.Instant>) -> Option<Event>
                 return .Some(e)
             }
         }
-        if c.driver.engine.close_cause() is .Some(_) { return .None }
+        if c.driver.engine.close_cause() is .Some(cause) {
+            if delivering { fail .Closed(cause.clone()) }
+            return .None
+        }
+        if delivering {
+            // Datagrams need no ACK. Check again after sending them.
+            send_waiting(mut c.driver)?
+            if c.driver.engine.is_all_delivered() { return .None }
+        }
         wait_for_more(mut c.driver, until, mut had_turn)?
     }
 }
