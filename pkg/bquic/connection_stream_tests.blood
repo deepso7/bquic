@@ -1243,3 +1243,14 @@ test "a stream says whether there is something to read, also after its event was
     p.client.stop(next, 1)
     assert !p.client.has_readable(next)
 }
+
+test "a stream says that the peer stopped it until the application has heard" {
+    let p = stream_pair(Limits {}, 100_000, 100_000, 5)?
+    defer wipe_pair(move p)
+    tell_frames(mut p, [data_frame(THEIRS, 0, 5, false)])?
+    assert !p.client.has_stopped(THEIRS) && !p.client.has_stopped(THEIR_UNI)
+    tell_frames(mut p, [.StopSending { stream: THEIRS, code: 9 }])?
+    all_events(mut p.client)
+    assert p.client.has_stopped(THEIRS) && room_failure(mut p.client, THEIRS) == .Some(.Stopped(9))
+    assert !p.client.has_stopped(THEIRS)
+}

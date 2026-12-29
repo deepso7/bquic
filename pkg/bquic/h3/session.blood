@@ -406,6 +406,17 @@ pub fn Session.active_stream_count(h: Session) -> u64 needs {} { h.stream_map.le
 /// Number of peer-opened streams currently parsing their initial prefix.
 pub fn Session.pending_stream_count(h: Session) -> u64 needs {} { h.pending.len() }
 
+/// Whether control frames, or the headers, last body bytes or FIN of a stream, still wait here for room in `bquic`.
+/// `Session.handle` hands them on as `Writable` events come. `bquic.Connection.is_all_delivered` doesn't count them.
+pub fn Session.has_pending_writes(h: Session) -> bool needs {} {
+    if h.closed { return false }
+    if h.control_out_pos < h.control_out.len() { return true }
+    for st in h.stream_slots {
+        if st.active && (st.tx_pos < st.tx_buf.len() || st.tx_fin_pending) { return true }
+    }
+    false
+}
+
 /// Whether `Session.event` currently has an event queued.
 pub fn Session.has_events(h: Session) -> bool needs {} { !h.events.is_empty() }
 

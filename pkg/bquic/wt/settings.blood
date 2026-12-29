@@ -1,18 +1,22 @@
 /// The numbers and settings of WebTransport over HTTP/3 (draft-ietf-webtrans-http3).
 ///
-/// Browsers speak different drafts, which differ mostly in the setting that says so. We send those of drafts 02, 07 and
-/// 13, and take any of them. Later drafts depend on RESET_STREAM_AT, which `bquic` doesn't have.
+/// Browsers speak different drafts, which differ mostly in the setting that says so. We speak drafts 02 and 07, and
+/// prefer the later. From draft 13 on both sides have to negotiate RESET_STREAM_AT (section 3.1), which `bquic` doesn't
+/// have, so we neither send the setting of those drafts, 0x14e9cd29, nor take it from a peer.
 namespace bquic.wt
 
 /// The `:protocol` of the Extended CONNECT request that starts a session (draft-ietf-webtrans-http3-13 section 3.2).
 pub const PROTOCOL: str = "webtransport"
 
 /// SETTINGS_ENABLE_WEBTRANSPORT (draft-ietf-webtrans-http3-02 section 3.1).
-pub const SETTING_ENABLE_WEBTRANSPORT_DRAFT02: u64 = 0x2b603742
+pub const SETTING_ENABLE_WEBTRANSPORT_DRAFT02: u64 = bquic.h3.SETTING_ENABLE_WEBTRANSPORT_DRAFT02
 /// SETTINGS_WEBTRANSPORT_MAX_SESSIONS (draft-ietf-webtrans-http3-07 section 3.1).
 pub const SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07: u64 = 0xc671706a
-/// SETTINGS_WT_MAX_SESSIONS (draft-ietf-webtrans-http3-13 section 9.2).
-pub const SETTING_WEBTRANSPORT_MAX_SESSIONS: u64 = 0x14e9cd29
+
+/// What a client's request says in draft 02, with the value `1` (draft-ietf-webtrans-http3-02 section 6).
+priv const DRAFT02_REQUEST_HEADER: str = "sec-webtransport-http3-draft02"
+/// What a server's response says in draft 02, with the value `draft02` (draft-ietf-webtrans-http3-02 section 6).
+priv const DRAFT02_RESPONSE_HEADER: str = "sec-webtransport-http3-draft"
 
 /// Resets the streams of a session that has ended (draft-ietf-webtrans-http3-13 section 6).
 pub const WT_SESSION_GONE: u64 = 0x170d7b68
@@ -23,12 +27,9 @@ pub const WT_APPLICATION_ERROR_FIRST: u64 = 0x52e4a40fa8db
 /// The HTTP/3 code for the application's code `u32.MAX` (draft-ietf-webtrans-http3-13 section 4.3).
 pub const WT_APPLICATION_ERROR_LAST: u64 = 0x52e5ac983162
 
-/// Every setting that says how many sessions its sender takes, or that it takes any.
-priv const SESSION_SETTINGS: [u64; 3] = [
-    SETTING_ENABLE_WEBTRANSPORT_DRAFT02,
-    SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07,
-    SETTING_WEBTRANSPORT_MAX_SESSIONS,
-]
+/// A version of draft-ietf-webtrans-http3 that both sides speak.
+@derive(Copy, Eq, Show)
+pub enum Draft { Draft02, Draft07 }
 
 /// `base` with what WebTransport needs turned on, for one session (draft-ietf-webtrans-http3-13 section 3.1).
 pub fn h3_config(base: bquic.h3.Config) -> bquic.h3.Config needs {} {
@@ -38,23 +39,37 @@ pub fn h3_config(base: bquic.h3.Config) -> bquic.h3.Config needs {} {
     config.settings.h3_datagram = true
     config.settings.qpack_max_table_capacity = 0
     config.settings.qpack_blocked_streams = 0
-    for id in SESSION_SETTINGS { config.settings.set_extra(id, 1) }
+    config.settings.set_extra(SETTING_ENABLE_WEBTRANSPORT_DRAFT02, 1)
+    config.settings.set_extra(SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07, 1)
     config
 }
 
 /// `h3_config` of the usual `bquic.h3.Config`.
 pub fn default_h3_config() -> bquic.h3.Config needs {} { h3_config(bquic.h3.Config {}) }
 
-/// Whether a peer that is the connection's `peer` and sent these settings speaks WebTransport.
+/// The draft to speak with a peer that is the connection's `peer` and sent these settings, the latest that both know.
+/// `.None` if there is none.
 ///
-/// Only a server has to send SETTINGS_ENABLE_CONNECT_PROTOCOL (draft-ietf-webtrans-http3-13 section 3.1), so
-/// a client may leave it out.
+/// Draft 07 needs SETTINGS_ENABLE_CONNECT_PROTOCOL, but only from a server, so a client may leave it out
+/// (draft-ietf-webtrans-http3-07 section 3.1). Draft 02 doesn't need it from anyone.
+pub fn negotiated_draft(settings: bquic.h3.Settings, peer: bquic.Role) -> Option<Draft> needs {} {
+    if !settings.h3_datagram { return .None }
+    let takes_connect = peer is .Client || settings.enable_connect_protocol
+    if takes_connect && (settings.get_extra(SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07) ?? 0) >= 1 { return .Some(.Draft07) }
+    if settings.get_extra(SETTING_ENABLE_WEBTRANSPORT_DRAFT02) == .Some(1) { return .Some(.Draft02) }
+    .None
+}
+
+/// Whether a peer that is the connection's `peer` and sent these settings speaks WebTransport. It also has to take
+/// QUIC's datagrams, which only `bquic.Connection.max_message` knows.
 pub fn peer_supports_webtransport(settings: bquic.h3.Settings, peer: bquic.Role) -> bool needs {} {
-    if !settings.h3_datagram || (peer is .Server && !settings.enable_connect_protocol) { return false }
-    for id in SESSION_SETTINGS {
-        if settings.get_extra(id) is .Some(value) && value >= 1 { return true }
-    }
-    false
+    negotiated_draft(settings, peer) is .Some(_)
+}
+
+/// Whether SETTINGS_ENABLE_WEBTRANSPORT is absent, 0 or 1. Anything else is an H3_SETTINGS_ERROR
+/// (draft-ietf-webtrans-http3-02 section 3.1).
+priv fn is_valid_enable_setting(settings: bquic.h3.Settings) -> bool needs {} {
+    (settings.get_extra(SETTING_ENABLE_WEBTRANSPORT_DRAFT02) ?? 0) <= 1
 }
 
 /// The HTTP/3 code to reset or stop a stream with, for a code of the application's. It leaves out the codes that HTTP/3

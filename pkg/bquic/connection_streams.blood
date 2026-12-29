@@ -232,6 +232,13 @@ pub fn Connection.has_readable(c: Connection, s: Stream) -> bool needs {} {
         || has_everything(c.streams.slots[i].receive)
 }
 
+/// Whether the peer asked us to stop sending, and the application has yet to hear of it from `write` or `writable`
+/// (RFC 9000 section 3.5). `Writable` says so only once, which may be before someone takes over the stream.
+pub fn Connection.has_stopped(c: Connection, s: Stream) -> bool needs {} {
+    let .Some(i) = find_slot(c.streams, s) else { return false }
+    c.streams.slots[i].send.stopped is .Some(_) && !c.streams.slots[i].send.told
+}
+
 /// Whether the stream still counts as open. Once both its directions have ended there are no more events about it
 /// (RFC 9000 section 3.4).
 pub fn Connection.has_stream(c: Connection, s: Stream) -> bool needs {} { find_slot(c.streams, s) is .Some(_) }
