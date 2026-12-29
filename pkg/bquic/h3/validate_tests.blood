@@ -65,22 +65,51 @@ test "a method is a token, and a scheme and a path have their syntax" {
         ("GET", "https", "", .BadPath), ("GET", "HTTP", "", .BadPath), ("GET", "https", "a", .BadPath), ("GET", "https", "*", .BadPath),
         ("OPTIONS", "https", "*a", .BadPath), ("GET", "https", "/a b", .BadPath), ("GET", "https", "/\r\nx: y", .BadPath), ("GET", "https", "/\u{e9}", .BadPath),
         ("GET", "foo", "a\x00", .BadPath),
+        // A fragment, and a `%` without two digits.
+        ("GET", "https", "/a#b", .BadPath), ("GET", "https", "/?a#b", .BadPath), ("GET", "https", "/a%", .BadPath), ("GET", "https", "/a%2", .BadPath),
+        ("GET", "https", "/a%zz", .BadPath), ("GET", "https", "/a%2g", .BadPath), ("GET", "https", "/?a=%2", .BadPath), ("OPTIONS", "https", "*#", .BadPath),
+        ("GET", "foo", "a#b", .BadPath),
     ] {
         assert request_error([Header.new(":method", method), Header.new(":scheme", scheme), Header.new(":authority", "a"), Header.new(":path", path)]) == .Some(error)
     }
     for lines in [[":method=OPTIONS", ":scheme=https", ":authority=a", ":path=*"], [":method=get", ":scheme=a+b-c.1", ":authority=", ":path="]] {
         assert request_error(fields(lines)) is .None
     }
+    for path in ["/ok%20path?a=1&b=%2F?x", "//a/../b;c=1,2", "/%aF%Fa", "/?", "/a:@!$$&'()*+,;=-._~?/?:@"] {
+        assert validate_request([Header.new(":method", "GET"), Header.new(":scheme", "https"), Header.new(":authority", "a"), Header.new(":path", path)], false)?.path == path
+    }
     // A scheme that we don't know needs no authority.
     assert request_error(fields([":method=GET", ":scheme=foo", ":path=x"])) is .None
 }
 
+test "a path has the bytes that RFC 3986 lists" {
+    let listed = b"!$$&'()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~"
+    for i in 0..256 {
+        let b = i.to_u8()
+        assert is_uri_part(['/', b], PATH_BYTES) == (std.bytes.find_byte(listed, 0, listed.len(), b) < listed.len())
+    }
+}
+
+test "an empty port is the scheme's own, but a CONNECT has to name one" {
+    for authority in ["example.com:", "[::1]:"] {
+        for name in [":authority", "host"] {
+            let headers = fields([":method=GET", ":scheme=https", ":path=/"])
+            if name == "host" { headers.push(Header.new(name, authority)) } else { headers = [Header.new(name, authority), Header.new(":method", "GET"), Header.new(":scheme", "https"), Header.new(":path", "/")] }
+            assert validate_request(headers, false)?.authority == authority
+        }
+        assert request_error([Header.new(":method", "CONNECT"), Header.new(":authority", authority)]) == .Some(.BadAuthority)
+    }
+    assert request_error(fields([":method=GET", ":scheme=https", ":authority=a:", ":path=/", "host=a:"])) is .None
+    // Both fields have to have the same value, not only the same meaning (RFC 9114 section 4.3.1).
+    assert request_error(fields([":method=GET", ":scheme=https", ":authority=a:", ":path=/", "host=a"])) == .Some(.BadHost)
+}
+
 test "an authority is a host and maybe a port" {
-    for good in ["a", "a%20b.example", "example.com:080", "127.0.0.1:65535", "[::1]", "[2001:db8::1]:8443", "[::ffff:192.0.2.1]:443"] {
+    for good in ["a", "a%20b.example", "example.com:080", "127.0.0.1:65535", "[::1]", "[2001:db8::1]:8443", "[::ffff:192.0.2.1]:443", "a:", "[::1]:"] {
         assert authority_error("https", good) is .None && authority_error("foo", good) is .None
     }
     for bad in [
-        "a/b", "a?b", "a#b", "a,b", "a\\b", "a b", ":80", "a:", "a:x", "a:0", "a:65536", "a:99999999999999999999999", "a:80:80", "[::1", "[::1]x", "[::1]:",
+        "a/b", "a?b", "a#b", "a,b", "a\\b", "a b", ":80", ":", "a::", "a:x", "a:0", "a:65536", "a:99999999999999999999999", "a:80:80", "[::1", "[::1]x", "[::1]::",
         "[::1::2]", "[::1%25eth0]", "[]", "[", "]", "a%2g", "a%2", "a%", "\u{e9}", "a\r\n",
     ] {
         assert authority_error("https", bad) == .Some(.BadAuthority) && authority_error("foo", bad) == .Some(.BadAuthority)
@@ -105,7 +134,7 @@ test "host agrees with :authority" {
 test "CONNECT has a host with a port and nothing else" {
     let r = validate_request(fields([":method=CONNECT", ":authority=[::1]:443"]), false)?
     assert r.method == "CONNECT" && r.authority == "[::1]:443" && r.protocol is .None && r.scheme.is_empty() && r.path.is_empty()
-    for bad in ["", "a", "[::1]", "a:", "u@a:443"] { assert request_error([Header.new(":method", "CONNECT"), Header.new(":authority", bad)]) == .Some(.BadAuthority) }
+    for bad in ["", "a", "[::1]", "a:", "[::1]:", "u@a:443"] { assert request_error([Header.new(":method", "CONNECT"), Header.new(":authority", bad)]) == .Some(.BadAuthority) }
     assert request_error(fields([":method=CONNECT", "host=a:443"])) == .Some(.MissingPseudo)
     for more in [":scheme=https", ":path=/"] { assert request_error(fields([":method=CONNECT", ":authority=a:443", more.clone()])) == .Some(.UnexpectedPseudo) }
 }
@@ -144,6 +173,16 @@ test "an Extended CONNECT needs all of its fields" {
 test "a list of protocols that isn't one counts as absent" {
     for value in ["chat", "\"a\", 1", "\"a\"; ", "\"a\" \"b\"", ""] { assert available_protocols([Header.new("wt-available-protocols", value)]).is_empty() }
     assert available_protocols([]).is_empty()
+    // Parameters mean nothing, of whatever type, but have to be well-formed.
+    let offers = "\"chat\";expires=@1700000000, \"b\";title=%\"f%c3%bc\";x=:YQ:"
+    assert available_protocols([Header.new("wt-available-protocols", offers)]) == ["chat", "b"]
+    for bad in ["\"a\";x=@1.5", "\"a\";x=%\"%2F\"", "\"a\";x=%\"%ff\"", "\"a\";x=:A:"] {
+        assert available_protocols([Header.new("wt-available-protocols", bad)]).is_empty()
+    }
+    // A member of another type spoils the whole field (draft-ietf-webtrans-http3 section 3.3).
+    for other in ["@1700000000", "%\"b\"", ":YQ==:"] {
+        assert available_protocols([Header.new("wt-available-protocols", "\"a\", $other")]).is_empty()
+    }
     let many: Vec<Header> = []
     for i in 0..MAX_AVAILABLE_PROTOCOLS + 5 { many.push(Header.new("wt-available-protocols", "\"$i\"")) }
     let kept = available_protocols(many)
