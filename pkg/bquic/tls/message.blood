@@ -376,7 +376,8 @@ priv fn read_server_hello(msg: [u8], sent_name: bool, sent_ticket: bool) -> Serv
     if left(session_id) != 0 || compression != 0 { fail broken(.IllegalParameter) }
     let .Some(suite) = tls.CipherSuite.from_code(suite_code) else { fail broken(.IllegalParameter) }
     // We offer one, which is number 0 (RFC 8446 section 4.2.11).
-    if ticket is .Some(chosen) {
+    if ticket is .Some(found) {
+        let chosen = found
         let index = take_u16(mut chosen, msg)?
         finish(chosen)?
         if index != 0 { fail broken(.IllegalParameter) }

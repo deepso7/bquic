@@ -2,7 +2,7 @@
 
 QUIC v1 in pure Blood: a sans-I/O engine, plus a small UDP driver so ordinary programs never see the engine's loop.
 
-Status: all [milestones](#milestones) are done. Blood 0.0.20 is pre-alpha and its crypto is unaudited, so bquic is experimental too.
+Status: all [milestones](#milestones) are done. Blood 0.0.26 is pre-alpha and its crypto is unaudited, so bquic is experimental too.
 
 ## Goals
 

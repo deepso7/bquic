@@ -209,7 +209,7 @@ test "a server that stops waits for what is written meanwhile, and heeds a later
             let is_through = is_stopped(mut server, time_limit(std.time.seconds(10)))
             l.stop(std.time.millis(200))
             let before = failure(try server.next_within(std.time.millis(5)))
-            std.sys.Clock.sleep(std.time.millis(210))
+            l.stop(std.time.seconds(0))
             l.stop(std.time.seconds(10))
             let is_early = stop_time(server.driver) is .Some(until) && until <= instant()
             assert !is_through && before == .Some(.Timeout) && !is_early && !server.is_shut

@@ -3,5 +3,6 @@ Package {
     name: "ngtcp2_server"
     entry: "server.main"
     caps: [.Fs, .Net, .Clock, .Env, .Stdio]
-    deps: [Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Net, .Clock] }]
+    deps: [Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Net, .Clock, .Fs] }]
+    grants: [Grant { via: ["quic", "tls"], caps: [.Fs] }]
 }

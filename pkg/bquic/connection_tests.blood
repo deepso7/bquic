@@ -235,12 +235,16 @@ test "only the first good Retry counts" {
     let first = only_packet(first_datagram(mut c, 0), 8) ?? fail NotFound {}
     let batch = Batch.new()
     // Forged, with a token too long to carry, and with the ID the client chose itself.
-    c.receive(mut retry_for(c, id_of(RETRY_ID), b"token", 1)?, at_ms(10))
-    c.receive(mut retry_for(c, id_of(RETRY_ID), Vec.filled(MAX_TOKEN_LEN + 1, 1u8), 0)?, at_ms(10))
-    c.receive(mut retry_for(c, c.original_id, b"token", 0)?, at_ms(10))
+    let forged = retry_for(c, id_of(RETRY_ID), b"token", 1)?
+    c.receive(mut forged, at_ms(10))
+    let too_long = retry_for(c, id_of(RETRY_ID), Vec.filled(MAX_TOKEN_LEN + 1, 1u8), 0)?
+    c.receive(mut too_long, at_ms(10))
+    let same_id = retry_for(c, c.original_id, b"token", 0)?
+    c.receive(mut same_id, at_ms(10))
     assert !c.transmit(mut batch, at_ms(10))
 
-    c.receive(mut retry_for(c, id_of(RETRY_ID), Vec.filled(MAX_TOKEN_LEN, 1u8), 0)?, at_ms(10))
+    let retry = retry_for(c, id_of(RETRY_ID), Vec.filled(MAX_TOKEN_LEN, 1u8), 0)?
+    c.receive(mut retry, at_ms(10))
     // At once, not after a timeout, and the longest token leaves less room for the ClientHello.
     assert c.transmit(mut batch, at_ms(10))
     assert batch.items.len() >= 2
@@ -252,7 +256,8 @@ test "only the first good Retry counts" {
     // Numbers carry on (RFC 9000 section 17.2.5.3).
     assert c.recovery.spaces[0].next_number == 1 + batch.items.len()
     c.sent(mut batch, batch.items.len(), at_ms(10))
-    c.receive(mut retry_for(c, id_of(b"second"), b"token", 0)?, at_ms(20))
+    let second = retry_for(c, id_of(b"second"), b"token", 0)?
+    c.receive(mut second, at_ms(20))
     assert !c.transmit(mut batch, at_ms(20)) && current_id(c.peer_ids) == id_of(RETRY_ID)
 }
 
@@ -262,7 +267,8 @@ test "a Retry after the server's Initial is ignored" {
     let s = new_server(usual_server())
     defer wipe_server(move s)
     c.receive(mut one_datagram(first_flight(mut c, mut s)?[0]), at_ms(40))
-    c.receive(mut retry_for(c, id_of(RETRY_ID), b"token", 0)?, at_ms(40))
+    let retry = retry_for(c, id_of(RETRY_ID), b"token", 0)?
+    c.receive(mut retry, at_ms(40))
     assert current_id(c.peer_ids) == id_of(b"server-1")
 }
 
@@ -271,7 +277,8 @@ test "a long ACK beside a long Retry token leaves room for the ClientHello" {
     defer c.wipe()
     let _ = first_datagram(mut c, 0)
     let id = id_of(b"a server ID of 20 b.")
-    c.receive(mut retry_for(c, id, Vec.filled(MAX_TOKEN_LEN, 1u8), 0)?, at_ms(10))
+    let retry = retry_for(c, id, Vec.filled(MAX_TOKEN_LEN, 1u8), 0)?
+    c.receive(mut retry, at_ms(10))
     let s = new_server(usual_server())
     defer wipe_server(move s)
     set_server_keys(mut s, 0, .Some(initial_keys(.Server, id)))
@@ -328,19 +335,25 @@ test "Version Negotiation ends the attempt, but only a plausible one that comes 
     defer c.wipe()
     first_datagram(mut c, 0)
     // It lists our version, or doesn't repeat one of our connection IDs.
-    c.receive(mut version_negotiation(c.local_id, c.original_id, [7, 1])?, at_ms(10))
-    c.receive(mut version_negotiation(c.local_id, id_of(b"imposter"), [7])?, at_ms(10))
-    c.receive(mut version_negotiation(id_of(b"imposter"), c.original_id, [7])?, at_ms(10))
+    let has_ours = version_negotiation(c.local_id, c.original_id, [7, 1])?
+    c.receive(mut has_ours, at_ms(10))
+    let bad_scid = version_negotiation(c.local_id, id_of(b"imposter"), [7])?
+    c.receive(mut bad_scid, at_ms(10))
+    let bad_dcid = version_negotiation(id_of(b"imposter"), c.original_id, [7])?
+    c.receive(mut bad_dcid, at_ms(10))
     assert c.event() is .None
-    c.receive(mut version_negotiation(c.local_id, c.original_id, [7, 8])?, at_ms(10))
+    let vn = version_negotiation(c.local_id, c.original_id, [7, 8])?
+    c.receive(mut vn, at_ms(10))
     assert c.event() == .Some(.Closed(.VersionNegotiation))
     assert c.deadline() is .None && !c.transmit(mut Batch.new(), at_ms(10))
 
     let c = test_client(30_000)?
     defer c.wipe()
     first_datagram(mut c, 0)
-    c.receive(mut retry_for(c, id_of(RETRY_ID), b"token", 0)?, at_ms(10))
-    c.receive(mut version_negotiation(c.local_id, c.original_id, [7])?, at_ms(10))
+    let retry = retry_for(c, id_of(RETRY_ID), b"token", 0)?
+    c.receive(mut retry, at_ms(10))
+    let late = version_negotiation(c.local_id, c.original_id, [7])?
+    c.receive(mut late, at_ms(10))
     assert c.event() is .None
 }
 
@@ -408,7 +421,8 @@ test "a socket blocked while the server moves on sends nothing stale" {
     defer c2.wipe()
     let stuck = Batch.new()
     assert c2.transmit(mut stuck, at_ms(0))
-    c2.receive(mut retry_for(c2, id_of(RETRY_ID), b"token", 0)?, at_ms(10))
+    let retry = retry_for(c2, id_of(RETRY_ID), b"token", 0)?
+    c2.receive(mut retry, at_ms(10))
     c2.sent(mut stuck, 0, at_ms(10))
     assert stuck.items.is_empty() && c2.transmit(mut stuck, at_ms(10))
     assert (only_packet(datagram_bytes(stuck, 0), 8) ?? fail NotFound {}).dcid == id_of(RETRY_ID)

@@ -155,7 +155,8 @@ priv fn run_senders(link: Bottleneck, starts: [u64], with_reno: bool, from_ms: u
             let .Some(.Ack { largest, delay, ranges, .. }) = next_frame(a.ack, mut at, .OneRtt)? else { continue }
             let before = bytes_in_flight(senders[a.flow].recovery)
             ack_received(mut senders[a.flow].recovery, .Application, a.ack, largest, delay, ranges, now)?
-            if senders[a.flow].reno is .Some(reno) {
+            if senders[a.flow].reno is .Some(found) {
+                let reno = found
                 let bytes = before - bytes_in_flight(senders[a.flow].recovery)
                 follow_reno(mut senders[a.flow].recovery, mut reno, bytes, now)
                 senders[a.flow].reno = .Some(reno)
