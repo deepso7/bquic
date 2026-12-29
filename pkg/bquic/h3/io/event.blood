@@ -1,0 +1,84 @@
+/// HTTP/3 notifications with socket-level stream handles (RFC 9114 sections 4 and 5).
+namespace bquic.h3.io
+
+@derive(Eq, Show)
+pub enum Event {
+    PeerSettings { settings: bquic.h3.Settings }
+    Goaway { id: u64 }
+    Request { stream: bquic.io.Stream, head: bquic.h3.RequestHead, headers: Vec<bquic.h3.Header>, fin: bool }
+    Informational { stream: bquic.io.Stream, head: bquic.h3.ResponseHead, headers: Vec<bquic.h3.Header> }
+    Response { stream: bquic.io.Stream, head: bquic.h3.ResponseHead, headers: Vec<bquic.h3.Header>, fin: bool }
+    BodyReadable { stream: bquic.io.Stream }
+    BodyWritable { stream: bquic.io.Stream }
+    Trailers { stream: bquic.io.Stream, headers: Vec<bquic.h3.Header> }
+    StreamReset { stream: bquic.io.Stream, code: u64 }
+    StreamStopped { stream: bquic.io.Stream, code: u64 }
+    DatagramsReadable
+    DatagramsWritable
+    StreamsAvailable { dir: bquic.Dir }
+    WebTransportUni { stream: bquic.io.Stream, session_id: u64 }
+    WebTransportBidi { stream: bquic.io.Stream, session_id: u64 }
+    Closed { code: Option<u64>, cause: bquic.CloseCause }
+}
+
+priv fn client_event(move e: bquic.h3.Event) -> Event {
+    match move e {
+        .PeerSettings { settings } => .PeerSettings { settings }
+        .Goaway { id } => .Goaway { id }
+        .Request { stream, head, headers, fin } => .Request { stream: bquic.io.Stream.for_client(stream), head, headers, fin }
+        .Informational { stream, head, headers } => .Informational { stream: bquic.io.Stream.for_client(stream), head, headers }
+        .Response { stream, head, headers, fin } => .Response { stream: bquic.io.Stream.for_client(stream), head, headers, fin }
+        .BodyReadable { stream } => .BodyReadable { stream: bquic.io.Stream.for_client(stream) }
+        .BodyWritable { stream } => .BodyWritable { stream: bquic.io.Stream.for_client(stream) }
+        .Trailers { stream, headers } => .Trailers { stream: bquic.io.Stream.for_client(stream), headers }
+        .StreamReset { stream, code } => .StreamReset { stream: bquic.io.Stream.for_client(stream), code }
+        .StreamStopped { stream, code } => .StreamStopped { stream: bquic.io.Stream.for_client(stream), code }
+        .DatagramsReadable => .DatagramsReadable
+        .DatagramsWritable => .DatagramsWritable
+        .StreamsAvailable { dir } => .StreamsAvailable { dir }
+        .WebTransportUni { stream, session_id } => .WebTransportUni { stream: bquic.io.Stream.for_client(stream), session_id }
+        .WebTransportBidi { stream, session_id } => .WebTransportBidi { stream: bquic.io.Stream.for_client(stream), session_id }
+        .Closed { code, cause } => .Closed { code, cause }
+    }
+}
+
+@derive(Eq, Show)
+pub enum ServerEvent {
+    PeerSettings { connection: bquic.ConnId, settings: bquic.h3.Settings }
+    Goaway { connection: bquic.ConnId, id: u64 }
+    Request { stream: bquic.io.Stream, head: bquic.h3.RequestHead, headers: Vec<bquic.h3.Header>, fin: bool }
+    Informational { stream: bquic.io.Stream, head: bquic.h3.ResponseHead, headers: Vec<bquic.h3.Header> }
+    Response { stream: bquic.io.Stream, head: bquic.h3.ResponseHead, headers: Vec<bquic.h3.Header>, fin: bool }
+    BodyReadable { stream: bquic.io.Stream }
+    BodyWritable { stream: bquic.io.Stream }
+    Trailers { stream: bquic.io.Stream, headers: Vec<bquic.h3.Header> }
+    StreamReset { stream: bquic.io.Stream, code: u64 }
+    StreamStopped { stream: bquic.io.Stream, code: u64 }
+    DatagramsReadable { connection: bquic.ConnId }
+    DatagramsWritable { connection: bquic.ConnId }
+    StreamsAvailable { connection: bquic.ConnId, dir: bquic.Dir }
+    WebTransportUni { stream: bquic.io.Stream, session_id: u64 }
+    WebTransportBidi { stream: bquic.io.Stream, session_id: u64 }
+    Closed { connection: bquic.ConnId, code: Option<u64>, cause: bquic.CloseCause }
+}
+
+priv fn server_event(connection: bquic.ConnId, move e: bquic.h3.Event) -> ServerEvent {
+    match move e {
+        .PeerSettings { settings } => .PeerSettings { connection, settings }
+        .Goaway { id } => .Goaway { connection, id }
+        .Request { stream, head, headers, fin } => .Request { stream: bquic.io.Stream.for_server(connection, stream), head, headers, fin }
+        .Informational { stream, head, headers } => .Informational { stream: bquic.io.Stream.for_server(connection, stream), head, headers }
+        .Response { stream, head, headers, fin } => .Response { stream: bquic.io.Stream.for_server(connection, stream), head, headers, fin }
+        .BodyReadable { stream } => .BodyReadable { stream: bquic.io.Stream.for_server(connection, stream) }
+        .BodyWritable { stream } => .BodyWritable { stream: bquic.io.Stream.for_server(connection, stream) }
+        .Trailers { stream, headers } => .Trailers { stream: bquic.io.Stream.for_server(connection, stream), headers }
+        .StreamReset { stream, code } => .StreamReset { stream: bquic.io.Stream.for_server(connection, stream), code }
+        .StreamStopped { stream, code } => .StreamStopped { stream: bquic.io.Stream.for_server(connection, stream), code }
+        .DatagramsReadable => .DatagramsReadable { connection }
+        .DatagramsWritable => .DatagramsWritable { connection }
+        .StreamsAvailable { dir } => .StreamsAvailable { connection, dir }
+        .WebTransportUni { stream, session_id } => .WebTransportUni { stream: bquic.io.Stream.for_server(connection, stream), session_id }
+        .WebTransportBidi { stream, session_id } => .WebTransportBidi { stream: bquic.io.Stream.for_server(connection, stream), session_id }
+        .Closed { code, cause } => .Closed { connection, code, cause }
+    }
+}

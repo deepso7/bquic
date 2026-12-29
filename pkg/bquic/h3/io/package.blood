@@ -1,0 +1,15 @@
+/// Experimental HTTP/3 over UDP. Only bquic.io calls libc.
+Package {
+    name: "bquic.h3.io"
+    caps: [.Fs, .Net, .Clock, .Random]
+    test_caps: [.Scheduler]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "bquic", caps: [.Fs] }
+        Dep { name: "bquic.h3", caps: [.Fs] }
+        Dep { name: "bquic.io", caps: [.Fs, .Net, .Clock, .Random], allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "bquic.cores", caps: [.Fs, .Net, .Clock, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

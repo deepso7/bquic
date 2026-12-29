@@ -1,0 +1,168 @@
+/// HTTP/3 over a task's own UDP socket (RFC 9114 section 3).
+namespace bquic.h3.io
+
+pub linear struct Client {
+    priv transport: bquic.io.Client
+    priv session: bquic.h3.Session
+    priv authority: str
+    priv timeout: std.time.Duration
+}
+
+priv fn random_key() -> [u8; 16] needs { std.sys.Random } fails { bquic.io.Error } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = bytes[i] }
+    key
+}
+
+priv fn authority(host: str, port: u16) -> str {
+    let name = if host.contains(":") { "[$host]" } else { host.clone() }
+    if port == 443 { name } else { "$name:$port" }
+}
+
+/// Offers only h3, irrespective of the transport's ALPN list (RFC 9114 section 3.2).
+pub fn Client.connect(host: str, port: u16, move config: bquic.io.ClientConfig, h3: bquic.h3.Config) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { bquic.h3.BadConfig, bquic.io.Error } {
+    let session = bquic.h3.Session.client(h3, random_key()?)?
+    let timeout = config.timeout
+    config.alpn = [bquic.h3.ALPN]
+    let address = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    let q = bquic.io.connect(address, move config)?
+    start(move q, move session, authority(host, port), timeout)
+}
+
+/// As for connect, with DNS already resolved.
+pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: bquic.io.ClientConfig, h3: bquic.h3.Config) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { bquic.h3.BadConfig, bquic.io.Error } {
+    let session = bquic.h3.Session.client(h3, random_key()?)?
+    let timeout = config.timeout
+    config.alpn = [bquic.h3.ALPN]
+    let q = bquic.io.connect_addr(address, name, move config)?
+    start(move q, move session, authority(name, address.port()), timeout)
+}
+
+priv fn start(move q: bquic.io.Client, move session: bquic.h3.Session, move authority: str, timeout: std.time.Duration) -> Client {
+    q.with { mut c => session.start(mut c) }
+    Client { transport: q, session, authority, timeout }
+}
+
+pub fn Client.peer_settings(x: Client) -> Option<view bquic.h3.Settings> { x.session.peer_settings() }
+pub fn Client.stats(x: Client) -> bquic.Stats { x.transport.stats() }
+pub fn Client.quic(x: Client) -> view bquic.io.Client { x.transport }
+
+/// Drives socket turns after handing out any events produced by a pull.
+pub fn Client.next(mut x: Client) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    next_by(mut x, .None)?
+}
+
+priv fn next_by(mut x: Client, until: Option<u64>) -> Option<Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    loop {
+        if x.session.event() is .Some(e) { return .Some(client_event(move e)) }
+        if !pump(mut x, until)? { return .None }
+    }
+}
+
+priv fn pump(mut x: Client, until: Option<u64>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    let ev = if until is .Some(end) {
+        let now = std.sys.Clock.now()
+        if now >= end { fail .Timeout }
+        x.transport.next_within(std.time.Duration { ns: (end - now).to_i64() })?
+    } else { x.transport.next()? }
+    let .Some(e) = ev else { return false }
+    let event: bquic.Event = match e {
+        .Opened(s) => .Opened(s.engine())
+        .Readable(s) => .Readable(s.engine())
+        .Writable(s) => .Writable(s.engine())
+        .StreamsAvailable(d) => .StreamsAvailable(d)
+        .MessagesReadable => .MessagesReadable
+        .MessagesWritable => .MessagesWritable
+        .Closed(cause) => .Closed(cause.clone())
+        .Wake => return true
+    }
+    let _ = on_client(mut x) { mut h, mut q => q.with { mut c => h.handle(mut c, event) } }
+    true
+}
+
+priv fn on_client<T>(mut x: Client, f: (mut bquic.h3.Session, mut bquic.io.Client) -> T fails E) -> T fails E {
+    f(mut x.session, mut x.transport)?
+}
+
+priv fn own(s: bquic.io.Stream) -> bquic.Stream fails { bquic.h3.SessionError } {
+    if s.connection() is .Some(_) { fail .UnknownStream }
+    s.engine()
+}
+
+pub fn Client.send_request(mut x: Client, headers: Vec<bquic.h3.Header>, fin: bool) -> bquic.io.Stream fails { bquic.h3.SessionError } {
+    let s = on_client(mut x) { mut h, mut q => q.with { mut c => h.send_request(mut c, headers, fin)? }? }?
+    bquic.io.Stream.for_client(s)
+}
+
+pub fn Client.send_priority_update(mut x: Client, s: bquic.io.Stream, priority: bquic.h3.Priority) fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.send_priority_update(mut c, own(s)?, priority)? }? }?
+}
+
+pub fn Client.send_goaway(mut x: Client, id: u64) fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.send_goaway(mut c, id)? }? }?
+}
+
+pub fn Client.read_datagram(mut x: Client, mut out: std.bytes.Bytes) -> Option<bquic.io.Stream> fails { bquic.h3.SessionError } {
+    let id = on_client(mut x) { mut h, mut q => q.with { mut c => h.read_datagram(mut c, mut out)? }? }?
+    let s = x.session.request_stream(id?)?
+    .Some(bquic.io.Stream.for_client(s))
+}
+
+pub fn Client.max_datagram_payload(mut x: Client, s: bquic.io.Stream) -> Option<u64> {
+    if s.connection() is .Some(_) { return .None }
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.max_datagram_payload(c, s.id()) } }
+}
+
+/// Wait for delivery up to the configured timeout. Still call close to free the socket.
+pub fn Client.shutdown(mut x: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    let end = std.sys.Clock.now().saturating_add(std.num.max<i64>(x.timeout.ns, 0).to_u64())
+    errdefer x.transport.disconnect(bquic.h3.H3_NO_ERROR, "")
+    // QUIC can only wait for bytes it has accepted. Feed Writable back to HTTP/3
+    // first, even when it finishes a HEADERS frame without a BodyWritable event.
+    while x.session.has_pending_writes() {
+        while x.session.event() is .Some(e) {
+            if e is .Closed { cause, .. } { fail .Closed(cause.clone()) }
+            if e is .StreamStopped { code, .. } { fail .StreamStopped(code) }
+        }
+        if !pump(mut x, .Some(end))? { fail .Gone }
+    }
+    let left = end.saturating_sub(std.sys.Clock.now())
+    x.transport.shutdown(std.time.Duration { ns: left.to_i64() })?
+}
+
+pub fn Client.close(move x: Client, code: u64 = bquic.h3.H3_NO_ERROR, reason: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Client { transport, .. } = x
+    transport.disconnect(std.num.min<u64>(code, bquic.MAX_VARINT), reason)
+    transport.close()
+}
+
+pub fn Client.write_body(mut x: Client, s: bquic.io.Stream, data: [u8]) -> u64 fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.write_body(mut c, own(s)?, data)? }? }?
+}
+
+pub fn Client.read_body(mut x: Client, s: bquic.io.Stream, mut out: std.bytes.Bytes, max: u64) -> bquic.Read fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.read_body(mut c, own(s)?, mut out, max)? }? }?
+}
+
+pub fn Client.send_trailers(mut x: Client, s: bquic.io.Stream, trailers: Vec<bquic.h3.Header>) fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.send_trailers(mut c, own(s)?, trailers)? }? }?
+}
+
+pub fn Client.finish(mut x: Client, s: bquic.io.Stream) fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.finish(mut c, own(s)?)? }? }?
+}
+
+pub fn Client.cancel(mut x: Client, s: bquic.io.Stream, code: u64) fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.cancel(mut c, own(s)?, code) }? }?
+}
+
+pub fn Client.send_datagram(mut x: Client, s: bquic.io.Stream, payload: [u8]) -> bool fails { bquic.h3.SessionError } {
+    on_client(mut x) { mut h, mut q => q.with { mut c => h.send_datagram(mut c, own(s)?.id(), payload)? }? }?
+}

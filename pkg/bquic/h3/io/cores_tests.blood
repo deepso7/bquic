@@ -1,0 +1,53 @@
+namespace bquic.h3.io
+
+priv const CLIENTS: u64 = 8
+
+priv fn worker(mut q: bquic.io.Server, port: std.sync.Atomic<u64>, closed: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
+    let v = Server.new(.{}) ?? fail .Cancelled
+    port.store(q.local_address().port().to_u64(), .Release)
+    while q.next_within(std.time.seconds(10))? is .Some(ev) {
+        let handled = v.handle(mut q, ev) ?? fail .Cancelled
+        assert handled
+        while v.event() is .Some(e) {
+            match e {
+                .Request { stream, .. } => v.send_response(mut q, stream, ok(), true) ?? fail .Cancelled
+                .Closed { .. } => {
+                    if closed.fetch_add(1, .AcqRel) == CLIENTS - 1 { return }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert v.session_count() == 0
+}
+
+priv fn visit(port: std.sync.Atomic<u64>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } {
+    for _ in 0..1000 {
+        if port.load(.Acquire) != 0 { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let addr = std.sys.SocketAddr.localhost(port.load(.Acquire).to_u16())
+    let x = Client.connect_addr(addr, "example.test", config() ?? return false, .{}) ?? return false
+    defer x.close()
+    let r = x.request("GET", "/", [], [], 0) ?? return false
+    r.head.status == 200
+}
+
+test "cores.serve gives each worker its own HTTP/3 router for concurrent clients" {
+    provide { Real } { provide { CertificateClock } {
+        let port = std.sync.Atomic.new(0u64)
+        let closed = std.sync.Atomic.new(0u64)
+        let cfg = bquic.ServerConfig { identities: [bquic.tls.test_identity()?], alpn: ["h3"] }
+        scope {
+            let clients: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..CLIENTS { clients.push_linear(fork { visit(port) }) }
+            let result = try bquic.cores.serve(std.sys.SocketAddr.localhost(0), move cfg, .Some(2)) { mut q => try worker(mut q, port, closed) }
+            let successes: u64 = 0
+            for t in move clients { if t.join_ok() { successes += 1 } }
+            result?
+            assert successes == CLIENTS && closed.load(.Acquire) == CLIENTS
+        }
+    } }
+}
