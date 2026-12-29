@@ -48,6 +48,11 @@ pub struct ConnId {
     priv serial: u64
 }
 
+// The serial is unique within the endpoint (RFC 9000 section 5.1).
+impl std.SipHash for ConnId {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x.serial, key) }
+}
+
 impl std.Show for ConnId { fn show(x: Self, mut s: str) { s.push("connection ${x.serial}") } }
 
 /// A place for a connection.

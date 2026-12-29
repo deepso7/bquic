@@ -1,0 +1,68 @@
+namespace bquic.h3.io
+
+pub struct Response {
+    pub head: bquic.h3.ResponseHead
+    pub headers: Vec<bquic.h3.Header>
+    pub body: std.bytes.Bytes
+    pub trailers: Vec<bquic.h3.Header> = []
+}
+
+/// One exchange at a time (RFC 9114 section 4.1). Consumes connection notifications,
+/// including SETTINGS (still available through peer_settings). Use send_request and
+/// next for concurrent requests. ClientConfig.timeout covers the entire exchange.
+pub fn Client.request(mut x: Client, method: str, path: str, extra: Vec<bquic.h3.Header>, body: [u8], limit: u64) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error, bquic.h3.SessionError } {
+    if x.session.active_stream_count() != 0 || x.session.config().allow_webtransport { fail bquic.h3.SessionError.InvalidState }
+    let until = std.sys.Clock.now().saturating_add(std.num.max<i64>(x.timeout.ns, 0).to_u64())
+    let fields: Vec<bquic.h3.Header> = [bquic.h3.Header.new(":method", method), bquic.h3.Header.new(":scheme", "https"),
+        bquic.h3.Header.new(":authority", x.authority), bquic.h3.Header.new(":path", path)]
+    for h in extra { fields.push(h.clone()) }
+    let s = x.send_request(fields, body.is_empty())?
+    errdefer { x.cancel(s, bquic.h3.H3_REQUEST_CANCELLED) ?? () }
+    let sent: u64 = 0
+    let sending = !body.is_empty()
+    let reply: Option<(bquic.h3.ResponseHead, Vec<bquic.h3.Header>)> = .None
+    let data = std.bytes.Bytes.new()
+    let trailers: Vec<bquic.h3.Header> = []
+    let done = false
+    loop {
+        if std.sys.Clock.now() >= until { fail bquic.io.Error.Timeout }
+        while sending {
+            let n = x.write_body(s, body[sent..])?
+            if n == 0 { break }
+            sent += n
+            if sent == body.len() {
+                x.finish(s)?
+                sending = false
+            }
+        }
+        let ev = next_by(mut x, .Some(until))? ?? fail bquic.h3.SessionError.Closed
+        match move ev {
+            .Response { stream, head, headers, fin } if stream == s => {
+                reply = .Some((head, headers))
+                done = fin
+            }
+            .BodyReadable(stream) if stream == s => {
+                let max = (limit - data.len()).saturating_add(1)
+                let r = x.read_body(s, mut data, max)?
+                if data.len() > limit { fail bquic.io.Error.TooLarge }
+                done = r.fin
+            }
+            .Trailers { stream, headers } if stream == s => trailers = move headers
+            .StreamReset { stream, code } if stream == s => fail bquic.h3.SessionError.StreamReset(code)
+            .StreamStopped { stream, code } if stream == s => fail bquic.h3.SessionError.StreamStopped(code)
+            .Goaway(id) if id <= s.id() => fail bquic.h3.SessionError.Goaway
+            .Closed { cause, .. } => fail bquic.io.Error.Closed(move cause)
+            _ => {}
+        }
+        if done {
+            // Reading through FIN may itself have parsed the trailing field section.
+            while x.session.event() is .Some(e) {
+                if e is .Trailers { stream, headers } && stream == s.engine() { trailers = headers.clone() }
+            }
+            if sending { x.cancel(s, bquic.h3.H3_REQUEST_CANCELLED)? }
+            let (head, headers) = reply ?? fail bquic.h3.SessionError.InvalidState
+            return Response { head, headers, body: data, trailers }
+        }
+    }
+}

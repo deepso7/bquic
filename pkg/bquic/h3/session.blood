@@ -649,6 +649,12 @@ priv fn clear_datagrams_readable(mut h: Session) needs {} {
     }
 }
 
+/// Looks up the active request stream associated with a datagram (RFC 9297 section 2.1).
+pub fn Session.request_stream(h: Session, id: u64) -> Option<bquic.Stream> needs {} {
+    let slot = h.stream_map.get_cloned(id)?
+    .Some(h.stream_slots[slot].stream)
+}
+
 /// Pulls the next incoming HTTP/3 datagram directly from `c` into `out` and returns its associated request stream ID
 /// (RFC 9297 section 2.1). Datagrams for streams that have not arrived yet or whose receive side has already ended are
 /// dropped automatically. Returns `.None` when no more datagrams are queued in `c`.
