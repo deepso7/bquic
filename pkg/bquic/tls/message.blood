@@ -201,6 +201,8 @@ priv struct HelloParts {
     priv alpn: Vec<str>
     /// Encoded quic_transport_parameters.
     priv transport_parameters: std.bytes.Bytes
+    /// Whether `Trust.CertificateHashes` is used: offers only the signature schemes it allows.
+    priv pinned: bool = false
 }
 
 /// Appends a ClientHello (RFC 8446 section 4.1.2) with one key share. Its session ID is empty,
@@ -247,8 +249,13 @@ priv fn push_extensions(parts: HelloParts, group: tls.Group, share: [u8], cookie
     close_len(mut out, groups, 2)
     let signatures = open_extension(mut out, EXT_SIGNATURE_ALGORITHMS)
     let schemes = open_len(mut out, 2)
-    for s in tls.SIG_SCHEMES { out.push_u16_be(s.code()) }
-    for code in tls.SIG_CERT_ONLY { out.push_u16_be(code) }
+    if parts.pinned {
+        out.push_u16_be(tls.SigScheme.EcdsaP256Sha256.code())
+        out.push_u16_be(tls.SigScheme.Ed25519.code())
+    } else {
+        for s in tls.SIG_SCHEMES { out.push_u16_be(s.code()) }
+        for code in tls.SIG_CERT_ONLY { out.push_u16_be(code) }
+    }
     close_len(mut out, schemes, 2)
     close_len(mut out, signatures, 2)
     // Also asks for tickets, which servers don't send without it.

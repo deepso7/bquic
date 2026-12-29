@@ -222,7 +222,8 @@ priv fn check_streams(mut w: Watch, c: Connection) {
             if size > KEPT_RING && (sends || st.last_read != .Some(i)) && ring.end - ring.start <= size / 4 { blame(mut w, "a large buffer with little in it") }
         }
         if one.line != wanted_line(one) { blame(mut w, "a stream in the wrong line") }
-        if one.line is .Some(_) { in_line += 1 } else if one.turn is .Some(_) { blame(mut w, "a turn without a line") }
+        if one.line is .Some(_) { in_line += 1 }
+        if one.turn is .Some(_) != has_stream_frame(one.send, 1) { blame(mut w, "a turn without data, or data without a turn") }
     }
     if st.roomy.len() > MAX_ROOMY { blame(mut w, "too many roomy buffers") }
     if st.send_growth != grown || grown > st.limits.max_window || st.window > most_unread(st.limits) { blame(mut w, "grew too much") }

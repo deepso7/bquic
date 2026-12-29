@@ -60,8 +60,9 @@ priv struct StreamState {
     pub receive: ReceivePart
     /// What the application gave to `Connection.set_priority`.
     priv priority: i64 = 0
-    /// When its data came to wait, as `Streams.turn` counts. It keeps this while it stands in `URGENT`: a peer that
-    /// makes us send it many limits would otherwise put its data behind that of the others each time.
+    /// When its data came to wait, as `Streams.turn` counts. It has one exactly while a STREAM frame could go out with
+    /// credit for the connection, also while it stands in `URGENT`: a peer that makes us send it many limits would
+    /// otherwise put its data behind that of the others each time.
     priv turn: Option<u64> = .None
     /// The line it stands in: `LOST`, `FRESH` or `URGENT`.
     priv line: Option<u64> = .None
@@ -342,7 +343,8 @@ priv fn wake_writer(mut st: Streams, mut events: EventQueue) {
 /// A stream waiting for its own buffer joins the line only once that buffer has room.
 priv fn offer_room(mut st: Streams, mut events: EventQueue, i: u64) {
     if !st.slots[i].send.wants_room || waiting_writer(st, i) || send_room(st.slots[i].send) == 0 { return }
-    if write_room(st, i) > 0 {
+    // Those that wait for the connection already go first, even if there is room now.
+    if write_room(st, i) > 0 && st.writers.first is .None {
         st.slots[i].send.wants_room = false
         return queue_writable(mut st.slots[i], mut events)
     }
@@ -399,9 +401,14 @@ priv fn is_urgent(s: StreamState) -> bool { s.send.reset_due || s.receive.stop_d
 /// Moves a stream to the line it belongs in, unless it is there already. Its data goes behind that of the same
 /// priority, unless it has been waiting since before.
 priv fn settle_line(mut st: Streams, i: u64) {
+    if !has_stream_frame(st.slots[i].send, 1) {
+        // Whatever waits next is new.
+        st.slots[i].turn = .None
+    } else if st.slots[i].turn is .None {
+        // Also in `URGENT`, or data that comes later could go first.
+        st.slots[i].turn = .Some(next_turn(mut st))
+    }
     let wanted = wanted_line(st.slots[i])
-    // Whatever waits next is new.
-    if wanted is .None { st.slots[i].turn = .None }
     if wanted == st.slots[i].line { return }
     leave_line(mut st, i)
     st.slots[i].line = wanted
@@ -413,8 +420,8 @@ priv fn settle_line(mut st: Streams, i: u64) {
         st.urgent.last = .Some(i)
         return
     }
-    let turn = st.slots[i].turn ?? next_turn(mut st)
-    st.slots[i].turn = .Some(turn)
+    // What stands in a heap has data, and so a turn.
+    let turn = st.slots[i].turn ?? 0
     st.heaps[line].push(Waiting { priority: st.slots[i].priority, turn, slot: i })
     sift(mut st.heaps[line], mut st.places, st.heaps[line].len() - 1)
 }
@@ -485,12 +492,14 @@ priv fn sift(mut heap: Vec<Waiting>, mut places: Vec<u64>, place: u64) {
     places[one.slot] = at
 }
 
-/// Stream `i` has sent some data, so it goes behind those of the same priority.
+/// Stream `i` has sent some data, so the rest goes behind that of the same priority. If the peer's limit holds that
+/// back, it gets its turn once it may go.
 priv fn end_turn(mut st: Streams, i: u64) {
-    let turn = next_turn(mut st)
-    st.slots[i].turn = .Some(turn)
+    st.slots[i].turn = .None
     let line = st.slots[i].line
     if line is .Some(l) && l != URGENT && line == wanted_line(st.slots[i]) {
+        let turn = next_turn(mut st)
+        st.slots[i].turn = .Some(turn)
         let place = st.places[i]
         st.heaps[l][place].turn = turn
         sift(mut st.heaps[l], mut st.places, place)

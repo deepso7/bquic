@@ -1421,25 +1421,37 @@ test "unvisited due connections keep their timers when a transmit batch fills BA
     let first_peers: Vec<std.sys.SocketAddr> = []
     for d in batch.items { if !first_peers.contains(d.peer) { first_peers.push(d.peer) } }
     assert first_peers.len() == 4
-    // Unvisited due connections kept their timers intact in `e.timers`.
+    // Unvisited due connections stay in `send_timers` and keep their timers in `e.timers`, while only the 4 visited
+    // connections are queued for another round.
+    assert earliest_timer(n.server.send_timers) is .Some(timer) && timer.at <= wake_at && queue_len(n.server.sending) == 4
     assert n.server.deadline() is .Some(at) && at <= wake_at
     check_endpoint(mut n)
     assert n.faults == []
     n.server.sent(mut batch, batch.items.len(), wake_at)
-    // Next batch serves the remaining 2 unvisited connections first.
-    assert n.server.transmit(mut batch, wake_at) && !batch.items.is_empty()
+    // If one unvisited connection's PTO expires before the next batch, that one waits for `expire` instead of sending,
+    // while the other unvisited connection is served first.
+    let unvisited: Vec<ConnId> = []
+    for id in n.host.connected {
+        if !first_peers.contains(connection_at(n.server, id.slot).peer_address()) { unvisited.push(id) }
+    }
+    assert unvisited.len() == 2
+    let pto_due = later(wake_at, std.time.millis(1))
+    n.server.slots[unvisited[0].slot].connection[0].recovery.timer = .Some(pto_due)
+    heed(mut n.server, unvisited[0].slot)
+    let second_at = pto_due
+    assert n.server.transmit(mut batch, second_at) && !batch.items.is_empty()
     let second_peers: Vec<std.sys.SocketAddr> = []
     for d in batch.items { if !second_peers.contains(d.peer) { second_peers.push(d.peer) } }
-    let missing: u64 = 0
-    for k in 0..count {
-        let addr = client_address(k)
-        if !first_peers.contains(addr) {
-            assert second_peers.contains(addr)
-            missing += 1
-        }
-    }
-    assert missing == 2
-    n.server.sent(mut batch, batch.items.len(), wake_at)
+    assert !second_peers.contains(connection_at(n.server, unvisited[0].slot).peer_address())
+    assert second_peers.contains(connection_at(n.server, unvisited[1].slot).peer_address())
+    assert !(earliest_timer(n.server.send_timers) is .Some(timer) && timer.at <= second_at)
+    n.server.sent(mut batch, batch.items.len(), second_at)
+    // `expire` now fires the overdue PTO on the skipped connection.
+    n.server.expire(second_at)
+    assert connection_at(n.server, unvisited[0].slot).recovery.pto_count == 1
+    assert n.server.transmit(mut batch, second_at) && !batch.items.is_empty()
+    n.server.sent(mut batch, batch.items.len(), second_at)
+    n.ms = (second_at.ns - at_ms(0).ns) / 1_000_000 + 1
     check_endpoint(mut n)
     assert n.faults == []
 }
@@ -1532,6 +1544,63 @@ test "transmit doesn't fire a PTO before receive reads a waiting ACK, and doesn'
     assert n.server.slots[id.slot].connection[0].updates.next_seal is .None && n.server.slots[id.slot].connection[0].updates.next_open is .None
     assert n.server.slots[id.slot].connection[0].updates.old_open is .Some(_)
     n.server.sent(mut out, out.items.len(), old_due)
+    check_endpoint(mut n)
+    assert n.faults == []
+}
+
+test "a pacing timer doesn't have transmit put off a probe that is due" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits { stream_window: 500_000, connection_window: 500_000 }, 0)?
+    assert run_net(mut no_chance(), mut n, 3000) == []
+    pass_time(mut n, 100)
+    let id = n.host.connected[0]
+    let now = at_ms(n.ms)
+    n.server.slots[id.slot].connection[0].recovery.window.size = 500_000
+    let _ = n.server.with(id) { mut c =>
+        let s: Option<Stream> = try c.open(.Uni)
+        if s is .Some(s) { c.write(s, Vec.filled(200_000, 1u8)) ?? 0 } else { 0 }
+    }
+    let batch = Batch.new()
+    while n.server.transmit(mut batch, now) { n.server.sent(mut batch, batch.items.len(), now) }
+    let .Some(paced) = pacing_deadline(connection_at(n.server, id.slot)) else { assert false; return }
+    let .Some(probe_at) = connection_at(n.server, id.slot).recovery.timer else { assert false; return }
+    assert paced > now && probe_at > paced && send_allowance(connection_at(n.server, id.slot).recovery, .Application) == 0
+    // The application returns late, when both are due.
+    for _ in 0..2 { assert !n.server.transmit(mut batch, probe_at) && batch.items.is_empty() }
+    assert connection_at(n.server, id.slot).recovery.timer == .Some(probe_at) && n.server.deadline() is .Some(at) && at <= probe_at
+    n.server.expire(probe_at)
+    assert connection_at(n.server, id.slot).recovery.pto_count == 1 && connection_at(n.server, id.slot).probing
+    assert n.server.transmit(mut batch, probe_at)
+    n.server.sent(mut batch, batch.items.len(), probe_at)
+    assert !connection_at(n.server, id.slot).probing
+    check_endpoint(mut n)
+    assert n.faults == []
+}
+
+test "a key update that had to wait doesn't have transmit revive an idle connection" {
+    let config = test_server_config()?
+    config.idle_timeout = std.time.seconds(5)
+    let n = settled_net(move config, App {})?
+    defer wipe_net(move n)
+    let id = n.host.connected[0]
+    let _ = n.server.with(id) { mut c => c.update_keys() }
+    // Until the client has followed. The next update has to wait for three probe timeouts after that.
+    for _ in 0..1000 { if connection_at(n.server, id.slot).updates.opening == 0 { pass_time(mut n, 1) } }
+    // An ACK to the client, after which the keys for the next one are ready.
+    n.guests[0].c.ping()
+    pass_time(mut n, 50)
+    assert n.server.slots[id.slot].connection[0].updates.next_seal is .Some(_)
+    let _ = n.server.with(id) { mut c => c.update_keys() }
+    let out = Batch.new()
+    assert !n.server.transmit(mut out, at_ms(n.ms))
+    let .Some(update_at) = send_deadline(connection_at(n.server, id.slot)) else { assert false; return }
+    let idle_at = idle_deadline(connection_at(n.server, id.slot))
+    assert update_at < idle_at && !connection_at(n.server, id.slot).asked
+    for _ in 0..2 { assert !n.server.transmit(mut out, idle_at) && out.items.is_empty() }
+    assert idle_deadline(connection_at(n.server, id.slot)) == idle_at
+    n.server.expire(idle_at)
+    assert n.server.connection(id) is .Some(c) && c.close_cause() == .Some(.IdleTimeout)
     check_endpoint(mut n)
     assert n.faults == []
 }

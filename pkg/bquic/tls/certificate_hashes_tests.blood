@@ -222,6 +222,18 @@ test "a certificate's hashes can be printed and copied with the policy" {
     assert trust.clone() is .CertificateHashes(hashes) && hashes == [[1; 32], [2; 32]]
 }
 
+test "pinning offers only the signature schemes its key rules allow" {
+    let h = ClientHandshake.new(pinning([[1; 32]])?, [1; 32], NOW, NOW_AT)?
+    defer h.wipe()
+    let out = std.bytes.Bytes.new()
+    h.take_output(.Initial, mut out)
+    let hello = read_client_hello(out, false)?
+    let r = hello.signatures
+    let offered: Vec<u16> = []
+    while left(r) > 0 { offered.push(take_u16(mut r, out)?) }
+    assert offered == [tls.SigScheme.EcdsaP256Sha256.code(), tls.SigScheme.Ed25519.code()]
+}
+
 /// For the tests of `bquic.io`: a server for another name than example.test, valid for 14 days, and the hash of its certificate.
 pub fn pinned_identity() -> tls.ServerIdentity fails { PlanFailed } {
     let identity = identity_of(.Leaf, []) ?? fail PlanFailed {}

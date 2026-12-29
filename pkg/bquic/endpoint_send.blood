@@ -16,16 +16,28 @@ priv fn turn_length(c: Connection, is_alone: bool) -> u64 {
     if is_alone { std.num.max<u64>(DATAGRAMS_PER_TURN, LONGEST_WRITE / c.recovery.window.datagram) } else { DATAGRAMS_PER_TURN }
 }
 
-/// Lines up connections whose own send timer (pacing, delayed ACK, or key update) has come, without
-/// expiring them or removing their timers from `e.timers`.
-priv fn wake_due_senders(mut e: Endpoint, now: std.time.Instant) {
-    let due: Vec<u64> = []
-    due_timers(e.timers, now, mut due)
-    for i in due {
-        if !e.slots[i].is_sending && send_deadline(e.slots[i].connection[0]) is .Some(at) && at <= now {
-            line_up_to_send(mut e, i)
-        }
+/// The next connection to send in this batch: first one whose own send timer (pacing, delayed ACK, or key update) has
+/// come, then one already in `e.sending`.
+///
+/// Leaving unvisited timer-woken connections in `send_timers` keeps each due timer popped at most once and rechecks
+/// `expire_deadline` at the time of the batch that serves it. One that `expire` is due for has to wait for that,
+/// which lines it up too. Sending first would restart its probe timeout, or its idle timeout, as if that hadn't come
+/// (RFC 9002 section 6.2.1, RFC 9000 section 10.1).
+priv fn next_sender(mut e: Endpoint, now: std.time.Instant) -> Option<u64> {
+    while earliest_timer(e.send_timers) is .Some(timer) && timer.at <= now {
+        set_timer(mut e.send_timers, timer.slot, .None)
+        if expire_deadline(e.slots[timer.slot].connection[0]) is .Some(due) && due <= now { continue }
+        return .Some(timer.slot)
     }
+    if next_in_line(mut e.sending) is .Some(i) {
+        e.slots[i].is_sending = false
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn has_another_sender(e: Endpoint, now: std.time.Instant) -> bool {
+    queue_len(e.sending) > 0 || (earliest_timer(e.send_timers) is .Some(timer) && timer.at <= now)
 }
 
 /// Adds datagrams that can go out now to `batch`, of the connections that are first in line. Returns
@@ -35,7 +47,6 @@ priv fn wake_due_senders(mut e: Endpoint, now: std.time.Instant) {
 pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instant) -> bool {
     if !batch.items.is_empty() { return true }
     sweep(mut e)
-    wake_due_senders(mut e, now)
     // Those of strangers first, which are few.
     batch.clear()
     batch.bytes.push_bytes(e.loose.bytes)
@@ -45,13 +56,12 @@ pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instan
     if !batch.items.is_empty() { e.runs.push(Run { of: .None, count: batch.items.len() }) }
 
     let again: Vec<u64> = []
-    while batch.items.len() < BATCH_GOAL && next_in_line(mut e.sending) is .Some(i) {
-        e.slots[i].is_sending = false
+    while batch.items.len() < BATCH_GOAL && next_sender(mut e, now) is .Some(i) {
         if e.slots[i].connection.is_empty() { continue }
         let before = batch.items.len()
         lend_buffers(mut e.slots[i].connection[0], mut e.lent)
         e.slots[i].connection[0].streams.allowance = e.growth_left
-        let most = turn_length(e.slots[i].connection[0], before == 0 && queue_len(e.sending) == 0)
+        let most = turn_length(e.slots[i].connection[0], before == 0 && !has_another_sender(e, now))
         if add_datagrams(mut e.slots[i].connection[0], mut batch, most, now) { again.push(i) }
         lend_buffers(mut e.slots[i].connection[0], mut e.lent)
         let count = batch.items.len() - before

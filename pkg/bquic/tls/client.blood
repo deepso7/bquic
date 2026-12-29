@@ -196,7 +196,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     }
     let random: [u8; 32] = [0; 32]
     expand_seed(seed, "client random", mut random)
-    let hello = HelloParts { random, server_name: server_name.clone(), alpn, transport_parameters: move encoded }
+    let hello = HelloParts { random, server_name: server_name.clone(), alpn, transport_parameters: move encoded, pinned: trust is .CertificateHashes(_) }
     let leaf: Option<Leaf> = if offer is .Some(s) { check_session(s, server_name, trust, hello.alpn, now, at) } else { .None }
     if leaf is .None { end_session(std.mem.replace(mut offer, .None)) }
     let slot: Vec<State> = Vec.with_capacity(1)

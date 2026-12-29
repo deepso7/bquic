@@ -131,3 +131,21 @@ test "taking a writer event while closing never queues another after Closed" {
     p.client.disconnect(1, "done", at_ms(1000))
     assert all_events(mut p.client) == [.Writable(a), .Closed(.Local)]
 }
+
+test "a writer whose own buffer gets room goes behind those that wait for the connection" {
+    let p = stream_pair(Limits { stream_send_buffer: 1, max_window: 0, connection_send_buffer: 1 }, 100, 100, 3)?
+    defer wipe_pair(move p)
+    let c = p.client.open(.Uni)?
+    let a = p.client.open(.Uni)?
+    let b = p.client.open(.Uni)?
+    assert p.client.write(c, flow_bytes(c, 0, 2))? == 1
+    for s in [a, b] { assert p.client.writable(s)? == 0 }
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    // Nobody writes, so the room is offered to each in turn.
+    for s in [a, b, c] {
+        assert queued_events(p.client) == [.Writable(s)]
+        assert p.client.event() == .Some(.Writable(s))
+    }
+    assert !p.client.has_events() && p.client.writable(c)? == 1
+}
