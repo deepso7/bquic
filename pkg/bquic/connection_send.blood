@@ -32,6 +32,8 @@ pub fn Connection.transmit(mut c: Connection, mut batch: Batch, now: std.time.In
 priv fn add_datagrams(mut c: Connection, mut batch: Batch, most: u64, now: std.time.Instant) -> bool {
     advance_clock(mut c, now)
     c.looked_at = c.clock
+    // The application has had its turn.
+    shrink_read(mut c.streams)
     let bytes = batch.bytes.len()
     let items = batch.items.len()
     try { build_batch(mut c, mut batch, most)? } catch {

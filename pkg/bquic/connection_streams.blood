@@ -82,7 +82,7 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
         make_room(mut c, i)
         let more = std.num.min<u64>(data.len() - len, send_room(c.streams.slots[i].send))
         if more == 0 { break }
-        queue_data(mut c.streams.slots[i].send.data, data[len..len + more])
+        queue_stream_data(mut c.streams, i, data[len..len + more])
         len += more
     }
     if len > 0 { settle_line(mut c.streams, i) }
@@ -139,9 +139,25 @@ pub fn Connection.has_unsent(c: Connection, s: Stream) -> bool {
     c.streams.slots[i].send.data.next < c.streams.slots[i].send.data.ring.end
 }
 
+/// How many bytes bquic holds for sending on the stream. `.None` once nothing is left to send, whether it was
+/// delivered or reset.
+///
+/// Those are the bytes from the first that the peer hasn't acknowledged through the last written: what it
+/// acknowledged behind a gap still counts. After `finish`, once all data is acknowledged it is 0 until the peer has
+/// acknowledged the end too, and after a reset it is 0 until the peer has acknowledged that (RFC 9000 section 3.1).
+/// It is also `.None` on a stream that only the peer sends on, and once the connection has ended.
+pub fn Connection.send_buffered(c: Connection, s: Stream) -> Option<u64> {
+    // The slots stay after the end.
+    if !(c.phase is .Open) { return .None }
+    let i = find_slot(c.streams, s)?
+    if c.streams.slots[i].send.over { return .None }
+    .Some(c.streams.slots[i].send.data.ring.end - c.streams.slots[i].send.data.ring.start)
+}
+
 /// Whether the peer has acknowledged everything that was written, and the end of each stream that was
 /// finished or reset. Messages only have to be on their way. After that, closing the connection loses nothing else.
 pub fn Connection.is_all_delivered(c: Connection) -> bool {
+    if c.streams.held > 0 { return false }
     for s in c.streams.slots { if !has_arrived(s.send) { return false } }
     !has_queued_messages(c)
 }

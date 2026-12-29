@@ -79,7 +79,7 @@ priv fn review_send_buffer(mut st: Streams, i: u64, congestion_window: u64) {
     let flight = std.num.min<u64>(congestion_window, credit)
     let wanted = std.num.min<u64>(flight.saturating_mul(2), most_window(st))
     // All streams together take no more than one alone could.
-    let left = most_window(st).saturating_sub(st.limits.send_buffer + st.send_growth)
+    let left = most_window(st).saturating_sub(st.limits.stream_send_buffer + st.send_growth)
     let more = std.num.min<u64>(wanted.saturating_sub(size), std.num.min<u64>(left, st.allowance))
     st.slots[i].send.size += more
     st.send_growth += more
@@ -88,7 +88,7 @@ priv fn review_send_buffer(mut st: Streams, i: u64, congestion_window: u64) {
 
 /// Makes the send buffer of stream `i` as small as at first. It must be empty.
 priv fn shrink_send_buffer(mut st: Streams, i: u64) {
-    let more = st.slots[i].send.size - st.limits.send_buffer
+    let more = st.slots[i].send.size - st.limits.stream_send_buffer
     st.slots[i].send.size -= more
     st.send_growth -= more
     st.allowance += more

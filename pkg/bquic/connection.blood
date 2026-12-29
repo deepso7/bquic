@@ -115,6 +115,9 @@ pub struct Stats {
     /// How many messages were dropped on this side: the oldest of those that arrived, when too many were waiting to be
     /// read, and those waiting to go out that no longer fit in a datagram. The ones lost on the way aren't counted.
     pub messages_dropped: u64
+    /// How many bytes all streams together hold for sending: what `Connection.send_buffered` counts for each. What
+    /// was never delivered still counts after the connection has ended.
+    pub send_buffered: u64 = 0
 }
 
 /// Where a connection is in its life (RFC 9000 section 10.2).
@@ -442,6 +445,7 @@ pub fn Connection.stats(c: Connection) -> Stats {
         key_updates: c.updates.opening,
         datagram_size: c.recovery.window.datagram,
         messages_dropped: messages_dropped(c),
+        send_buffered: c.streams.held,
     }
 }
 

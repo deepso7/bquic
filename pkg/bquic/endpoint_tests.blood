@@ -1164,7 +1164,7 @@ priv fn bad_limits() -> [(BadLimit, Limits); 6] {
     [
         (.StreamWindow, Limits { stream_window: MAX_VARINT + 1 }), (.ConnectionWindow, Limits { connection_window: MAX_VARINT + 1 }),
         (.BidiStreams, Limits { bidi_streams: MAX_OPEN_STREAMS + 1 }), (.UniStreams, Limits { uni_streams: MAX_OPEN_STREAMS + 1 }),
-        (.SendBuffer, Limits { send_buffer: 0 }), (.MessageBuffer, Limits { message_buffer: MAX_VARINT + 1 }),
+        (.StreamSendBuffer, Limits { stream_send_buffer: 0 }), (.MessageBuffer, Limits { message_buffer: MAX_VARINT + 1 }),
     ]
 }
 
@@ -1206,9 +1206,9 @@ test "a server that could never let anyone in is refused" {
 }
 
 test "a client gets in with the most and the least that the limits may be" {
-    let most = Limits { stream_window: MAX_VARINT, connection_window: MAX_VARINT, bidi_streams: MAX_OPEN_STREAMS, uni_streams: MAX_OPEN_STREAMS, send_buffer: std.u64.MAX, max_window: std.u64.MAX }
+    let most = Limits { stream_window: MAX_VARINT, connection_window: MAX_VARINT, bidi_streams: MAX_OPEN_STREAMS, uni_streams: MAX_OPEN_STREAMS, stream_send_buffer: std.u64.MAX, max_window: std.u64.MAX }
     // Nobody may send anything, which can be what is wanted.
-    let least = Limits { stream_window: 0, connection_window: 0, bidi_streams: 0, uni_streams: 0, send_buffer: 1, max_window: 0 }
+    let least = Limits { stream_window: 0, connection_window: 0, bidi_streams: 0, uni_streams: 0, stream_send_buffer: 1, max_window: 0 }
     for (limits, bytes) in [(most, 100_000u64), (least, 0)] {
         for retry in [RetryPolicy.WhenBusy, .Always, .Never] {
             let config = ServerConfig {

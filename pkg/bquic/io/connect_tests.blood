@@ -51,10 +51,10 @@ test "connect says what failed" {
         // A bad config comes to light before anyone is asked for the name, or for roots.
         assert connect_failure("other.test:4433", ClientConfig { alpn: [] }) == .Some(.BadClientConfig(.Tls(.NoAlpn)))
         assert connect_failure("other.test:4433", ClientConfig { alpn: ["echo"], idle_timeout: std.time.nanos(1) }) == .Some(.BadClientConfig(.Limits(.IdleTimeout)))
-        let limits = bquic.Limits { send_buffer: 0 }
+        let limits = bquic.Limits { stream_send_buffer: 0 }
         let refused = connect_failure("example.test:4433", ClientConfig { limits, ..usual_config()? })
-        assert refused == .Some(.BadClientConfig(.Limits(.SendBuffer)))
-        assert "${refused ?? Error.Gone}" == "the configuration can't be used: limits.send_buffer must be at least 1"
+        assert refused == .Some(.BadClientConfig(.Limits(.StreamSendBuffer)))
+        assert "${refused ?? Error.Gone}" == "the configuration can't be used: limits.stream_send_buffer must be at least 1"
 
         // The system has no roots here, and nothing is trusted without them.
         let start = now_ms()

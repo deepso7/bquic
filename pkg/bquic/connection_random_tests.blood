@@ -170,6 +170,7 @@ priv fn check_streams(mut w: Watch, c: Connection) {
     let open: u64 = 0
     let in_line: u64 = 0
     let grown: u64 = 0
+    let held: u64 = 0
     // A buffer that had grown is kept when it is empty, unless it is large.
     let kept = if st.limits.max_window > 0 { KEPT_RING } else { MIN_RING }
     for kind in st.kinds {
@@ -178,13 +179,15 @@ priv fn check_streams(mut w: Watch, c: Connection) {
         if kind.open.len() > 0 && kind.open[kind.open.len() - 1].index >= kind.opened { blame(mut w, "a stream that was never opened") }
     }
     if open + st.free.len() != st.slots.len() { blame(mut w, "a slot is lost") }
+    for s in st.slots { held += s.send.data.ring.end - s.send.data.ring.start }
+    if st.held != held { blame(mut w, "a wrong count of what waits to be acknowledged") }
     for i in 0..st.slots.len() {
         if st.free.contains(i) { continue }
         let one = st.slots[i]
         if find_slot(st, one.stream) != .Some(i) { blame(mut w, "a stream in the wrong slot") }
         if one.send.over && one.receive.over { blame(mut w, "a stream that is over but not forgotten") }
         if one.receive.reset is .None && one.receive.stopped is .None { unread += one.receive.highest - one.receive.data.ring.start }
-        grown += one.send.size.saturating_sub(st.limits.send_buffer)
+        grown += one.send.size.saturating_sub(st.limits.stream_send_buffer)
         if one.receive.data.limit > std.num.max<u64>(st.limits.stream_window, st.limits.max_window) { blame(mut w, "too large a window") }
         if one.receive.data.ring.bytes.len() > std.num.max<u64>(MIN_RING, 2 * one.receive.data.limit) { blame(mut w, "too large a buffer to read from") }
         if one.send.data.ring.bytes.len() > std.num.max<u64>(kept, 2 * one.send.size) { blame(mut w, "too large a buffer to write to") }
@@ -193,6 +196,8 @@ priv fn check_streams(mut w: Watch, c: Connection) {
             let size = ring.bytes.len()
             let needed = std.num.max<u64>(SMALL_RING, 2 * (ring.end - ring.start))
             if size > needed && size <= KEPT_RING && !st.roomy.contains(2 * i + (if sends { 1 } else { 0 })) { blame(mut w, "a buffer that isn't needed") }
+            // One that was just read from shrinks with the next `transmit`.
+            if size > KEPT_RING && (sends || st.last_read != .Some(i)) && ring.end - ring.start <= size / 4 { blame(mut w, "a large buffer with little in it") }
         }
         if one.line != wanted_line(one) { blame(mut w, "a stream in the wrong line") }
         if one.line is .Some(_) { in_line += 1 }
@@ -326,7 +331,7 @@ priv fn draw_limits(mut t: std.Tape) -> Limits {
         connection_window: windows[t.pick(4)],
         bidi_streams: streams[t.pick(3)],
         uni_streams: streams[t.pick(3)],
-        send_buffer: windows[t.pick(4)],
+        stream_send_buffer: windows[t.pick(4)],
         max_window: [0u64, 6000, 1_000_000][t.pick(3)],
     }
 }
