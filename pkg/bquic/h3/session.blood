@@ -621,6 +621,23 @@ pub fn Session.send_datagram(h: Session, mut c: bquic.Connection, stream_id: u64
     }
 }
 
+/// Removes any queued `Event.DatagramsReadable` once the underlying QUIC message queue is empty so a stale
+/// wakeup cannot precede a later `Event.Request` (RFC 9297 section 2.1).
+priv fn clear_datagrams_readable(mut h: Session) needs {} {
+    if !h.datagrams_readable_emitted { return }
+    h.datagrams_readable_emitted = false
+    if h.events.pop_back() is .Some(last) {
+        if last is .DatagramsReadable { return }
+        h.events.push_back(move last)
+    }
+    let n = h.events.len()
+    for _ in 0..n {
+        if h.events.pop_front() is .Some(ev) {
+            if !(ev is .DatagramsReadable) { h.events.push_back(move ev) }
+        }
+    }
+}
+
 /// Pulls the next incoming HTTP/3 datagram directly from `c` into `out` and returns its associated request stream ID
 /// (RFC 9297 section 2.1). Datagrams for streams that have not arrived yet or whose receive side has already ended are
 /// dropped automatically. Returns `.None` when no more datagrams are queued in `c`.
@@ -630,6 +647,7 @@ pub fn Session.read_datagram(mut h: Session, mut c: bquic.Connection, mut out: s
     loop {
         h.scratch.clear()
         let .Some(_) = c.read_message(mut h.scratch) else {
+            clear_datagrams_readable(mut h)
             return .None
         }
         if !h.config.settings.h3_datagram {
@@ -646,10 +664,14 @@ pub fn Session.read_datagram(mut h: Session, mut c: bquic.Connection, mut out: s
             continue
         }
         out.push_bytes(h.scratch.view_of()[dg.payload_at..])
-        // Re-arm coalesced readiness in case additional datagrams remain queued in `c`.
-        if !h.datagrams_readable_emitted {
-            h.datagrams_readable_emitted = true
-            h.events.push_back(.DatagramsReadable)
+        // Re-arm coalesced readiness only while additional messages remain queued in `c`.
+        if c.has_messages() {
+            if !h.datagrams_readable_emitted {
+                h.datagrams_readable_emitted = true
+                h.events.push_back(.DatagramsReadable)
+            }
+        } else {
+            clear_datagrams_readable(mut h)
         }
         return .Some(dg.stream_id)
     }
@@ -772,7 +794,7 @@ priv fn handle_messages_readable(mut s: Session, mut c: bquic.Connection) needs 
         close_error(mut s, mut c, H3_DATAGRAM_ERROR, "unexpected HTTP/3 datagram")
         return
     }
-    if !s.datagrams_readable_emitted {
+    if c.has_messages() && !s.datagrams_readable_emitted {
         s.datagrams_readable_emitted = true
         s.events.push_back(.DatagramsReadable)
     }

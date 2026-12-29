@@ -143,6 +143,11 @@ priv fn take_back_writable(mut c: Connection) {
     c.messages[0].writable_at = .None
 }
 
+/// Whether an incoming message is waiting to be read.
+pub fn Connection.has_messages(c: Connection) -> bool needs {} {
+    !c.messages.is_empty() && queue_len(c.messages[0].arrived.lens) > 0
+}
+
 /// Adds the oldest message that arrived to the end of `out`, and returns its length, which can be 0. `.None` means that
 /// there is none: `MessagesReadable` says when there is.
 ///

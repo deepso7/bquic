@@ -2245,10 +2245,10 @@ test "DatagramsReadable rearms for single-pull-per-event callers and coalesces f
     }
     assert got_dgs.len() == 2
     assert got_dgs[0].view_of().eq(b"first") && got_dgs[1].view_of().eq(b"second")
-    // 2 pulls + 1 final check returning .None, then queue is empty.
-    assert notifications == 3 && !h.ss.has_events()
+    // Pulling the last datagram does not emit a trailing empty DatagramsReadable.
+    assert notifications == 2 && !h.ss.has_events()
 
-    // (b) Drain-until-None caller accumulates at most ONE coalesced DatagramsReadable and still sees subsequent bursts.
+    // (b) Drain-until-None caller leaves no trailing DatagramsReadable and still sees subsequent bursts.
     assert h.cs.send_datagram(mut q.client, s0.id(), b"third")?
     assert h.cs.send_datagram(mut q.client, s0.id(), b"fourth")?
     for _ in 0..10 {
@@ -2280,11 +2280,7 @@ test "DatagramsReadable rearms for single-pull-per-event callers and coalesces f
     }
     assert drained.len() == 2
     assert drained[0].view_of().eq(b"third") && drained[1].view_of().eq(b"fourth")
-    let extra_dg: u64 = 0
-    while h.ss.event() is .Some(ev) {
-        if ev is .DatagramsReadable { extra_dg += 1 }
-    }
-    assert extra_dg <= 1
+    assert !h.ss.has_events()
 
     // Subsequent datagram still emits DatagramsReadable cleanly.
     assert h.cs.send_datagram(mut q.client, s0.id(), b"fifth")?
@@ -2310,4 +2306,148 @@ test "DatagramsReadable rearms for single-pull-per-event callers and coalesces f
     let fifth = std.bytes.Bytes.new()
     let got_fifth = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut fifth)? }? ?? .None
     assert got_fifth == .Some(s0.id()) && fifth.view_of().eq(b"fifth")
+    assert !h.ss.has_events()
+}
+
+// Round 3 finding: Pulling the last datagram does not leave a stale DatagramsReadable ahead of a later Request.
+test "pulling the last datagram does not order DatagramsReadable before a later Request" {
+    let dg_cfg = Config { settings: Settings { h3_datagram: true } }
+    let lim = bquic.Limits { message_buffer: 4096 }
+    let (q, h) = new_pair(dg_cfg, dg_cfg, lim, lim)?
+    defer wipe_quic(move q)
+    let id = q.conn_id ?? fail SessionError.InvalidState
+
+    // Establish stream A and drain server events.
+    let s_a = h.cs.send_request(mut q.client, post_headers("/stream-a", .None), false)?
+    assert s_a.id() == 0
+    pump(mut q, mut h)
+    assert !h.ss.has_events()
+
+    // (a) Single datagram on stream A: pull it and leave H3 events undrained across stream B's HEADERS + datagram.
+    assert h.cs.send_datagram(mut q.client, s_a.id(), b"only-a")?
+    let out = bquic.Batch.new()
+    let incoming = bquic.Batch.new()
+    let now = at_ms(q.now_ms)
+    while q.client.transmit(mut out, now) {
+        for i in 0..out.items.len() {
+            let d = out.items[i]
+            incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+        }
+        q.client.sent(mut out, out.items.len(), now)
+        out.clear()
+    }
+    q.server.receive(mut incoming, now)
+    incoming.clear()
+    while q.server.event() is .Some((cid, ev)) {
+        let _ = q.server.with(cid) { mut c => h.ss.handle(mut c, ev) }
+    }
+    q.now_ms += 10
+
+    assert h.ss.event() == .Some(.DatagramsReadable)
+    let buf_a = std.bytes.Bytes.new()
+    let pulled_a = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut buf_a)? }? ?? .None
+    assert pulled_a == .Some(s_a.id()) && buf_a.view_of().eq(b"only-a")
+    // No trailing DatagramsReadable was queued after pulling the last datagram!
+    assert !h.ss.has_events()
+
+    // In one QUIC batch, deliver stream B's HEADERS followed by stream B's datagram before draining H3 events.
+    let s_b = h.cs.send_request(mut q.client, post_headers("/stream-b", .None), false)?
+    assert s_b.id() == 4
+    let now_b = at_ms(q.now_ms)
+    while q.client.transmit(mut out, now_b) {
+        for i in 0..out.items.len() {
+            let d = out.items[i]
+            incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+        }
+        q.client.sent(mut out, out.items.len(), now_b)
+        out.clear()
+    }
+    assert h.cs.send_datagram(mut q.client, s_b.id(), b"first-b")?
+    while q.client.transmit(mut out, now_b) {
+        for i in 0..out.items.len() {
+            let d = out.items[i]
+            incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+        }
+        q.client.sent(mut out, out.items.len(), now_b)
+        out.clear()
+    }
+    q.server.receive(mut incoming, now_b)
+    incoming.clear()
+    while q.server.event() is .Some((cid, ev)) {
+        let _ = q.server.with(cid) { mut c => h.ss.handle(mut c, ev) }
+    }
+    q.now_ms += 10
+
+    // Request(B) MUST be dequeued before DatagramsReadable!
+    let ev1 = h.ss.event()
+    assert ev1 is .Some(.Request { stream, .. }) && stream == s_b
+    assert h.ss.event() == .Some(.DatagramsReadable)
+    let buf_b = std.bytes.Bytes.new()
+    let pulled_b = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut buf_b)? }? ?? .None
+    assert pulled_b == .Some(s_b.id()) && buf_b.view_of().eq(b"first-b")
+    assert !h.ss.has_events()
+
+    // (b) Multi-datagram burst drained in a loop also leaves no stale DatagramsReadable ahead of Request(C).
+    assert h.cs.send_datagram(mut q.client, s_b.id(), b"b-1")?
+    assert h.cs.send_datagram(mut q.client, s_b.id(), b"b-2")?
+    let now_b2 = at_ms(q.now_ms)
+    while q.client.transmit(mut out, now_b2) {
+        for i in 0..out.items.len() {
+            let d = out.items[i]
+            incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+        }
+        q.client.sent(mut out, out.items.len(), now_b2)
+        out.clear()
+    }
+    q.server.receive(mut incoming, now_b2)
+    incoming.clear()
+    while q.server.event() is .Some((cid, ev)) {
+        let _ = q.server.with(cid) { mut c => h.ss.handle(mut c, ev) }
+    }
+    q.now_ms += 10
+
+    assert h.ss.event() == .Some(.DatagramsReadable)
+    let drained_b: u64 = 0
+    loop {
+        let tmp = std.bytes.Bytes.new()
+        let pulled = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut tmp)? }? ?? .None
+        let .Some(sid) = pulled else { break }
+        assert sid == s_b.id()
+        drained_b += 1
+    }
+    assert drained_b == 2 && !h.ss.has_events()
+
+    let s_c = h.cs.send_request(mut q.client, post_headers("/stream-c", .None), false)?
+    assert s_c.id() == 8
+    let now_c = at_ms(q.now_ms)
+    while q.client.transmit(mut out, now_c) {
+        for i in 0..out.items.len() {
+            let d = out.items[i]
+            incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+        }
+        q.client.sent(mut out, out.items.len(), now_c)
+        out.clear()
+    }
+    assert h.cs.send_datagram(mut q.client, s_c.id(), b"first-c")?
+    while q.client.transmit(mut out, now_c) {
+        for i in 0..out.items.len() {
+            let d = out.items[i]
+            incoming.push(out.bytes.view_of()[d.at..d.at + d.len], CLIENT_ADDR)
+        }
+        q.client.sent(mut out, out.items.len(), now_c)
+        out.clear()
+    }
+    q.server.receive(mut incoming, now_c)
+    incoming.clear()
+    while q.server.event() is .Some((cid, ev)) {
+        let _ = q.server.with(cid) { mut c => h.ss.handle(mut c, ev) }
+    }
+
+    let ev_c1 = h.ss.event()
+    assert ev_c1 is .Some(.Request { stream, .. }) && stream == s_c
+    assert h.ss.event() == .Some(.DatagramsReadable)
+    let buf_c = std.bytes.Bytes.new()
+    let pulled_c = q.server.with(id) { mut c => h.ss.read_datagram(mut c, mut buf_c)? }? ?? .None
+    assert pulled_c == .Some(s_c.id()) && buf_c.view_of().eq(b"first-c")
+    assert !h.ss.has_events()
 }
