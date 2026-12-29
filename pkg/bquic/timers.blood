@@ -19,6 +19,18 @@ priv struct Timers {
 
 priv fn earliest_timer(t: Timers) -> Option<Timer> { if t.heap.is_empty() { .None } else { .Some(t.heap[0]) } }
 
+/// Adds the slots whose time has come by `now` to `out`, leaving the heap as it is.
+priv fn due_timers(t: Timers, now: std.time.Instant, mut out: Vec<u64>) {
+    if t.heap.is_empty() || t.heap[0].at > now { return }
+    let visit: Vec<u64> = [0]
+    while visit.try_pop() is .Some(i) {
+        out.push(t.heap[i].slot)
+        let left = 2 * i + 1
+        if left + 1 < t.heap.len() && t.heap[left + 1].at <= now { visit.push(left + 1) }
+        if left < t.heap.len() && t.heap[left].at <= now { visit.push(left) }
+    }
+}
+
 /// Sets, changes or removes the time of a slot.
 priv fn set_timer(mut t: Timers, slot: u64, at: Option<std.time.Instant>) {
     t.places.reserve((slot + 1).saturating_sub(t.places.len()))

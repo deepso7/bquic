@@ -16,6 +16,18 @@ priv fn turn_length(c: Connection, is_alone: bool) -> u64 {
     if is_alone { std.num.max<u64>(DATAGRAMS_PER_TURN, LONGEST_WRITE / c.recovery.window.datagram) } else { DATAGRAMS_PER_TURN }
 }
 
+/// Lines up connections whose own send timer (pacing, delayed ACK, or key update) has come, without
+/// expiring them or removing their timers from `e.timers`.
+priv fn wake_due_senders(mut e: Endpoint, now: std.time.Instant) {
+    let due: Vec<u64> = []
+    due_timers(e.timers, now, mut due)
+    for i in due {
+        if !e.slots[i].is_sending && send_deadline(e.slots[i].connection[0]) is .Some(at) && at <= now {
+            line_up_to_send(mut e, i)
+        }
+    }
+}
+
 /// Adds datagrams that can go out now to `batch`, of the connections that are first in line. Returns
 /// whether there is anything to send. Call it until it returns false.
 ///
@@ -23,6 +35,7 @@ priv fn turn_length(c: Connection, is_alone: bool) -> u64 {
 pub fn Endpoint.transmit(mut e: Endpoint, mut batch: Batch, now: std.time.Instant) -> bool {
     if !batch.items.is_empty() { return true }
     sweep(mut e)
+    wake_due_senders(mut e, now)
     // Those of strangers first, which are few.
     batch.clear()
     batch.bytes.push_bytes(e.loose.bytes)
