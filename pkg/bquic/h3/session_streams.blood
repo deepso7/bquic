@@ -478,22 +478,22 @@ priv fn finish_http_headers(mut s: Session, mut c: bquic.Connection, slot: u64, 
             }
             bquic.Closed {} => return .Closed
         }
+        if rd.fin && head.content_length is .Some(expected) && expected != 0 {
+            fail_http_stream(mut s, mut c, slot, H3_MESSAGE_ERROR)
+            return .Error { code: H3_MESSAGE_ERROR }
+        }
         let sid = stream.id()
         if s.highest_delivered_request_id is .None || (s.highest_delivered_request_id is .Some(hi) && sid > hi) {
             s.highest_delivered_request_id = .Some(sid)
         }
         s.stream_slots[slot].request_established = true
-        s.stream_slots[slot].rx_phase = .Body
         if rd.fin {
-            if head.content_length is .Some(expected) && expected != 0 {
-                fail_http_stream(mut s, mut c, slot, H3_MESSAGE_ERROR)
-                return .Error { code: H3_MESSAGE_ERROR }
-            }
             s.stream_slots[slot].rx_phase = .Done
             s.stream_slots[slot].fin_delivered = true
             s.events.push_back(.Request { stream, head, headers, fin: true })
             return .Finished
         }
+        s.stream_slots[slot].rx_phase = .Body
         s.events.push_back(.Request { stream, head, headers, fin: false })
         return .Continue
     }
