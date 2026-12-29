@@ -67,7 +67,7 @@ pub fn Connection.open(mut c: Connection, dir: Dir) -> Stream fails { StreamLimi
 }
 
 /// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the
-/// stream's buffer is full: `Writable` says when it has room again.
+/// stream or connection buffer is full: `Writable` says when it has room again.
 ///
 /// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the peer sends on. Once the
 /// connection has ended it fails with `Closed`, whatever the stream.
@@ -80,14 +80,17 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
     // A buffer that is full now has a reason to grow. By the next call it may be empty, and small again.
     loop {
         make_room(mut c, i)
-        let more = std.num.min<u64>(data.len() - len, send_room(c.streams.slots[i].send))
+        let more = std.num.min<u64>(data.len() - len, write_room(c.streams, i))
         if more == 0 { break }
         queue_stream_data(mut c.streams, i, data[len..len + more])
         len += more
     }
-    if len > 0 { settle_line(mut c.streams, i) }
+    if len > 0 {
+        settle_line(mut c.streams, i)
+        if c.streams.held == c.streams.limits.connection_send_buffer { wake_writer(mut c.streams, mut c.events) }
+    }
     // A `Writable` that is still queued isn't true of a full buffer, but stays owed.
-    let is_stale = c.streams.slots[i].writable_at is .Some(_) && send_room(c.streams.slots[i].send) == 0
+    let is_stale = (c.streams.slots[i].writable_at is .Some(_) || c.streams.slots[i].send.wants_room) && write_room(c.streams, i) == 0
     if len < data.len() || is_stale { await_room(mut c, i) }
     len
 }
@@ -101,7 +104,7 @@ pub fn Connection.writable(mut c: Connection, s: Stream) -> u64 fails { StreamSt
     check_stopped(mut c, i)?
     if !is_writing(c.streams.slots[i].send) { return 0 }
     make_room(mut c, i)
-    let room = send_room(c.streams.slots[i].send)
+    let room = write_room(c.streams, i)
     if room == 0 { await_room(mut c, i) }
     room
 }
@@ -109,7 +112,7 @@ pub fn Connection.writable(mut c: Connection, s: Stream) -> u64 fails { StreamSt
 /// Lets the send buffer grow if there is a reason to. A `Writable` that is owed is then due.
 priv fn make_room(mut c: Connection, i: u64) {
     review_send_buffer(mut c.streams, i, c.recovery.window.size)
-    if c.streams.slots[i].send.wants_room && send_room(c.streams.slots[i].send) > 0 { queue_writable(mut c.streams.slots[i], mut c.events) }
+    offer_room(mut c.streams, mut c.events, i)
 }
 
 /// Fails if the peer asked us to stop, and notes that the application knows.
@@ -122,15 +125,17 @@ priv fn check_stopped(mut c: Connection, i: u64) fails { StreamStopped } {
 /// The application is done with sending that ended in a RESET_STREAM.
 priv fn accept_stop(mut c: Connection, i: u64) {
     c.streams.slots[i].send.told = true
-    drop_writable(mut c.streams.slots[i], mut c.events)
+    drop_writable(mut c.streams, mut c.events, i)
     check_sending_over(mut c.streams.slots[i].send)
     settle_stream(mut c.streams, mut c.events, i)
 }
 
 /// Promises `Writable`. One that is queued says what is no longer true.
 priv fn await_room(mut c: Connection, i: u64) {
+    revoke_writable(mut c.streams.slots[i], mut c.events)
     c.streams.slots[i].send.wants_room = true
-    drop_writable(mut c.streams.slots[i], mut c.events)
+    if send_room(c.streams.slots[i].send) == 0 { leave_writers(mut c.streams, mut c.events, i) }
+    offer_room(mut c.streams, mut c.events, i)
 }
 
 /// Whether some of what was written to a stream has yet to go out for the first time.
@@ -204,8 +209,7 @@ pub fn Connection.finish(mut c: Connection, s: Stream) {
     if is_writing(c.streams.slots[i].send) {
         c.streams.slots[i].send.finished = true
         c.streams.slots[i].send.fin_due = true
-        c.streams.slots[i].send.wants_room = false
-        drop_writable(mut c.streams.slots[i], mut c.events)
+        drop_writable(mut c.streams, mut c.events, i)
         settle_line(mut c.streams, i)
     } else if c.streams.slots[i].send.stopped is .Some(_) {
         accept_stop(mut c, i)
@@ -219,7 +223,7 @@ pub fn Connection.reset(mut c: Connection, s: Stream, code: u64) requires code <
     let .Some(i) = find_slot(c.streams, s) else { return }
     if c.streams.slots[i].send.over { return }
     if c.streams.slots[i].send.reset is .None {
-        reset_sending(mut c.streams, i, code)
+        reset_sending(mut c.streams, mut c.events, i, code)
     }
     accept_stop(mut c, i)
 }

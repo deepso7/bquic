@@ -126,8 +126,8 @@ pub fn Client.open(mut c: Client, dir: bquic.Dir) -> Stream fails { Error } {
     on_client(s)
 }
 
-/// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the stream
-/// is full: `Writable` says when it has room again.
+/// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the
+/// stream or connection buffer is full: `Writable` says when it has room again.
 ///
 /// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the server sends on.
 pub fn Client.write(mut c: Client, s: Stream, data: [u8]) -> u64 fails { Error } {
