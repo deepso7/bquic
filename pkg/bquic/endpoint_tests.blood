@@ -1169,6 +1169,14 @@ priv fn bad_limits() -> [(BadLimit, Limits); 7] {
     ]
 }
 
+test "a client's config needs a hash if it trusts by hashes" {
+    for (hashes, expected) in [(Vec.new<[u8; 32]>(), true), ([[1; 32]], false)] {
+        let config = ClientConfig { server_name: tls.ServerName.parse("example.test")?, trust: .CertificateHashes(hashes.clone()), alpn: ["echo"] }
+        let checked: Result<(), BadClientConfig> = try config.check()
+        assert (checked == .Err(.Tls(.NoCertificateHashes))) == expected && (checked is .Ok(_)) != expected
+    }
+}
+
 /// What is wrong with a client's config, which `check` has to know too.
 priv fn client_fault(limits: Limits, idle_ns: i64, alpn: Vec<str>) -> Option<BadClientConfig> needs { std.test.Asserts } fails { bquic.tls.PlanFailed } {
     let config = ClientConfig {

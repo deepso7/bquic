@@ -19,19 +19,28 @@ pub enum Trust {
     /// Trust only this store. To pin a self-signed leaf, pass its PEM alone to `tls.TrustStore.from_pem`.
     /// Generate it with `-addext basicConstraints=critical,CA:FALSE`. A CA leaf fails with `CaAsLeaf`.
     Roots { store: tls.TrustStore }
+    /// Trust any certificate whose DER has one of these SHA-256 hashes, as `serverCertificateHashes` in WebTransport does
+    /// (<https://www.w3.org/TR/webtransport/#dom-webtransportoptions-servercertificatehashes>). There must be at least one.
+    /// While certificates are being replaced, give the hashes of the old and the new.
+    ///
+    /// The certificate must be valid now, for no more than 14 days in all, and have a P-256 or Ed25519 key. Neither its issuer
+    /// nor the names in it matter. The server still has to prove that it has the key.
+    CertificateHashes { sha256: Vec<[u8; 32]> }
 }
 
 impl std.Show for Trust {
     fn show(x: Self, mut s: str) {
         match x {
             .Roots(_) => s.push("Trust.Roots { .. }")
+            .CertificateHashes(_) => s.push("Trust.CertificateHashes { .. }")
         }
     }
 }
 
 /// What a client asks of one connection. The server's certificate is always checked.
 pub struct ClientConfig {
-    /// The name the certificate must cover, from `tls.ServerName.parse`.
+    /// The name to ask the server for, from `tls.ServerName.parse`. The certificate must cover it, except under
+    /// `Trust.CertificateHashes`.
     pub server_name: tls.ServerName
     /// How to verify the server's certificate.
     pub trust: Trust
@@ -53,6 +62,8 @@ pub enum BadClientConfig {
     BadAlpn
     /// The name isn't one `tls.ServerName.parse` returns.
     BadServerName
+    /// `Trust.CertificateHashes` has no hash, so no certificate could pass.
+    NoCertificateHashes
     BadTransportParameters { fault: ParameterError }
 }
 
@@ -62,6 +73,7 @@ impl std.Show for BadClientConfig {
             .NoAlpn => s.push("alpn must have at least one protocol")
             .BadAlpn => push_bad_alpn(mut s)
             .BadServerName => s.push("server_name must be from tls.ServerName.parse")
+            .NoCertificateHashes => s.push("trust.sha256 must have at least one certificate hash")
             .BadTransportParameters(fault) => s.push("$fault")
         }
     }
@@ -79,7 +91,7 @@ pub struct Peer {
     pub alpn: str
     pub transport_parameters: TransportParameters
     /// Certificates in the verified chain, below its anchor. A resumed connection has those of the session, which were
-    /// checked again.
+    /// checked again. Under `Trust.CertificateHashes` it is 1: only the server's own is looked at.
     pub chain_len: u8
     /// When the server's certificate expires, in Unix seconds.
     pub not_after: i64
@@ -98,7 +110,7 @@ priv enum Phase {
     Failed { error: HandshakeError }
 }
 
-/// The server's own certificate, once its chain is verified.
+/// The server's own certificate, once it is trusted.
 priv struct Leaf {
     priv der: Vec<u8>
     /// Ranges of `der`.
@@ -174,6 +186,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     let offer: Option<Session> = move session
     errdefer end_session(move offer)
     check_names(config.server_name, config.alpn)?
+    check_trust(config.trust)?
     let ClientConfig { server_name, trust, alpn, transport_parameters } = config
     let encoded = std.bytes.Bytes.new()
     try {
@@ -235,6 +248,11 @@ priv fn check_names(server_name: tls.ServerName, alpn: Vec<str>) fails { BadClie
         let parsed = try { tls.ServerName.parse(name)? } catch { tls.BadServerName { .. } => fail .BadServerName }
         if parsed != server_name { fail .BadServerName }
     }
+}
+
+/// Refuses an empty list of hashes. An empty store is no mistake to `tls`, and trusts nobody.
+priv fn check_trust(trust: Trust) fails { BadClientConfig } {
+    if trust is .CertificateHashes(hashes) && hashes.is_empty() { fail .NoCertificateHashes }
 }
 
 /// Gives the handshake the next CRYPTO bytes from the server at `level`, in order and without
@@ -522,22 +540,47 @@ priv fn on_certificate(mut st: State, msg: [u8]) fails { HandshakeError } {
     st.phase = .CertificateVerify
 }
 
-/// Checks the certificate chain, name and validity in a Certificate message (RFC 8446 section 4.4.2, RFC 5280 section 6).
+/// Checks the certificates in a Certificate message (RFC 8446 section 4.4.2): the chain, name and validity (RFC 5280 section
+/// 6), or what `check_pinned` does.
 priv fn check_certificates(msg: [u8], trust: Trust, name: tls.ServerName, now: std.time.Timestamp) -> Leaf fails { HandshakeError } {
     let certificates = read_certificates(msg)?
-    let verified = try {
-        match trust { .Roots(store) => tls.verify_server_chain(store, msg, certificates, name, now)? }
-    } catch {
-        tls.CertRejected { fault, depth } => fail .Certificate { fault, depth }
-    }
+    // There is at least one, and all are within `msg`.
     let first = certificates[0]
     let der = msg[first.off.to_u64()..first.off.to_u64() + first.len.to_u64()]
-    Leaf {
-        der: std.slice.to_vec(der),
-        key: verified.leaf.key,
-        chain_len: verified.chain_len,
-        not_after: verified.leaf.not_after,
+    let (leaf, chain_len) = match trust {
+        .Roots(store) => {
+            let verified = tls.verify_server_chain(store, msg, certificates, name, now) catch { tls.CertRejected { fault, depth } => fail .Certificate { fault, depth } }
+            (verified.leaf, verified.chain_len)
+        }
+        .CertificateHashes(hashes) => (check_pinned(der, hashes, now)?, 1u8)
     }
+    Leaf { der: std.slice.to_vec(der), key: leaf.key, chain_len, not_after: leaf.not_after }
+}
+
+/// The longest a certificate trusted by its hash may be valid, in seconds: two weeks.
+priv const MAX_PINNED_VALIDITY: i64 = 14 * 86_400
+
+/// Checks the server's own certificate against `hashes`, and the "custom certificate requirements" of WebTransport
+/// (<https://www.w3.org/TR/webtransport/#custom-certificate-requirements>): X.509v3, which `tls.Cert.parse` sees to, no RSA key,
+/// valid now, and for no more than two weeks in all. The issuer, its signature and the names are left aside.
+priv fn check_pinned(der: [u8], hashes: Vec<[u8; 32]>, now: std.time.Timestamp) -> tls.Cert fails { HandshakeError } {
+    if !hashes.contains(std.crypto.sha256(der)) { fail .CertificateHashMismatch }
+    let cert = tls.Cert.parse(der) catch { tls.CertRejected { fault, depth } => fail .Certificate { fault, depth } }
+    if !(cert.key is .P256(_) | .Ed25519(_)) { fail .CertificateKeyNotAllowed }
+    // The key has to be one that may sign a handshake (RFC 8446 section 4.4.2.2).
+    if cert.key_usage is .Some(usage) && !usage.digital_signature { fail .Certificate { fault: .KeyUsage, depth: 0 } }
+    // Both ends are inclusive (RFC 5280 section 4.1.2.5). A certificate that ends before it starts is never valid.
+    let seconds = unix_seconds(now)
+    if seconds < cert.not_before { fail .Certificate { fault: .NotYetValid, depth: 0 } }
+    if seconds > cert.not_after { fail .Certificate { fault: .Expired, depth: 0 } }
+    if cert.not_after.saturating_sub(cert.not_before) > MAX_PINNED_VALIDITY { fail .CertificateValidTooLong }
+    cert
+}
+
+/// Whole Unix seconds, rounded down as `tls` does it, also before 1970.
+priv fn unix_seconds(t: std.time.Timestamp) -> i64 {
+    let whole = t.ns / 1_000_000_000
+    if t.ns % 1_000_000_000 < 0 { whole - 1 } else { whole }
 }
 
 priv fn on_certificate_verify(mut st: State, msg: [u8]) fails { HandshakeError } {
@@ -582,7 +625,7 @@ priv fn on_finished(mut st: State, msg: [u8]) fails { HandshakeError } {
     derive_resumption(st.schedule, st.transcript, mut st.resumption)
     wipe_handshake_secrets(mut st)
     finish_peer(mut st, suite)?
-    // The connection keeps the handshake for its tickets, not its roots.
+    // The connection keeps the handshake for its tickets, not its roots or hashes.
     st.trust = .None
     st.phase = .Complete
 }
@@ -604,7 +647,9 @@ priv fn finish_peer(mut st: State, suite: tls.CipherSuite) fails { HandshakeErro
     })
 }
 
-// For `ClientConfig.check`: see `keys`.
+// For `ClientConfig.check` and `ClientConfig.check_settings`: see `keys`.
 namespace bquic
 
 priv fn check_tls_names(server_name: tls.ServerName, alpn: Vec<str>) fails { bquic.tls.BadClientConfig } { bquic.tls.check_names(server_name, alpn)? }
+
+priv fn check_tls_trust(trust: bquic.tls.Trust) fails { bquic.tls.BadClientConfig } { bquic.tls.check_trust(trust)? }

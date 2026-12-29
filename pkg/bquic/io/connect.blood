@@ -8,6 +8,13 @@ pub enum Trust {
     /// Trust only this store. To pin a self-signed leaf, pass its PEM alone to `tls.TrustStore.from_pem`.
     /// Generate it with `-addext basicConstraints=critical,CA:FALSE`. A CA leaf fails with `CaAsLeaf`.
     Roots { store: tls.TrustStore }
+    /// Trust any certificate whose DER has one of these SHA-256 hashes, as `serverCertificateHashes` in WebTransport does
+    /// (<https://www.w3.org/TR/webtransport/#dom-webtransportoptions-servercertificatehashes>). There must be at least one.
+    /// While certificates are being replaced, give the hashes of the old and the new.
+    ///
+    /// The certificate must be valid now, for no more than 14 days in all, and have a P-256 or Ed25519 key. Neither its issuer
+    /// nor the names in it matter, and the system's roots aren't loaded. The server still has to prove that it has the key.
+    CertificateHashes { sha256: Vec<[u8; 32]> }
 }
 
 impl std.Show for Trust {
@@ -15,6 +22,7 @@ impl std.Show for Trust {
         match x {
             .System => s.push("Trust.System")
             .Roots(_) => s.push("Trust.Roots { .. }")
+            .CertificateHashes(_) => s.push("Trust.CertificateHashes { .. }")
         }
     }
 }
@@ -46,8 +54,8 @@ impl std.Show for ClientConfig {
 priv const HEAD_START_NS: u64 = 1_000_000_000
 
 /// Connects to `address`, such as `example.com:443`, `192.0.2.1:443` or `[2001:db8::1]:443`. It returns
-/// once the server has proved that it has a certificate for that name or IP address, verified according to
-/// `ClientConfig.trust`.
+/// once the server has proved that it has a certificate that `ClientConfig.trust` accepts, which has to be for that
+/// name or IP address, except under `Trust.CertificateHashes`.
 ///
 /// `main` has to provide `bquic.io.Native`, and its package to depend on this one with `allow_ffi: true`:
 /// `provide { bquic.io.Native } { ask()? }`, where `ask` connects and does the rest.
@@ -85,7 +93,7 @@ pub fn connect(address: str, move config: ClientConfig, move session: Option<bqu
 }
 
 /// `connect` to a known address. The server's certificate must be for `name`, a host name or an IP
-/// address. `main` has to provide `bquic.io.Native`, as for `connect`.
+/// address, except under `Trust.CertificateHashes`. `main` has to provide `bquic.io.Native`, as for `connect`.
 pub fn connect_addr(address: std.sys.SocketAddr, name: str, move config: ClientConfig, move session: Option<bquic.tls.Session> = .None) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native }
     fails { Error } {
@@ -145,15 +153,17 @@ priv struct Plan {
 
 priv fn check_config(name: tls.ServerName, config: ClientConfig) fails { Error } {
     bquic.ClientConfig.check_settings(name, config.alpn, config.limits, config.idle_timeout) catch { error => fail .BadClientConfig(error) }
+    if config.trust is .CertificateHashes(hashes) && hashes.is_empty() { fail .BadClientConfig(.Tls(.NoCertificateHashes)) }
 }
 
 priv fn new_plan(move server_name: tls.ServerName, move config: ClientConfig) -> Plan needs { std.sys.TlsRoots } fails { Error } {
     let ClientConfig { alpn, trust, timeout, idle_timeout, limits, max_datagram } = config
-    let store = match move trust {
-        .System => tls.TrustStore.system() catch { error => fail .Roots(error) }
-        .Roots(store) => store
+    let trust: bquic.tls.Trust = match move trust {
+        .System => .Roots(tls.TrustStore.system() catch { error => fail .Roots(error) })
+        .Roots(store) => .Roots(move store)
+        .CertificateHashes(hashes) => .CertificateHashes(move hashes)
     }
-    let plan = bquic.ClientConfig { server_name, trust: .Roots(move store), alpn, idle_timeout, limits, max_datagram }
+    let plan = bquic.ClientConfig { server_name, trust, alpn, idle_timeout, limits, max_datagram }
     Plan { config: plan, timeout }
 }
 

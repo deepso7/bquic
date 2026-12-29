@@ -1,0 +1,232 @@
+/// `Trust.CertificateHashes`: what passes, and what doesn't though its hash is right.
+namespace bquic.tls
+
+priv const SECOND_NS: i64 = 1_000_000_000
+priv const DAY_NS: i64 = 86_400 * SECOND_NS
+
+/// A certificate for `host` from the usual root, which nobody here trusts, for the usual key.
+priv fn leaf_between(host: str, from: i64, to: i64) -> Vec<u8> fails { SetupFailed } {
+    tls.cert_leaf_p256(host, validity(from, to), root_certificate("root")?, ROOT_KEY, LEAF_KEY, [2; 16]) catch { _ => fail SetupFailed {} }
+}
+
+/// Valid for exactly 14 days, a week of them left.
+priv fn two_week_leaf(host: str) -> Vec<u8> fails { SetupFailed } { leaf_between(host, NOW.ns - 7 * DAY_NS, NOW.ns + 7 * DAY_NS)? }
+
+/// Trusts the certificates with these hashes and nothing else.
+priv fn pinning(hashes: Vec<[u8; 32]>) -> ClientConfig fails { SetupFailed } {
+    ClientConfig { trust: .CertificateHashes(hashes.clone()), ..usual_config()? }
+}
+
+/// How a client that trusts the hash of `der` takes a server that presents it.
+priv fn pinned_failure(der: Vec<u8>) -> Option<HandshakeError> needs { std.test.Asserts } fails { BadClientConfig, SetupFailed } {
+    failure(pinning([std.crypto.sha256(der)])?, Script { chain: [der.clone()], ..usual_script()? })?
+}
+
+/// One of the certificates made with OpenSSL, changed to be valid from 10 to 20 January 2027. That breaks its signature,
+/// which a hash makes needless.
+priv fn short_lived(certificate: str) -> Vec<u8> needs { std.test.Asserts } fails { std.Malformed } {
+    let der = std.enc.hex_decode_vec(certificate)?
+    replace_once(mut der, b"250101000000Z", b"270110000000Z")
+    replace_once(mut der, b"400101000000Z", b"270120000000Z")
+    der
+}
+
+test "a certificate is trusted by any of the hashes, whoever it is from and for" {
+    let old = two_week_leaf("old.test")?
+    let new = two_week_leaf("new.test")?
+    let hashes: Vec<[u8; 32]> = [std.crypto.sha256(old), std.crypto.sha256(new)]
+    for der in [old.clone(), new] {
+        let h = ClientHandshake.new(pinning(hashes)?, SEED, NOW, NOW_AT)?
+        defer h.wipe()
+        let hello = output(mut h, .Initial)
+        // The server is still told which name is wanted.
+        assert hello_extension(hello, EXT_SERVER_NAME) == .Some(b"\x00\x0f\x00\x00\x0cexample.test")
+        // What follows the server's own certificate isn't looked at.
+        let served = serve(Script { chain: [der.clone(), b"junk"], ..usual_script()? }, b"", hello)?
+        h.receive(.Initial, served.hello, NOW_AT)?
+        h.receive(.Handshake, served.flight, NOW_AT)?
+        assert h.is_complete() && h.slot[0].trust is .None
+        assert h.peer() is .Some(p) && p.chain_len == 1 && p.not_after == (NOW.ns + 7 * DAY_NS) / SECOND_NS && !p.resumed
+    }
+    // The same certificates fail the other way, so it was the hash that let them pass.
+    assert failure(usual_config()?, Script { chain: [old], ..usual_script()? })? == .Some(.Certificate { fault: .NameMismatch, depth: 0 })
+}
+
+test "a certificate with another hash is refused" {
+    let der = two_week_leaf(NAME)?
+    let near = std.crypto.sha256(der)
+    near[31] = near[31] ^ 1
+    let error = failure(pinning([near, [0; 32]])?, Script { chain: [der.clone()], ..usual_script()? })?
+    assert error == .Some(.CertificateHashMismatch) && code_of(error) == 0x012a
+    // Only the server's own certificate counts, not one that comes with it.
+    let other = Script { chain: [two_week_leaf("other.test")?, der.clone()], ..usual_script()? }
+    assert failure(pinning([std.crypto.sha256(der)])?, other)? == .Some(.CertificateHashMismatch)
+}
+
+test "no hashes are a mistake, and never mean another kind of trust" {
+    let error = refused(pinning([])?)
+    assert error == .Some(.NoCertificateHashes)
+    assert "${error ?? .NoAlpn}" == "trust.sha256 must have at least one certificate hash"
+    let msg = certificate_message([two_week_leaf(NAME)?])
+    let checked: Result<Leaf, HandshakeError> = try check_certificates(msg, .CertificateHashes([]), .Dns(NAME), NOW)
+    assert checked is .Err(.CertificateHashMismatch)
+}
+
+test "a certificate trusted by its hash is valid for 14 days at most" {
+    let two_weeks = 14 * DAY_NS
+    assert pinned_failure(leaf_between(NAME, NOW.ns, NOW.ns + two_weeks)?)? is .None
+    let error = pinned_failure(leaf_between(NAME, NOW.ns, NOW.ns + two_weeks + SECOND_NS)?)?
+    assert error == .Some(.CertificateValidTooLong) && code_of(error) == 0x012a
+    // The days that are over count too.
+    assert pinned_failure(leaf_between(NAME, NOW.ns - two_weeks, NOW.ns + SECOND_NS)?)? == .Some(.CertificateValidTooLong)
+}
+
+test "a certificate trusted by its hash has to be valid now, to the second" {
+    let expired = pinned_failure(leaf_between(NAME, NOW.ns - DAY_NS, NOW.ns - SECOND_NS)?)?
+    assert expired == .Some(.Certificate { fault: .Expired, depth: 0 }) && code_of(expired) == 0x012d
+    assert pinned_failure(leaf_between(NAME, NOW.ns + SECOND_NS, NOW.ns + DAY_NS)?)? == .Some(.Certificate { fault: .NotYetValid, depth: 0 })
+    // Both ends are inclusive.
+    assert pinned_failure(leaf_between(NAME, NOW.ns, NOW.ns + DAY_NS)?)? is .None
+    assert pinned_failure(leaf_between(NAME, NOW.ns - DAY_NS, NOW.ns)?)? is .None
+    // Clocks that are far off, or before 1970.
+    let der = two_week_leaf(NAME)?
+    for (ns, fault) in [(std.i64.MIN, tls.CertError.NotYetValid), (-1, .NotYetValid), (std.i64.MAX, .Expired)] {
+        let checked: Result<tls.Cert, HandshakeError> = try check_pinned(der, [std.crypto.sha256(der)], std.time.Timestamp { ns })
+        assert checked is .Err(e) && e == .Certificate { fault, depth: 0 }
+    }
+    for (ns, seconds) in [(-SECOND_NS - 1, -2i64), (-SECOND_NS, -1), (-1, -1), (0, 0), (SECOND_NS - 1, 0), (SECOND_NS, 1)] {
+        assert unix_seconds(std.time.Timestamp { ns }) == seconds
+    }
+}
+
+test "only P-256 and Ed25519 keys are trusted by a hash" {
+    for certificate in [RSA_CERTIFICATE, RSA_PSS_CERTIFICATE, P384_CERTIFICATE] {
+        let error = pinned_failure(short_lived(certificate)?)?
+        assert error == .Some(.CertificateKeyNotAllowed) && code_of(error) == 0x012b
+    }
+    let der = short_lived(ED25519_CERTIFICATE)?
+    let script = Script { signer: .Ed25519, scheme: .Ed25519, chain: [der.clone()], ..usual_script()? }
+    assert failure(pinning([std.crypto.sha256(der)])?, script)? is .None
+}
+
+test "a certificate that can't be used is refused, though its hash is right" {
+    let der = two_week_leaf(NAME)?
+    let short = der.clone()
+    short.truncate(der.len() - 1)
+    let long = der.clone()
+    long.push(0)
+    for bad in [short, long, b"\x30", b"\x30\x84\xff\xff\xff\xff", b"junk"] {
+        assert pinned_failure(bad)? == .Some(.Certificate { fault: .BadEncoding, depth: 0 })
+    }
+    // The version field says 2.
+    let version2 = der.clone()
+    replace_once(mut version2, b"\xa0\x03\x02\x01\x02", b"\xa0\x03\x02\x01\x01")
+    assert pinned_failure(version2)? == .Some(.Certificate { fault: .NotVersion3, depth: 0 })
+    // Its key may only encipher.
+    let encipher_only = short_lived(ED25519_CERTIFICATE)?
+    replace_once(mut encipher_only, b"\x03\x02\x07\x80", b"\x03\x02\x05\x20")
+    assert pinned_failure(encipher_only)? == .Some(.Certificate { fault: .KeyUsage, depth: 0 })
+    // It ends before it starts.
+    let inverted = std.enc.hex_decode_vec(ED25519_CERTIFICATE)?
+    replace_once(mut inverted, b"400101000000Z", b"240101000000Z")
+    assert pinned_failure(inverted)? == .Some(.Certificate { fault: .BadEncoding, depth: 0 })
+    // No certificate at all, and an empty one.
+    for chain in [Vec.new<Vec<u8>>(), [b""]] {
+        assert failure(pinning([std.crypto.sha256(b"")])?, Script { chain: chain.clone(), ..usual_script()? })? == .Some(.Protocol(.Decode))
+    }
+}
+
+test "damaged certificates never make the client trap, though their hashes are right" {
+    let whole = two_week_leaf(NAME)?
+    verify.property(seed: 9004, trials: 10_000) { mut t =>
+        let der = damage(mut t, whole)
+        let checked: Result<tls.Cert, HandshakeError> = try check_pinned(der, [std.crypto.sha256(der)], NOW)
+        checked is .Ok(_) || checked is .Err(.Certificate { .. } | .CertificateKeyNotAllowed | .CertificateValidTooLong)
+    }
+}
+
+test "the right hash doesn't stand in for the key" {
+    let der = two_week_leaf(NAME)?
+    let trusted: Vec<[u8; 32]> = [std.crypto.sha256(der)]
+    let usual = Script { chain: [der], ..usual_script()? }
+    for (script, rule) in [
+        (Script { tampered: CERTIFICATE_VERIFY, ..usual.clone() }, tls.Rule.BadCertificateVerify),
+        // Someone who only has a copy of the certificate.
+        (Script { signer: .P384, scheme: .EcdsaP384Sha384, claimed: .Some(0x0403), ..usual.clone() }, .BadCertificateVerify),
+        (Script { omitted: CERTIFICATE_VERIFY, ..usual.clone() }, .UnexpectedMessage),
+        (Script { tampered: FINISHED, ..usual.clone() }, .BadFinished),
+    ] {
+        assert failure(pinning(trusted)?, script)? == .Some(.Protocol(rule))
+    }
+}
+
+/// A server with tickets that presents `der`, for the usual key.
+priv fn presenting(der: Vec<u8>) -> SharedServerConfig fails { SetupFailed } {
+    let identity = identity_of(.Leaf, [])?
+    identity.chain = [der.clone()]
+    ServerConfig { identities: [move identity], alpn: ["echo"], tickets: .Some(Tickets { secret: [5; 32], lifetime: std.time.seconds(86_400) }) }.share() catch { _ => fail SetupFailed {} }
+}
+
+/// A session from a full handshake with a client that trusts these hashes.
+priv fn pinned_session(config: SharedServerConfig, hashes: Vec<[u8; 32]>) -> Option<Session> needs { std.test.Asserts } fails { BadClientConfig, HandshakeError, SetupFailed } {
+    let session: Option<Session> = .None
+    errdefer end_session(move session)
+    assert meet(config, pinning(hashes)?, Visit { seed: 9 }, mut session)? == .Full
+    assert session is .Some(_)
+    session
+}
+
+test "a session is resumed only while its certificate is trusted by a hash" {
+    let expires = NOW.ns + 3600 * SECOND_NS
+    let der = leaf_between(NAME, NOW.ns - DAY_NS, expires)?
+    let config = presenting(der)?
+    defer config.release()
+    let hash = std.crypto.sha256(der)
+    let other: [u8; 32] = [4; 32]
+    let session = pinned_session(config, [hash])?
+    defer end_session(move session)
+    assert meet(config, pinning([hash])?, Visit {}, mut session)? == .Resumed
+    // While certificates are being replaced.
+    assert meet(config, pinning([other, hash])?, Visit { seed: 2 }, mut session)? == .Resumed
+
+    // Another hash: nothing is offered, and the full handshake fails too.
+    assert !is_offered(pinning([other])?, NOW, NOW_AT, pinned_session(config, [hash])?)?
+    end_session(std.mem.replace(mut session, pinned_session(config, [hash])?))
+    let met = try {
+        let _ = meet(config, pinning([other])?, Visit { seed: 3 }, mut session)?
+        Option<HandshakeError>.None
+    } catch {
+        HandshakeError.CertificateHashMismatch => .Some(.CertificateHashMismatch)
+        _ => fail SetupFailed {}
+    }
+    assert met == .Some(.CertificateHashMismatch)
+
+    // The certificate expires before the ticket does.
+    let last = std.time.Timestamp { ns: expires + SECOND_NS - 1 }
+    assert is_offered(pinning([hash])?, last, NOW_AT, pinned_session(config, [hash])?)?
+    assert !is_offered(pinning([hash])?, std.time.Timestamp { ns: expires + SECOND_NS }, NOW_AT, pinned_session(config, [hash])?)?
+
+    // From one kind of trust to the other: either only if it would accept the certificate itself.
+    assert is_offered(usual_config()?, NOW, NOW_AT, pinned_session(config, [hash])?)?
+    let elsewhere = ClientConfig { trust: .Roots(tls.TrustStore.new()), ..usual_config()? }
+    assert !is_offered(move elsewhere, NOW, NOW_AT, pinned_session(config, [hash])?)?
+    let long = usual_ticket_server()?
+    defer long.release()
+    let long_hash = std.crypto.sha256(leaf_certificate(NAME, NOW.ns + YEAR_NS / 2)?)
+    assert !is_offered(pinning([long_hash])?, NOW, NOW_AT, first_session(long)?)?
+}
+
+test "a certificate's hashes can be printed and copied with the policy" {
+    let trust = Trust.CertificateHashes([[1; 32], [2; 32]])
+    assert "$trust" == "Trust.CertificateHashes { .. }"
+    assert trust.clone() is .CertificateHashes(hashes) && hashes == [[1; 32], [2; 32]]
+}
+
+/// For the tests of `bquic.io`: a server for another name than example.test, valid for 14 days, and the hash of its certificate.
+pub fn pinned_identity() -> tls.ServerIdentity fails { PlanFailed } {
+    let identity = identity_of(.Leaf, []) ?? fail PlanFailed {}
+    identity.chain = [two_week_leaf("other.test") ?? []]
+    identity
+}
+
+pub fn pinned_hash() -> [u8; 32] fails { PlanFailed } { std.crypto.sha256(two_week_leaf("other.test") ?? fail PlanFailed {}) }

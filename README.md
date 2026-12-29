@@ -210,6 +210,18 @@ Unreliable messages (datagrams in RFC 9221) suit live media and games, where lat
 
 They are off by default; both sides set `limits.message_buffer` in bytes. A message must fit in one packet. `max_message()` gives the limit: 1,170 bytes at first, 1,422 once datagrams reach 1,452. `send_message` returns `false` when the queue is full, and `MessagesWritable` signals when there is room. If the reader is too slow, the oldest are dropped. On a `Server`, these calls also take the connection id.
 
+### Trust a certificate by its hash
+
+To reach a server whose certificate no CA has signed, give the SHA-256 hash of its DER, as with [`serverCertificateHashes`](https://www.w3.org/TR/webtransport/#dom-webtransportoptions-servercertificatehashes) in WebTransport: `trust: .CertificateHashes([hash])`, where each `hash` is a `[u8; 32]`. Any one of them will do, so list the old and the new while you replace a certificate.
+
+The certificate must be valid now, for no more than 14 days in all, and have a P-256 or Ed25519 key. RSA is refused. Its issuer and names aren't checked, and system roots aren't loaded. An empty list is a `BadClientConfig`, and a wrong hash fails with `CertificateHashMismatch`.
+
+To get a hash, for example of a certificate made as below but with `-days 14`:
+
+```sh
+openssl x509 -in cert.pem -outform der | openssl dgst -sha256
+```
+
 ### Try the examples
 
 In v0.3, `bquic.io.ClientConfig.trust` defaults to `.System`. To use only the certificates in a PEM file, set `trust: .Roots(tls.TrustStore.from_pem(pem)?)`. The sans-I/O configs (`bquic.ClientConfig` and `bquic.tls.ClientConfig`) require an explicit `bquic.tls.Trust`.
