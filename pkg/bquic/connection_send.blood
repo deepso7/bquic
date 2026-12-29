@@ -183,7 +183,7 @@ priv fn build_alike(mut c: Connection, mut batch: Batch, most: u64) fails { Unen
     // Once the handshake is confirmed there is only one packet in a datagram.
     if !c.confirmed || is_short(c) || is_kept_small(c) || c.sizes.is_saving { return }
     if c.probe[2] || c.seen[2].ack_at is .Some(_) || has_data_to_send(c.output[2]) || has_shared_frames(c) { return }
-    let .Some(i) = lone_stream(c.streams) else { return }
+    let .Some(i) = leading_stream(c.streams) else { return }
     let stream = c.streams.slots[i].stream
     let limit = full_size(c)
     for _ in 0..most {

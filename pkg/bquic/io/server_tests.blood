@@ -277,6 +277,58 @@ test "what a server knows of a client, and how it closes a connection" {
     } }
 }
 
+/// Opens two streams and writes to both, and has the second go first. Returns the IDs of the server's streams, as their data
+/// comes.
+priv fn send_two(address: std.sys.SocketAddr) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
+    let c = client_of(address)?
+    defer leave(move c)
+    let first = c.open(.Uni)?
+    let second = c.open(.Uni)?
+    for s in [first, second] {
+        c.write(s, b"news")?
+        c.finish(s)
+    }
+    c.set_priority(second, 1)
+    // The same stream, if a server had named it.
+    c.set_priority(Stream { connection: .Some(bquic.no_connection()), stream: first.stream }, 2)
+    let seen: Vec<u64> = []
+    while seen.len() < 2 && c.next_within(std.time.seconds(10))? is .Some(e) { if e is .Readable(s) { seen.push(s.id()) } }
+    // Nobody hears of these.
+    c.disconnect(0, "")
+    c.set_priority(first, 3)
+    seen
+}
+
+test "both sides choose which of their streams goes first" {
+    provide { Real } { provide { CertificateClock } {
+        let server = local_server()?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let client = fork { send_two(at)? }
+            let seen: Vec<u64> = []
+            let id = bquic.no_connection()
+            while seen.len() < 2 && soon(mut server) is .Some(e) {
+                if e is .Connected(connection) { id = connection }
+                if e is .Readable(s) { seen.push(s.id()) }
+            }
+            // The client opened 2 before 6.
+            assert seen == [6, 2]
+            let first = opened(mut server, id)
+            let second = opened(mut server, id)
+            for s in [first, second] { assert (server.write(s, b"news") ?? 0) == 4 }
+            server.set_priority(first, -1)
+            // The same stream, if a client had named it, and one of nobody's.
+            server.set_priority(on_client(first.stream), 2)
+            server.set_priority(Stream { connection: .Some(bquic.no_connection()), stream: first.stream }, 2)
+            while soon(mut server) is .Some(e) { if e is .Closed { .. } { break } }
+            assert client.join().ok() == .Some([7, 3])
+            server.set_priority(first, 3)
+        }
+    } }
+}
+
 /// Wakes `waker` shortly after, so the server has time to block waiting.
 priv fn wake_soon(waker: Waker) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(30))

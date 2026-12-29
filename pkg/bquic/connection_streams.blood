@@ -216,6 +216,23 @@ pub fn Connection.finish(mut c: Connection, s: Stream) {
     }
 }
 
+/// Says how soon the stream's data goes out, compared to that of the connection's other streams (RFC 9000 section 2.3).
+/// The highest `priority` goes first, and streams that have the same take turns. It is 0 until this changes it, and can
+/// be negative.
+///
+/// **It is strict.** As long as a stream has data that may go out, those with a lower priority send none, however long
+/// that takes. Only what flow control holds back doesn't keep others waiting. To share the path, give streams the same
+/// priority.
+///
+/// It can be called at any time, also after `finish`, and is for all that has yet to be sent, or sent again because it
+/// was lost: that goes before new data only if its priority is at least as high. Packets that are in a `Batch` already,
+/// or on their way, stay as they are. Resets, stops and limits don't wait for any data, and messages take turns with
+/// streams whatever these have. The peer isn't told, so what it sends is up to it. It does nothing if the stream is gone.
+pub fn Connection.set_priority(mut c: Connection, s: Stream, priority: i64) {
+    let .Some(i) = find_slot(c.streams, s) else { return }
+    change_priority(mut c.streams, i, priority)
+}
+
 /// Gives up sending, and tells the peer so with a code of the application's: RESET_STREAM (RFC 9000
 /// section 19.4). A code over `MAX_VARINT` traps. What the peer doesn't have yet may never arrive. It does
 /// nothing if everything did, or if the stream was reset already or is gone.
@@ -255,7 +272,7 @@ pub fn Connection.abandon(mut c: Connection, s: Stream, code: u64) requires code
 priv fn fill_stream_frames(mut c: Connection, room: u64) fails { Unencodable } {
     fill_limits(mut c, room)?
     while c.work.frames.len() + STREAM_FRAME_ROOM <= room {
-        let i = take_ready_stream(mut c.streams) ?? return
+        let i = ready_stream(c.streams) ?? return
         fill_from_stream(mut c, i, room)?
         if c.tail is .Some(_) { return }
     }
@@ -294,9 +311,15 @@ priv fn fill_limits(mut c: Connection, room: u64) fails { Unencodable } {
     }
 }
 
-/// Adds the frames that stream `i` has to send, at most one of them with data, and puts it back in
-/// line if there are more. There is room for one frame at least.
+/// Adds a STREAM frame of stream `i`, or if it has any others to send, only those, and moves it to where it belongs
+/// after that. There is room for one frame at least.
 priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodable } {
+    // Data has to wait for its turn, or it would overtake that of a higher priority.
+    if is_urgent(c.streams.slots[i]) { fill_urgent(mut c, i, room)? } else { fill_from_buffer(mut c, i, room)? }
+}
+
+/// Adds the frames of stream `i` that aren't STREAM frames, as far as they fit.
+priv fn fill_urgent(mut c: Connection, i: u64, room: u64) fails { Unencodable } {
     let stream = c.streams.slots[i].stream
     if c.streams.slots[i].send.reset_due {
         c.streams.slots[i].send.reset_due = false
@@ -323,10 +346,12 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
         write_frame(mut c.work.frames, .StreamDataBlocked { stream, limit }, b"")?
         c.work.sent_frames.push(.StreamDataBlocked { stream, limit })
     }
-    if !has_stream_frame(c.streams.slots[i].send, send_credit(c.streams)) || c.work.frames.len() + STREAM_FRAME_ROOM > room {
-        return settle_line(mut c.streams, i)
-    }
+    settle_line(mut c.streams, i)
+}
 
+/// Adds a STREAM frame of stream `i`, which has one to send, and is behind those of the same priority after that.
+priv fn fill_from_buffer(mut c: Connection, i: u64, room: u64) fails { Unencodable } {
+    let stream = c.streams.slots[i].stream
     let start = next_to_send(c.streams.slots[i].send.data)
     // Without a length, which only the last frame of a packet can do without.
     let header = 1 + varint_field_len(stream.id) + (if start > 0 { varint_field_len(start) } else { 0 })
@@ -339,7 +364,7 @@ priv fn fill_from_stream(mut c: Connection, i: u64, room: u64) fails { Unencodab
     let fin = c.streams.slots[i].send.finished && range.end == c.streams.slots[i].send.data.ring.end
     if fin { c.streams.slots[i].send.fin_due = false }
     c.work.sent_frames.push(.Stream { stream, range, fin })
-    settle_line(mut c.streams, i)
+    end_turn(mut c.streams, i)
 
     // Another frame can follow if there is room for it and the length of this one.
     let left = room - c.work.frames.len() - header - len

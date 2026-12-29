@@ -1,0 +1,204 @@
+/// `Connection.set_priority`: whose data goes first. `check_streams` looks at the lines themselves, in the random tests.
+namespace bquic
+
+/// The frames that matter which the client sends now, in order.
+priv fn sent_now(mut p: Pair, ms: u64) -> Vec<SentFrame> fails { ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed } {
+    let first = p.client.recovery.spaces[2].next_number
+    while !pass_on(mut p.client, mut p.server, ms)?.is_empty() {}
+    let out: Vec<SentFrame> = []
+    let count = p.client.recovery.spaces[2].next_number - first
+    let q = p.client.recovery.spaces[2].packets
+    for k in queue_len(q).saturating_sub(count)..queue_len(q) { copy_frames(p.client.recovery.spaces[2], q.items[q.head + k], mut out) }
+    out.retain { f => !(f is .Ack(_) | .SizeProbe { .. }) }
+    out
+}
+
+/// Whose data that is, without repeats in a row.
+priv fn turns_in(frames: Vec<SentFrame>) -> Vec<Stream> {
+    let out: Vec<Stream> = []
+    for f in frames {
+        if f is .Stream { stream, .. } && (out.is_empty() || out[out.len() - 1] != stream) { out.push(stream) }
+    }
+    out
+}
+
+/// A stream with this priority, and `len` bytes to send.
+priv fn waiting_stream(mut p: Pair, priority: i64, len: u64) -> Stream fails { StreamLimit, Closed, StreamStopped } {
+    let s = p.client.open(.Uni)?
+    p.client.set_priority(s, priority)
+    p.client.write(s, flow_bytes(s, 0, len))?
+    s
+}
+
+test "the highest priority goes first, and equal ones take turns" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 10)?
+    defer wipe_pair(move p)
+    let usual = p.client.open(.Uni)?
+    p.client.write(usual, flow_bytes(usual, 0, 2000))?
+    let low = waiting_stream(mut p, -5, 2000)?
+    let high = waiting_stream(mut p, 3, 2000)?
+    let lowest = waiting_stream(mut p, std.i64.MIN, 2000)?
+    let highest = waiting_stream(mut p, std.i64.MAX, 2000)?
+    assert turns_in(sent_now(mut p, 1000)?) == [highest, high, usual, low, lowest]
+    acknowledge_all(mut p)?
+
+    let last = waiting_stream(mut p, 1, 1000)?
+    let a = waiting_stream(mut p, 2, 4000)?
+    let b = waiting_stream(mut p, 2, 4000)?
+    assert turns_in(sent_now(mut p, 5000)?) == [a, b, a, b, a, b, a, b, last]
+    for one in p.server.streams.all { assert one.got >= 1000 }
+    assert p.server.faults == []
+}
+
+test "a new priority holds for what waits already, also after finish and when it was lost" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 10)?
+    defer wipe_pair(move p)
+    let a = waiting_stream(mut p, 0, 1500)?
+    let b = waiting_stream(mut p, 0, 1500)?
+    let c = waiting_stream(mut p, 0, 1500)?
+    let d = waiting_stream(mut p, 0, 1500)?
+    p.client.finish(a)
+    p.client.finish(d)
+    p.client.set_priority(a, -1)
+    p.client.set_priority(d, 1)
+    assert turns_in(sent_now(mut p, 1000)?) == [d, b, c, b, c, a]
+    lose_all(mut p.client)
+    p.client.set_priority(c, 2)
+    p.client.set_priority(d, -2)
+    assert turns_in(sent_now(mut p, 5000)?) == [c, b, a, d]
+    acknowledge_all(mut p)?
+    assert p.client.send_buffered(a) is .None && p.client.send_buffered(d) is .None && p.client.streams.held == 0
+
+    // To change it and change it back costs nobody their turn.
+    let e = waiting_stream(mut p, 0, 100)?
+    let f = waiting_stream(mut p, 0, 100)?
+    p.client.set_priority(e, -1)
+    p.client.set_priority(e, 0)
+    assert turns_in(sent_now(mut p, 9000)?) == [e, f] && p.server.faults == []
+}
+
+test "what was lost goes before new data only if its priority is as high" {
+    // The priority of the new data, and of the end that is lost.
+    for (fresh, end) in [(1i64, 2i64), (0, 0), (-1, -1)] {
+        let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 10)?
+        defer wipe_pair(move p)
+        let ended = p.client.open(.Uni)?
+        p.client.finish(ended)
+        let lost = waiting_stream(mut p, 0, 1500)?
+        sent_now(mut p, 1000)?
+        let new = waiting_stream(mut p, fresh, 1500)?
+        p.client.set_priority(ended, end)
+        lose_all(mut p.client)
+        let order = turns_in(sent_now(mut p, 5000)?)
+        assert order == (if fresh > 0 { [ended, new, lost] } else if end == 0 { [ended, lost, new] } else { [lost, ended, new] })
+        assert p.server.faults == []
+    }
+}
+
+test "without credit for new data, what was lost goes whatever its priority" {
+    let p = stream_pair(Limits {}, 1_000_000, 2000, 10)?
+    defer wipe_pair(move p)
+    let low = waiting_stream(mut p, -1, 2000)?
+    p.client.finish(low)
+    sent_now(mut p, 1000)?
+    let high = waiting_stream(mut p, 1, 10)?
+    lose_all(mut p.client)
+    let frames = sent_now(mut p, 5000)?
+    assert turns_in(frames) == [low] && frames.contains(.DataBlocked(2000)) && !has_eliciting_to_send(p.client, 2)
+    acknowledge_all(mut p)?
+    assert p.client.send_buffered(low) is .None
+    p.server.streams.allowed = 2010
+    tell_frames(mut p, [.MaxData { max: 2010 }])?
+    assert turns_in(sent_now(mut p, 9000)?) == [high] && p.server.faults == []
+}
+
+test "a stream with a limit to tell of doesn't get its data past a higher priority, nor lose its turn" {
+    for priority in [-1i64, 0] {
+        let p = stream_pair(Limits { stream_window: 4000 }, 1_000_000, 1_000_000, 10)?
+        defer wipe_pair(move p)
+        server_opens(mut p.server, .Bidi, 0, 0)
+        tell_frames(mut p, [data_frame(THEIRS, 0, 2000, false)])?
+        p.client.write(THEIRS, flow_bytes(THEIRS, 0, 1500))?
+        p.client.set_priority(THEIRS, priority)
+        let other = waiting_stream(mut p, 0, 1500)?
+        p.client.read(THEIRS, mut std.bytes.Bytes.new(), 2000)?
+        let frames = sent_now(mut p, 1000)?
+        assert frames[0] is .MaxStreamData { stream, .. } && stream == THEIRS
+        let order = turns_in(frames)
+        if priority < 0 { assert order == [other, THEIRS] } else { assert order[0] == THEIRS && order[1] == other }
+        assert p.server.faults == []
+    }
+}
+
+test "a stream leads if nobody else may send before it is done" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 10)?
+    defer wipe_pair(move p)
+    assert leading_stream(p.client.streams) is .None
+    let a = waiting_stream(mut p, 0, 100)?
+    let i = find_slot(p.client.streams, a) ?? fail NotFound {}
+    assert leading_stream(p.client.streams) == .Some(i)
+    let b = waiting_stream(mut p, -1, 100)?
+    let c = waiting_stream(mut p, -1, 100)?
+    assert leading_stream(p.client.streams) == .Some(i)
+    // On either side of the heap.
+    for other in [b, c] {
+        p.client.set_priority(other, 0)
+        assert leading_stream(p.client.streams) is .None
+        p.client.set_priority(other, -1)
+        assert leading_stream(p.client.streams) == .Some(i)
+    }
+    // Not while there is something to repeat, however low, or to steer.
+    let d = p.client.open(.Uni)?
+    p.client.set_priority(d, -9)
+    p.client.finish(d)
+    assert leading_stream(p.client.streams) is .None
+    p.client.reset(d, 1)
+    assert leading_stream(p.client.streams) is .None
+    p.client.reset(a, 1)
+    sent_now(mut p, 1000)?
+    assert leading_stream(p.client.streams) is .None
+}
+
+test "a probe carries data whatever the priorities" {
+    for has_credit in [true, false] {
+        let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 2)?
+        defer wipe_pair(move p)
+        let low = waiting_stream(mut p, -1, 100_000)?
+        let batch = Batch.new()
+        // All of it is lost.
+        p.client.transmit(mut batch, at_ms(1000))
+        p.client.sent(mut batch, batch.items.len(), at_ms(1000))
+        assert !p.client.transmit(mut batch, at_ms(1001))
+        let high = waiting_stream(mut p, 1, 10)?
+        if !has_credit { p.client.streams.send_limit = p.client.streams.sent }
+        p.client.expire(p.client.deadline() ?? fail NotFound {})
+        let before = eliciting_sent(p.client.recovery)
+        let order = turns_in(sent_now(mut p, 2000)?)
+        assert eliciting_sent(p.client.recovery) > before
+        assert order == (if has_credit { [high, low] } else { [low] })
+        assert p.server.faults == []
+    }
+}
+
+test "a priority goes with its stream, and is nothing to one that is gone" {
+    let p = stream_pair(Limits {}, 1_000_000, 1_000_000, 10)?
+    defer wipe_pair(move p)
+    let old = waiting_stream(mut p, 9, 10)?
+    p.client.finish(old)
+    sent_now(mut p, 1000)?
+    acknowledge_all(mut p)?
+    assert find_slot(p.client.streams, old) is .None
+    let first = p.client.open(.Uni)?
+    p.client.write(first, flow_bytes(first, 0, 10))?
+    let second = p.client.open(.Uni)?
+    p.client.write(second, flow_bytes(second, 0, 10))?
+    // Its slot has another stream now, which starts from 0.
+    assert find_slot(p.client.streams, first) == .Some(0)
+    p.client.set_priority(old, -9)
+    p.client.set_priority(Stream { id: 400 }, 9)
+    p.client.set_priority(second, 1)
+    assert turns_in(sent_now(mut p, 5000)?) == [second, first]
+    p.client.disconnect(0, "", at_ms(5000))
+    p.client.set_priority(first, 3)
+    assert p.client.event() is .Some(.Closed(.Local)) && p.server.faults == []
+}

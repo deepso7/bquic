@@ -93,6 +93,7 @@ With one identity, the server uses it whatever name the client asks for. With se
 | `send_buffered(s) -> Option<u64>` | Bytes held for sending: written, and not acknowledged up to the first gap. `.None` once nothing is left to send, whether it was delivered or reset, and once the connection has ended |
 | `read(s, mut out, max) -> Read` | Appends up to `max` bytes. `Read { len, fin }`. With `max` 0 it still reports `fin`, and keeps reporting it |
 | `finish(s)` | No more data from us. Never fails, and calling it again does nothing |
+| `set_priority(s, priority)` | An `i64`, at first 0. The highest goes first, and equal ones take turns. At any time, also after `finish`. Does nothing if the stream is gone: see [Priorities](#priorities) |
 | `reset(s, code)`, `stop(s, code)` | Abandon sending, or ask the peer to stop. Never fail: they do nothing if the stream is gone. As in `disconnect`, a code over 2^62 - 1 traps |
 | `abandon(s, code)` | Both of those |
 
@@ -101,6 +102,20 @@ A blocked write is never an error. Errors are typed: `StreamReset { code }`, `St
 Once the connection has ended, `open`, `write` and `writable` fail with `Closed`, so that a loop that ignores events ends too. So does `read`, once what had arrived is read.
 
 Nothing moves between calls: only `next`, `next_within`, `request` and `shutdown` send and receive.
+
+#### Priorities
+
+`set_priority` is strict: while a stream has data that flow control lets out, those with a lower priority send none, for as long as that takes. So a low one can starve, by design. Whoever wants to share the path gives streams the same priority, and they take turns, a frame each. The peer isn't told (RFC 9000 section 2.3 leaves it to the application).
+
+A new priority holds for all that isn't in a packet yet, and for what has to be sent again. Packets on their way, or in the batch that waits for the socket, stay as they are.
+
+A stream with something to send stands in one of three lines:
+
+- `URGENT`: a RESET_STREAM, STOP_SENDING, MAX_STREAM_DATA or STREAM_DATA_BLOCKED. First come, first served, before all data, since they are small and the peer may wait for them. Only those frames go out then. Data of the same stream waits for its own turn, or it would overtake a higher priority.
+- `LOST`: data to send again, or only the end of the stream. It takes no credit for the connection.
+- `FRESH`: new data, which does.
+
+The last two are heaps, by priority and then by turn. Between their first streams the higher priority wins, and what was lost if they are equal, so without priorities it goes first. If there is no credit for new data, what was lost goes whatever its priority: the peer may need it before it can give more. A turn is a number that goes up with each frame of data. A stream keeps it while it is in `URGENT` or its priority changes. The heaps cost more than the list that was there before, even if nobody sets a priority: about 5% more time for a full datagram with 10,000 streams that all have data to send, and 10 to 15% for small requests, 100 or 10,000 at once. One stream alone takes as long as ever. The shortcut for long transfers, `build_alike`, also serves a stream that others wait for, if its priority is higher than theirs.
 
 **Events.** `Connected` (only on a server, since `connect` waits for it), `Opened`, `StreamsAvailable`, `Wake` and `Closed` each report something that happened. Two are about readiness, and fire once per change:
 
