@@ -127,7 +127,9 @@ priv fn accept_client(mut e: Endpoint, p: ProtectedPacket, datagram: [u8], from:
     }
 
     let id = make_id(mut e)
-    let secrets = ServerSecrets { id, reset_token: reset_token(e, id), seed: make_secret(mut e) }
+    let secrets = ServerSecrets { id, reset_token: reset_token(e, id), seed: [0; 32] }
+    defer std.mem.volatile_zero(mut secrets.seed)
+    make_secret_into(mut e, mut secrets.seed)
     let connect_by = later(now, e.handshake_timeout)
     let first = FirstPacket { address: from, dcid: p.dcid, claim }
     // `Endpoint.new` has checked all that this could refuse.
@@ -179,8 +181,10 @@ priv fn holds_initial(mut e: Endpoint, datagram: [u8], from: std.sys.SocketAddr,
 /// A connection ID that no other connection has. If the server has other parts, it says that this one made it, so
 /// theirs are different.
 priv fn make_id(mut e: Endpoint) -> bquic.tls.ConnectionId {
+    let secret: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut secret)
     loop {
-        let secret = make_secret(mut e)
+        make_secret_into(mut e, mut secret)
         if e.cores > 1 { secret[0] = mask_core(e.keys.cores, e.core.to_u8(), secret[1..LOCAL_ID_LEN]) }
         let id = connection_id(secret[..LOCAL_ID_LEN])
         if !e.routes.contains(id) { return id }
@@ -199,8 +203,9 @@ priv fn reset_token(e: Endpoint, id: bquic.tls.ConnectionId) -> [u8; 16] {
 priv fn offer_version(mut e: Endpoint, to: std.sys.SocketAddr, dcid: [u8], scid: [u8]) {
     if e.loose.items.len() >= MAX_LOOSE { return }
     let at = e.loose.bytes.len()
-    let unused = make_secret(mut e)[0]
-    write_version_negotiation(mut e.loose.bytes, unused, scid, dcid, [VERSION_1]) ?? return
+    let unused: [u8; 32] = [0; 32]
+    make_secret_into(mut e, mut unused)
+    write_version_negotiation(mut e.loose.bytes, unused[0], scid, dcid, [VERSION_1]) ?? return
     e.loose.items.push(Datagram { at, len: e.loose.bytes.len() - at, peer: to })
 }
 
@@ -211,7 +216,8 @@ priv fn offer_version(mut e: Endpoint, to: std.sys.SocketAddr, dcid: [u8], scid:
 priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: bquic.tls.ConnectionId, received: u64) {
     if received <= MIN_RESET_LEN || e.loose.items.len() >= MAX_LOOSE / 2 { return }
     let len = std.num.min<u64>(received - 1, RESET_LEN)
-    let noise = make_secret(mut e)
+    let noise: [u8; 32] = [0; 32]
+    make_secret_into(mut e, mut noise)
     let at = e.loose.bytes.len()
     e.loose.bytes.push_byte(FIXED_BIT | (noise[0] & 0x3f))
     e.loose.bytes.push_bytes(noise[1..len - 16])
@@ -224,7 +230,9 @@ priv fn send_reset(mut e: Endpoint, to: std.sys.SocketAddr, id: bquic.tls.Connec
 priv fn send_retry(mut e: Endpoint, p: ProtectedPacket, to: std.sys.SocketAddr, now: std.time.Instant) {
     if e.loose.items.len() >= MAX_LOOSE { return }
     // Nobody can guess it, so it isn't the one that the client made up (RFC 9000 section 17.2.5.1).
-    let id = connection_id(make_secret(mut e)[..RETRY_ID_LEN])
+    let retry_bytes: [u8; 32] = [0; 32]
+    make_secret_into(mut e, mut retry_bytes)
+    let id = connection_id(retry_bytes[..RETRY_ID_LEN])
     let .Some(token) = seal_token(e.keys.retries, id, p.dcid, to, now) else { return }
     let at = e.loose.bytes.len()
     write_retry(mut e.loose.bytes, p.scid, id, token) ?? return

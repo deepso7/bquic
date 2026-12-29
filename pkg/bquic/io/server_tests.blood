@@ -19,7 +19,7 @@ priv fn client_of(address: std.sys.SocketAddr) -> Client
 priv fn client_config() -> ClientConfig fails { Error } { usual_config() ?? fail .Cancelled }
 
 /// The echo server in PLAN.md. It stops after `clients` connections have ended.
-priv fn serve_echo(mut server: Server, clients: u64) -> Vec<bquic.CloseCause> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+priv fn serve_echo(mut server: Server, clients: u64) -> Vec<bquic.CloseCause> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
     let ended: Vec<bquic.CloseCause> = []
     let buf = std.bytes.Bytes.new()
     while ended.len() < clients && server.next_within(std.time.seconds(20))? is .Some(e) {
@@ -215,12 +215,12 @@ priv fn stay(address: std.sys.SocketAddr) -> Option<bquic.CloseCause>
 }
 
 /// The next event, which must come soon.
-priv fn soon(mut server: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } { server.next_within(std.time.seconds(10)) ?? .None }
+priv fn soon(mut server: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } { server.next_within(std.time.seconds(10)) ?? .None }
 
 /// The connection that an event says is there, or one that is no good.
 priv fn connected_id(e: Option<ServerEvent>) -> bquic.ConnId { if e is .Some(.Connected(id)) { id } else { bquic.no_connection() } }
 
-priv fn next_is_none(mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } { (try server.next()) is .Ok(.None) }
+priv fn next_is_none(mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } { (try server.next()) is .Ok(.None) }
 
 /// A new stream, or one that is no good.
 priv fn opened(mut server: Server, id: bquic.ConnId) -> Stream { server.open(id, .Uni) ?? on_client(bquic.remote_stream(3)) }
@@ -353,7 +353,7 @@ test "a server waits no longer than it is told, and wakes when it is told" {
 }
 
 /// Calls something that waits, in a scope that is cancelled meanwhile.
-priv fn cancelled_server_call(mut server: Server, shuts: bool) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Native } {
+priv fn cancelled_server_call(mut server: Server, shuts: bool) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Native } {
     let out: Option<Error> = .None
     scope {
         let token = std.tasks.scope_token()
@@ -555,5 +555,67 @@ test "a server with a limit for each address refuses one client too many, and co
                 assert first.join().ok() == .Some(.Some(.Application { code: 7, reason: "" }))
             }
         }
+    } }
+}
+
+/// Counts random calls, and fails them once `fail_after` calls have succeeded (if non-zero).
+priv layer CountingRandom(calls: std.sync.Atomic<u64>, fail_after: u64): std.sys.Random needs { std.sys.Random } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seen = calls.fetch_add(1, .AcqRel)
+        if fail_after > 0 && seen >= fail_after { fail std.os.Errno { code: std.os.EIO } }
+        std.sys.Random.bytes(n)?
+    }
+    ..
+}
+
+test "has_long_header spots Initial-sized long headers and ignores 1-RTT traffic" {
+    let peer = v4()
+    let short_batch = bquic.Batch.new()
+    short_batch.push(Vec.filled(1200, 0x40u8), peer)
+    assert !has_long_header(short_batch)
+
+    let tiny_long = bquic.Batch.new()
+    tiny_long.push(Vec.filled(100, 0xc0u8), peer)
+    assert !has_long_header(tiny_long)
+
+    let initial_like = bquic.Batch.new()
+    initial_like.push(Vec.filled(1200, 0xc0u8), peer)
+    assert has_long_header(initial_like)
+}
+
+priv fn check_server_reseeds(calls: std.sync.Atomic<u64>, server_calls: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, Native, std.test.Asserts }
+    fails { Error, bquic.tls.PlanFailed } {
+    // 1. A running server draws fresh randomness when a new client arrives.
+    provide { CountingRandom(calls, 0) } {
+        let server = local_server()?
+        defer server.close()
+        let after_listen = calls.load(.Acquire)
+        assert after_listen == 1
+        let at = server.local_address()
+        scope {
+            let client = fork { ask_for_echoes(at, 50_000, 1)? }
+            assert failure(try serve_echo(mut server, 1)) is .None
+            assert client.join().ok() == .Some(true)
+        }
+        // At least one client seed + at least one server reseed on the client's Initial.
+        assert calls.load(.Acquire) >= after_listen + 2
+    }
+    // 2. If the random source starts failing after listen, the server falls back to its ratchet and still serves clients.
+    let server = provide { CountingRandom(server_calls, 1) } { local_server()? }
+    defer server.close()
+    let at = server.local_address()
+    scope {
+        let client = fork { ask_for_echoes(at, 20_000, 1)? }
+        let served = provide { CountingRandom(server_calls, 1) } { failure(try serve_echo(mut server, 1)) }
+        assert served is .None
+        assert client.join().ok() == .Some(true)
+    }
+    assert server_calls.load(.Acquire) >= 2
+}
+
+test "a server reseeds on new clients and keeps serving if the random source fails later" {
+    provide { Real } { provide { CertificateClock } {
+        check_server_reseeds(std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))?
     } }
 }

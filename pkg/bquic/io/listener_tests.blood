@@ -3,7 +3,7 @@
 namespace bquic.io
 
 /// A server's part of the echo service, until it is stopped. Returns how many clients it had.
-priv fn serve_core(l: Listener) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+priv fn serve_core(l: Listener) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
     let server = l.server()?
     defer server.close()
     let clients: u64 = 0

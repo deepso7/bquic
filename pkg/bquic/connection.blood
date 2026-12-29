@@ -182,7 +182,8 @@ pub linear struct Connection {
     priv validation: Option<Validation> = .None
     /// How many PATH_CHALLENGE frames there were, and what makes their data hard to guess.
     priv challenge_count: u64 = 0
-    priv challenge_secret: [u8; 32] = [0; 32]
+    /// Kept on the heap (empty on clients) so `Connection.wipe` zeroes it in place even after moving out of a slot.
+    priv challenge_secret: Vec<[u8; 32]> = []
     /// Whether the packet being read came from another address than `path`.
     priv is_stray: bool = false
     priv phase: Phase = .Open
@@ -596,6 +597,7 @@ priv fn apply_recovery(mut c: Connection, space: Space) {
 /// Zeroes every key and secret, and frees the connection. Nothing is sent: `disconnect` it first and
 /// `transmit` once, or the peer has to wait for its idle timeout.
 pub fn Connection.wipe(move c: Connection) {
+    if !c.challenge_secret.is_empty() { std.mem.volatile_zero(mut c.challenge_secret[0]) }
     let Connection { handshake, keys, updates, .. } = c
     wipe_handshake(move handshake)
     wipe_updates(move updates)

@@ -47,7 +47,7 @@ priv fn take_counts(move b: Board) -> (u64, u64) {
 
 /// Answers `long` with 300 kB, and other words with themselves. At `end` it returns 7, and at `fail` it fails. If someone
 /// else ends the server, it returns 1. Messages it sends back.
-priv fn work(mut server: bquic.io.Server, b: Board) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+priv fn work(mut server: bquic.io.Server, b: Board) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let at = server.local_address()
     b.address.with { mut a => a = .Some(at) }
     // Whoever waits for this wants the address next.

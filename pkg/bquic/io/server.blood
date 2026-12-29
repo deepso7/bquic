@@ -101,24 +101,24 @@ priv fn wipe_identities(move config: bquic.ServerConfig) {
 /// Waits for the next event. `.None` means that `shutdown` was called and all has been said.
 ///
 /// Clients take turns, so one that keeps the server busy doesn't hold up the others.
-pub fn Server.next(mut v: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+pub fn Server.next(mut v: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
     server_next_by(mut v, .None)?
 }
 
 /// `next`, but fails with `Timeout` once `limit` has passed. With no time at all it still looks at what
 /// has arrived.
-pub fn Server.next_within(mut v: Server, limit: std.time.Duration) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+pub fn Server.next_within(mut v: Server, limit: std.time.Duration) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
     server_next_by(mut v, .Some(time_limit(limit)))?
 }
 
-priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
     let had_turn = false
     loop {
-        keep_pace(mut v.driver, mut had_turn)?
+        server_keep_pace(mut v, mut had_turn)?
         if take_wake(mut v.driver) { return .Some(.Wake) }
         if !v.is_shut && stop_time(v.driver) is .Some(at) && !is_stopped(mut v, at) {
             if had_turn && until is .Some(end) && instant() >= end { fail .Timeout }
-            take_turn(mut v.driver, .Some(std.num.min<std.time.Instant>(at, until ?? at)))?
+            server_turn(mut v, .Some(std.num.min<std.time.Instant>(at, until ?? at)))?
             had_turn = true
             continue
         }
@@ -127,8 +127,51 @@ priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option
             return .Some(server_event(id, e))
         }
         if v.is_shut { return .None }
-        wait_for_more(mut v.driver, until, mut had_turn)?
+        server_wait_for_more(mut v, until, mut had_turn)?
     }
+}
+
+priv fn server_keep_pace(mut v: Server, mut had_turn: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
+    check_cancelled()?
+    if had_turn || (!is_turn_due(v.driver.handed_out, v.driver.turn_ended, instant()) && !is_overdue(v.driver)) { return }
+    server_turn(mut v, .Some(instant()))?
+    had_turn = true
+}
+
+priv fn server_wait_for_more(mut v: Server, until: Option<std.time.Instant>, mut had_turn: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
+    if had_turn && until is .Some(at) && instant() >= at { fail .Timeout }
+    server_turn(mut v, until)?
+    had_turn = true
+}
+
+/// Like `take_turn`, but mixes fresh system randomness into the endpoint before accepting new clients.
+priv fn server_turn(mut v: Server, until: Option<std.time.Instant>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
+    let has_arrived = begin_turn(mut v.driver, until)?
+    if has_arrived && !v.is_stopping && has_long_header(v.driver.socket.arrived) { reseed_server(mut v.driver.engine) }
+    end_turn(mut v.driver, has_arrived)
+}
+
+/// Minimum datagram size that can carry a client's Initial (RFC 9000 section 14.1).
+priv const MIN_INITIAL_DATAGRAM: u64 = 1200
+
+/// Whether any datagram in `batch` can start a connection (a long header of at least `MIN_INITIAL_DATAGRAM` bytes,
+/// RFC 9000 sections 14.1 and 17.2). 1-RTT traffic uses short headers, so steady-state batches skip the random call.
+priv fn has_long_header(batch: bquic.Batch) -> bool {
+    let bytes = batch.bytes.view_of()
+    for d in batch.items {
+        if d.len >= MIN_INITIAL_DATAGRAM && d.at < bytes.len() && (bytes[d.at] & 0x80) != 0 { return true }
+    }
+    false
+}
+
+/// Mixes fresh system randomness into the endpoint before it accepts new connections. If the random source fails,
+/// the endpoint's ratchet still keeps finished connections forward-secret, so the server doesn't stop.
+priv fn reseed_server(mut e: bquic.Endpoint) needs { std.sys.Random } {
+    let entropy: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut entropy)
+    if (try fill_seed(mut entropy)) is .Ok(_) { e.reseed(entropy) }
 }
 
 priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {

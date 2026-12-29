@@ -1,0 +1,140 @@
+/// Whether the private keys of connections that are over can still be made from what a running `Endpoint` holds,
+/// and whether `Endpoint.reseed` and `Endpoint.split` keep connection secrets isolated.
+namespace bquic
+
+/// The frames of the first Initial packet in `datagram`, whose keys anyone can derive from the ID that the client's
+/// first one went to (RFC 9001 section 5.2).
+priv fn initial_frames(datagram: [u8], dcid: bquic.tls.ConnectionId) -> Vec<u8> {
+    let batch = one_datagram(datagram)
+    let reader = PacketReader {}
+    find_packets(mut reader, batch, 0, LOCAL_ID_LEN)
+    let out = std.bytes.Bytes.new()
+    reader.packets.truncate(1)
+    let keys = initial_keys(.Client, dcid)
+    let _ = read_one_with(keys, mut reader, mut batch, mut out)
+    wipe_keys(.Some(move keys))
+    out.into_vec()
+}
+
+priv fn has_bytes(all: [u8], part: [u8]) -> bool {
+    for i in 0..(all.len() + 1).saturating_sub(part.len()) {
+        if all[i..i + part.len()].eq(part) { return true }
+    }
+    false
+}
+
+/// Whether the X25519 public key derived from `seed` appears in `hello`.
+priv fn matches_hello(seed: [u8; 32], hello: [u8]) -> bool {
+    let tls_seed: [u8; 32] = [0; 32]
+    tls.hkdf_expand(.Sha256, seed, "tls", mut tls_seed)
+    let private: [u8; 32] = [0; 32]
+    tls.hkdf_expand(.Sha256, tls_seed, "x25519", mut private)
+    has_bytes(hello, std.crypto.x25519_public(private))
+}
+
+test "a finished connection's X25519 private key can't be made again from the endpoint" {
+    let n = new_net(test_server_config()?)?
+    defer wipe_net(move n)
+    let initial_making = n.server.keys.making[0]
+    join(mut n, App {}, Limits {}, 0)?
+    // What an onlooker records: the client's first datagram, and the server's answer to it.
+    guest_turn(mut no_chance(), mut n, 0)
+    let first = n.air[0].bytes.clone()
+    let .Some(.Protected(p)) = next_packet(first, mut PacketWalk { short_id_len: LOCAL_ID_LEN }) else { assert false; return }
+    let answer = answer_to(mut n, first, client_address(0))
+    let hello = initial_frames(answer[0], p.dcid)
+    assert hello.len() > 0
+    // The connection ends, and its own secrets are wiped.
+    assert run_net(mut no_chance(), mut n, 3000) == []
+    n.guests[0].c.disconnect(0, "", at_ms(n.ms))
+    pass_time(mut n, 60_000)
+    assert n.host.closed.len() == 1 && n.server.connection_count() == 0
+    // Only now does anyone read the server's memory.
+    let current = n.server.keys.making[0]
+    assert current != initial_making
+    // Walking forward from the current ratchet key, or using it directly, never reproduces the past key.
+    let state = current
+    let out: [u8; 32] = [0; 32]
+    for step in 1u64..=4 {
+        ratchet(mut state, mut out)
+        assert !matches_hello(out, hello)
+        let count: [u8; 8] = [0; 8]
+        std.bytes.store_u64_be_slice(mut count, 0, step)
+        assert !matches_hello(std.crypto.hmac_sha256(current, count), hello)
+    }
+    // Sanity check: the initial key (which was overwritten in place) WOULD have reproduced the handshake's key.
+    let replay = initial_making
+    let found = false
+    for _ in 0..8 {
+        ratchet(mut replay, mut out)
+        if matches_hello(out, hello) { found = true }
+    }
+    assert found
+}
+
+test "make_secret_into ratchets the key on every call and replays from the same seed" {
+    let a = Endpoint.new(test_server_config()?, [9; 32])?
+    defer a.wipe()
+    let b = Endpoint.new(test_server_config()?, [9; 32])?
+    defer b.wipe()
+    let seen: Vec<[u8; 32]> = []
+    for _ in 0..8 {
+        let before = a.keys.making[0]
+        let out_a: [u8; 32] = [0; 32]
+        let out_b: [u8; 32] = [0; 32]
+        make_secret_into(mut a, mut out_a)
+        make_secret_into(mut b, mut out_b)
+        assert out_a == out_b
+        assert a.keys.making[0] != before && a.keys.making[0] != out_a && before != out_a
+        assert !seen.contains(out_a) && !seen.contains(a.keys.making[0])
+        seen.push(out_a)
+        seen.push(a.keys.making[0])
+    }
+}
+
+test "Endpoint.reseed changes future secrets and weak entropy can't erase existing state" {
+    let a = Endpoint.new(test_server_config()?, [7; 32])?
+    defer a.wipe()
+    let b = Endpoint.new(test_server_config()?, [7; 32])?
+    defer b.wipe()
+    let c = Endpoint.new(test_server_config()?, [8; 32])?
+    defer c.wipe()
+
+    let before_a = a.keys.making[0]
+    a.reseed([1; 32])
+    b.reseed([2; 32])
+    assert a.keys.making[0] != before_a && a.keys.making[0] != b.keys.making[0]
+    let out_a: [u8; 32] = [0; 32]
+    let out_b: [u8; 32] = [0; 32]
+    make_secret_into(mut a, mut out_a)
+    make_secret_into(mut b, mut out_b)
+    assert out_a != out_b
+
+    // Even all-zero entropy still advances the key and keeps distinct initial seeds distinct.
+    let before_b = b.keys.making[0]
+    let before_c = c.keys.making[0]
+    b.reseed([0; 32])
+    c.reseed([0; 32])
+    assert b.keys.making[0] != before_b && c.keys.making[0] != before_c && b.keys.making[0] != c.keys.making[0]
+}
+
+test "Endpoint.split derives distinct boxed making keys for each part before start" {
+    let parts = Endpoint.split(test_server_config()?, [5; 32], 3)?
+    assert parts[0].keys.making.len() == 1 && parts[1].keys.making.len() == 1 && parts[2].keys.making.len() == 1
+    let m0 = parts[0].keys.making[0]
+    let m1 = parts[1].keys.making[0]
+    let m2 = parts[2].keys.making[0]
+    assert m0 != m1 && m1 != m2 && m0 != m2
+
+    // Starting and ratcheting one part leaves the others untouched.
+    let started: Vec<Endpoint> = Vec.new_linear()
+    let kept: Vec<EndpointPart> = Vec.new_linear()
+    parts.drain_with { move p =>
+        if p.core == 0 { started.push_linear(p.start()) } else { kept.push_linear(move p) }
+    }
+    let out: [u8; 32] = [0; 32]
+    make_secret_into(mut started[0], mut out)
+    assert started[0].keys.making[0] != m0 && kept[0].keys.making[0] == m1 && kept[1].keys.making[0] == m2
+    started.drain_with { move e => e.wipe() }
+    kept.drain_with { move p => p.release() }
+}
