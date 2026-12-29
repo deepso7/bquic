@@ -216,6 +216,18 @@ priv fn trim_ring(mut r: ByteRing, kept: u64) {
     if r.start == r.end { r.bytes = std.bytes.Bytes.new() } else if r.end - r.start <= kept { resize_ring(mut r, kept) }
 }
 
+/// `trim_ring`, and if there is more than `kept` in a buffer that is at most a quarter full, it shrinks to between two
+/// and four times as much. That copies no more than a quarter of it, and what is in it has to double before it grows
+/// again. So a transfer that goes up and down doesn't spend its time on copies.
+priv fn shrink_ring(mut r: ByteRing, kept: u64) {
+    trim_ring(mut r, kept)
+    let span = r.end - r.start
+    if r.bytes.len() <= kept || span > r.bytes.len() / 4 { return }
+    let size = kept
+    while size < 2 * span { size *= 2 }
+    resize_ring(mut r, size)
+}
+
 /// Gives back all of the buffer that isn't needed for what is in it.
 priv fn fit_ring(mut r: ByteRing) {
     if r.start == r.end {

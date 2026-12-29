@@ -58,7 +58,7 @@ test "a large request reads while it writes" {
         begin_simulation()
         Peer.serve(bquic.RemotePlan { stream_window: 20_000, backlog: 5000 })
         let config = usual_config()?
-        config.limits = bquic.Limits { stream_window: 10_000, connection_window: 10_000, send_buffer: 8000 }
+        config.limits = bquic.Limits { stream_window: 10_000, connection_window: 10_000, stream_send_buffer: 8000 }
         config.timeout = std.time.seconds(60)
         let c = connect("example.test:4433", move config)?
         defer check_end(move c, [(0, "")])
@@ -109,7 +109,7 @@ test "a reply that comes along with the end of the connection still counts" {
         Peer.serve(bquic.RemotePlan { stream_window: 3000 })
         let config = usual_config()?
         // Too little for the request, so it is still being written when the reply comes.
-        config.limits = bquic.Limits { send_buffer: 8000 }
+        config.limits = bquic.Limits { stream_send_buffer: 8000 }
         let c = connect("example.test:4433", move config)?
         defer check_end(move c, [])
         Peer.after(1, .Server(.StopsReading))
@@ -169,6 +169,7 @@ test "a stream of a server's isn't taken for the client's own" {
         let buf = std.bytes.Bytes.new()
         assert failure(try c.write(foreign, b"x")) == .Some(.Gone) && failure(try c.writable(foreign)) == .Some(.Gone)
         assert failure(try c.read(foreign, mut buf, 9)) == .Some(.Gone)
+        assert c.send_buffered(foreign) is .None && c.send_buffered(s) == .Some(0)
         c.finish(foreign)
         c.reset(foreign, 1)
         c.stop(foreign, 1)
@@ -209,7 +210,7 @@ test "the loop in the docs sends and receives everything" {
         begin_simulation()
         Peer.serve(bquic.RemotePlan { stream_window: 20_000, backlog: 5000 })
         let config = usual_config()?
-        config.limits = bquic.Limits { send_buffer: 8000 }
+        config.limits = bquic.Limits { stream_send_buffer: 8000 }
         let c = connect("example.test:4433", move config)?
         defer check_end(move c, [(0, "")])
         let data = bquic.remote_bytes(0, 0, 100_000)
@@ -289,8 +290,10 @@ test "shutdown waits until everything has arrived" {
         defer check_end(move c, [(0, "")])
         let s = c.open(.Uni)?
         assert c.write(s, bquic.remote_bytes(2, 0, 100_000))? == 100_000
+        assert c.send_buffered(s) == .Some(100_000) && c.stats().send_buffered == 100_000
         c.finish(s)
         c.shutdown(std.time.seconds(5))?
+        assert c.send_buffered(s) is .None && c.stats().send_buffered == 0
         assert c.next()? == .Some(.Closed(.Local)) && c.next()? is .None
         assert Peer.stream(0) == .Some((100_000, true, .None))
     } }
@@ -322,7 +325,7 @@ test "once the server closes, every call says so and what came can be read" {
         assert failure(try c.request(b"", 10)) == closed
         assert failure(try c.request(b"", 10)) == closed && failure(try c.open(.Bidi)) == closed
         assert failure(try c.write(s, b"x")) == closed && failure(try c.writable(s)) == closed
-        assert failure(try c.shutdown(std.time.seconds(1))) is .None
+        assert c.send_buffered(s) is .None && failure(try c.shutdown(std.time.seconds(1))) is .None
         let buf = std.bytes.Bytes.new()
         assert failure(try c.read(s, mut buf, 10)) == closed
         assert c.next()? == .Some(.Opened(theirs(3))) && c.next()? == .Some(.Readable(theirs(3)))

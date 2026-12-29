@@ -252,13 +252,15 @@ test "what a server knows of a client, and how it closes a connection" {
             let buf = std.bytes.Bytes.new()
             assert failure(try server.write(foreign, b"x")) == .Some(.Gone) && failure(try server.writable(foreign)) == .Some(.Gone)
             assert failure(try server.read(foreign, mut buf, 9)) == .Some(.Gone)
+            assert server.send_buffered(foreign) is .None && server.send_buffered(s) == .Some(4)
             server.finish(foreign)
             server.abandon(foreign, 1)
-            assert (server.write(s, b"more") ?? 0) == 4
+            assert (server.write(s, b"more") ?? 0) == 4 && server.send_buffered(s) == .Some(8)
+            assert server.stats(id) is .Some(stats) && stats.send_buffered == 8
             for _ in 0..99 { opened(mut server, id) }
             assert failure(try server.open(id, .Uni)) == .Some(.StreamLimit)
             server.disconnect(id, 7, "that's all")
-            assert failure(try server.write(s, b"more")) == .Some(.Closed(.Local))
+            assert failure(try server.write(s, b"more")) == .Some(.Closed(.Local)) && server.send_buffered(s) is .None
             assert soon(mut server) == .Some(.Closed { connection: id, cause: .Local })
             assert client.join().ok() == .Some(.Some(.Application { code: 7, reason: "that's all" }))
 
@@ -267,7 +269,7 @@ test "what a server knows of a client, and how it closes a connection" {
             while server.connection_count() > 0 && now_ms() < give_up { let _ = server.next_within(std.time.millis(20)) ?? .None }
             assert server.connection_count() == 0
             assert failure(try server.open(id, .Uni)) == .Some(.Gone) && failure(try server.writable(s)) == .Some(.Gone)
-            assert server.idle_timeout(id) is .None
+            assert server.idle_timeout(id) is .None && server.send_buffered(s) is .None
             assert server.alpn(id) is .None && server.stats(id) is .None && server.peer(id) is .None && server.peer_address(id) is .None
             server.abandon(s, 1)
             server.disconnect(id, 1, "")

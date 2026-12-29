@@ -43,7 +43,7 @@ test "the first half of a window counts from when its data came, not from when i
 }
 
 /// Limits that are tight for a round trip of 40 ms, and may grow up to `max`.
-priv fn tight_limits(max: u64) -> Limits { Limits { stream_window: 30_000, connection_window: 40_000, send_buffer: 20_000, max_window: max } }
+priv fn tight_limits(max: u64) -> Limits { Limits { stream_window: 30_000, connection_window: 40_000, stream_send_buffer: 20_000, max_window: max } }
 
 priv fn no_clients(max: u64, max_growth: u64) -> TestNet fails { bquic.tls.PlanFailed, BadServerConfig } {
     let config = test_server_config()?
@@ -137,7 +137,7 @@ test "a stream's window grows within that of the connection without an allowance
 }
 
 test "a write that is larger than the buffer makes it grow, each time that it is needed" {
-    let p = stream_pair(Limits { send_buffer: 1000, max_window: 1_000_000 }, 1_000_000, 1_000_000, 5)?
+    let p = stream_pair(Limits { stream_send_buffer: 1000, max_window: 1_000_000 }, 1_000_000, 1_000_000, 5)?
     defer wipe_pair(move p)
     let s = p.client.open(.Uni)?
     // Twice the congestion window.
@@ -159,7 +159,7 @@ test "a write that is larger than the buffer makes it grow, each time that it is
 
 test "a send buffer doesn't grow for what the peer has no room for" {
     // Much for the stream, but little for all of them.
-    let p = stream_pair(Limits { send_buffer: 1000, max_window: 1_000_000 }, 1_000_000, 600, 5)?
+    let p = stream_pair(Limits { stream_send_buffer: 1000, max_window: 1_000_000 }, 1_000_000, 600, 5)?
     defer wipe_pair(move p)
     let s = p.client.open(.Uni)?
     assert p.client.write(s, Vec.filled(100_000, 1u8))? == 1200 && p.client.streams.slots[0].send.size == 1200

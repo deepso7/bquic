@@ -5,7 +5,7 @@ namespace bquic
 priv struct SendPart {
     /// What was written and isn't acknowledged. New data goes out up to the peer's MAX_STREAM_DATA.
     pub data: SendBuffer = SendBuffer {}
-    /// How much of that there may be, at least `Limits.send_buffer`.
+    /// How much of that there may be, at least `Limits.stream_send_buffer`.
     pub size: u64 = 0
     /// Whether the application called `finish`.
     pub finished: bool = false
@@ -52,12 +52,19 @@ priv fn is_blocked_unsaid(s: SendPart) -> bool {
     s.reset is .None && s.data.next == s.data.limit && s.data.next < s.data.ring.end && s.blocked_at != .Some(s.data.limit)
 }
 
+/// Adds data to the end of what stream `i` has to send. The caller has seen that there is room.
+priv fn queue_stream_data(mut st: Streams, i: u64, data: [u8]) {
+    queue_data(mut st.slots[i].send.data, data)
+    st.held += data.len()
+}
+
 /// Gives up sending on stream `i`, with a RESET_STREAM (RFC 9000 section 3.1).
 priv fn reset_sending(mut st: Streams, i: u64, code: u64) {
     st.slots[i].send.reset = .Some(code)
     st.slots[i].send.reset_due = true
     // Only what was sent counts, not what was written (RFC 9000 section 4.5).
     st.slots[i].send.final_size = st.slots[i].send.data.next
+    st.held -= st.slots[i].send.data.ring.end - st.slots[i].send.data.ring.start
     st.slots[i].send.data = SendBuffer {}
     st.slots[i].send.wants_room = false
     shrink_send_buffer(mut st, i)

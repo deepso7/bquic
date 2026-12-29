@@ -104,3 +104,25 @@ test "a large ring shrinks once little is left in it, and keeps that" {
         assert r.bytes.len() == 0
     }
 }
+
+test "a ring at most a quarter full shrinks to twice what is in it or more, once" {
+    for (span, size) in [(262_145u64, 1u64 << 20), (262_144, 1 << 19), (200_000, 1 << 19), (131_073, 1 << 19), (131_072, 1 << 17)] {
+        // The bytes left go around the end of both rings.
+        let base = (1u64 << 40) + 100_000
+        let r = ByteRing { start: base, end: base }
+        extend_ring(mut r, base + (1 << 20))
+        let data = std.bytes.Bytes.new()
+        for i in 0..span { data.push_byte((i % 251).to_u8()) }
+        r.start = r.end - span
+        write_ring(mut r, r.start, data)
+        shrink_ring(mut r, 131_072)
+        assert r.bytes.len() == size && r.end - r.start == span
+        let run = ring_run(r, ByteRange { start: r.start, end: r.end })
+        assert run.eq(data.view_of()[..run.len()])
+        assert ring_run(r, ByteRange { start: r.start + run.len(), end: r.end }).eq(data.view_of()[run.len()..])
+        // A little less doesn't make it move again, unless that is what it takes to be below a limit.
+        r.start += 1000
+        shrink_ring(mut r, 131_072)
+        assert r.bytes.len() == (if span == 262_145 { 1 << 19 } else if span == 131_073 { 1 << 17 } else { size })
+    }
+}

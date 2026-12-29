@@ -140,6 +140,13 @@ pub fn Client.writable(mut c: Client, s: Stream) -> u64 fails { Error } {
     room_on(mut c.driver.engine, own_stream(s)?)?
 }
 
+/// How many bytes bquic holds for sending on the stream. `.None` once nothing is left to send, whether it was
+/// delivered or reset.
+///
+/// What the server has acknowledged is no longer held, unless something before it is missing. It is also `.None` on a
+/// stream that only the server sends on, and once the connection has ended.
+pub fn Client.send_buffered(c: Client, s: Stream) -> Option<u64> { if s.connection is .None { c.driver.engine.send_buffered(s.stream) } else { .None } }
+
 /// Adds up to `max` bytes, in order, to the end of `out`. With `max` 0 it only says whether the stream
 /// has ended, and it goes on saying so. That is also its answer after `stop`, and on a stream that is
 /// gone or only we send on.

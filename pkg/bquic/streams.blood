@@ -11,7 +11,7 @@ namespace bquic
 /// How much a connection takes in at once, and holds (RFC 9000 section 4).
 ///
 /// Whatever the peer does, what comes in takes at most about twice `connection_window`, or three times
-/// `max_window` if that is more, and 4 KiB for each open stream. What goes out takes up to twice `send_buffer`,
+/// `max_window` if that is more, and 4 KiB for each open stream. What goes out takes up to twice `stream_send_buffer`,
 /// or 4 KiB, for each stream written to, and twice `max_window` for all of them. Another 2 MiB may be kept for
 /// what comes next. Messages take up to twice `message_buffer` each way, and 32 KiB for both.
 @derive(Copy, Eq, Show)
@@ -27,8 +27,8 @@ pub struct Limits {
     pub uni_streams: u64 = 100
     /// How many bytes a stream holds that were written and the peer hasn't acknowledged, at least 1. This
     /// grows with what the path can carry.
-    pub send_buffer: u64 = 1_048_576
-    /// How large `stream_window` and `send_buffer` may grow, and `connection_window` half as large again. At
+    pub stream_send_buffer: u64 = 1_048_576
+    /// How large `stream_window` and `stream_send_buffer` may grow, and `connection_window` half as large again. At
     /// 8 MiB and a round trip of 100 ms, a stream carries 80 MB/s. With 0 none of them grows.
     pub max_window: u64 = 8_388_608
     /// How many bytes of messages wait at most: this much to be read, and as much to be sent. With 0, the default,
@@ -117,12 +117,18 @@ priv struct Streams {
     /// Those that may keep a buffer over `SMALL_RING` with little in it: twice the slot, and one more if it is the
     /// buffer for sending.
     priv roomy: Vec<u64> = []
+    /// The slot that was last read from, until `shrink_read`.
+    priv last_read: Option<u64> = .None
 
     /// The peer's MAX_DATA, and how much of it is used.
     pub send_limit: u64 = 0
     pub sent: u64 = 0
     /// The limit named in the last DATA_BLOCKED.
     pub blocked_at: Option<u64> = .None
+
+    /// How many bytes the send buffers hold together: the sum of `end - start` of their rings. `queue_stream_data`,
+    /// `stream_frame_acked` and `reset_sending` keep it right, and no other may change how much is in one.
+    pub held: u64 = 0
 
     /// How much more the windows and send buffers may grow, and how much the send buffers have.
     pub allowance: u64 = std.u64.MAX
@@ -201,7 +207,7 @@ priv fn open_next(mut st: Streams, kind: u64) -> Stream {
     let window = st.limits.stream_window
     let state = StreamState {
         stream,
-        send: SendPart { data: SendBuffer { limit: st.first_limits[kind] }, size: st.limits.send_buffer, over: one_way && !ours },
+        send: SendPart { data: SendBuffer { limit: st.first_limits[kind] }, size: st.limits.stream_send_buffer, over: one_way && !ours },
         receive: ReceivePart { data: Reassembly { limit: window }, limit: window, over: one_way && ours },
     }
     let slot = st.slots.len()
@@ -328,9 +334,13 @@ priv fn leave_line(mut st: Streams, i: u64) {
 }
 
 /// Call this when data has left a buffer of stream `i`: the one for sending, or the other. Gives back memory that
-/// it, or another stream, no longer needs.
+/// it, or another stream, no longer needs. After reading, `shrink_read` does the rest.
 priv fn trim_stream(mut st: Streams, i: u64, sends: bool) {
-    if sends { trim_ring(mut st.slots[i].send.data.ring, KEPT_RING) } else { trim_ring(mut st.slots[i].receive.data.ring, KEPT_RING) }
+    if !sends && st.last_read != .Some(i) {
+        shrink_read(mut st)
+        st.last_read = .Some(i)
+    }
+    if sends { shrink_ring(mut st.slots[i].send.data.ring, KEPT_RING) } else { trim_ring(mut st.slots[i].receive.data.ring, KEPT_RING) }
     let size = if sends { st.slots[i].send.data.ring.bytes.len() } else { st.slots[i].receive.data.ring.bytes.len() }
     let place = 2 * i + (if sends { 1 } else { 0 })
     if size <= SMALL_RING || st.roomy.contains(place) { return }
@@ -341,6 +351,14 @@ priv fn trim_stream(mut st: Streams, i: u64, sends: bool) {
     st.roomy.drop_front(1)
     let j = old / 2
     if old % 2 == 1 { fit_kept(mut st.slots[j].send.data.ring) } else { fit_kept(mut st.slots[j].receive.data.ring) }
+}
+
+/// Shrinks the buffer that was last read from, if little is left in it. Not after each read: an application that
+/// empties a large one bit by bit would have what is left copied over and over.
+priv fn shrink_read(mut st: Streams) {
+    // The slot may have another stream by now. That does no harm.
+    if st.last_read is .Some(i) { shrink_ring(mut st.slots[i].receive.data.ring, KEPT_RING) }
+    st.last_read = .None
 }
 
 /// `fit_ring`, but for a buffer that is large because much is in it. A peer could make us copy that often.
@@ -523,6 +541,7 @@ priv fn stream_frame_acked(mut st: Streams, mut events: EventQueue, f: SentFrame
                 st.slots[i].send.fin_due = false
             }
             if st.slots[i].send.data.ring.start > start {
+                st.held -= st.slots[i].send.data.ring.start - start
                 trim_stream(mut st, i, true)
                 if st.slots[i].send.wants_room { queue_writable(mut st.slots[i], mut events) }
             }

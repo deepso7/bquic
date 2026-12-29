@@ -22,7 +22,7 @@ priv fn check_app(mut t: std.Tape, script: ServerScript, limits: Limits, mut app
     done
 }
 
-priv const TINY: Limits = Limits { stream_window: 700, connection_window: 1000, bidi_streams: 2, uni_streams: 2, send_buffer: 900 }
+priv const TINY: Limits = Limits { stream_window: 700, connection_window: 1000, bidi_streams: 2, uni_streams: 2, stream_send_buffer: 900 }
 
 /// A client and a server that allows it as much as this, with the handshake confirmed.
 priv fn stream_pair(limits: Limits, stream_window: u64, connection_window: u64, streams: u64) -> Pair
@@ -209,7 +209,7 @@ test "a lost frame is replaced if it still matters, with what is true now" {
 }
 
 test "readiness is told once for each change, and never when it is stale" {
-    let p = stream_pair(Limits { send_buffer: 10, max_window: 0 }, 1000, 1000, 5)?
+    let p = stream_pair(Limits { stream_send_buffer: 10, max_window: 0 }, 1000, 1000, 5)?
     defer wipe_pair(move p)
     let buf = std.bytes.Bytes.new()
     // A gap isn't readable, and what fills it is, once.
@@ -434,7 +434,7 @@ priv fn sent_by(stage: SendStage) -> u64 {
 
 test "reset at every stage of sending" {
     for stage in SEND_STAGES {
-        let p = stream_pair(Limits { send_buffer: 20 }, 10, 100, 1)?
+        let p = stream_pair(Limits { stream_send_buffer: 20 }, 10, 100, 1)?
         defer wipe_pair(move p)
         let s = bring_to(mut p, stage)?
         p.client.reset(s, 5)
@@ -456,7 +456,7 @@ test "reset at every stage of sending" {
 
 test "the server stops a stream at every stage of sending" {
     for stage in SEND_STAGES {
-        let p = stream_pair(Limits { send_buffer: 20 }, 10, 100, 1)?
+        let p = stream_pair(Limits { stream_send_buffer: 20 }, 10, 100, 1)?
         defer wipe_pair(move p)
         let s = bring_to(mut p, stage)?
         for code in [8u64, 9] { tell_frames(mut p, [.StopSending { stream: s, code }])? }
@@ -890,7 +890,7 @@ test "streams that do nothing hold little memory, however much went through them
         assert p.client.read(s, mut buf, 100_000)?.len == 60_000
         // As if all of that had been sent back and acknowledged.
         let i = find_slot(p.client.streams, s) ?? fail NotFound {}
-        queue_data(mut p.client.streams.slots[i].send.data, buf)
+        queue_stream_data(mut p.client.streams, i, buf)
         let range = take_to_send(mut p.client.streams.slots[i].send.data, 60_000) ?? fail NotFound {}
         stream_frame_acked(mut p.client.streams, mut p.client.events, .Stream { stream: s, range, fin: false })
     }
@@ -943,7 +943,7 @@ test "until the handshake is confirmed, stream data leaves room for Handshake da
 }
 
 test "a steady transfer allocates nothing once warm, and copies no data into packets" {
-    let limits = Limits { stream_window: 65_536, connection_window: 65_536, send_buffer: 65_536 }
+    let limits = Limits { stream_window: 65_536, connection_window: 65_536, stream_send_buffer: 65_536 }
     let p = stream_pair(limits, 1 << 40, 1 << 40, 1)?
     defer wipe_pair(move p)
     let s = p.client.open(.Bidi)?
@@ -1066,4 +1066,148 @@ test "a stream leaves the line when what it had to say no longer matters" {
     assert ready_stream(p.client.streams) is .Some(_)
     stream_frame_acked(mut p.client.streams, mut p.client.events, .StopSending(THEIRS))
     assert ready_stream(p.client.streams) is .None && control_frames(mut p)? == [] && p.client.close_cause() is .None
+}
+
+/// The server has the packets with these numbers.
+priv fn acknowledge(mut p: Pair, smallest: u64, largest: u64) fails { ServerBroken, Unencodable, Unsampleable } {
+    let ack = std.bytes.Bytes.new()
+    write_ack(mut ack, [AckRange { smallest, largest }], 0, .None)?
+    tell(mut p, 1000, ack)?
+}
+
+/// Has `len` more bytes go out on a stream, in one packet. Returns its number.
+priv fn send_packet(mut p: Pair, s: Stream, from: u64, len: u64) -> u64
+    fails { NotFound, StreamStopped, Closed, ServerBroken, FrameError, TransportError, bquic.tls.PlanFailed } {
+    p.client.write(s, flow_bytes(s, from, len))?
+    pass_on(mut p.client, mut p.server, 1000)?
+    p.client.recovery.spaces[2].largest_sent ?? fail NotFound {}
+}
+
+test "what a stream holds for sending goes down as it is acknowledged in order, and ends with its end" {
+    for dir in [Dir.Uni, .Bidi] {
+        let p = stream_pair(Limits {}, 1000, 1000, 1)?
+        defer wipe_pair(move p)
+        assert p.client.send_buffered(nth_stream(.Client, dir, 0) ?? fail NotFound {}) is .None
+        let s = p.client.open(dir)?
+        assert p.client.send_buffered(s) == .Some(0) && p.client.is_all_delivered()
+        let first = send_packet(mut p, s, 0, 10)?
+        let second = send_packet(mut p, s, 10, 20)?
+        // Nothing leaves this side before `transmit`, and it counts all the same.
+        p.client.write(s, flow_bytes(s, 30, 5))?
+        assert p.client.send_buffered(s) == .Some(35) && p.client.stats().send_buffered == 35
+        // Behind a gap it is still held.
+        acknowledge(mut p, second, second)?
+        assert p.client.send_buffered(s) == .Some(35) && !p.client.is_all_delivered()
+        acknowledge(mut p, first, first)?
+        assert p.client.send_buffered(s) == .Some(5) && p.client.stats().send_buffered == 5
+        // An ACK that repeats what is known changes nothing.
+        acknowledge(mut p, first, second)?
+        assert p.client.send_buffered(s) == .Some(5)
+        pass_on(mut p.client, mut p.server, 1000)?
+        acknowledge_all(mut p)?
+        assert p.client.send_buffered(s) == .Some(0) && p.client.is_all_delivered()
+        // The end is still to be delivered.
+        p.client.finish(s)
+        assert p.client.send_buffered(s) == .Some(0) && !p.client.is_all_delivered()
+        pass_on(mut p.client, mut p.server, 1000)?
+        assert p.client.send_buffered(s) == .Some(0)
+        acknowledge_all(mut p)?
+        // The server can still send on the one that goes both ways.
+        assert find_slot(p.client.streams, s) is .Some(_) == (dir is .Bidi)
+        assert p.client.send_buffered(s) is .None && p.client.is_all_delivered() && p.client.stats().send_buffered == 0
+    }
+}
+
+test "a reset gives up what a stream held, and is over once the peer knows" {
+    let p = stream_pair(Limits {}, 1000, 1000, 3)?
+    defer wipe_pair(move p)
+    let other = p.client.open(.Uni)?
+    let s = p.client.open(.Bidi)?
+    let data = send_packet(mut p, s, 0, 100)?
+    p.client.write(other, flow_bytes(other, 0, 7))?
+    p.client.write(s, flow_bytes(s, 100, 50))?
+    assert p.client.stats().send_buffered == 157
+    p.client.reset(s, 1)
+    assert p.client.send_buffered(s) == .Some(0) && p.client.stats().send_buffered == 7
+    // The data that was in flight is no longer held, so its ACK takes nothing away.
+    acknowledge(mut p, data, data)?
+    assert p.client.send_buffered(s) == .Some(0) && p.client.stats().send_buffered == 7
+    pass_on(mut p.client, mut p.server, 1000)?
+    assert p.client.send_buffered(s) == .Some(0)
+    acknowledge_all(mut p)?
+    assert find_slot(p.client.streams, s) is .Some(_) && p.client.send_buffered(s) is .None
+    assert p.client.stats().send_buffered == 0 && p.client.is_all_delivered()
+}
+
+test "a peer that stops a stream ends what is held for it, also after finish" {
+    for finishes in [true, false] {
+        let p = stream_pair(Limits {}, 10, 1000, 1)?
+        defer wipe_pair(move p)
+        let s = p.client.open(.Bidi)?
+        p.client.write(s, flow_bytes(s, 0, 100))?
+        if finishes { p.client.finish(s) }
+        pass_on(mut p.client, mut p.server, 1000)?
+        assert p.client.send_buffered(s) == .Some(100)
+        tell_frames(mut p, [.StopSending { stream: s, code: 8 }])?
+        assert p.client.send_buffered(s) == .Some(0) && p.client.stats().send_buffered == 0 && !p.client.is_all_delivered()
+        pass_on(mut p.client, mut p.server, 1000)?
+        acknowledge_all(mut p)?
+        assert p.client.is_all_delivered()
+        if !finishes {
+            // It stays until the application has heard.
+            assert p.client.send_buffered(s) == .Some(0) && room_failure(mut p.client, s) == .Some(.Stopped(8))
+        }
+        assert find_slot(p.client.streams, s) is .Some(_) && p.client.send_buffered(s) is .None
+    }
+}
+
+test "nothing is held for a stream that only the peer sends on, nor once the connection has ended" {
+    for by_peer in [false, true] {
+        let p = stream_pair(Limits {}, 1000, 1000, 1)?
+        defer wipe_pair(move p)
+        tell_frames(mut p, [data_frame(THEIR_UNI, 0, 5, false), data_frame(THEIRS, 0, 5, false)])?
+        assert find_slot(p.client.streams, THEIR_UNI) is .Some(_) && p.client.send_buffered(THEIR_UNI) is .None
+        assert p.client.send_buffered(THEIRS) == .Some(0)
+        let s = p.client.open(.Uni)?
+        send_packet(mut p, s, 0, 10)?
+        assert p.client.send_buffered(s) == .Some(10)
+        if by_peer { tell_frames(mut p, [.ApplicationClose { code: 0, reason: Chunk {} }])? } else { p.client.disconnect(0, "", at_ms(1000)) }
+        assert p.client.close_cause() is .Some(_) && p.client.send_buffered(s) is .None && p.client.send_buffered(THEIRS) is .None
+        // It never arrived.
+        assert p.client.stats().send_buffered == 10 && !p.client.is_all_delivered()
+        p.client.expire(at_ms(100_000))
+        assert p.client.deadline() is .None && p.client.send_buffered(s) is .None
+    }
+}
+
+test "large buffers shrink while there is still much in them" {
+    let full: u64 = 1 << 20
+    let left: u64 = 129 * 1024
+    let p = stream_pair(Limits { max_window: 0 }, full, full, 1)?
+    defer wipe_pair(move p)
+    let s = p.client.open(.Uni)?
+    assert p.client.write(s, flow_bytes(s, 0, full))? == full
+    let i = find_slot(p.client.streams, s) ?? fail NotFound {}
+    assert p.client.streams.slots[i].send.data.ring.bytes.len() == full
+    // As if all of it had been sent.
+    assert take_to_send(mut p.client.streams.slots[i].send.data, full) == .Some(ByteRange { start: 0, end: full })
+    stream_frame_acked(mut p.client.streams, mut p.client.events, .Stream { stream: s, range: ByteRange { start: 0, end: full - left }, fin: false })
+    assert p.client.send_buffered(s) == .Some(left) && p.client.stats().send_buffered == left
+    assert p.client.streams.slots[i].send.data.ring.bytes.len() == full / 2
+    let kept = std.bytes.Bytes.new()
+    let run = ring_run(p.client.streams.slots[i].send.data.ring, ByteRange { start: full - left, end: full })
+    kept.push_bytes(run)
+    kept.push_bytes(ring_run(p.client.streams.slots[i].send.data.ring, ByteRange { start: full - left + run.len(), end: full }))
+    assert kept.view_of().eq(flow_bytes(s, full - left, left))
+
+    for n in 0..1024 { tell_frames(mut p, [data_frame(THEIRS, n * 1024, 1024, n == 1023)])? }
+    let j = find_slot(p.client.streams, THEIRS) ?? fail NotFound {}
+    assert p.client.streams.slots[j].receive.data.ring.bytes.len() == full
+    let buf = std.bytes.Bytes.new()
+    assert p.client.read(THEIRS, mut buf, full - left)?.len == full - left
+    // Reading may go on, but not once it is time to send.
+    assert p.client.streams.slots[j].receive.data.ring.bytes.len() == full
+    p.client.transmit(mut Batch.new(), at_ms(1000))
+    assert p.client.streams.slots[j].receive.data.ring.bytes.len() == full / 2
+    assert p.client.read(THEIRS, mut buf, full)? == Read { len: left, fin: true } && buf.view_of().eq(flow_bytes(THEIRS, 0, full))
 }
