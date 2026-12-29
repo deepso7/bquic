@@ -1,0 +1,84 @@
+namespace bquic.h3
+
+priv fn encoded(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    huffman_encode(src, mut out)
+    out
+}
+
+/// The error for `src`, after a check that nothing was written.
+priv fn decode_error(src: [u8], max: u64) -> Option<QpackError> needs { std.test.Asserts } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("before")
+    let result = try huffman_decode(src, max, mut out)
+    if result is .Err(_) { assert out.view_of().eq(b"before") }
+    result.err()
+}
+
+test "RFC 7541 appendix C.4 and C.6 vectors" {
+    for (text, wire) in [
+        (b"www.example.com"[..], b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"[..]),
+        (b"no-cache"[..], b"\xa8\xeb\x10\x64\x9c\xbf"[..]),
+        (b"custom-value"[..], b"\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf"[..]),
+        (b"302"[..], b"\x64\x02"[..]),
+        (b"private"[..], b"\xae\xc3\x77\x1a\x4b"[..]),
+        (b"Mon, 21 Oct 2013 20:13:21 GMT"[..], b"\xd0\x7a\xbe\x94\x10\x54\xd4\x44\xa8\x20\x05\x95\x04\x0b\x81\x66\xe0\x82\xa6\x2d\x1b\xff"[..]),
+    ] {
+        assert encoded(text).view_of().eq(wire) && huffman_len(text) == wire.len()
+        let out = std.bytes.Bytes.new()
+        assert huffman_decode(wire, text.len(), mut out)? == text.len()
+        assert out.view_of().eq(text)
+    }
+}
+
+test "each byte has a code of its own, at each position in a byte" {
+    for i in 0..256 {
+        // `0` has 5 bits, so 8 of them go through all positions.
+        for before in 0..8 {
+            let text = std.bytes.Bytes.new()
+            for _ in 0..before { text.push_byte('0') }
+            text.push_byte(i.to_u8())
+            text.push_byte('~')
+            let out = std.bytes.Bytes.new()
+            huffman_decode(encoded(text), 100, mut out)?
+            assert out.view_of().eq(text)
+        }
+    }
+}
+
+test "padding is less than 8 ones" {
+    // `0` is 00000, `&` is 11111000.
+    assert decode_error(b"\x07", 9) is .None && decode_error(b"\xf8", 9) is .None
+    for bad in [b"\x00"[..], b"\x06"[..], b"\x03"[..], b"\xff"[..], b"\xfe"[..], b"\x07\xff"[..], b"\xf8\xff"[..], b"\xff\xff"[..], b"\xff\xff\xff"[..]] {
+        assert decode_error(bad, 9) == .Some(.Malformed)
+    }
+}
+
+test "EOS is refused wherever it is" {
+    assert decode_error(b"\xff\xff\xff\xff", 9) == .Some(.Malformed)
+    assert decode_error(b"\xff\xff\xff\xfc", 9) == .Some(.Malformed)
+    assert decode_error(b"\x07\xff\xff\xff\xff\x07", 9) == .Some(.Malformed)
+    // The last code before it, that of byte 22, isn't.
+    assert decode_error(b"\xff\xff\xff\xfb", 9) is .None
+}
+
+test "no more is written than is allowed" {
+    let wire = encoded(b"00000000")
+    assert wire.len() == 5
+    assert decode_error(wire, 8) is .None
+    assert decode_error(wire, 7) == .Some(.TooLarge) && decode_error(wire, 0) == .Some(.TooLarge)
+    assert decode_error(b"", 0) is .None
+}
+
+test "whatever can be decoded encodes to the same" {
+    verify.property(seed: 7541, trials: 5000) { mut t =>
+        let data = std.bytes.Bytes.new()
+        let ones = t.pick(3) == 0
+        for _ in 0..t.uint_span(0, 40) { data.push_byte(if ones && t.pick(2) == 0 { 0xff } else { t.draw<u8>() }) }
+        let back = std.bytes.Bytes.new()
+        if (try huffman_decode(encoded(data), data.len(), mut back)) != .Ok(data.len()) || !back.view_of().eq(data) { return false }
+        let out = std.bytes.Bytes.new()
+        if (try huffman_decode(data, 30, mut out)) is .Err(_) { return out.is_empty() }
+        out.len() <= 30 && encoded(out).view_of().eq(data)
+    }
+}

@@ -1,0 +1,167 @@
+/// As much of structured fields (RFC 8941) as `priority` and `wt-available-protocols` need.
+///
+/// Each function reads at `at` and moves it on. After a failure `at` can be anywhere, since then the whole field is
+/// ignored (RFC 8941 section 4.2).
+namespace bquic.h3
+
+/// An item without its parameters (RFC 8941 section 3.3).
+@derive(Eq, Show)
+priv enum BareItem {
+    Integer { value: i64 }
+    Boolean { value: bool }
+    Text { value: str }
+    /// A decimal, a token, a byte sequence or an inner list. Nobody here wants one, but it may stand there.
+    Other
+}
+
+/// The byte at `at`, or 0 past the end, which stands nowhere in a structured field.
+priv fn byte_at(src: [u8], at: u64) -> u8 { if at < src.len() { src[at] } else { 0 } }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_alpha(b: u8) -> bool { is_lower(b) || (b >= 'A' && b <= 'Z') }
+
+priv fn skip_spaces(src: [u8], mut at: u64) {
+    while byte_at(src, at) == ' ' { at += 1 }
+}
+
+/// Goes on to the next member of a list or dictionary, or to the end (RFC 8941 sections 4.2.1 and 4.2.2). False if
+/// something else follows, or nothing after a comma.
+priv fn next_member(src: [u8], mut at: u64) -> bool {
+    while byte_at(src, at) is ' ' | '\t' { at += 1 }
+    if at >= src.len() { return true }
+    if src[at] != ',' { return false }
+    at += 1
+    while byte_at(src, at) is ' ' | '\t' { at += 1 }
+    at < src.len()
+}
+
+/// A key (RFC 8941 section 4.2.3.3).
+priv fn parse_key(src: [u8], mut at: u64) -> Option<[u8]> {
+    let start = at
+    if !is_lower(byte_at(src, at)) && byte_at(src, at) != '*' { return .None }
+    while is_lower(byte_at(src, at)) || is_digit(byte_at(src, at)) || byte_at(src, at) is '_' | '-' | '.' | '*' { at += 1 }
+    .Some(src[start..at])
+}
+
+/// The parameters of an item, which nobody here wants (RFC 8941 section 4.2.3.2).
+priv fn parse_parameters(src: [u8], mut at: u64) -> bool {
+    while byte_at(src, at) == ';' {
+        at += 1
+        skip_spaces(src, mut at)
+        if parse_key(src, mut at) is .None { return false }
+        if byte_at(src, at) == '=' {
+            at += 1
+            if parse_bare_item(src, mut at) is .None { return false }
+        }
+    }
+    true
+}
+
+/// An item or an inner list, with its parameters (RFC 8941 section 4.2.1.1).
+priv fn parse_member(src: [u8], mut at: u64) -> Option<BareItem> {
+    let item: BareItem = if byte_at(src, at) == '(' {
+        at += 1
+        if !parse_inner_list(src, mut at) { return .None }
+        .Other
+    } else {
+        parse_bare_item(src, mut at)?
+    }
+    if !parse_parameters(src, mut at) { return .None }
+    .Some(move item)
+}
+
+/// The rest of an inner list, after its parenthesis (RFC 8941 section 4.2.1.2).
+priv fn parse_inner_list(src: [u8], mut at: u64) -> bool {
+    loop {
+        skip_spaces(src, mut at)
+        if byte_at(src, at) == ')' {
+            at += 1
+            return true
+        }
+        if parse_bare_item(src, mut at) is .None || !parse_parameters(src, mut at) { return false }
+        if !(byte_at(src, at) is ' ' | ')') { return false }
+    }
+}
+
+/// An item (RFC 8941 section 4.2.3.1).
+priv fn parse_bare_item(src: [u8], mut at: u64) -> Option<BareItem> {
+    let first = byte_at(src, at)
+    if first == '"' { return parse_text(src, mut at) }
+    if first == '-' || is_digit(first) { return parse_number(src, mut at) }
+    if first == '?' {
+        let value = byte_at(src, at + 1)
+        if !(value is '0' | '1') { return .None }
+        at += 2
+        return .Some(.Boolean(value == '1'))
+    }
+    if first == ':' {
+        at += 1
+        while is_alpha(byte_at(src, at)) || is_digit(byte_at(src, at)) || byte_at(src, at) is '+' | '/' | '=' { at += 1 }
+        if byte_at(src, at) != ':' { return .None }
+        at += 1
+        return .Some(.Other)
+    }
+    if is_alpha(first) || first == '*' {
+        while is_tchar(byte_at(src, at)) || byte_at(src, at) is ':' | '/' { at += 1 }
+        return .Some(.Other)
+    }
+    .None
+}
+
+/// An integer of up to 15 digits, or a decimal (RFC 8941 section 4.2.4).
+priv fn parse_number(src: [u8], mut at: u64) -> Option<BareItem> {
+    let negative = byte_at(src, at) == '-'
+    if negative { at += 1 }
+    let start = at
+    let value: i64 = 0
+    while is_digit(byte_at(src, at)) {
+        if at - start == 15 { return .None }
+        value = value * 10 + (src[at] - '0').to_i64()
+        at += 1
+    }
+    if at == start { return .None }
+    if byte_at(src, at) != '.' { return .Some(.Integer(if negative { -value } else { value })) }
+    if at - start > 12 { return .None }
+    at += 1
+    let fraction = at
+    while is_digit(byte_at(src, at)) { at += 1 }
+    if at == fraction || at - fraction > 3 { return .None }
+    .Some(.Other)
+}
+
+/// A string in quotes (RFC 8941 section 4.2.5).
+priv fn parse_text(src: [u8], mut at: u64) -> Option<BareItem> {
+    let out = std.bytes.Bytes.new()
+    at += 1
+    loop {
+        let b = byte_at(src, at)
+        if b < 0x20 || b > 0x7e { return .None }
+        at += 1
+        if b == '"' { break }
+        if b == '\\' {
+            let escaped = byte_at(src, at)
+            if !(escaped is '"' | '\\') { return .None }
+            at += 1
+            out.push_byte(escaped)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let value = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(.Text(move value))
+}
+
+/// The strings of a list, at most the first `max` (RFC 8941 section 4.2.1). `.None` if it isn't a list, or anything in
+/// it isn't a string.
+priv fn parse_text_list(src: [u8], max: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    skip_spaces(src, mut at)
+    while at < src.len() {
+        let .Text(value) = parse_member(src, mut at)? else { return .None }
+        if out.len() < max { out.push(value) }
+        if !next_member(src, mut at) { return .None }
+    }
+    .Some(move out)
+}

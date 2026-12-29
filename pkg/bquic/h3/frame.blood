@@ -1,0 +1,223 @@
+/// Frames (RFC 9114 section 7), SETTINGS, PRIORITY_UPDATE (RFC 9218) and HTTP/3 datagrams (RFC 9297).
+///
+/// Adapted from `pkg/http/h3/frame.blood` in Blood: see THIRD-PARTY-NOTICES.md.
+///
+/// A frame's payload can be as long as the peer likes. Look at `FrameHeader.len` before waiting for all of it. Those of
+/// `decode_id` need 8 bytes at most, SETTINGS `MAX_SETTINGS_LEN`.
+namespace bquic.h3
+
+/// The type of a frame and the length of its payload (RFC 9114 section 7.1).
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub kind: u64
+    pub len: u64
+}
+
+/// The longest SETTINGS payload that `decode_settings` can accept: every setting it takes, each in 16 bytes.
+pub const MAX_SETTINGS_LEN: u64 = (MAX_EXTRA_SETTINGS + 5) * 16
+
+/// Whether this type belonged to an HTTP/2 frame, which is an error of type `H3_FRAME_UNEXPECTED` (RFC 9114 section
+/// 7.2.8).
+pub fn is_reserved_h2_frame(kind: u64) -> bool { kind is 0x02 | 0x06 | 0x08 | 0x09 }
+
+/// Whether an HTTP/2 setting had this ID, which is an error (RFC 9114 section 7.2.4.1).
+pub fn is_reserved_h2_setting(id: u64) -> bool { id >= 0x02 && id <= 0x05 }
+
+/// Whether this type of frame or stream, or this setting, exists only to see that others ignore it (RFC 9114 sections
+/// 6.2.3, 7.2.4.1 and 7.2.8).
+pub fn is_grease(id: u64) -> bool { id >= 0x21 && (id - 0x21) % 0x1f == 0 }
+
+/// Whether a frame of this type has to be skipped, since nobody here knows it (RFC 9114 section 9).
+/// `FRAME_WEBTRANSPORT_BIDI` isn't among them, since it has no length to skip by.
+pub fn is_unknown_frame(kind: u64) -> bool {
+    let known = kind is FRAME_DATA | FRAME_HEADERS | FRAME_CANCEL_PUSH | FRAME_SETTINGS | FRAME_PUSH_PROMISE | FRAME_GOAWAY
+        | FRAME_MAX_PUSH_ID | FRAME_PRIORITY_UPDATE_REQUEST | FRAME_PRIORITY_UPDATE_PUSH | FRAME_WEBTRANSPORT_BIDI
+    !known && !is_reserved_h2_frame(kind)
+}
+
+/// Whether a client can have opened this stream for a request (RFC 9114 section 6.1).
+priv fn is_request_stream(id: u64) -> bool { id <= bquic.MAX_VARINT && id % 4 == 0 }
+
+/// Reads the varint at `at` and moves on. `.None` if it is truncated.
+priv fn next_varint(src: [u8], mut at: u64) -> Option<u64> {
+    if at >= src.len() { return .None }
+    let v = bquic.decode_varint(src[at..])?
+    at += v.len
+    .Some(v.value)
+}
+
+/// Appends the header of a frame (RFC 9114 section 7.1). On failure `out` is unchanged.
+pub fn encode_frame_header(kind: u64, len: u64, mut out: std.bytes.Bytes) fails { bquic.VarintTooLarge } {
+    bquic.varint_len(len)?
+    bquic.encode_varint(kind, mut out)?
+    bquic.encode_varint(len, mut out)?
+}
+
+/// Reads the header of the frame at `at`, and moves `at` to its payload (RFC 9114 section 7.1). `.None` means that more
+/// has to arrive first, and leaves `at` where it is.
+pub fn decode_frame_header(src: [u8], mut at: u64) -> Option<FrameHeader> {
+    let next = at
+    let kind = next_varint(src, mut next)?
+    let len = next_varint(src, mut next)?
+    at = next
+    .Some(FrameHeader { kind, len })
+}
+
+/// Appends a whole frame, such as DATA or HEADERS (RFC 9114 section 7.2). On failure `out` is unchanged.
+pub fn encode_frame(kind: u64, payload: [u8], mut out: std.bytes.Bytes) fails { bquic.VarintTooLarge } {
+    encode_frame_header(kind, payload.len(), mut out)?
+    out.push_bytes(payload)
+}
+
+/// Appends a GOAWAY, CANCEL_PUSH or MAX_PUSH_ID frame, which hold nothing but an ID (RFC 9114 sections 7.2.3, 7.2.6 and
+/// 7.2.7). On failure `out` is unchanged.
+pub fn encode_id_frame(kind: u64, id: u64, mut out: std.bytes.Bytes) fails { bquic.VarintTooLarge } {
+    encode_frame_header(kind, bquic.varint_len(id)?, mut out)?
+    bquic.encode_varint(id, mut out)?
+}
+
+/// Reads the payload of a GOAWAY, CANCEL_PUSH or MAX_PUSH_ID frame (RFC 9114 sections 7.2.3, 7.2.6 and 7.2.7).
+pub fn decode_id(payload: [u8]) -> u64 fails { FrameError } {
+    let at: u64 = 0
+    let .Some(id) = next_varint(payload, mut at) else { fail .Malformed }
+    if at != payload.len() { fail .Malformed }
+    id
+}
+
+/// Appends a setting, unless it has its default value.
+priv fn push_setting(mut out: std.bytes.Bytes, id: u64, value: u64, default: u64) fails { SettingsError } {
+    if value == default { return }
+    bquic.encode_varint(id, mut out) catch { _ => fail .BadValue { id, value } }
+    bquic.encode_varint(value, mut out) catch { _ => fail .BadValue { id, value } }
+}
+
+/// Appends a SETTINGS frame (RFC 9114 section 7.2.4). Settings with their default value are left out, but all of
+/// `extra` goes in. On failure `out` is unchanged.
+pub fn encode_settings(s: Settings, mut out: std.bytes.Bytes) fails { SettingsError } {
+    if s.extra.len() > MAX_EXTRA_SETTINGS { fail .TooMany }
+    let payload = std.bytes.Bytes.new()
+    push_setting(mut payload, SETTING_QPACK_MAX_TABLE_CAPACITY, s.qpack_max_table_capacity, 0)?
+    push_setting(mut payload, SETTING_MAX_FIELD_SECTION_SIZE, s.max_field_section_size, bquic.MAX_VARINT)?
+    push_setting(mut payload, SETTING_QPACK_BLOCKED_STREAMS, s.qpack_blocked_streams, 0)?
+    push_setting(mut payload, SETTING_ENABLE_CONNECT_PROTOCOL, if s.enable_connect_protocol { 1 } else { 0 }, 0)?
+    push_setting(mut payload, SETTING_H3_DATAGRAM, if s.h3_datagram { 1 } else { 0 }, 0)?
+    for i in 0..s.extra.len() {
+        let e = s.extra[i]
+        if is_reserved_h2_setting(e.id) { fail .Forbidden(e.id) }
+        if is_standard_setting(e.id) { fail .Duplicate(e.id) }
+        for k in 0..i {
+            if s.extra[k].id == e.id { fail .Duplicate(e.id) }
+        }
+        bquic.encode_varint(e.id, mut payload) catch { _ => fail .BadValue { id: e.id, value: e.value } }
+        bquic.encode_varint(e.value, mut payload) catch { _ => fail .BadValue { id: e.id, value: e.value } }
+    }
+    encode_frame(FRAME_SETTINGS, payload, mut out) catch { _ => fail .TooMany }
+}
+
+/// Whether the setting has a field of its own in `Settings`.
+priv fn is_standard_setting(id: u64) -> bool {
+    id is SETTING_QPACK_MAX_TABLE_CAPACITY | SETTING_MAX_FIELD_SECTION_SIZE | SETTING_QPACK_BLOCKED_STREAMS
+        | SETTING_ENABLE_CONNECT_PROTOCOL | SETTING_H3_DATAGRAM
+}
+
+/// A setting that is on or off (RFC 9220 section 3, RFC 9297 section 2.1.1).
+priv fn setting_flag(id: u64, value: u64) -> bool fails { SettingsError } {
+    if value > 1 { fail .BadValue { id, value } }
+    value == 1
+}
+
+/// Reads the payload of a SETTINGS frame (RFC 9114 section 7.2.4). Settings that nobody here knows go to
+/// `Settings.extra`. More than `MAX_EXTRA_SETTINGS` of them are refused.
+pub fn decode_settings(payload: [u8]) -> Settings fails { SettingsError } {
+    let s = Settings {}
+    // The standard ones that were there. All are below 64.
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < payload.len() {
+        let .Some(id) = next_varint(payload, mut at) else { fail .Malformed }
+        let .Some(value) = next_varint(payload, mut at) else { fail .Malformed }
+        if is_reserved_h2_setting(id) { fail .Forbidden(id) }
+        if !is_standard_setting(id) {
+            if s.get_extra(id) is .Some(_) { fail .Duplicate(id) }
+            if s.extra.len() >= MAX_EXTRA_SETTINGS { fail .TooMany }
+            s.extra.push(Setting { id, value })
+            continue
+        }
+        if seen & (1 << id) != 0 { fail .Duplicate(id) }
+        seen = seen | (1 << id)
+        if id == SETTING_QPACK_MAX_TABLE_CAPACITY {
+            s.qpack_max_table_capacity = value
+        } else if id == SETTING_MAX_FIELD_SECTION_SIZE {
+            s.max_field_section_size = value
+        } else if id == SETTING_QPACK_BLOCKED_STREAMS {
+            s.qpack_blocked_streams = value
+        } else if id == SETTING_ENABLE_CONNECT_PROTOCOL {
+            s.enable_connect_protocol = setting_flag(id, value)?
+        } else {
+            s.h3_datagram = setting_flag(id, value)?
+        }
+    }
+    s
+}
+
+/// A new priority for the response on a request stream (RFC 9218 section 7.2). The stream may not be open yet.
+@derive(Copy, Eq, Show)
+pub struct PriorityUpdate {
+    pub stream_id: u64
+    pub priority: Priority
+}
+
+/// Appends a PRIORITY_UPDATE frame for a request stream (RFC 9218 section 7.2). Only a client sends them, on its control
+/// stream. On failure `out` is unchanged.
+pub fn encode_priority_update(update: PriorityUpdate, mut out: std.bytes.Bytes) fails { FrameError } {
+    let id = update.stream_id
+    if !is_request_stream(id) { fail .NotRequestStream(id) }
+    let payload = std.bytes.Bytes.new()
+    bquic.encode_varint(id, mut payload) catch { _ => fail .NotRequestStream(id) }
+    payload.push_str(update.priority.encode())
+    encode_frame(FRAME_PRIORITY_UPDATE_REQUEST, payload, mut out) catch { _ => fail .Malformed }
+}
+
+/// Reads the payload of a `FRAME_PRIORITY_UPDATE_REQUEST` (RFC 9218 section 7.2). Whether the client may open that many
+/// streams is for the caller to check.
+pub fn decode_priority_update(payload: [u8]) -> PriorityUpdate fails { FrameError } {
+    let at: u64 = 0
+    let .Some(stream_id) = next_varint(payload, mut at) else { fail .Malformed }
+    if !is_request_stream(stream_id) { fail .NotRequestStream(stream_id) }
+    let .Some(priority) = Priority.parse(payload[at..]) else { fail .BadPriority }
+    PriorityUpdate { stream_id, priority }
+}
+
+/// What an HTTP/3 datagram belongs to, and where in it the payload starts (RFC 9297 section 2.1).
+@derive(Copy, Eq, Show)
+pub struct Datagram {
+    pub stream_id: u64
+    pub payload_at: u64
+}
+
+/// How long the prefix for this stream is, which is what a datagram's payload has less room by than
+/// `bquic.Connection.max_message` says (RFC 9297 section 2.1).
+pub fn h3_datagram_prefix_len(stream_id: u64) -> u64 fails { DatagramError } {
+    if !is_request_stream(stream_id) { fail .NotRequestStream(stream_id) }
+    bquic.varint_len(stream_id / 4) catch { _ => fail .NotRequestStream(stream_id) }
+}
+
+/// Appends what goes before the payload of a datagram: the stream's ID divided by 4 (RFC 9297 section 2.1). On failure
+/// `out` is unchanged.
+pub fn encode_h3_datagram_prefix(stream_id: u64, mut out: std.bytes.Bytes) fails { DatagramError } {
+    if !is_request_stream(stream_id) { fail .NotRequestStream(stream_id) }
+    bquic.encode_varint(stream_id / 4, mut out) catch { _ => fail .NotRequestStream(stream_id) }
+}
+
+/// Appends a whole HTTP/3 datagram (RFC 9297 section 2.1). On failure `out` is unchanged.
+pub fn encode_h3_datagram(stream_id: u64, payload: [u8], mut out: std.bytes.Bytes) fails { DatagramError } {
+    encode_h3_datagram_prefix(stream_id, mut out)?
+    out.push_bytes(payload)
+}
+
+/// Reads the start of an HTTP/3 datagram (RFC 9297 section 2.1). The payload is `raw[payload_at..]`, and can be empty.
+pub fn decode_h3_datagram(raw: [u8]) -> Datagram fails { DatagramError } {
+    let .Some(quarter) = bquic.decode_varint(raw) else { fail .Truncated }
+    if quarter.value > bquic.MAX_VARINT / 4 { fail .NotRequestStream(quarter.value) }
+    Datagram { stream_id: quarter.value * 4, payload_at: quarter.len }
+}

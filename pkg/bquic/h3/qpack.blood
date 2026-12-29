@@ -1,0 +1,290 @@
+/// QPACK (RFC 9204) with nothing but the static table.
+///
+/// Adapted from `pkg/http/h3/qpack.blood` in Blood, without its dynamic table: see THIRD-PARTY-NOTICES.md.
+///
+/// We let the peer have no dynamic table, by leaving `Settings.qpack_max_table_capacity` at 0, and use none of its. So
+/// every field section stands on its own, no stream ever waits for another, and a peer can't make us remember
+/// anything. Neither side has to open its QPACK streams then (RFC 9204 section 4.2). If the peer does, what arrives
+/// there goes to `check_encoder_stream` and `DecoderStreamCheck`.
+namespace bquic.h3
+
+/// How many entries the static table has (RFC 9204 appendix A).
+pub const STATIC_TABLE_LEN: u64 = 99
+
+/// What each field counts beyond its name and value (RFC 9114 section 4.2.2).
+pub const FIELD_OVERHEAD: u64 = 32
+
+/// What `decode_field_section` takes before it gives up.
+@derive(Copy, Eq, Show)
+pub struct FieldLimits {
+    /// In bytes, as `field_section_size` counts. Tell the peer with `Settings.max_field_section_size`.
+    pub max_size: u64 = 65_536
+    pub max_headers: u64 = 128
+}
+
+/// An entry of the static table (RFC 9204 appendix A).
+pub fn static_entry(index: u64) -> Option<Header> {
+    if index >= STATIC_TABLE_LEN { return .None }
+    .Some(Header { name: STATIC_NAMES[index].clone(), value: STATIC_VALUES[index].clone() })
+}
+
+/// The size of a field section that `Settings.max_field_section_size` limits (RFC 9114 section 4.2.2). Don't send one
+/// that is over the peer's.
+pub fn field_section_size(headers: Vec<Header>) -> u64 {
+    let size: u64 = 0
+    for h in headers { size += h.name.len() + h.value.len() + FIELD_OVERHEAD }
+    size
+}
+
+/// Where in the static table a field is, or if it isn't there, one with its name.
+@derive(Copy, Eq, Show)
+priv enum StaticMatch {
+    Field { index: u64 }
+    Name { index: u64 }
+    None
+}
+
+priv fn find_static(name: str, value: str) -> StaticMatch {
+    let len = name.len()
+    if len + 1 >= NAME_LEN_START.len() { return .None }
+    let found: StaticMatch = .None
+    for i in NAME_LEN_START[len].to_u64()..NAME_LEN_START[len + 1].to_u64() {
+        let index = BY_NAME_LEN[i].to_u64()
+        if STATIC_NAMES[index] != name { continue }
+        if STATIC_VALUES[index] == value { return .Field(index) }
+        if found is .None { found = .Name(index) }
+    }
+    found
+}
+
+/// Appends a number in the last `prefix` bits of a byte that starts with `first`, and more bytes if it needs them (RFC
+/// 9204 section 4.1.1).
+priv fn encode_int(value: u64, prefix: u64, first: u8, mut out: std.bytes.Bytes) {
+    let most: u64 = (1 << prefix) - 1
+    if value < most {
+        out.push_byte(first | value.to_u8())
+        return
+    }
+    out.push_byte(first | most.to_u8())
+    let rest = value - most
+    while rest >= 0x80 {
+        out.push_byte(0x80 | (rest & 0x7f).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Reads such a number at `at` and moves on. Those over 2^62 - 1 are refused, which is as far as RFC 9204 section 4.1.1
+/// asks for.
+priv fn decode_int(src: [u8], mut at: u64, prefix: u64) -> u64 fails { QpackError } {
+    if at >= src.len() { fail .Malformed }
+    let most: u64 = (1 << prefix) - 1
+    let value = src[at].to_u64() & most
+    at += 1
+    if value < most { return value }
+    let shift: u64 = 0
+    while shift < 63 {
+        if at >= src.len() { fail .Malformed }
+        let b = src[at]
+        at += 1
+        let digit = (b & 0x7f).to_u64()
+        if digit > (bquic.MAX_VARINT - value) >> shift { fail .Malformed }
+        value += digit << shift
+        if b & 0x80 == 0 { return value }
+        shift += 7
+    }
+    fail .Malformed
+}
+
+/// Appends a string, in Huffman code if that is shorter (RFC 9204 section 4.1.2). Its length has `prefix` bits in the
+/// first byte, and the bit before them says whether it is in Huffman code.
+priv fn encode_text(text: str, prefix: u64, first: u8, mut out: std.bytes.Bytes) {
+    let short = huffman_len(text)
+    if short < text.len() {
+        encode_int(short, prefix, first | (1u64 << prefix).to_u8(), mut out)
+        huffman_encode(text, mut out)
+    } else {
+        encode_int(text.len(), prefix, first, mut out)
+        out.push_str(text)
+    }
+}
+
+/// Reads such a string at `at` and moves on. Nothing longer than `max` is made.
+priv fn decode_text(src: [u8], mut at: u64, prefix: u64, max: u64) -> str fails { QpackError } {
+    if at >= src.len() { fail .Malformed }
+    let is_huffman = src[at].to_u64() & (1 << prefix) != 0
+    let len = decode_int(src, mut at, prefix)?
+    if len > src.len() - at { fail .Malformed }
+    let raw = src[at..at + len]
+    at += len
+    if !is_huffman {
+        if len > max { fail .TooLarge }
+        return std.bytes.to_str(raw) catch { _ => fail .NotUtf8 }
+    }
+    let text = std.bytes.Bytes.new()
+    huffman_decode(raw, max, mut text)?
+    std.bytes.Bytes.into_str(move text) catch { _ => fail .NotUtf8 }
+}
+
+/// Appends a field section for a HEADERS frame, which refers to nothing but the static table (RFC 9204 section 4.5).
+/// It doesn't check the fields: see `validate_request` and its like.
+pub fn encode_field_section(headers: Vec<Header>, mut out: std.bytes.Bytes) {
+    // Required Insert Count and Delta Base (section 4.5.1).
+    out.push_bytes(b"\x00\x00")
+    for h in headers {
+        let never: u8 = if h.never_indexed { 1 } else { 0 }
+        match find_static(h.name, h.value) {
+            // Section 4.5.2, unless it has to say that the field is never to be indexed.
+            .Field(index) if !h.never_indexed => encode_int(index, 6, 0xc0, mut out)
+            // Section 4.5.4.
+            .Field(index) | .Name(index) => {
+                encode_int(index, 4, 0x50 | (never << 5), mut out)
+                encode_text(h.value, 7, 0, mut out)
+            }
+            // Section 4.5.6.
+            .None => {
+                encode_text(h.name, 3, 0x20 | (never << 4), mut out)
+                encode_text(h.value, 7, 0, mut out)
+            }
+        }
+    }
+}
+
+/// Takes a field's share from what is left of `FieldLimits.max_size`.
+priv fn take_size(mut left: u64, len: u64) fails { QpackError } {
+    if len > left { fail .TooLarge }
+    left -= len
+}
+
+/// Reads the field section of a HEADERS frame (RFC 9204 section 4.5), of which nothing has been checked but that it can
+/// be decoded. After a `TooLarge`, `TooManyHeaders` or `NotUtf8` the connection can go on, though the rest wasn't
+/// looked at.
+///
+/// Its first two bytes have to be 0. A Required Insert Count over 0 would need a dynamic table. RFC 9204 section 4.5.1.2
+/// would allow a Delta Base over 0 even without one, though it recommends 0. We refuse that too.
+pub fn decode_field_section(src: [u8], limits: FieldLimits) -> Vec<Header> fails { QpackError } {
+    if src.len() < 2 { fail .Malformed }
+    if src[0] != 0 || src[1] != 0 { fail .DynamicTable }
+    let out: Vec<Header> = []
+    let left = limits.max_size
+    let at: u64 = 2
+    while at < src.len() {
+        if out.len() >= limits.max_headers { fail .TooManyHeaders }
+        take_size(mut left, FIELD_OVERHEAD)?
+        let first = src[at]
+        if first & 0x80 != 0 {
+            // Indexed: 1, T, 6 bits of index (section 4.5.2).
+            if first & 0x40 == 0 { fail .DynamicTable }
+            let .Some(entry) = static_entry(decode_int(src, mut at, 6)?) else { fail .Malformed }
+            take_size(mut left, entry.name.len() + entry.value.len())?
+            out.push(move entry)
+        } else if first & 0x40 != 0 {
+            // The name indexed: 0, 1, N, T, 4 bits of index (section 4.5.4).
+            if first & 0x10 == 0 { fail .DynamicTable }
+            let .Some(entry) = static_entry(decode_int(src, mut at, 4)?) else { fail .Malformed }
+            take_size(mut left, entry.name.len())?
+            entry.value = decode_text(src, mut at, 7, left)?
+            take_size(mut left, entry.value.len())?
+            entry.never_indexed = first & 0x20 != 0
+            out.push(move entry)
+        } else if first & 0x20 != 0 {
+            // Both as text: 0, 0, 1, N, H, 3 bits of length (section 4.5.6).
+            let name = decode_text(src, mut at, 3, left)?
+            take_size(mut left, name.len())?
+            let value = decode_text(src, mut at, 7, left)?
+            take_size(mut left, value.len())?
+            out.push(Header { name: move name, value: move value, never_indexed: first & 0x10 != 0 })
+        } else {
+            // Entries after the Base are always dynamic (sections 4.5.3 and 4.5.5).
+            fail .DynamicTable
+        }
+    }
+    out
+}
+
+/// Checks what arrived on the peer's encoder stream (RFC 9204 section 4.3), in pieces of any size. The only thing that
+/// can be done to a table which may hold nothing is to set its capacity to 0, in one byte (section 4.3.1).
+pub fn check_encoder_stream(data: [u8]) fails { QpackError } {
+    for b in data {
+        if b != 0x20 { fail .EncoderStream }
+    }
+}
+
+/// Checks the peer's decoder stream (RFC 9204 section 4.4). A stream can be cancelled at any time (section 4.4.2). To
+/// acknowledge a section or an insertion is wrong, since we never refer to the dynamic table or insert into it
+/// (sections 4.4.1 and 4.4.3).
+@derive(Copy, Eq, Show)
+pub struct DecoderStreamCheck {
+    /// How many more bytes the stream ID of the current instruction may take, or 0 between two instructions.
+    priv id_bytes_left: u8 = 0
+}
+
+/// Takes the next piece, of any size.
+pub fn DecoderStreamCheck.receive(mut c: DecoderStreamCheck, data: [u8]) fails { QpackError } {
+    for b in data {
+        if c.id_bytes_left == 0 {
+            // Stream Cancellation: 0, 1, 6 bits of the ID. If they are all ones, up to 9 bytes follow for its 62 bits.
+            if b & 0xc0 != 0x40 { fail .DecoderStream }
+            if b == 0x7f { c.id_bytes_left = 9 }
+        } else if b & 0x80 == 0 {
+            c.id_bytes_left = 0
+        } else {
+            c.id_bytes_left -= 1
+            if c.id_bytes_left == 0 { fail .DecoderStream }
+        }
+    }
+}
+
+/// The names of the static table (RFC 9204 appendix A).
+priv const STATIC_NAMES: [str; 99] = [
+    ":authority", ":path", "age", "content-disposition", "content-length", "cookie", "date", "etag",
+    "if-modified-since", "if-none-match", "last-modified", "link", "location", "referer", "set-cookie",
+    ":method", ":method", ":method", ":method", ":method", ":method", ":method", ":scheme", ":scheme",
+    ":status", ":status", ":status", ":status", ":status", "accept", "accept", "accept-encoding",
+    "accept-ranges", "access-control-allow-headers", "access-control-allow-headers",
+    "access-control-allow-origin", "cache-control", "cache-control", "cache-control", "cache-control",
+    "cache-control", "cache-control", "content-encoding", "content-encoding", "content-type",
+    "content-type", "content-type", "content-type", "content-type", "content-type", "content-type",
+    "content-type", "content-type", "content-type", "content-type", "range",
+    "strict-transport-security", "strict-transport-security", "strict-transport-security", "vary",
+    "vary", "x-content-type-options", "x-xss-protection", ":status", ":status", ":status", ":status",
+    ":status", ":status", ":status", ":status", ":status", "accept-language",
+    "access-control-allow-credentials", "access-control-allow-credentials",
+    "access-control-allow-headers", "access-control-allow-methods", "access-control-allow-methods",
+    "access-control-allow-methods", "access-control-expose-headers", "access-control-request-headers",
+    "access-control-request-method", "access-control-request-method", "alt-svc", "authorization",
+    "content-security-policy", "early-data", "expect-ct", "forwarded", "if-range", "origin", "purpose",
+    "server", "timing-allow-origin", "upgrade-insecure-requests", "user-agent", "x-forwarded-for",
+    "x-frame-options", "x-frame-options",
+]
+
+/// Its values.
+priv const STATIC_VALUES: [str; 99] = [
+    "", "/", "0", "", "0", "", "", "", "", "", "", "", "", "", "", "CONNECT", "DELETE", "GET", "HEAD",
+    "OPTIONS", "POST", "PUT", "http", "https", "103", "200", "304", "404", "503", "*/*",
+    "application/dns-message", "gzip, deflate, br", "bytes", "cache-control", "content-type", "*",
+    "max-age=0", "max-age=2592000", "max-age=604800", "no-cache", "no-store",
+    "public, max-age=31536000", "br", "gzip", "application/dns-message", "application/javascript",
+    "application/json", "application/x-www-form-urlencoded", "image/gif", "image/jpeg", "image/png",
+    "text/css", "text/html; charset=utf-8", "text/plain", "text/plain;charset=utf-8", "bytes=0-",
+    "max-age=31536000", "max-age=31536000; includesubdomains",
+    "max-age=31536000; includesubdomains; preload", "accept-encoding", "origin", "nosniff",
+    "1; mode=block", "100", "204", "206", "302", "400", "403", "421", "425", "500", "", "FALSE", "TRUE",
+    "*", "get", "get, post, options", "options", "content-length", "content-type", "get", "post",
+    "clear", "", "script-src 'none'; object-src 'none'; base-uri 'none'", "1", "", "", "", "",
+    "prefetch", "", "*", "1", "", "", "deny", "sameorigin",
+]
+
+/// Its indexes by length of name, and then as they are.
+priv const BY_NAME_LEN: [u8; 99] = [
+    2, 6, 7, 11, 59, 60, 1, 55, 5, 29, 30, 90, 92, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 63, 64, 65, 66, 67, 68, 69, 70, 71, 83, 91, 12, 89, 87, 88, 0, 14, 86, 95, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 9, 10, 32, 36, 37, 38, 39, 40, 41, 84, 4, 31, 72, 96, 97, 98, 42, 43,
+    62, 8, 3, 93, 61, 85, 56, 57, 58, 94, 35, 33, 34, 75, 76, 77, 78, 79, 81, 82, 80, 73, 74,
+]
+
+/// For each length of name up to one more than the longest, where in `BY_NAME_LEN` it starts.
+priv const NAME_LEN_START: [u8; 34] = [
+    0, 0, 0, 0, 1, 6, 8, 13, 39, 41, 43, 47, 47, 58, 68, 69, 74, 77, 78, 78, 80, 80, 80, 81, 82, 82, 86,
+    86, 87, 93, 96, 97, 97, 99,
+]

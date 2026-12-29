@@ -20,6 +20,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.26 is pre-alpha and it
 | `bquic` | `Connection`, `Endpoint`, streams, recovery, packets | nothing |
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
 | `bquic.io` | `Client`, `Server` and `Listener` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` for four C functions |
+| `bquic.h3` | HTTP/3's codecs and message rules: frames, SETTINGS, QPACK without a dynamic table, priorities, datagrams. No connection yet | nothing |
 | `bquic.cores` | `serve`: a handler on every CPU core | the same without `Dns` and `TlsRoots`, and `Tasks` |
 
 `bquic` and `bquic.tls` are namespaces of one package. In Blood `priv` hides an item from other namespaces, also of the same package, but not from its own file. So the few functions that one keeps from everybody but the other are passed on by a file with a part in both, such as `keys.blood`.
@@ -515,7 +516,7 @@ It saves most of the server's first flight and some CPU time, but no round trip.
 
 In rough order: HTTP/3, 0-RTT on top of [resumption](#resumption), the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
 
-HTTP/3 is more than an adapter. `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting its state machine and tests.
+HTTP/3 is more than an adapter. The codecs are there, in `bquic.h3`. What is missing is the state machine: `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting that and its tests.
 
 ## Testing
 

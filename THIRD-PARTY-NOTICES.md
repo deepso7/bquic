@@ -8,6 +8,11 @@ from `pkg/tls/handshake.blood` and `client.blood`, `server.blood`, `server_wire.
 `wire.blood` in `pkg/tls/handshake`, in [Blood](https://github.com/anomalyco/blood) at commit
 `5bb951ca797fef0d9739e72dbc77c32522b5405b`.
 
+In `pkg/bquic/h3`, `types.blood`, `frame.blood`, `huffman.blood`, `qpack.blood` and `validate.blood` are adapted from
+the files of the same names in `pkg/http/h3`, and `validate.blood` also from `pkg/http/http.blood`,
+`pkg/http/h1/chunked.blood` and `pkg/http/h2/fields.blood`, in Blood v0.0.26, commit
+`5e39bf1df33b6f948a10ad29dc8060682bf0233d`. Some of their tests are too.
+
 ```
 MIT License
 

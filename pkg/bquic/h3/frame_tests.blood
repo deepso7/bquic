@@ -1,0 +1,258 @@
+namespace bquic.h3
+
+/// The settings that WebTransport uses or used: their IDs take 4 and 8 bytes.
+priv const WEBTRANSPORT_SETTINGS: [u64; 3] = [0x2b60_3742, 0xc671_706a, 0x14e9_cd29]
+
+/// A SETTINGS payload of these IDs and values.
+priv fn settings_payload(pairs: [(u64, u64)]) -> std.bytes.Bytes fails { bquic.VarintTooLarge } {
+    let out = std.bytes.Bytes.new()
+    for (id, value) in pairs {
+        bquic.encode_varint(id, mut out)?
+        bquic.encode_varint(value, mut out)?
+    }
+    out
+}
+
+priv fn settings_error(payload: [u8]) -> Option<SettingsError> { (try decode_settings(payload)).err() }
+
+/// Encodes settings, checks the frame's header, and decodes the payload.
+priv fn pass_settings(s: Settings) -> Settings needs { std.test.Asserts } fails { SettingsError } {
+    let out = std.bytes.Bytes.new()
+    encode_settings(s, mut out)?
+    let at: u64 = 0
+    let header = decode_frame_header(out, mut at)
+    assert header == .Some(FrameHeader { kind: FRAME_SETTINGS, len: out.len() - at })
+    decode_settings(out.view_of()[at..])?
+}
+
+test "a frame's header is read once all of it is there, and overlong numbers count as they are" {
+    for (kind, len, size) in [
+        (FRAME_DATA, 0u64, 2u64), (FRAME_HEADERS, 64, 3), (FRAME_PRIORITY_UPDATE_REQUEST, 16_384, 8), (bquic.MAX_VARINT, bquic.MAX_VARINT, 16),
+    ] {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(0xff)
+        encode_frame_header(kind, len, mut out)?
+        assert out.len() == 1 + size
+        for n in 0..out.len() {
+            let at: u64 = 1
+            assert decode_frame_header(out.view_of()[..n], mut at) is .None && at == 1
+        }
+        let at: u64 = 1
+        assert decode_frame_header(out, mut at) == .Some(FrameHeader { kind, len }) && at == out.len()
+    }
+    let at: u64 = 0
+    assert decode_frame_header(b"\x40\x00\x80\x00\x00\x05hello", mut at) == .Some(FrameHeader { kind: FRAME_DATA, len: 5 }) && at == 6
+    at = std.u64.MAX
+    assert decode_frame_header(b"\x00\x00", mut at) is .None
+}
+
+test "a type or length without an encoding writes nothing" {
+    let out = std.bytes.Bytes.new()
+    let value = bquic.MAX_VARINT + 1
+    assert (try encode_frame_header(value, 0, mut out)) == .Err(bquic.VarintTooLarge { value })
+    assert (try encode_frame_header(0, value, mut out)) == .Err(bquic.VarintTooLarge { value })
+    assert (try encode_id_frame(FRAME_GOAWAY, value, mut out)) == .Err(bquic.VarintTooLarge { value })
+    assert out.is_empty()
+}
+
+test "frames come one after the other, with those to skip in between" {
+    let wire = std.bytes.Bytes.new()
+    encode_frame(FRAME_HEADERS, b"\x00\x00\xd1", mut wire)?
+    encode_frame(0x21 + 0x1f * 1000, b"grease", mut wire)?
+    encode_frame(FRAME_DATA, b"", mut wire)?
+    encode_id_frame(FRAME_GOAWAY, 16_384, mut wire)?
+    let kinds: Vec<u64> = []
+    let at: u64 = 0
+    while decode_frame_header(wire, mut at) is .Some(f) {
+        if !is_unknown_frame(f.kind) { kinds.push(f.kind) }
+        if f.kind == FRAME_GOAWAY { assert decode_id(wire.view_of()[at..at + f.len])? == 16_384 }
+        at += f.len
+    }
+    assert kinds == [FRAME_HEADERS, FRAME_DATA, FRAME_GOAWAY] && at == wire.len()
+}
+
+test "only frames that nobody knows are skipped" {
+    let known: Vec<u64> = [0x00, 0x01, 0x03, 0x04, 0x05, 0x07, 0x0d, 0x41]
+    let reserved: Vec<u64> = [0x02, 0x06, 0x08, 0x09]
+    for kind in 0..0x50 {
+        assert is_reserved_h2_frame(kind) == reserved.contains(kind)
+        assert is_unknown_frame(kind) == (!known.contains(kind) && !reserved.contains(kind))
+    }
+    assert !is_unknown_frame(0xf0700) && !is_unknown_frame(0xf0701) && is_unknown_frame(0xf0702)
+    assert is_grease(0x21) && is_grease(0x40) && is_grease(0x7e) && !is_grease(0x02) && !is_grease(0x22) && !is_grease(0x33)
+    // The largest that has an encoding (RFC 9114 section 7.2.8).
+    assert is_grease(0x3fff_ffff_ffff_fffe) && !is_grease(bquic.MAX_VARINT)
+    for id in WEBTRANSPORT_SETTINGS { assert !is_grease(id) }
+}
+
+test "a frame that holds an ID holds nothing else" {
+    let out = std.bytes.Bytes.new()
+    encode_id_frame(FRAME_MAX_PUSH_ID, 64, mut out)?
+    assert out.view_of().eq(b"\x0d\x02\x40\x40")
+    assert decode_id(b"\x40\x40")? == 64
+    assert (try decode_id(b"")) == .Err(.Malformed)
+    for bad in [b"\x40"[..], b"\x04\x00"[..]] { assert (try decode_id(bad)) == .Err(.Malformed) }
+    assert FrameError.Malformed.code() == 0x106
+}
+
+test "settings that aren't sent have their defaults, and defaults aren't sent" {
+    let out = std.bytes.Bytes.new()
+    encode_settings(Settings {}, mut out)?
+    assert out.view_of().eq(b"\x04\x00")
+    assert decode_settings(b"")? == Settings {}
+}
+
+test "settings go over the wire with those of WebTransport" {
+    let s = Settings {
+        qpack_max_table_capacity: 4096, max_field_section_size: 65_536, qpack_blocked_streams: 16,
+        enable_connect_protocol: true, h3_datagram: true,
+    }
+    for id in WEBTRANSPORT_SETTINGS { s.set_extra(id, 7) }
+    s.set_extra(0x2b60_3742, 1)
+    s.set_extra(0x21, bquic.MAX_VARINT)
+    assert s.extra.len() == 4
+    let got = pass_settings(s)?
+    assert got == s
+    assert got.get_extra(0x2b60_3742) == .Some(1) && got.get_extra(0xc671_706a) == .Some(7)
+    assert got.get_extra(SETTING_H3_DATAGRAM) is .None && got.get_extra(0x22) is .None
+}
+
+test "the peer can't send a setting twice, known or not" {
+    for id in [0x01u64, 0x06, 0x07, 0x08, 0x33, 0x21, 0x2b60_3742] {
+        assert settings_error(settings_payload([(id, 1), (0x40, 0), (id, 1)])?) == .Some(.Duplicate(id))
+    }
+    // Also not if the first time it had the default value.
+    assert settings_error(settings_payload([(0x01, 0), (0x01, 5)])?) == .Some(.Duplicate(0x01))
+}
+
+test "the settings of HTTP/2 are refused, and flags are 0 or 1" {
+    for id in 0x02..=0x05 {
+        let error = settings_error(settings_payload([(id, 0)])?)
+        assert error == .Some(.Forbidden(id))
+        assert SettingsError.Forbidden(id).code() == 0x109
+    }
+    for id in [SETTING_ENABLE_CONNECT_PROTOCOL, SETTING_H3_DATAGRAM] {
+        assert settings_error(settings_payload([(id, 0)])?) is .None
+        assert settings_error(settings_payload([(id, 2)])?) == .Some(.BadValue { id, value: 2 })
+    }
+}
+
+test "a truncated setting is an error of the frame" {
+    let payload = settings_payload([(0x2b60_3742, 0x4000)])?
+    for n in 1..payload.len() { assert settings_error(payload.view_of()[..n]) == .Some(.Malformed) }
+    assert SettingsError.Malformed.code() == 0x106
+}
+
+test "a peer can only make us keep so many settings" {
+    let s = Settings { qpack_max_table_capacity: 1, qpack_blocked_streams: 1, max_field_section_size: 1, enable_connect_protocol: true, h3_datagram: true }
+    for i in 0..MAX_EXTRA_SETTINGS { s.set_extra(0x4000_0000 + i, bquic.MAX_VARINT) }
+    assert pass_settings(s)? == s
+    let payload = settings_payload([(0x40, 0)])?
+    let out = std.bytes.Bytes.new()
+    encode_settings(s, mut out)?
+    let at: u64 = 0
+    let len = decode_frame_header(out, mut at) is .Some(f) && f.len <= MAX_SETTINGS_LEN
+    assert len
+    payload.push_bytes(out.view_of()[at..])
+    assert settings_error(payload) == .Some(.TooMany)
+    assert SettingsError.TooMany.code() == H3_EXCESSIVE_LOAD
+    s.set_extra(0x40, 0)
+    assert (try encode_settings(s, mut out)) == .Err(.TooMany)
+}
+
+test "settings that the peer would refuse aren't sent" {
+    let over = bquic.MAX_VARINT + 1
+    let cases: [(Setting, SettingsError); 5] = [
+        (Setting { id: 0x02, value: 0 }, .Forbidden(0x02)),
+        (Setting { id: 0x08, value: 1 }, .Duplicate(0x08)),
+        (Setting { id: 0x40, value: 1 }, .Duplicate(0x40)),
+        (Setting { id: over, value: 1 }, .BadValue { id: over, value: 1 }),
+        (Setting { id: 0x41, value: over }, .BadValue { id: 0x41, value: over }),
+    ]
+    for (setting, error) in cases {
+        let out = std.bytes.Bytes.new()
+        assert (try encode_settings(Settings { extra: [Setting { id: 0x40, value: 0 }, setting] }, mut out)) == .Err(error)
+        assert out.is_empty()
+    }
+    let out = std.bytes.Bytes.new()
+    assert (try encode_settings(Settings { qpack_blocked_streams: over }, mut out)) == .Err(.BadValue { id: 0x07, value: over })
+}
+
+test "PRIORITY_UPDATE names a request stream" {
+    let update = PriorityUpdate { stream_id: 256, priority: Priority { urgency: 1, incremental: true } }
+    let out = std.bytes.Bytes.new()
+    encode_priority_update(update, mut out)?
+    assert out.view_of().eq(b"\x80\x0f\x07\x00\x08\x41\x00u=1, i")
+    assert decode_priority_update(out.view_of()[5..])? == update
+    // Nothing after the ID means the defaults (RFC 9218 section 7).
+    assert decode_priority_update(b"\x04")? == PriorityUpdate { stream_id: 4, priority: Priority {} }
+
+    assert (try decode_priority_update(b"")) == .Err(.Malformed)
+    assert (try decode_priority_update(b"\x41")) == .Err(.Malformed)
+    assert (try decode_priority_update(b"\x04u=")) == .Err(.BadPriority)
+    out.clear()
+    for id in [1u64, 2, 3] {
+        assert (try decode_priority_update([id.to_u8()])) == .Err(.NotRequestStream(id))
+        assert (try encode_priority_update(PriorityUpdate { stream_id: id, priority: Priority {} }, mut out)) == .Err(.NotRequestStream(id))
+    }
+    assert out.is_empty()
+    assert FrameError.NotRequestStream(1).code() == 0x108 && FrameError.BadPriority.code() == 0x101
+}
+
+test "a datagram starts with a quarter of its stream's ID" {
+    for (stream_id, prefix) in [
+        (0u64, b"\x00"[..]), (252, b"\x3f"[..]), (256, b"\x40\x40"[..]), (0x3fff_ffff_ffff_fffc, b"\xcf\xff\xff\xff\xff\xff\xff\xff"[..]),
+    ] {
+        let out = std.bytes.Bytes.new()
+        encode_h3_datagram_prefix(stream_id, mut out)?
+        assert out.view_of().eq(prefix) && h3_datagram_prefix_len(stream_id)? == prefix.len()
+        // An empty payload is one too.
+        assert decode_h3_datagram(out)? == Datagram { stream_id, payload_at: prefix.len() }
+        out.clear()
+        encode_h3_datagram(stream_id, b"payload", mut out)?
+        let got = decode_h3_datagram(out)?
+        assert got.stream_id == stream_id && out.view_of()[got.payload_at..].eq(b"payload")
+        for n in 0..prefix.len() { assert (try decode_h3_datagram(out.view_of()[..n])) == .Err(.Truncated) }
+    }
+}
+
+test "a datagram for what can't be a request is refused in both directions" {
+    let out = std.bytes.Bytes.new()
+    for id in [1u64, 2, 3, bquic.MAX_VARINT, bquic.MAX_VARINT + 1, std.u64.MAX] {
+        assert (try encode_h3_datagram(id, b"x", mut out)) == .Err(.NotRequestStream(id))
+        assert (try h3_datagram_prefix_len(id)) == .Err(.NotRequestStream(id))
+    }
+    assert out.is_empty()
+    // 2^60, one more than the largest (RFC 9297 section 2.1).
+    assert (try decode_h3_datagram(b"\xd0\x00\x00\x00\x00\x00\x00\x00")) == .Err(.NotRequestStream(1 << 60))
+    assert DatagramError.Truncated.code() == 0x33
+}
+
+test "the codes are those of RFC 9114 section 8.1" {
+    let codes = [
+        H3_NO_ERROR, H3_GENERAL_PROTOCOL_ERROR, H3_INTERNAL_ERROR, H3_STREAM_CREATION_ERROR, H3_CLOSED_CRITICAL_STREAM,
+        H3_FRAME_UNEXPECTED, H3_FRAME_ERROR, H3_EXCESSIVE_LOAD, H3_ID_ERROR, H3_SETTINGS_ERROR, H3_MISSING_SETTINGS,
+        H3_REQUEST_REJECTED, H3_REQUEST_CANCELLED, H3_REQUEST_INCOMPLETE, H3_MESSAGE_ERROR, H3_CONNECT_ERROR, H3_VERSION_FALLBACK,
+    ]
+    for i in 0..codes.len() { assert codes[i] == 0x100 + i }
+}
+
+test "no payload traps, and settings that are accepted survive being sent on" {
+    verify.property(seed: 9114, trials: 3000) { mut t =>
+        // Small bytes make short varints, and so more settings that are whole.
+        let mask: u8 = if t.pick(2) == 0 { 0x3f } else { 0xff }
+        let data = std.bytes.Bytes.new()
+        for _ in 0..t.uint_span(0, 60) { data.push_byte(t.draw<u8>() & mask) }
+        let at = t.uint_span(0, 70)
+        let _ = decode_frame_header(data, mut at)
+        let _ = try decode_id(data)
+        let _ = try decode_priority_update(data)
+        if (try decode_h3_datagram(data)) is .Ok(d) && d.payload_at > data.len() { return false }
+        let .Ok(s) = try decode_settings(data) else { return true }
+        let out = std.bytes.Bytes.new()
+        if (try encode_settings(s, mut out)) is .Err(_) { return false }
+        let from: u64 = 0
+        if decode_frame_header(out, mut from) is .None { return false }
+        (try decode_settings(out.view_of()[from..])) == .Ok(s)
+    }
+}
