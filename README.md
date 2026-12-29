@@ -73,7 +73,7 @@ See [interop/speed/README.md](interop/speed/README.md) for all benchmark cases a
 
 ## Installation
 
-The API may still change between releases, so depend on a tag (latest: `v0.2.1`) in your `package.blood`, then run `blood pkg lock`. Workspaces place `grants` in `workspace.blood`.
+The API may still change between releases, so depend on a tag (latest: `v0.3.0`) in your `package.blood`, then run `blood pkg lock`. Workspaces place `grants` in `workspace.blood`.
 
 ### Client (`bquic.io`)
 
@@ -82,7 +82,7 @@ caps: [.Clock, .Fs, .Net, .Random, .Stdio]
 deps: [
     Dep {
         name: "bquic.io"
-        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.2.1", path: "pkg/bquic/io" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic/io" }
         caps: [.Clock, .Fs, .Net, .Random]
         allow_ffi: true
     }
@@ -106,13 +106,13 @@ caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
 deps: [
     Dep {
         name: "bquic.cores"
-        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.2.1", path: "pkg/bquic/cores" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic/cores" }
         caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
         allow_ffi: true
     }
     Dep {
         name: "bquic.io"
-        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.2.1", path: "pkg/bquic/io" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic/io" }
         caps: [.Clock, .Fs, .Net, .Random]
         allow_ffi: true
     }
@@ -126,7 +126,7 @@ grants: [Grant { via: ["bquic.cores", "bquic"], caps: [.Fs] }]
 The sans-I/O engine requires no network access and no `allow_ffi` (`.Fs` is declared only because `tls` requires it):
 
 ```blood
-deps: [Dep { name: "bquic", source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.2.1", path: "pkg/bquic" }, caps: [.Fs] }]
+deps: [Dep { name: "bquic", source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic" }, caps: [.Fs] }]
 grants: [Grant { via: ["bquic", "tls"], caps: [.Fs] }]
 ```
 
