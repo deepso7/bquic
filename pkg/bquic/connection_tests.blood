@@ -906,7 +906,13 @@ test "with nothing arriving the connection ends by its idle timeout" {
 }
 
 test "the idle timeout is the shorter of the two, but never less than three probe timeouts" {
-    for (theirs, least, most) in [(5000u64, 5000u64, 5100u64), (1, 150, 1000), (0, 30_000, 30_100)] {
+    for (theirs, negotiated, least, most) in [
+        (5000u64, 5000i64, 5000u64, 5100u64),
+        (1, 1, 150, 1000),
+        (0, 30_000, 30_000, 30_100),
+        (60_000, 30_000, 30_000, 30_100),
+        (MAX_VARINT, 30_000, 30_000, 30_100),
+    ] {
         let script = usual_server()
         script.plan.parameters.max_idle_timeout_ms = theirs
         let c = test_client(30_000)?
@@ -915,6 +921,7 @@ test "the idle timeout is the shorter of the two, but never less than three prob
         defer wipe_server(move s)
         let .Some(done) = run_network(mut no_chance(), mut c, mut s, Weather {}, 0) else { fail NotFound {} }
         let .Some(at) = c.deadline() else { fail NotFound {} }
+        assert c.idle_timeout() == std.time.millis(negotiated)
         assert done.confirmed && ms_until(at) >= least && ms_until(at) <= done.ms + most
         c.expire(at)
         assert c.event() == .Some(.Closed(.IdleTimeout)) && c.deadline() is .None

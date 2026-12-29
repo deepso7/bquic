@@ -288,6 +288,20 @@ test "a close waits for the amplification limit too" {
     assert total_len(answer_to(mut n, hello, client_address(0))) == 1200
 }
 
+test "a server reports its own idle timeout until the client finishes the handshake" {
+    let config = test_server_config()?
+    config.idle_timeout = std.time.seconds(11_000)
+    let n = new_net(move config)?
+    defer wipe_net(move n)
+    join(mut n, App {}, Limits {}, 0)?
+    guest_turn(mut no_chance(), mut n, 0)
+    n.ms = 20
+    deliver_due(mut n)
+    assert connection_at(n.server, 0).idle_timeout() == std.time.seconds(11_000)
+    assert run_net(mut no_chance(), mut n, 100) == []
+    assert connection_at(n.server, 0).idle_timeout() == LONG_TIME
+}
+
 test "a server's data can go out before the handshake is complete, and the client's isn't read" {
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)

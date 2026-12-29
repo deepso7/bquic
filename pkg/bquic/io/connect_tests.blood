@@ -163,8 +163,10 @@ test "an address that stays silent past the idle timeout isn't the end" {
         std.sys.DnsTable.set("example.test", ["192.0.2.1", "127.0.0.1"])
         let config = usual_config()?
         config.timeout = std.time.seconds(20)
-        config.idle_timeout = std.time.seconds(1)
-        connect("example.test:4433", move config)?.close()
+        config.idle_timeout = std.time.nanos(1_000_999_999)
+        let c = connect("example.test:4433", move config)?
+        assert c.idle_timeout() == std.time.seconds(1)
+        c.close()
         // With no other address it is the same.
         for addresses in [Vec.filled(1, "127.0.0.1"), ["192.0.2.1", "192.0.2.2"]] {
             std.sys.DnsTable.set("example.test", addresses)

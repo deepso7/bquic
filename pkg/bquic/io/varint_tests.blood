@@ -1,0 +1,10 @@
+namespace bquic.io
+
+test "an application can append a varint and recover from an oversized value" {
+    let out = std.bytes.Bytes.new()
+    bquic.encode_varint(64, mut out)?
+    let value = bquic.MAX_VARINT + 1
+    assert (try bquic.encode_varint(value, mut out)) == .Err(bquic.VarintTooLarge { value })
+    assert out.view_of().eq(b"\x40\x40")
+    assert bquic.decode_varint(out) == .Some(bquic.Varint { value: 64, len: bquic.varint_len(64)? })
+}
