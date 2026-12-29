@@ -1,6 +1,6 @@
 # bquic's design
 
-QUIC v1 in pure Blood: a sans-I/O engine, plus a small UDP driver so ordinary programs never see the engine's loop.
+QUIC v1, HTTP/3 and WebTransport in pure Blood: sans-I/O engines, plus small UDP drivers so ordinary programs never see the engine's loop.
 
 Status: all [milestones](#milestones) are done. Blood 0.0.26 is pre-alpha and its crypto is unaudited, so bquic is experimental too.
 
@@ -11,7 +11,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.26 is pre-alpha and it
 3. **Fast.** Batched packets, no heap allocation per packet once warm, and stream data encrypted straight from its buffer.
 4. **Small.** One way to do each thing. No C code: `bquic.io` calls four functions of the C library, and the rest none.
 
-**Not in v1:** 0-RTT, client certificates, active migration, NEW_TOKEN, HTTP/3, QUIC v2, Windows. See [Later](#later).
+**Not in v1:** 0-RTT, client certificates, active migration, NEW_TOKEN, QUIC v2, Windows. See [Later](#later).
 
 ## Layers
 
@@ -21,6 +21,7 @@ Status: all [milestones](#milestones) are done. Blood 0.0.26 is pre-alpha and it
 | `bquic.tls` | TLS 1.3 handshake over CRYPTO frames | nothing |
 | `bquic.io` | `Client`, `Server` and `Listener` on real UDP | `Net`, `Dns`, `Clock`, `Poll`, `Random`, `TlsRoots`, and `Native` for four C functions |
 | `bquic.h3` | HTTP/3's codecs, message rules, and pull-based sans-I/O `Session` & stream router (with WebTransport handoff hooks) | nothing |
+| `bquic.h3.io` | HTTP/3 over UDP: `Client`, and a `Server` that borrows a `bquic.io.Server` and leaves other ALPNs to the caller | the same as `bquic.io` |
 | `bquic.wt` | WebTransport over HTTP/3: `Transport`, one session at a time on each connection | nothing |
 | `bquic.cores` | `serve`: a handler on every CPU core | the same without `Dns` and `TlsRoots`, and `Tasks` |
 
@@ -524,9 +525,9 @@ It saves most of the server's first flight and some CPU time, but no round trip.
 
 ## Later
 
-In rough order: HTTP/3, 0-RTT on top of [resumption](#resumption), the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
+In rough order: 0-RTT on top of [resumption](#resumption), the official [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner).
 
-HTTP/3 is more than an adapter. The codecs are there, in `bquic.h3`. What is missing is the state machine: `http.h3` uses `quic.Connection` and `quic.StreamId` directly, so it means porting that and its tests.
+HTTP/3 and WebTransport are built, but only tested against themselves, in memory and over loopback UDP. Still to come are interop tests with other stacks and browsers, dynamic QPACK, and RESET_STREAM_AT, which [WebTransport](#webtransport) needs from draft 13 on.
 
 ## Testing
 
