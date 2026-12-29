@@ -82,12 +82,12 @@ priv fn serve(is_perf: bool, address: str, chain: str, key: str, workers: u64)
 }
 
 /// If one worker fails, none goes on.
-priv fn serve_alone(listener: bquic.io.Listener, is_perf: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+priv fn serve_alone(listener: bquic.io.Listener, is_perf: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     errdefer listener.stop(std.time.seconds(0))
     if is_perf { work_for_perf(listener)? } else { work_for_client(listener)? }
 }
 
-priv fn work_for_client(listener: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+priv fn work_for_client(listener: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let server = listener.server()?
     defer server.close()
     let data = block()

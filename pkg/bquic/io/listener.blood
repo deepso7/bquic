@@ -12,7 +12,7 @@
 ///     tasks.drain_with { move t => if t.join() is .Err(e) { complain(e) } }
 /// }
 ///
-/// fn work(l: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+/// fn work(l: bquic.io.Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
 ///     let server = l.server()?
 ///     defer server.close()
 ///     while server.next()? is .Some(e) { .. }

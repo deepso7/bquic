@@ -136,7 +136,7 @@ priv fn write_challenge(mut c: Connection, is_full: bool) fails { Unencodable } 
 /// What nobody can guess who hasn't received it (RFC 9000 section 8.2.1).
 priv fn challenge_data(c: Connection, number: u64) -> [u8; 8] {
     let data: [u8; 8] = [0; 8]
-    tls.hkdf_expand(.Sha256, c.challenge_secret, "path $number", mut data)
+    if !c.challenge_secret.is_empty() { tls.hkdf_expand(.Sha256, c.challenge_secret[0], "path $number", mut data) }
     data
 }
 

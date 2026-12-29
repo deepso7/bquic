@@ -63,8 +63,8 @@ priv fn time_limit(d: std.time.Duration) -> std.time.Instant needs { std.sys.Clo
 /// Fails if the task was told to stop. `Poll.wait` returns early then, but doesn't say why.
 priv fn check_cancelled() fails { Error } { if std.tasks.scope_cancelled() { fail .Cancelled } }
 
-/// Sends, waits until there is something to do or `until`, and does it.
-priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time.Instant>)
+/// Sends, waits until there is something to do or `until`, and reads what arrived. Returns whether any datagrams arrived.
+priv fn begin_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time.Instant>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
     try {
         d.handed_out = 0
@@ -77,15 +77,27 @@ priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time
         if d.engine.wakes_at() is .Some(at) { wake_at = .Some(std.num.min<std.time.Instant>(at, until ?? at)) }
         let woken = wait_for_socket(mut d.socket, time_to_wait(wake_at, is_urgent, instant()))?
         if woken.by_waker { note_wake(mut d) }
-        if woken.readable && read_arrived(mut d.socket)? {
-            d.engine.take_in(mut d.socket.arrived, instant())
-            if !d.members.is_empty_linear() { pass_on_strays(mut d) }
-        }
-        if is_overdue(d) { d.engine.run_timers(instant()) }
-        d.turn_ended = instant()
+        woken.readable && read_arrived(mut d.socket)?
     } catch {
         std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
     }
+}
+
+/// Feeds what `begin_turn` read into the engine, passes on strays, and runs overdue timers.
+priv fn end_turn<E: Engine + ?Discard>(mut d: Driver<E>, has_arrived: bool) needs { std.sys.Clock } {
+    if has_arrived {
+        d.engine.take_in(mut d.socket.arrived, instant())
+        if !d.members.is_empty_linear() { pass_on_strays(mut d) }
+    }
+    if is_overdue(d) { d.engine.run_timers(instant()) }
+    d.turn_ended = instant()
+}
+
+/// Sends, waits until there is something to do or `until`, and does it.
+priv fn take_turn<E: Engine + ?Discard>(mut d: Driver<E>, until: Option<std.time.Instant>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+    let has_arrived = begin_turn(mut d, until)?
+    end_turn(mut d, has_arrived)
 }
 
 /// Finds out who woke us, and takes in what the servers on other cores handed over.

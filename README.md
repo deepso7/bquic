@@ -162,7 +162,7 @@ provide { std.tasks.PoolTasks, bquic.io.Native } {
     bquic.cores.serve(address, move config) { mut server => try work(mut server) }?
 }
 
-fn work(mut server: bquic.io.Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+fn work(mut server: bquic.io.Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let buf = std.bytes.Bytes.new()
     while server.next()? is .Some(e) {
         match e {

@@ -154,7 +154,7 @@ priv fn ask(address: std.sys.SocketAddr) -> Reached
 }
 
 /// Serves one client. Returns the largest size its connection had, seen from the server.
-priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+priv fn serve_and_measure(mut server: Server) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
     let size: u64 = 0
     let buf = std.bytes.Bytes.new()
     while server.next_within(std.time.seconds(20))? is .Some(e) {

@@ -423,7 +423,7 @@ test "a server sends a Retry when it is busy unless told otherwise, and has a ke
     let n = new_net(test_server_config()?)?
     defer wipe_net(move n)
     let keys = n.server.keys
-    assert n.server.retry == .WhenBusy && keys.retries != keys.resets && keys.retries != keys.making
+    assert n.server.retry == .WhenBusy && keys.retries != keys.resets && keys.retries != keys.making[0]
 }
 
 test "a server that takes no more clients says so, and sends no Retry" {

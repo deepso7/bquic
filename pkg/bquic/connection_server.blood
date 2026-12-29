@@ -154,7 +154,8 @@ priv fn server_connection(
     let idle_timeout = std.time.millis(parameters.max_idle_timeout_ms.to_i64())
     let c = new_connection(.Server, Path { address: first.address, validated: is_proven }, server_handshake(move handshake), complete_keys(move keys), secrets.id, first.dcid, limits, idle_timeout, max_datagram, now)
     c.connect_by = .Some(connect_by)
-    tls.hkdf_expand(.Sha256, secrets.seed, "path", mut c.challenge_secret)
+    c.challenge_secret = blank_making()
+    tls.hkdf_expand(.Sha256, secrets.seed, "path", mut c.challenge_secret[0])
     heed_limit(mut c)
     c
 }

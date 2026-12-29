@@ -72,10 +72,20 @@ priv linear struct Slot {
     priv last_arrived: Option<u64> = .None
 }
 
+/// Zeros on the heap, to be filled in there, so that moving an `EndpointPart` or `Endpoint` (including through a
+/// `Channel`) leaves no inline copy of an earlier ratchet state behind.
+priv fn blank_making() -> Vec<[u8; 32]> {
+    let bytes: Vec<[u8; 32]> = Vec.with_capacity(1)
+    bytes.push([0; 32])
+    bytes
+}
+
 /// What an endpoint derives from its seed.
 priv struct EndpointKeys {
-    /// For connection IDs, the seeds of connections and the noise in a Stateless Reset.
-    priv making: [u8; 32] = [0; 32]
+    /// For connection IDs, the seeds of connections and the noise in a Stateless Reset. Kept in a one-element `Vec`
+    /// so that stale copies left behind by moves (including `std.sync.Channel` slots) only hold a pointer to the
+    /// buffer that `ratchet` overwrites in place.
+    priv making: Vec<[u8; 32]>
     /// For Stateless Reset tokens (RFC 9000 section 10.3.2).
     priv resets: [u8; 32] = [0; 32]
     /// For the tokens in Retry packets (RFC 9000 section 8.1.4).
@@ -115,8 +125,6 @@ pub linear struct Endpoint {
     /// How much the windows and send buffers of all connections may still grow.
     priv growth_left: u64
     priv keys: EndpointKeys
-    /// How many things were made with `EndpointKeys.making`.
-    priv made: u64 = 0
     priv is_accepting: bool = true
     /// Which part of a server it is, and how many parts there are: see `Endpoint.split`.
     priv core: u64
@@ -177,8 +185,9 @@ pub linear struct EndpointPart {
     priv places: Places
     /// Its share of `ServerConfig.max_growth`.
     priv growth: u64
-    /// The same for all parts.
-    priv seed: [u8; 32]
+    /// Derived before returning from `Endpoint.split`, so no part ever holds the shared root seed.
+    priv keys: EndpointKeys
+    priv route_key: [u8; 16]
     /// Which part it is, counting from 0, and how many there are.
     priv core: u64 = 0
     priv cores: u64 = 1
@@ -212,13 +221,19 @@ pub fn Endpoint.split(move config: ServerConfig, seed: [u8; 32], cores: u64) -> 
     let parts: Vec<EndpointPart> = Vec.new_linear()
     parts.push_linear(move first)
     for core in 1..cores {
-        let next = another_part(parts[0], core, share)
+        let next = another_part(parts[0], seed, core, share)
         parts.push_linear(move next)
     }
     parts
 }
 
-priv fn another_part(p: EndpointPart, core: u64, growth: u64) -> EndpointPart {
+priv fn another_part(p: EndpointPart, seed: [u8; 32], core: u64, growth: u64) -> EndpointPart {
+    let making = blank_making()
+    // No two parts may make the same connection ID or secret.
+    tls.hkdf_expand(.Sha256, seed, "making $core", mut making[0])
+    let keys = EndpointKeys { making, resets: p.keys.resets, retries: p.keys.retries, cores: p.keys.cores }
+    let route_key: [u8; 16] = [0; 16]
+    tls.hkdf_expand(.Sha256, seed, "routes $core", mut route_key)
     EndpointPart {
         tls: p.tls.duplicate(),
         parameters: p.parameters.clone(),
@@ -232,7 +247,8 @@ priv fn another_part(p: EndpointPart, core: u64, growth: u64) -> EndpointPart {
         retry: p.retry,
         places: share_places(p.places),
         growth,
-        seed: p.seed,
+        keys,
+        route_key,
         core,
         cores: p.cores,
     }
@@ -259,6 +275,14 @@ priv fn first_part(move config: ServerConfig, seed: [u8; 32]) -> EndpointPart fa
     }
     let crowd_key: [u8; 16] = [0; 16]
     tls.hkdf_expand(.Sha256, seed, "crowds", mut crowd_key)
+    let keys = EndpointKeys { making: blank_making() }
+    tls.hkdf_expand(.Sha256, seed, "cores", mut keys.cores)
+    tls.hkdf_expand(.Sha256, seed, "resets", mut keys.resets)
+    tls.hkdf_expand(.Sha256, seed, "retries", mut keys.retries)
+    // No two parts may make the same connection ID or secret.
+    tls.hkdf_expand(.Sha256, seed, "making 0", mut keys.making[0])
+    let route_key: [u8; 16] = [0; 16]
+    tls.hkdf_expand(.Sha256, seed, "routes 0", mut route_key)
     EndpointPart {
         tls: move shared,
         parameters,
@@ -272,22 +296,14 @@ priv fn first_part(move config: ServerConfig, seed: [u8; 32]) -> EndpointPart fa
         retry,
         places: new_places(std.crypto.SipKey.from_bytes(crowd_key)),
         growth: max_growth,
-        seed,
+        keys,
+        route_key,
     }
 }
 
 /// Makes an endpoint without any connections, which stays on this thread.
 pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
-    let keys = EndpointKeys {}
-    tls.hkdf_expand(.Sha256, p.seed, "cores", mut keys.cores)
-    tls.hkdf_expand(.Sha256, p.seed, "resets", mut keys.resets)
-    tls.hkdf_expand(.Sha256, p.seed, "retries", mut keys.retries)
-    // No two parts may make the same connection ID or secret.
-    tls.hkdf_expand(.Sha256, p.seed, "making ${p.core}", mut keys.making)
-    let route_key: [u8; 16] = [0; 16]
-    tls.hkdf_expand(.Sha256, p.seed, "routes ${p.core}", mut route_key)
-    std.mem.volatile_zero(mut p.seed)
-    let EndpointPart { tls: shared, parameters, limits, max_datagram, handshake_timeout, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, places, growth, core, cores, .. } = p
+    let EndpointPart { tls: shared, parameters, limits, max_datagram, handshake_timeout, max_connections, max_handshakes, max_handshakes_per_address, max_connections_per_address, retry, places, growth, keys, route_key, core, cores } = p
     Endpoint {
         tls: move shared,
         parameters,
@@ -315,7 +331,7 @@ pub fn EndpointPart.start(move p: EndpointPart) -> Endpoint {
 
 /// Zeroes the keys of a part that is never started.
 pub fn EndpointPart.release(move p: EndpointPart) {
-    std.mem.volatile_zero(mut p.seed)
+    wipe_endpoint_keys(mut p.keys)
     let EndpointPart { tls: shared, places, .. } = p
     release_places(move places)
     shared.release()
@@ -453,13 +469,29 @@ pub fn Endpoint.expire(mut e: Endpoint, now: std.time.Instant) {
     }
 }
 
+/// Mixes 32 bytes from a cryptographic random source into the key that makes future connection secrets.
+///
+/// Finished connections are already safe against a later read of memory, because each secret replaces the key that
+/// made it. Calling this before accepting clients also keeps later connections safe after an earlier read of memory,
+/// or if a machine snapshot is cloned.
+pub fn Endpoint.reseed(mut e: Endpoint, entropy: [u8; 32]) {
+    let next: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut next)
+    tls.hkdf_extract(.Sha256, e.keys.making[0], entropy, mut next)
+    let _ = std.slice.copy_bytes(mut e.keys.making[0], next)
+}
+
+priv fn wipe_endpoint_keys(mut keys: EndpointKeys) {
+    std.mem.volatile_zero(mut keys.making[0])
+    std.mem.volatile_zero(mut keys.resets)
+    std.mem.volatile_zero(mut keys.retries)
+    std.mem.volatile_zero(mut keys.cores)
+}
+
 /// Zeroes every key and secret, and frees everything. Nothing is sent: close the connections first and
 /// `transmit`, or the clients have to wait for their idle timeout.
 pub fn Endpoint.wipe(move e: Endpoint) {
-    std.mem.volatile_zero(mut e.keys.making)
-    std.mem.volatile_zero(mut e.keys.resets)
-    std.mem.volatile_zero(mut e.keys.retries)
-    std.mem.volatile_zero(mut e.keys.cores)
+    wipe_endpoint_keys(mut e.keys)
     for i in 0..e.slots.len() { if !e.slots[i].connection.is_empty() { leave_slot(e, i) } }
     let Endpoint { tls: shared, slots, places, .. } = e
     release_places(move places)
@@ -571,10 +603,14 @@ priv fn remove_connection(mut e: Endpoint, i: u64) {
     e.free.push(i)
 }
 
-/// Bytes that nobody can guess without the seed, different each time.
-priv fn make_secret(mut e: Endpoint) -> [u8; 32] {
-    e.made += 1
-    let count: [u8; 8] = [0; 8]
-    std.bytes.store_u64_be_slice(mut count, 0, e.made)
-    std.crypto.hmac_sha256(e.keys.making, count)
+/// Replaces `key` with the next key in the chain, and fills `out` with bytes derived from the old one.
+priv fn ratchet(mut key: [u8; 32], mut out: [u8; 32]) {
+    let next: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut next)
+    tls.hkdf_expand(.Sha256, key, "out", mut out)
+    tls.hkdf_expand(.Sha256, key, "next", mut next)
+    let _ = std.slice.copy_bytes(mut key, next)
 }
+
+/// Fills `out` with bytes that nobody can guess without the seed, different each time, and forgets the key that made them.
+priv fn make_secret_into(mut e: Endpoint, mut out: [u8; 32]) { ratchet(mut e.keys.making[0], mut out) }
