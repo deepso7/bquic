@@ -1,0 +1,59 @@
+/// Connecting to a server that is trusted by the hash of its certificate.
+namespace bquic.io
+
+priv fn pinning(hashes: Vec<[u8; 32]>) -> ClientConfig { ClientConfig { alpn: ["echo"], trust: .CertificateHashes(hashes.clone()), timeout: std.time.seconds(5) } }
+
+/// Connects twice, with other hashes the second time. Says which connections were resumed.
+priv fn visit_twice(address: std.sys.SocketAddr, first: Vec<[u8; 32]>, second: Vec<[u8; 32]>) -> Vec<bool>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Native } fails { Error } {
+    let session: Option<bquic.tls.Session> = .None
+    defer drop_session(move session)
+    let resumed: Vec<bool> = []
+    for hashes in [first.clone(), second.clone()] {
+        // The certificate is for other.test.
+        let c = connect_addr(address, "example.test", pinning(hashes), std.mem.replace(mut session, .None))?
+        defer leave(move c)
+        if c.request("hello", 100)?.view_of().eq("hello") { resumed.push(c.peer() is .Some(p) && p.resumed) }
+        drop_session(std.mem.replace(mut session, c.take_session()))
+    }
+    resumed
+}
+
+test "a client trusts a server by its certificate's hash, without the system's roots" {
+    provide { Real } { provide { CertificateClock, LostRoots } {
+        let server = listen(v4(), bquic.ServerConfig { identities: [bquic.tls.pinned_identity()?], alpn: ["echo"] })?
+        defer server.close()
+        let at = server.local_address()
+        let hash = bquic.tls.pinned_hash()?
+        scope {
+            let client = fork { visit_twice(at, [hash], [[7; 32], hash])? }
+            let ended = serve_echo(mut server, 2) ?? []
+            let resumed = client.join().ok()
+            assert ended.len() == 2 && resumed == .Some([false, true])
+        }
+    } }
+}
+
+test "connect says that the hash is wrong, or that there is none" {
+    provide { Simulation } { provide { ClientSide, LostRoots } {
+        begin_simulation()
+        let error = connect_failure("example.test:4433", pinning([[7; 32]]))
+        assert error == .Some(.Tls(.CertificateHashMismatch))
+        assert "${error ?? .Gone}" == "the TLS handshake failed: the server's certificate was refused: it has none of the trusted hashes"
+        // Before anyone is asked for the name, or for roots.
+        std.sys.DnsTable.set_error("example.test", .TemporaryFailure("example.test"))
+        let arrived = Peer.seen().arrived
+        let error = connect_failure("example.test:4433", pinning([]))
+        assert error == .Some(.BadClientConfig(.Tls(.NoCertificateHashes)))
+        assert "${error ?? .Gone}" == "the configuration can't be used: trust.sha256 must have at least one certificate hash"
+        let result: Result<Client, Error> = try connect_addr(std.sys.SocketAddr.localhost(4433), "example.test", pinning([]))
+        match move result {
+            .Ok(unexpected) => {
+                unexpected.close()
+                assert false
+            }
+            .Err(error) => assert error == .BadClientConfig(.Tls(.NoCertificateHashes))
+        }
+        assert Peer.seen().arrived == arrived
+    } }
+}

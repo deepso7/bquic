@@ -10,7 +10,7 @@ namespace bquic.tls
 /// handshake is a full one.
 ///
 /// **What isn't trusted now isn't resumed.** The server's certificates are kept in here, and checked again each time, as if
-/// it had just sent them: for the name, under the current trust policy and at the time of the new connection. A session is also left
+/// it had just sent them: under the current trust policy, for the name if that asks for it, and at the time of the new connection. A session is also left
 /// aside if the name is another one, if its protocol isn't wanted any more, or if the server's last signature is over 7 days
 /// old.
 ///

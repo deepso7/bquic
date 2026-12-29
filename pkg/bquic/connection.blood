@@ -26,7 +26,8 @@ priv const FIRST_ID_LEN: u64 = 16
 
 /// What a client needs to know to connect.
 pub struct ClientConfig {
-    /// The name the certificate must cover, from `tls.ServerName.parse`.
+    /// The name to ask the server for, from `tls.ServerName.parse`. The certificate must cover it, except under
+    /// `bquic.tls.Trust.CertificateHashes`.
     pub server_name: tls.ServerName
     /// How to verify the server's certificate.
     pub trust: bquic.tls.Trust
@@ -48,9 +49,11 @@ pub struct ClientConfig {
 /// up the server's address.
 pub fn ClientConfig.check(c: ClientConfig) fails { BadClientConfig } {
     ClientConfig.check_settings(c.server_name, c.alpn, c.limits, c.idle_timeout)?
+    check_tls_trust(c.trust) catch { fault => fail .Tls(fault) }
 }
 
-/// Checks the client settings before a driver looks up addresses or loads a trust store.
+/// Checks the client settings before a driver looks up addresses or loads a trust store. All but `trust`, which it may not
+/// have yet.
 pub fn ClientConfig.check_settings(name: tls.ServerName, alpn: Vec<str>, limits: Limits, idle_timeout: std.time.Duration) fails { BadClientConfig } {
     let _ = own_parameters(limits, idle_timeout) catch { fault => fail .Limits(fault) }
     check_tls_names(name, alpn) catch { fault => fail .Tls(fault) }
@@ -65,7 +68,7 @@ impl std.Show for ClientConfig {
 /// A `ClientConfig` that no connection can be made with.
 @derive(Copy, Eq)
 pub enum BadClientConfig {
-    /// Something about the server's name or the protocols.
+    /// Something about the server's name, the protocols or whom to trust.
     Tls { fault: bquic.tls.BadClientConfig }
     /// A limit or timeout.
     Limits { fault: BadLimit }

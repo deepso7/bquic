@@ -8,6 +8,12 @@ pub enum HandshakeError {
     Protocol { rule: tls.Rule }
     /// The server's certificate was refused, `depth` certificates above its own.
     Certificate { fault: tls.CertError, depth: u8 }
+    /// The server's certificate has none of the hashes in `Trust.CertificateHashes`.
+    CertificateHashMismatch
+    /// It has one, but is valid for more than the 14 days that `Trust.CertificateHashes` allows in all.
+    CertificateValidTooLong
+    /// It has one, but its key isn't of a kind that `Trust.CertificateHashes` allows, such as RSA.
+    CertificateKeyNotAllowed
     /// The peer's transport parameters were refused (RFC 9000 section 7.4).
     TransportParameters { fault: ParameterError }
     /// CRYPTO bytes at a level the handshake isn't reading, or left over when a level ended
@@ -29,6 +35,9 @@ impl std.Show for HandshakeError {
                 s.push(if depth == 0 { "the server's certificate was refused: " } else { "a certificate $depth above the server's was refused: " })
                 push_certificate_fault(mut s, fault)
             }
+            .CertificateHashMismatch => s.push("the server's certificate was refused: it has none of the trusted hashes")
+            .CertificateValidTooLong => s.push("the server's certificate was refused: it is valid for more than 14 days, too long to trust by its hash")
+            .CertificateKeyNotAllowed => s.push("the server's certificate was refused: its key is neither P-256 nor Ed25519, which trust by its hash requires")
             .TransportParameters(fault) => s.push("$fault")
             .WrongLevel => s.push("data at the wrong encryption level")
             .BadTicket => s.push("a session ticket that QUIC forbids")
@@ -43,6 +52,8 @@ pub fn HandshakeError.alert(e: HandshakeError) -> Option<tls.Alert> {
     match e {
         .Protocol(rule) => .Some(rule.alert())
         .Certificate { fault, .. } => .Some(fault.alert())
+        .CertificateHashMismatch | .CertificateValidTooLong => .Some(.BadCertificate)
+        .CertificateKeyNotAllowed => .Some(.UnsupportedCertificate)
         // As for a wrong Finished, which a binder is like (RFC 8446 section 6.2).
         .BadBinder => .Some(.DecryptError)
         .TransportParameters(_) | .WrongLevel | .BadTicket | .CompatibilityMode => .None

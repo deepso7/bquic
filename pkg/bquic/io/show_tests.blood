@@ -27,6 +27,9 @@ test "an error says why TLS failed" {
     for (error, text) in [
         (bquic.tls.HandshakeError.Certificate { fault: .Expired, depth: 0 }, "the server's certificate was refused: it has expired"),
         (.Certificate { fault: .PathLenExceeded, depth: 2 }, "a certificate 2 above the server's was refused: path len exceeded"),
+        (.CertificateHashMismatch, "the server's certificate was refused: it has none of the trusted hashes"),
+        (.CertificateValidTooLong, "the server's certificate was refused: it is valid for more than 14 days, too long to trust by its hash"),
+        (.CertificateKeyNotAllowed, "the server's certificate was refused: its key is neither P-256 nor Ed25519, which trust by its hash requires"),
         (.Protocol(.NoApplicationProtocol), "no application protocol in common"),
         (.Protocol(.BadKeyShare), "bad key share"),
         (.TransportParameters(.Invalid(0x0a)), "a bad value for the transport parameter ack_delay_exponent"),
