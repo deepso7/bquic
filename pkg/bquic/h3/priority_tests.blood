@@ -17,6 +17,35 @@ test "a priority is read as RFC 9218 section 4 says" {
     }
 }
 
+test "a byte sequence is Base64, with its padding or without" {
+    for good in ["", "YWJj", "YWJ=", "YWJ", "YQ==", "YQ", "YR==", "+/+/", "YWJjYQ=="] {
+        assert Priority.parse("u=1, x=:$good:") == .Some(priority(1, false)) && Priority.parse("u=1;x=:$good:") == .Some(priority(1, false))
+    }
+    for bad in ["A", "A=AA", "===", "==", "=", "A=", "A==", "A===", "AA=", "AA===", "AAA==", "AAAA=", "AAAA====", "AAAAA", "AA==AA==", "A-_A", "AA A"] {
+        assert Priority.parse("u=1, x=:$bad:") is .None && Priority.parse("u=1;x=:$bad:") is .None
+    }
+}
+
+test "dates and display strings are read, though nobody wants one" {
+    for good in [
+        "@0", "@1700000000", "@-1", "@999999999999999", "%\"\"", "%\"a b\\\"", "%\"100%25 %22x%22\"", "%\"f%c3%bc%c3%bc\"", "%\"%f0%9f%98%80\"", "%\"%00\"",
+    ] {
+        assert Priority.parse("u=1;x=$good, i") == .Some(priority(1, true)) && Priority.parse("u=1, x=$good, i") == .Some(priority(1, true))
+        assert Priority.parse("i, u=$good") == .Some(priority(3, true)) && Priority.parse("u=1, x=($good 1)") == .Some(priority(1, false))
+        assert parse_text_list("\"a\";x=$good, \"b\"", 9) == .Some(["a", "b"])
+    }
+    for bad in [
+        "@", "@-", "@1.5", "@1.", "@1234567890123456", "@@1", "@ 1", "@x",
+        // Uppercase, truncated, and not closed.
+        "%", "%a", "%\"", "%\"a", "%\"%2F\"", "%\"%C3%BC\"", "%\"%2\"", "%\"%2", "%\"%", "%\"%\"", "%\"%zz\"", "%\"\t\"", "%\"\u{e9}\"",
+        // Not UTF-8: no start, no end, too long, a surrogate, and past the last character.
+        "%\"%ff\"", "%\"%80\"", "%\"%c3\"", "%\"%c3a\"", "%\"%c0%80\"", "%\"%ed%a0%80\"", "%\"%f4%90%80%80\"",
+    ] {
+        assert Priority.parse("u=1;x=$bad") is .None && Priority.parse("u=1, x=$bad") is .None
+        assert parse_text_list("\"a\";x=$bad", 9) is .None
+    }
+}
+
 test "what isn't a dictionary is no priority" {
     for value in [
         "u=", "u=1,", "u=1 i", ",", "U=1", "u =1", "=1", "u=1;", "u=1;=2", "i=?2", "i=?", "u=-", "u=1.", "u=1.2345", "u=1234567890123.1",
@@ -66,7 +95,7 @@ test "a list of strings is read whole or not at all" {
 
 test "no structured field traps" {
     // Mostly what means something, so that most values get past the start.
-    let alphabet = b"ui=?01,;. \t\"\\()-:*a9\x00\xff"
+    let alphabet = b"ui=?01,;. \t\"\\()-:*a9@%\x00\xff"
     verify.property(seed: 9218, trials: 5000) { mut t =>
         let data = std.bytes.Bytes.new()
         for _ in 0..t.uint_span(0, 24) { data.push_byte(alphabet[t.uint_span(0, alphabet.len() - 1)]) }

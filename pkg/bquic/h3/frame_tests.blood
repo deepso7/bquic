@@ -126,7 +126,7 @@ test "the peer can't send a setting twice, known or not" {
 }
 
 test "the settings of HTTP/2 are refused, and flags are 0 or 1" {
-    for id in 0x02..=0x05 {
+    for id in [0x00u64, 0x02, 0x03, 0x04, 0x05] {
         let error = settings_error(settings_payload([(id, 0)])?)
         assert error == .Some(.Forbidden(id))
         assert SettingsError.Forbidden(id).code() == 0x109
@@ -162,7 +162,8 @@ test "a peer can only make us keep so many settings" {
 
 test "settings that the peer would refuse aren't sent" {
     let over = bquic.MAX_VARINT + 1
-    let cases: [(Setting, SettingsError); 5] = [
+    let cases: [(Setting, SettingsError); 6] = [
+        (Setting { id: 0x00, value: 0 }, .Forbidden(0x00)),
         (Setting { id: 0x02, value: 0 }, .Forbidden(0x02)),
         (Setting { id: 0x08, value: 1 }, .Duplicate(0x08)),
         (Setting { id: 0x40, value: 1 }, .Duplicate(0x40)),

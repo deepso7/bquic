@@ -190,7 +190,7 @@ pub enum SettingsError {
     Malformed
     /// The same ID twice.
     Duplicate { id: u64 }
-    /// An ID of HTTP/2 that has no meaning in HTTP/3 (RFC 9114 section 7.2.4.1).
+    /// An ID that is reserved because of HTTP/2 (RFC 9114 sections 7.2.4.1 and 11.2.2).
     Forbidden { id: u64 }
     /// A value that the setting can't have. When sending also an ID or a value over `bquic.MAX_VARINT`.
     BadValue { id: u64, value: u64 }

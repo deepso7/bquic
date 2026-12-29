@@ -20,8 +20,9 @@ pub const MAX_SETTINGS_LEN: u64 = (MAX_EXTRA_SETTINGS + 5) * 16
 /// 7.2.8).
 pub fn is_reserved_h2_frame(kind: u64) -> bool { kind is 0x02 | 0x06 | 0x08 | 0x09 }
 
-/// Whether an HTTP/2 setting had this ID, which is an error (RFC 9114 section 7.2.4.1).
-pub fn is_reserved_h2_setting(id: u64) -> bool { id >= 0x02 && id <= 0x05 }
+/// Whether this ID is reserved because of HTTP/2, which makes it an error (RFC 9114 sections 7.2.4.1 and 11.2.2). 0x00
+/// was no setting there, but is reserved with the others.
+pub fn is_reserved_h2_setting(id: u64) -> bool { id is 0x00 | 0x02 | 0x03 | 0x04 | 0x05 }
 
 /// Whether this type of frame or stream, or this setting, exists only to see that others ignore it (RFC 9114 sections
 /// 6.2.3, 7.2.4.1 and 7.2.8).

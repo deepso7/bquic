@@ -74,6 +74,17 @@ priv fn encode_int(value: u64, prefix: u64, first: u8, mut out: std.bytes.Bytes)
     out.push_byte(rest.to_u8())
 }
 
+/// Adds the next byte of such a number to `value`, `shift` bits up, and moves `shift` on. False if that makes it more
+/// than 2^62 - 1, or if more is to follow than the 9 bytes that such a number needs.
+priv fn add_digit(mut value: u64, mut shift: u64, b: u8) -> bool {
+    if shift > 56 || (shift == 56 && b & 0x80 != 0) { return false }
+    let digit = (b & 0x7f).to_u64()
+    if digit > (bquic.MAX_VARINT - value) >> shift { return false }
+    value += digit << shift
+    shift += 7
+    true
+}
+
 /// Reads such a number at `at` and moves on. Those over 2^62 - 1 are refused, which is as far as RFC 9204 section 4.1.1
 /// asks for.
 priv fn decode_int(src: [u8], mut at: u64, prefix: u64) -> u64 fails { QpackError } {
@@ -83,15 +94,11 @@ priv fn decode_int(src: [u8], mut at: u64, prefix: u64) -> u64 fails { QpackErro
     at += 1
     if value < most { return value }
     let shift: u64 = 0
-    while shift < 63 {
-        if at >= src.len() { fail .Malformed }
+    while at < src.len() {
         let b = src[at]
         at += 1
-        let digit = (b & 0x7f).to_u64()
-        if digit > (bquic.MAX_VARINT - value) >> shift { fail .Malformed }
-        value += digit << shift
+        if !add_digit(mut value, mut shift, b) { fail .Malformed }
         if b & 0x80 == 0 { return value }
-        shift += 7
     }
     fail .Malformed
 }
@@ -160,14 +167,16 @@ priv fn take_size(mut left: u64, len: u64) fails { QpackError } {
 /// be decoded. After a `TooLarge`, `TooManyHeaders` or `NotUtf8` the connection can go on, though the rest wasn't
 /// looked at.
 ///
-/// Its first two bytes have to be 0. A Required Insert Count over 0 would need a dynamic table. RFC 9204 section 4.5.1.2
-/// would allow a Delta Base over 0 even without one, though it recommends 0. We refuse that too.
+/// A Required Insert Count over 0 would need a dynamic table (RFC 9204 section 4.5.1.1). With one of 0 the Base can be
+/// anything but negative, and means nothing (section 4.5.1.2).
 pub fn decode_field_section(src: [u8], limits: FieldLimits) -> Vec<Header> fails { QpackError } {
-    if src.len() < 2 { fail .Malformed }
-    if src[0] != 0 || src[1] != 0 { fail .DynamicTable }
+    let at: u64 = 0
+    if decode_int(src, mut at, 8)? != 0 { fail .DynamicTable }
+    let negative = at < src.len() && src[at] & 0x80 != 0
+    decode_int(src, mut at, 7)?
+    if negative { fail .Malformed }
     let out: Vec<Header> = []
     let left = limits.max_size
-    let at: u64 = 2
     while at < src.len() {
         if out.len() >= limits.max_headers { fail .TooManyHeaders }
         take_size(mut left, FIELD_OVERHEAD)?
@@ -215,22 +224,22 @@ pub fn check_encoder_stream(data: [u8]) fails { QpackError } {
 /// (sections 4.4.1 and 4.4.3).
 @derive(Copy, Eq, Show)
 pub struct DecoderStreamCheck {
-    /// How many more bytes the stream ID of the current instruction may take, or 0 between two instructions.
-    priv id_bytes_left: u8 = 0
+    /// What has arrived of the stream ID that goes on, which is at least 63, or 0 between two instructions.
+    priv id: u64 = 0
+    /// How far up the ID's next 7 bits go.
+    priv shift: u64 = 0
 }
 
 /// Takes the next piece, of any size.
 pub fn DecoderStreamCheck.receive(mut c: DecoderStreamCheck, data: [u8]) fails { QpackError } {
     for b in data {
-        if c.id_bytes_left == 0 {
-            // Stream Cancellation: 0, 1, 6 bits of the ID. If they are all ones, up to 9 bytes follow for its 62 bits.
+        if c.id == 0 {
+            // Stream Cancellation: 0, 1, 6 bits of the ID. If they are all ones, more bytes follow (section 4.1.1).
             if b & 0xc0 != 0x40 { fail .DecoderStream }
-            if b == 0x7f { c.id_bytes_left = 9 }
-        } else if b & 0x80 == 0 {
-            c.id_bytes_left = 0
+            if b == 0x7f { c.id = 0x3f }
         } else {
-            c.id_bytes_left -= 1
-            if c.id_bytes_left == 0 { fail .DecoderStream }
+            if !add_digit(mut c.id, mut c.shift, b) { fail .DecoderStream }
+            if b & 0x80 == 0 { c = DecoderStreamCheck {} }
         }
     }
 }

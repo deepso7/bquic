@@ -1,16 +1,17 @@
-/// As much of structured fields (RFC 8941) as `priority` and `wt-available-protocols` need.
+/// As much of structured fields (RFC 9651) as `priority` and `wt-available-protocols` need.
 ///
 /// Each function reads at `at` and moves it on. After a failure `at` can be anywhere, since then the whole field is
-/// ignored (RFC 8941 section 4.2).
+/// ignored (RFC 9651 section 4.2).
 namespace bquic.h3
 
-/// An item without its parameters (RFC 8941 section 3.3).
+/// An item without its parameters (RFC 9651 section 3.3).
 @derive(Eq, Show)
 priv enum BareItem {
     Integer { value: i64 }
     Boolean { value: bool }
     Text { value: str }
-    /// A decimal, a token, a byte sequence or an inner list. Nobody here wants one, but it may stand there.
+    /// A decimal, a token, a byte sequence, a date, a display string or an inner list. Nobody here wants one, but it may
+    /// stand there.
     Other
 }
 
@@ -25,7 +26,7 @@ priv fn skip_spaces(src: [u8], mut at: u64) {
     while byte_at(src, at) == ' ' { at += 1 }
 }
 
-/// Goes on to the next member of a list or dictionary, or to the end (RFC 8941 sections 4.2.1 and 4.2.2). False if
+/// Goes on to the next member of a list or dictionary, or to the end (RFC 9651 sections 4.2.1 and 4.2.2). False if
 /// something else follows, or nothing after a comma.
 priv fn next_member(src: [u8], mut at: u64) -> bool {
     while byte_at(src, at) is ' ' | '\t' { at += 1 }
@@ -36,7 +37,7 @@ priv fn next_member(src: [u8], mut at: u64) -> bool {
     at < src.len()
 }
 
-/// A key (RFC 8941 section 4.2.3.3).
+/// A key (RFC 9651 section 4.2.3.3).
 priv fn parse_key(src: [u8], mut at: u64) -> Option<[u8]> {
     let start = at
     if !is_lower(byte_at(src, at)) && byte_at(src, at) != '*' { return .None }
@@ -44,7 +45,7 @@ priv fn parse_key(src: [u8], mut at: u64) -> Option<[u8]> {
     .Some(src[start..at])
 }
 
-/// The parameters of an item, which nobody here wants (RFC 8941 section 4.2.3.2).
+/// The parameters of an item, which nobody here wants (RFC 9651 section 4.2.3.2).
 priv fn parse_parameters(src: [u8], mut at: u64) -> bool {
     while byte_at(src, at) == ';' {
         at += 1
@@ -58,7 +59,7 @@ priv fn parse_parameters(src: [u8], mut at: u64) -> bool {
     true
 }
 
-/// An item or an inner list, with its parameters (RFC 8941 section 4.2.1.1).
+/// An item or an inner list, with its parameters (RFC 9651 section 4.2.1.1).
 priv fn parse_member(src: [u8], mut at: u64) -> Option<BareItem> {
     let item: BareItem = if byte_at(src, at) == '(' {
         at += 1
@@ -71,7 +72,7 @@ priv fn parse_member(src: [u8], mut at: u64) -> Option<BareItem> {
     .Some(move item)
 }
 
-/// The rest of an inner list, after its parenthesis (RFC 8941 section 4.2.1.2).
+/// The rest of an inner list, after its parenthesis (RFC 9651 section 4.2.1.2).
 priv fn parse_inner_list(src: [u8], mut at: u64) -> bool {
     loop {
         skip_spaces(src, mut at)
@@ -84,7 +85,7 @@ priv fn parse_inner_list(src: [u8], mut at: u64) -> bool {
     }
 }
 
-/// An item (RFC 8941 section 4.2.3.1).
+/// An item (RFC 9651 section 4.2.3.1).
 priv fn parse_bare_item(src: [u8], mut at: u64) -> Option<BareItem> {
     let first = byte_at(src, at)
     if first == '"' { return parse_text(src, mut at) }
@@ -95,13 +96,13 @@ priv fn parse_bare_item(src: [u8], mut at: u64) -> Option<BareItem> {
         at += 2
         return .Some(.Boolean(value == '1'))
     }
-    if first == ':' {
+    if first == ':' { return parse_byte_sequence(src, mut at) }
+    if first == '@' {
+        // A date is an integer (section 4.2.9).
         at += 1
-        while is_alpha(byte_at(src, at)) || is_digit(byte_at(src, at)) || byte_at(src, at) is '+' | '/' | '=' { at += 1 }
-        if byte_at(src, at) != ':' { return .None }
-        at += 1
-        return .Some(.Other)
+        return if parse_number(src, mut at)? is .Integer(_) { .Some(.Other) } else { .None }
     }
+    if first == '%' { return parse_display_string(src, mut at) }
     if is_alpha(first) || first == '*' {
         while is_tchar(byte_at(src, at)) || byte_at(src, at) is ':' | '/' { at += 1 }
         return .Some(.Other)
@@ -109,7 +110,7 @@ priv fn parse_bare_item(src: [u8], mut at: u64) -> Option<BareItem> {
     .None
 }
 
-/// An integer of up to 15 digits, or a decimal (RFC 8941 section 4.2.4).
+/// An integer of up to 15 digits, or a decimal (RFC 9651 section 4.2.4).
 priv fn parse_number(src: [u8], mut at: u64) -> Option<BareItem> {
     let negative = byte_at(src, at) == '-'
     if negative { at += 1 }
@@ -130,7 +131,7 @@ priv fn parse_number(src: [u8], mut at: u64) -> Option<BareItem> {
     .Some(.Other)
 }
 
-/// A string in quotes (RFC 8941 section 4.2.5).
+/// A string in quotes (RFC 9651 section 4.2.5).
 priv fn parse_text(src: [u8], mut at: u64) -> Option<BareItem> {
     let out = std.bytes.Bytes.new()
     at += 1
@@ -152,7 +153,52 @@ priv fn parse_text(src: [u8], mut at: u64) -> Option<BareItem> {
     .Some(.Text(move value))
 }
 
-/// The strings of a list, at most the first `max` (RFC 8941 section 4.2.1). `.None` if it isn't a list, or anything in
+/// Bytes in Base64 between colons (RFC 9651 section 4.2.7). The padding may be missing, and what its spare bits are
+/// doesn't matter, but if there is any it has to be complete.
+priv fn parse_byte_sequence(src: [u8], mut at: u64) -> Option<BareItem> {
+    at += 1
+    let start = at
+    while is_alpha(byte_at(src, at)) || is_digit(byte_at(src, at)) || byte_at(src, at) is '+' | '/' { at += 1 }
+    let digits = at - start
+    while byte_at(src, at) == '=' { at += 1 }
+    let padding = at - start - digits
+    if byte_at(src, at) != ':' || digits % 4 == 1 { return .None }
+    if padding != 0 && (padding > 2 || (digits + padding) % 4 != 0) { return .None }
+    at += 1
+    .Some(.Other)
+}
+
+/// The value of a hexadecimal digit, of which only the lowercase ones count here (RFC 9651 section 4.2.10).
+priv fn lower_hex_value(b: u8) -> Option<u8> {
+    if is_digit(b) { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else { .None }
+}
+
+/// A string of any characters, with `%` and two digits for the bytes of those that aren't ASCII (RFC 9651 section
+/// 4.2.10).
+priv fn parse_display_string(src: [u8], mut at: u64) -> Option<BareItem> {
+    if byte_at(src, at + 1) != '"' { return .None }
+    at += 2
+    let out = std.bytes.Bytes.new()
+    loop {
+        let b = byte_at(src, at)
+        if b < 0x20 || b > 0x7e { return .None }
+        at += 1
+        if b == '"' { break }
+        if b == '%' {
+            let high = lower_hex_value(byte_at(src, at))?
+            let low = lower_hex_value(byte_at(src, at + 1))?
+            at += 2
+            out.push_byte((high << 4) | low)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if (try out.to_str()).is_err() { return .None }
+    .Some(.Other)
+}
+
+/// The strings of a list, at most the first `max` (RFC 9651 section 4.2.1). `.None` if it isn't a list, or anything in
 /// it isn't a string.
 priv fn parse_text_list(src: [u8], max: u64) -> Option<Vec<str>> {
     let out: Vec<str> = []

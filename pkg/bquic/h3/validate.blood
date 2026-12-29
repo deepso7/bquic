@@ -43,6 +43,13 @@ priv const TCHARS: [u64; 2] = [0x03ff_6cfa_0000_0000, 0x57ff_ffff_c7ff_fffe]
 /// several `host` fields could be joined by one.
 priv const HOST_BYTES: [u64; 2] = [0x2bff_6fd2_0000_0000, 0x47ff_fffe_87ff_fffe]
 
+/// What may stand before an `@` (RFC 3986 section 3.2.1): the same and the colon.
+priv const USER_BYTES: [u64; 2] = [0x2fff_6fd2_0000_0000, 0x47ff_fffe_87ff_fffe]
+
+/// The bytes of a path and a query other than `%` (RFC 3986 sections 3.3 and 3.4). The first `?` ends the path, and
+/// those after it belong to the query, so it can stand anywhere.
+priv const PATH_BYTES: [u64; 2] = [0xafff_ffd2_0000_0000, 0x47ff_fffe_87ff_ffff]
+
 priv fn is_in(b: u8, set: [u64; 2]) -> bool { b < 128 && (set[(b >> 6).to_u64()] >> (b & 63).to_u64()) & 1 == 1 }
 
 priv fn is_tchar(b: u8) -> bool { is_in(b, TCHARS) }
@@ -74,14 +81,6 @@ pub fn is_valid_value(value: [u8]) -> bool {
     true
 }
 
-/// ASCII without spaces or control characters.
-priv fn is_visible(s: [u8]) -> bool {
-    for b in s {
-        if b <= 0x20 || b >= 0x7f { return false }
-    }
-    true
-}
-
 /// RFC 3986 section 3.1.
 priv fn is_valid_scheme(s: [u8]) -> bool {
     for b in s {
@@ -95,9 +94,8 @@ priv fn is_http(scheme: str) -> bool {
     std.text.eq_ignore_ascii_case(scheme, "https") || std.text.eq_ignore_ascii_case(scheme, "http")
 }
 
-/// A host's name, which can hold bytes as `%` and two digits (RFC 3986 section 3.2.2). With `colons` also what may
-/// stand before an `@` (section 3.2.1).
-priv fn is_reg_name(s: [u8], colons: bool) -> bool {
+/// Whether a part of a URI has only bytes from `set`, and others as `%` and two digits (RFC 3986 section 2.1).
+priv fn is_uri_part(s: [u8], set: [u64; 2]) -> bool {
     let at: u64 = 0
     while at < s.len() {
         if s[at] == '%' {
@@ -106,7 +104,7 @@ priv fn is_reg_name(s: [u8], colons: bool) -> bool {
             }
             at += 3
         } else {
-            if !is_in(s[at], HOST_BYTES) && !(colons && s[at] == ':') { return false }
+            if !is_in(s[at], set) { return false }
             at += 1
         }
     }
@@ -124,7 +122,8 @@ priv fn is_valid_port(s: [u8]) -> bool {
     port > 0
 }
 
-/// A host, and after a colon its port, which only has to be there if `needs_port` (RFC 9110 section 7.2).
+/// A host, and after a colon its port. Unless `needs_port`, the port can be empty or missing with its colon, and is then
+/// the scheme's own (RFC 3986 section 3.2.3, RFC 9110 section 4.2.3).
 priv fn is_valid_host(s: [u8], needs_port: bool) -> bool {
     let end: u64 = 0
     if !s.is_empty() && s[0] == '[' {
@@ -133,22 +132,23 @@ priv fn is_valid_host(s: [u8], needs_port: bool) -> bool {
         end = close + 1
     } else {
         end = std.bytes.find_byte(s, 0, s.len(), ':')
-        if end == 0 || !is_reg_name(s[..end], false) { return false }
+        if end == 0 || !is_uri_part(s[..end], HOST_BYTES) { return false }
     }
     if end == s.len() { return !needs_port }
-    s[end] == ':' && is_valid_port(s[end + 1..])
+    if s[end] != ':' { return false }
+    if end + 1 == s.len() { !needs_port } else { is_valid_port(s[end + 1..]) }
 }
 
 /// The authority of a scheme that we don't know, which can start with a user's name and `@` (RFC 3986 section 3.2).
 priv fn is_valid_authority(s: [u8]) -> bool {
     let at = std.bytes.find_byte(s, 0, s.len(), '@')
     if at >= s.len() { return is_valid_host(s, false) }
-    is_reg_name(s[..at], true) && is_valid_host(s[at + 1..], false)
+    is_uri_part(s[..at], USER_BYTES) && is_valid_host(s[at + 1..], false)
 }
 
-/// RFC 9114 section 4.3.1. `*` is for a whole server, and only OPTIONS can ask about one (RFC 9110 section 7.1).
+/// A path and maybe a query, without a fragment (RFC 9114 section 4.3.1). `*` is for a whole server, and only OPTIONS can ask about one (RFC 9110 section 7.1).
 priv fn is_valid_path(path: str, http: bool, method: str) -> bool {
-    if !is_visible(path) { return false }
+    if !is_uri_part(path, PATH_BYTES) { return false }
     if !http { return true }
     path.starts_with("/") || (path == "*" && method == "OPTIONS")
 }
