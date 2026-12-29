@@ -62,9 +62,11 @@ pub fn Client.request(mut x: Client, method: str, path: str, extra: Vec<bquic.h3
         // A Writable can flush the last DATA bytes and FIN without emitting
         // another HTTP/3 event. Recheck the stream after every transport turn.
         let .Some(ev) = x.session.event() else {
-            // The peer may never grant more upload credit after a final response
-            // (RFC 9114 section 4.1). Only drain DATA and FIN for a fully queued body.
-            if done && sending { x.cancel(s, bquic.h3.H3_NO_ERROR)? }
+            // A rejecting peer may never grant more upload credit. After a 2xx,
+            // keep sending until FIN or STOP_SENDING (RFC 9114 section 4.1).
+            if done && sending && reply is .Some(response) && response.0.status >= 300 {
+                x.cancel(s, bquic.h3.H3_NO_ERROR)?
+            }
             if done && x.session.request_stream(s.id()) is .None {
                 let (head, headers) = reply ?? fail bquic.h3.SessionError.InvalidState
                 return Response { head, headers, body: data, trailers }

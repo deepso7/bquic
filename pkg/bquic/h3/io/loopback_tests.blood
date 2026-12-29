@@ -455,6 +455,7 @@ priv fn early_reply(buffer: u64, payload: u64, upload: Upload, credit: u64)
     let v = Server.new(.{})?
     let buf = std.bytes.Bytes.new()
     let requests: u64 = 0
+    let upload_fin = false
     scope {
         let t = fork { sequential(at, buffer, payload, if upload is .Read { 200 } else { 413 }) ?? false }
         defer { assert t.join_ok() }
@@ -469,7 +470,10 @@ priv fn early_reply(buffer: u64, payload: u64, upload: Upload, credit: u64)
                             v.send_response(mut q, stream, [bquic.h3.Header.new(":status", "413")], true)?
                         } else { v.send_response(mut q, stream, ok(), true)? }
                     }
-                    .BodyReadable(s) if upload is .Read => { let _ = v.read_body(mut q, s, mut buf, 1024)? }
+                    .BodyReadable(s) if upload is .Read => {
+                        let r = v.read_body(mut q, s, mut buf, 1024)?
+                        if r.fin { upload_fin = true }
+                    }
                     _ => {}
                 }
             }
@@ -477,7 +481,10 @@ priv fn early_reply(buffer: u64, payload: u64, upload: Upload, credit: u64)
         }
     }
     assert requests == 2
-    if upload is .Read { assert buf.view_of().eq(Vec.filled(payload, 42u8)) }
+    if upload is .Read {
+        assert buf.view_of().eq(Vec.filled(payload, 42u8))
+        assert payload == 0 || upload_fin
+    }
 }
 
 test "a stopped large upload returns the complete 413 and allows reuse" {
@@ -495,4 +502,8 @@ test "one-shot requests wait for renewed bidirectional credit after response FIN
 test "an early final response waits for DATA and FIN behind a two-byte send buffer" {
     // One payload byte is accepted in a single write, but its DATA frame needs three bytes.
     provide { Real } { provide { CertificateClock } { early_reply(2, 1, .Read, 2)? } }
+}
+
+test "an early 200 keeps the POST flowing across writable turns through FIN and allows reuse" {
+    provide { Real } { provide { CertificateClock } { early_reply(1024, 65_536, .Read, 1)? } }
 }
