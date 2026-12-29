@@ -155,7 +155,7 @@ priv fn run(address: str, root: str, task: str, count: u64)
     let pem = std.sys.Fs.read(root)?
     let c = bquic.io.connect_addr(std.sys.SocketAddr.parse(address)?, "localhost", .{
         alpn: ["speed"],
-        roots: .Some(tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot),
+        trust: .Roots(tls.TrustStore.from_pem(pem) ?? fail Failed.BadRoot),
     })?
     defer c.close()
     let data = block()

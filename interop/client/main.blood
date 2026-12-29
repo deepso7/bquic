@@ -102,7 +102,7 @@ priv fn visit(address: std.sys.SocketAddr, roots: tls.TrustStore, mode: str, byt
     let is_back = session is .Some(_)
     let c = bquic.io.connect_addr(address, "localhost", .{
         alpn: ["echo"],
-        roots: .Some(roots.clone()),
+        trust: .Roots(roots.clone()),
         timeout: std.time.nanos(LIMIT_NS),
         limits: .{ message_buffer: 100_000 },
     }, move session)?

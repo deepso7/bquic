@@ -342,8 +342,9 @@ test "a ticket goes with a certificate, a name and a protocol" {
     defer end_session(move session)
     assert meet(first, usual_config()?, Visit {}, mut session)? == .Full
     end_session(std.mem.replace(mut session, first_session(config)?))
-    let trusts_both = usual_config()?
-    trusts_both.roots.insert_der(server_chain(.Ed25519)?) catch { _ => fail SetupFailed {} }
+    let roots = trusting(root_certificate("root")?)?
+    roots.insert_der(server_chain(.Ed25519)?) catch { _ => fail SetupFailed {} }
+    let trusts_both = ClientConfig { trust: .Roots(move roots), ..usual_config()? }
     assert meet(elsewhere, move trusts_both, Visit { seed: 2 }, mut session)? == .Full
 
     // Every certificate here is for one name, so look at what the server binds to instead.
@@ -489,8 +490,8 @@ test "a client offers a session only where it would trust the server again" {
     // Another name, protocol or root.
     assert !is_offered(ClientConfig { server_name: .Dns("other.test"), ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
     assert !is_offered(ClientConfig { alpn: ["first"], ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
-    assert !is_offered(ClientConfig { roots: trusting(root_certificate("another")?)?, ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
-    assert !is_offered(ClientConfig { roots: tls.TrustStore.new(), ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
+    assert !is_offered(ClientConfig { trust: .Roots(trusting(root_certificate("another")?)?), ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
+    assert !is_offered(ClientConfig { trust: .Roots(tls.TrustStore.new()), ..usual_config()? }, NOW, NOW_AT, first_session(config)?)?
     // The certificate has expired, though the ticket hasn't, or the clock was put back.
     assert !is_offered(usual_config()?, std.time.Timestamp { ns: NOW.ns + YEAR_NS / 2 + 1_000_000_000 }, NOW_AT, first_session(config)?)?
     assert !is_offered(usual_config()?, std.time.Timestamp { ns: NOW.ns - 1 }, NOW_AT, first_session(config)?)?

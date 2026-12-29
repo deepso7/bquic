@@ -28,8 +28,8 @@ priv const FIRST_ID_LEN: u64 = 16
 pub struct ClientConfig {
     /// The name the certificate must cover, from `tls.ServerName.parse`.
     pub server_name: tls.ServerName
-    /// The anchors the certificate chain must end at.
-    pub roots: tls.TrustStore
+    /// How to verify the server's certificate.
+    pub trust: bquic.tls.Trust
     /// Application protocols, most preferred first. There must be at least one.
     pub alpn: Vec<str>
     /// How long nothing may arrive before the connection ends, at least 1 ms. The server can shorten
@@ -47,13 +47,18 @@ pub struct ClientConfig {
 /// Fails if `Connection.client` would refuse this. For a driver that has to do something else first, such as to look
 /// up the server's address.
 pub fn ClientConfig.check(c: ClientConfig) fails { BadClientConfig } {
-    let _ = own_parameters(c.limits, c.idle_timeout) catch { fault => fail .Limits(fault) }
-    check_tls_names(c.server_name, c.alpn) catch { fault => fail .Tls(fault) }
+    ClientConfig.check_settings(c.server_name, c.alpn, c.limits, c.idle_timeout)?
+}
+
+/// Checks the client settings before a driver looks up addresses or loads a trust store.
+pub fn ClientConfig.check_settings(name: tls.ServerName, alpn: Vec<str>, limits: Limits, idle_timeout: std.time.Duration) fails { BadClientConfig } {
+    let _ = own_parameters(limits, idle_timeout) catch { fault => fail .Limits(fault) }
+    check_tls_names(name, alpn) catch { fault => fail .Tls(fault) }
 }
 
 impl std.Show for ClientConfig {
     fn show(x: Self, mut s: str) {
-        s.push("ClientConfig { server_name: ${x.server_name}, alpn: ${x.alpn}, idle_timeout: ${x.idle_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, .. }")
+        s.push("ClientConfig { server_name: ${x.server_name}, alpn: ${x.alpn}, trust: ${x.trust}, idle_timeout: ${x.idle_timeout}, limits: ${x.limits}, max_datagram: ${x.max_datagram}, .. }")
     }
 }
 
@@ -272,7 +277,7 @@ pub fn Connection.client(
     wall: std.time.Timestamp,
     move session: Option<bquic.tls.Session> = .None,
 ) -> Connection fails { BadClientConfig } {
-    let ClientConfig { server_name, roots, alpn, idle_timeout, limits, max_datagram } = config
+    let ClientConfig { server_name, trust, alpn, idle_timeout, limits, max_datagram } = config
     let parameters = own_parameters(limits, idle_timeout) catch { fault => {
         drop_session(move session)
         fail .Limits(fault)
@@ -284,7 +289,7 @@ pub fn Connection.client(
     tls.hkdf_expand(.Sha256, seed, "tls", mut tls_seed)
     let handshake = bquic.tls.ClientHandshake.new(bquic.tls.ClientConfig {
         server_name,
-        roots,
+        trust,
         alpn,
         transport_parameters: bquic.tls.TransportParameters { initial_source_connection_id: local_id, ..parameters },
     }, tls_seed, wall, now, move session) catch { fault => fail .Tls(fault) }

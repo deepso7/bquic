@@ -95,7 +95,7 @@ grants: [
 
 - **Capabilities:** `.Net` (sockets & DNS), `.Clock` (timers & certificate validity), `.Random` (keys), `.Fs` (system root certificates), plus whatever your package uses itself (`.Stdio` above).
 - **`allow_ffi: true`:** Required for the four libc functions behind `bquic.io.Native` (see [Socket tuning](#socket-tuning)).
-- **Direct `tls` types:** If you use `tls.TrustStore` (for `ClientConfig.roots`) or `tls.ServerIdentity` (such as for a single-core `bquic.io` server), add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and remove the `Grant` for `tls`.
+- **Direct `tls` types:** If you use `tls.TrustStore` (for `ClientConfig.trust`) or `tls.ServerIdentity` (such as for a single-core `bquic.io` server), add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and remove the `Grant` for `tls`.
 
 ### Multi-core server (`bquic.cores` + `bquic.io`)
 
@@ -212,7 +212,9 @@ They are off by default; both sides set `limits.message_buffer` in bytes. A mess
 
 ### Try the examples
 
-Generate a self-signed certificate for `localhost`:
+In v0.3, `bquic.io.ClientConfig.trust` defaults to `.System`. To use only the certificates in a PEM file, set `trust: .Roots(tls.TrustStore.from_pem(pem)?)`. The sans-I/O configs (`bquic.ClientConfig` and `bquic.tls.ClientConfig`) require an explicit `bquic.tls.Trust`.
+
+For local testing, pin a single self-signed leaf by putting only that certificate in the PEM file. The client still checks the server name and validity dates. Use `CA:FALSE` because a leaf with `CA:TRUE` fails with `CaAsLeaf`. This OpenSSL command generates a certificate for `localhost`.
 
 ```sh
 openssl req -x509 -sha256 -nodes -days 30 -keyout key.pem -out cert.pem \

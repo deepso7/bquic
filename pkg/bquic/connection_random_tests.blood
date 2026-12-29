@@ -372,7 +372,7 @@ priv fn draw_client(mut t: std.Tape, idle_ms: i64, limits: Limits) -> Connection
     let name = tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {}
     let alpn: Vec<str> = ["echo"]
     for n in 0..t.pick(3) * 10 { alpn.push("filler protocol number ${n + 10} that is long enough to take room in a hello, so that it does not fit") }
-    let config = ClientConfig { server_name: name, roots: bquic.tls.trusted_roots()?, alpn, idle_timeout: std.time.millis(idle_ms), limits }
+    let config = ClientConfig { server_name: name, trust: .Roots(bquic.tls.trusted_roots()?), alpn, idle_timeout: std.time.millis(idle_ms), limits }
     Connection.client(config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())?
 }
 

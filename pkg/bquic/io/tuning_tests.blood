@@ -132,7 +132,7 @@ priv fn connect_at(address: std.sys.SocketAddr) -> Client
     let name = tls.ServerName.parse("example.test") ?? fail .Cancelled
     let session: Option<bquic.tls.Session> = .None
     defer drop_session(move session)
-    connect_any([address], new_plan(name, client_config()?)?, mut session, time_limit(std.time.seconds(20)))?
+    provide { LostRoots } { connect_any([address], new_plan(name, client_config()?)?, mut session, time_limit(std.time.seconds(20)))? }
 }
 
 /// What a client had in the end.

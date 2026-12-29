@@ -14,19 +14,34 @@
 /// `pkg/tls/handshake/wire.blood` in Blood. See THIRD-PARTY-NOTICES.md.
 namespace bquic.tls
 
+/// How to verify the server's certificate (RFC 8446 section 4.4.2).
+pub enum Trust {
+    /// Trust only this store. To pin a self-signed leaf, pass its PEM alone to `tls.TrustStore.from_pem`.
+    /// Generate it with `-addext basicConstraints=critical,CA:FALSE`. A CA leaf fails with `CaAsLeaf`.
+    Roots { store: tls.TrustStore }
+}
+
+impl std.Show for Trust {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Roots(_) => s.push("Trust.Roots { .. }")
+        }
+    }
+}
+
 /// What a client asks of one connection. The server's certificate is always checked.
 pub struct ClientConfig {
     /// The name the certificate must cover, from `tls.ServerName.parse`.
     pub server_name: tls.ServerName
-    /// The anchors the certificate chain must end at.
-    pub roots: tls.TrustStore
+    /// How to verify the server's certificate.
+    pub trust: Trust
     /// Application protocols, most preferred first. QUIC needs at least one (RFC 9001 section 8.1).
     pub alpn: Vec<str>
     pub transport_parameters: TransportParameters
 }
 
 impl std.Show for ClientConfig {
-    fn show(x: Self, mut s: str) { s.push("ClientConfig { server_name: ${x.server_name}, alpn: ${x.alpn}, transport_parameters: ${x.transport_parameters}, .. }") }
+    fn show(x: Self, mut s: str) { s.push("ClientConfig { server_name: ${x.server_name}, alpn: ${x.alpn}, trust: ${x.trust}, transport_parameters: ${x.transport_parameters}, .. }") }
 }
 
 /// A `ClientConfig` no ClientHello can carry.
@@ -102,7 +117,7 @@ priv linear struct State {
     priv offer: Option<Session>
     priv is_resumed: bool
     priv hello: HelloParts
-    priv roots: tls.TrustStore
+    priv trust: Option<Trust>
     /// All our randomness. Wiped once the key exchange is done.
     priv seed: [u8; 32]
     /// The group ClientHello has a share for.
@@ -159,7 +174,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     let offer: Option<Session> = move session
     errdefer end_session(move offer)
     check_names(config.server_name, config.alpn)?
-    let ClientConfig { server_name, roots, alpn, transport_parameters } = config
+    let ClientConfig { server_name, trust, alpn, transport_parameters } = config
     let encoded = std.bytes.Bytes.new()
     try {
         transport_parameters.encode(.Client, mut encoded)?
@@ -169,7 +184,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
     let random: [u8; 32] = [0; 32]
     expand_seed(seed, "client random", mut random)
     let hello = HelloParts { random, server_name: server_name.clone(), alpn, transport_parameters: move encoded }
-    let leaf: Option<Leaf> = if offer is .Some(s) { check_session(s, server_name, roots, hello.alpn, now, at) } else { .None }
+    let leaf: Option<Leaf> = if offer is .Some(s) { check_session(s, server_name, trust, hello.alpn, now, at) } else { .None }
     if leaf is .None { end_session(std.mem.replace(mut offer, .None)) }
     let slot: Vec<State> = Vec.with_capacity(1)
     slot.push_linear(State {
@@ -179,7 +194,7 @@ pub fn ClientHandshake.new(move config: ClientConfig, seed: [u8; 32], now: std.t
         offer: move offer,
         is_resumed: false,
         hello,
-        roots,
+        trust: .Some(move trust),
         seed: [0; 32],
         group: GROUPS[0],
         suite: .None,
@@ -500,17 +515,18 @@ priv fn on_encrypted_extensions(mut st: State, msg: [u8]) fails { HandshakeError
 }
 
 priv fn on_certificate(mut st: State, msg: [u8]) fails { HandshakeError } {
-    st.leaf = .Some(check_certificates(msg, st.roots, st.hello.server_name, st.now)?)
+    let .Some(trust) = st.trust else { fail broken(.InternalError) }
+    st.leaf = .Some(check_certificates(msg, trust, st.hello.server_name, st.now)?)
     if msg.len() <= MAX_KEPT_CERTIFICATE { st.certificate = msg.to_vec() }
     st.transcript.update(msg)
     st.phase = .CertificateVerify
 }
 
 /// Checks the certificate chain, name and validity in a Certificate message (RFC 8446 section 4.4.2, RFC 5280 section 6).
-priv fn check_certificates(msg: [u8], roots: tls.TrustStore, name: tls.ServerName, now: std.time.Timestamp) -> Leaf fails { HandshakeError } {
+priv fn check_certificates(msg: [u8], trust: Trust, name: tls.ServerName, now: std.time.Timestamp) -> Leaf fails { HandshakeError } {
     let certificates = read_certificates(msg)?
     let verified = try {
-        tls.verify_server_chain(roots, msg, certificates, name, now)?
+        match trust { .Roots(store) => tls.verify_server_chain(store, msg, certificates, name, now)? }
     } catch {
         tls.CertRejected { fault, depth } => fail .Certificate { fault, depth }
     }
@@ -567,7 +583,7 @@ priv fn on_finished(mut st: State, msg: [u8]) fails { HandshakeError } {
     wipe_handshake_secrets(mut st)
     finish_peer(mut st, suite)?
     // The connection keeps the handshake for its tickets, not its roots.
-    st.roots = tls.TrustStore.new()
+    st.trust = .None
     st.phase = .Complete
 }
 

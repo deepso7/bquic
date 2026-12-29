@@ -204,7 +204,7 @@ priv fn check_signer(signer: Signer, certificate: str, schemes: Vec<tls.SigSchem
     fails { BadClientConfig, HandshakeError, SetupFailed, std.Malformed } {
     let der = std.enc.hex_decode_vec(certificate)?
     for scheme in schemes {
-        let h = ClientHandshake.new(ClientConfig { roots: trusting(der)?, ..usual_config()? }, SEED, NOW, NOW_AT)?
+        let h = ClientHandshake.new(ClientConfig { trust: .Roots(trusting(der)?), ..usual_config()? }, SEED, NOW, NOW_AT)?
         defer h.wipe()
         let served = greet(mut h, Script { signer, scheme, chain: [der.clone()], ..usual_script()? }, 0)?
         h.receive(.Initial, served.hello, NOW_AT)?
@@ -228,9 +228,9 @@ test "certificates are checked for name, time and trust" {
     assert expired == .Some(.Certificate { fault: .Expired, depth: 0 })
     let early = failure(usual_config()?, Script { chain: [leaf_certificate(NAME, NOW.ns + YEAR_NS + 1_000_000_000)?], ..usual_script()? })?
     assert early == .Some(.Certificate { fault: .NotYetValid, depth: 0 })
-    let unknown = failure(ClientConfig { roots: trusting(root_certificate("stranger")?)?, ..usual_config()? }, usual_script()?)?
+    let unknown = failure(ClientConfig { trust: .Roots(trusting(root_certificate("stranger")?)?), ..usual_config()? }, usual_script()?)?
     assert unknown == .Some(.Certificate { fault: .UnknownIssuer, depth: 0 })
-    let nobody = failure(ClientConfig { roots: tls.TrustStore.new(), ..usual_config()? }, usual_script()?)?
+    let nobody = failure(ClientConfig { trust: .Roots(tls.TrustStore.new()), ..usual_config()? }, usual_script()?)?
     assert nobody == .Some(.Certificate { fault: .UnknownIssuer, depth: 0 })
     // RFC 8446 section 6.2: bad_certificate, certificate_expired and unknown_ca.
     assert code_of(bad_name) == 0x012a

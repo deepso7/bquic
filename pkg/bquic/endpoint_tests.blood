@@ -1173,7 +1173,7 @@ priv fn bad_limits() -> [(BadLimit, Limits); 7] {
 priv fn client_fault(limits: Limits, idle_ns: i64, alpn: Vec<str>) -> Option<BadClientConfig> needs { std.test.Asserts } fails { bquic.tls.PlanFailed } {
     let config = ClientConfig {
         server_name: tls.ServerName.parse("example.test") ?? fail bquic.tls.PlanFailed {},
-        roots: bquic.tls.trusted_roots()?, alpn: alpn.clone(), idle_timeout: std.time.Duration { ns: idle_ns }, limits,
+        trust: .Roots(bquic.tls.trusted_roots()?), alpn: alpn.clone(), idle_timeout: std.time.Duration { ns: idle_ns }, limits,
     }
     let checked: Result<(), BadClientConfig> = try config.check()
     let made: Result<Connection, BadClientConfig> = try Connection.client(move config, server_address(), [9; 32], at_ms(0), bquic.tls.wall_time())

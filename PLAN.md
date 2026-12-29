@@ -468,6 +468,10 @@ What didn't help: pacing at twice the window per RTT in slow start instead of 5/
 
 We depend on `pkg/tls` for its public parts: key schedule, hashes, certificate checks, identities and signing. The handshake is our own, `bquic.tls`, with message code adapted from `pkg/tls` under its MIT license. `pkg/tls` can't be used directly: it only speaks TLS records, keeps traffic secrets private and rejects the transport parameters extension.
 
+The client checks the server certificate under `ClientConfig.trust` (RFC 8446 section 4.4.2). Only `bquic.io.Trust` offers `.System`, the default. The driver validates settings before DNS and loads system roots once after resolution, before trying any address. Both sans-I/O configs require `bquic.tls.Trust.Roots(store)`.
+
+For local testing, `.Roots(tls.TrustStore.from_pem(pem)?)` pins a single self-signed leaf when the PEM contains only that certificate. Give OpenSSL `-addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE` as in the [echo example](README.md#try-the-examples). A leaf with `CA:TRUE` fails with `CaAsLeaf`.
+
 What differs in QUIC: the legacy session ID is empty, there is no ChangeCipherSpec, a TLS KeyUpdate is an error, session tickets can't allow early data, and the handshake fails if no ALPN is agreed.
 
 If Blood gets a QUIC mode in `pkg/tls` and a public AES block, our copies can go.
@@ -486,7 +490,7 @@ It saves most of the server's first flight and some CPU time, but no round trip.
 - **What it is bound to:** the hash of the cipher suite, the certificates the server would send now, the name the client asked for, and the protocol. If any of it differs, or the ticket is too old, damaged or somebody else's, the handshake is a full one. Only a wrong binder on a ticket that fits ends the connection, as RFC 8446 section 4.2.11 wants. It is compared in constant time, before any other key is made.
 - **Its time counts from the last full handshake.** Each resumed connection brings a new ticket but not more time. Otherwise a client could go on for ever without seeing a new certificate.
 - **The ticket key isn't changed** while a server runs. Whoever could read it from memory would find the certificate's private key there too, and recorded connections are safe because of the key exchange. Early data would change that.
-- **A client trusts nothing it wouldn't trust now.** A session keeps the server's certificates, and they are checked again for the name, against the roots and at the time of the new connection. If that fails, or the protocol isn't wanted any more, or the last signature is over 7 days old, the session isn't offered.
+- **A client trusts nothing it wouldn't trust now.** A session keeps the server's certificates, and they are checked again for the name, under the current trust policy and at the time of the new connection. If that fails, or the protocol isn't wanted any more, or the last signature is over 7 days old, the session isn't offered.
 - **Used once.** `Session` is `linear` and `connect` takes it, so an observer can't link two connections by their ticket (RFC 8446 section C.4). If there are several addresses to try, each is offered it until one answers. It can't be written to a file, which would leave the secret there.
 - **Limits.** A client keeps the last 4 tickets of up to 2048 bytes, and certificates of up to 16 KiB. A server sends one ticket of 121 bytes, once the client's Finished is verified, and looks at the first 4 a client offers.
 

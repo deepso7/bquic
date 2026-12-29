@@ -160,7 +160,7 @@ priv fn check_exchange(signer: Signer, scheme: tls.SigScheme, offer: Offer, chun
     let server = start_server(config)?
     defer server.wipe()
     let roots = if signer is .Leaf { trusting(root_certificate("root")?)? } else { trusting(server_chain(signer)?)? }
-    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW, NOW_AT)?
+    let client = ClientHandshake.new(ClientConfig { trust: .Roots(move roots), ..usual_config()? }, SEED, NOW, NOW_AT)?
     defer client.wipe()
 
     feed_server(mut server, .Initial, offered_hello(mut client, offer), chunk)?
@@ -241,7 +241,7 @@ priv fn usual_client(config: SharedServerConfig) -> ClientSide fails { BadClient
     let server = start_server(config)?
     defer server.wipe()
     let roots = trusting(server_chain(.Ed25519)?)?
-    let client = ClientHandshake.new(ClientConfig { roots, ..usual_config()? }, SEED, NOW, NOW_AT)?
+    let client = ClientHandshake.new(ClientConfig { trust: .Roots(move roots), ..usual_config()? }, SEED, NOW, NOW_AT)?
     defer client.wipe()
     let hello = output(mut client, .Initial)
     server.receive(.Initial, hello, NOW_AT)?
