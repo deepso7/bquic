@@ -12,12 +12,29 @@ pub struct Response {
 /// next for concurrent requests. ClientConfig.timeout covers the entire exchange.
 pub fn Client.request(mut x: Client, method: str, path: str, extra: Vec<bquic.h3.Header>, body: [u8], limit: u64) -> Response
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error, bquic.h3.SessionError } {
-    if x.session.active_stream_count() != 0 || x.session.config().allow_webtransport { fail bquic.h3.SessionError.InvalidState }
+    if x.session.active_stream_count() != 0 { fail bquic.h3.SessionError.InvalidState }
     let until = std.sys.Clock.now().saturating_add(std.num.max<i64>(x.timeout.ns, 0).to_u64())
     let fields: Vec<bquic.h3.Header> = [bquic.h3.Header.new(":method", method), bquic.h3.Header.new(":scheme", "https"),
         bquic.h3.Header.new(":authority", x.authority), bquic.h3.Header.new(":path", path)]
     for h in extra { fields.push(h.clone()) }
-    let s = x.send_request(fields, body.is_empty())?
+    // The preceding response FIN may still need an ACK before MAX_STREAMS
+    // replenishes bidirectional credit (RFC 9000 section 4.6).
+    let s = loop {
+        match try x.send_request(fields, body.is_empty()) {
+            .Ok(stream) => break stream
+            .Err(.StreamLimit) => {}
+            .Err(error) => fail error
+        }
+        loop {
+            let ev = next_by(mut x, .Some(until))? ?? fail bquic.h3.SessionError.Closed
+            match move ev {
+                .StreamsAvailable(.Bidi) => break
+                .Goaway(_) => fail bquic.h3.SessionError.Goaway
+                .Closed { cause, .. } => fail bquic.io.Error.Closed(cause.clone())
+                _ => {}
+            }
+        }
+    }
     errdefer { x.cancel(s, bquic.h3.H3_REQUEST_CANCELLED) ?? () }
     let sent: u64 = 0
     let sending = !body.is_empty()
@@ -27,42 +44,49 @@ pub fn Client.request(mut x: Client, method: str, path: str, extra: Vec<bquic.h3
     let done = false
     loop {
         if std.sys.Clock.now() >= until { fail bquic.io.Error.Timeout }
-        while sending {
-            let n = x.write_body(s, body[sent..])?
+        while sending && !x.session.has_events() {
+            let n = x.write_body(s, body[sent..]) catch {
+                bquic.h3.SessionError.StreamStopped(_) => {
+                    sending = false
+                    break
+                }
+                _ => ?
+            }
             if n == 0 { break }
             sent += n
             if sent == body.len() {
-                x.finish(s)?
                 sending = false
+                x.finish(s) catch { bquic.h3.SessionError.StreamStopped(_) => break, _ => ? }
             }
         }
-        let ev = next_by(mut x, .Some(until))? ?? fail bquic.h3.SessionError.Closed
+        // A Writable can flush the last DATA bytes and FIN without emitting
+        // another HTTP/3 event. Recheck the stream after every transport turn.
+        let .Some(ev) = x.session.event() else {
+            if done && x.session.request_stream(s.id()) is .None {
+                let (head, headers) = reply ?? fail bquic.h3.SessionError.InvalidState
+                return Response { head, headers, body: data, trailers }
+            }
+            if !pump(mut x, .Some(until))? { fail bquic.h3.SessionError.Closed }
+            continue
+        }
         match move ev {
-            .Response { stream, head, headers, fin } if stream == s => {
+            .Response { stream, head, headers, fin } if stream == s.engine() => {
                 reply = .Some((head, headers))
                 done = fin
             }
-            .BodyReadable(stream) if stream == s => {
+            .BodyReadable(stream) if stream == s.engine() => {
                 let max = (limit - data.len()).saturating_add(1)
                 let r = x.read_body(s, mut data, max)?
                 if data.len() > limit { fail bquic.io.Error.TooLarge }
                 done = r.fin
             }
-            .Trailers { stream, headers } if stream == s => trailers = move headers
-            .StreamReset { stream, code } if stream == s => fail bquic.h3.SessionError.StreamReset(code)
-            .StreamStopped { stream, code } if stream == s => fail bquic.h3.SessionError.StreamStopped(code)
+            .Trailers { stream, headers } if stream == s.engine() => trailers = move headers
+            .StreamReset { stream, code } if stream == s.engine() => fail bquic.h3.SessionError.StreamReset(code)
+            // STOP_SENDING only ends the upload (RFC 9114 section 4.1).
+            .StreamStopped { stream, .. } if stream == s.engine() => sending = false
             .Goaway(id) if id <= s.id() => fail bquic.h3.SessionError.Goaway
             .Closed { cause, .. } => fail bquic.io.Error.Closed(move cause)
             _ => {}
-        }
-        if done {
-            // Reading through FIN may itself have parsed the trailing field section.
-            while x.session.event() is .Some(e) {
-                if e is .Trailers { stream, headers } && stream == s.engine() { trailers = headers.clone() }
-            }
-            if sending { x.cancel(s, bquic.h3.H3_REQUEST_CANCELLED)? }
-            let (head, headers) = reply ?? fail bquic.h3.SessionError.InvalidState
-            return Response { head, headers, body: data, trailers }
         }
     }
 }

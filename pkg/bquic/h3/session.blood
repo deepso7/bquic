@@ -39,6 +39,8 @@ pub struct Config {
 /// Why a `Config` cannot be used to create a `Session`.
 @derive(Copy, Eq, Show)
 pub enum BadConfig {
+    /// The socket adapters cannot hand off raw streams. Use bquic.wt directly.
+    WebTransportUnsupported
     /// Static-only QPACK requires `qpack_max_table_capacity == 0` and `qpack_blocked_streams == 0` (RFC 9204).
     DynamicTableUnsupported
     /// Local `Settings` cannot be encoded (RFC 9114 section 7.2.4).

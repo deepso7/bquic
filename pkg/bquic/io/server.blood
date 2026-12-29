@@ -43,6 +43,7 @@ pub linear struct Server {
     priv is_shut: bool = false
     /// During a shutdown: the connections that may still have something to deliver.
     priv is_stopping: bool = false
+    priv local_stop: Option<std.time.Instant> = .None
     priv waiting: Vec<bquic.ConnId> = []
 }
 
@@ -102,32 +103,51 @@ priv fn wipe_identities(move config: bquic.ServerConfig) {
 ///
 /// Clients take turns, so one that keeps the server busy doesn't hold up the others.
 pub fn Server.next(mut v: Server) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
-    server_next_by(mut v, .None)?
+    v.next_draining(.None) { => false }?
 }
 
 /// `next`, but fails with `Timeout` once `limit` has passed. With no time at all it still looks at what
 /// has arrived.
 pub fn Server.next_within(mut v: Server, limit: std.time.Duration) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
-    server_next_by(mut v, .Some(time_limit(limit)))?
+    v.next_draining(.Some(limit)) { => false }?
 }
 
-priv fn server_next_by(mut v: Server, until: Option<std.time.Instant>) -> Option<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
+/// Like Listener.stop for this socket alone. Keep calling next_draining until
+/// it returns None so application buffers can drain before QUIC closes.
+pub fn Server.stop_after(mut v: Server, limit: std.time.Duration) needs { std.sys.Clock } {
+    let at = time_limit(limit)
+    v.local_stop = .Some(std.num.min<std.time.Instant>(at, v.local_stop ?? at))
+}
+
+/// During a graceful stop, continue dispatching events while the application
+/// has buffered writes, up to the stop deadline. The optional limit bounds this call.
+pub fn Server.next_draining(mut v: Server, limit: Option<std.time.Duration>, pending: () -> bool) -> Option<ServerEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
+    let until: Option<std.time.Instant> = if limit is .Some(d) { .Some(time_limit(d)) } else { .None }
     let had_turn = false
     loop {
         server_keep_pace(mut v, mut had_turn)?
         if take_wake(mut v.driver) { return .Some(.Wake) }
-        if !v.is_shut && stop_time(v.driver) is .Some(at) && !is_stopped(mut v, at) {
-            if had_turn && until is .Some(end) && instant() >= end { fail .Timeout }
-            server_turn(mut v, .Some(std.num.min<std.time.Instant>(at, until ?? at)))?
-            had_turn = true
-            continue
+        let stop = stop_time(v.driver)
+        if v.local_stop is .Some(local) { stop = .Some(std.num.min<std.time.Instant>(local, stop ?? local)) }
+        let wait = until
+        if !v.is_shut && stop is .Some(at) {
+            if !v.is_stopping { begin_shutdown(mut v) }
+            wait = .Some(std.num.min<std.time.Instant>(at, until ?? at))
+            // Return Writable to the application before checking QUIC delivery.
+            if (instant() >= at || !pending()) && !is_stopped(mut v, at) {
+                if had_turn && until is .Some(end) && instant() >= end { fail .Timeout }
+                server_turn(mut v, wait)?
+                had_turn = true
+                continue
+            }
         }
         if v.driver.engine.event() is .Some((id, e)) {
             v.driver.handed_out += 1
             return .Some(server_event(id, e))
         }
         if v.is_shut { return .None }
-        server_wait_for_more(mut v, until, mut had_turn)?
+        server_wait_for_more(mut v, wait, mut had_turn)?
     }
 }
 
@@ -434,7 +454,6 @@ priv fn is_all_out(mut v: Server) -> bool needs { std.sys.Net, std.sys.Clock } {
 /// For a server whose `Listener` says that it has to stop by `at`: the part of `shutdown` between two waits. Returns
 /// whether it is through.
 priv fn is_stopped(mut v: Server, at: std.time.Instant) -> bool needs { std.sys.Net, std.sys.Clock } {
-    if !v.is_stopping { begin_shutdown(mut v) }
     if instant() < at {
         if !is_all_out(mut v) { return false }
         // The application may have written more between two calls of `next`.

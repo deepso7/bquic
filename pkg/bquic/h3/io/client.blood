@@ -1,6 +1,7 @@
 /// HTTP/3 over a task's own UDP socket (RFC 9114 section 3).
 namespace bquic.h3.io
 
+/// WebTransport requires raw stream access. Use bquic.wt directly.
 pub linear struct Client {
     priv transport: bquic.io.Client
     priv session: bquic.h3.Session
@@ -24,6 +25,7 @@ priv fn authority(host: str, port: u16) -> str {
 pub fn Client.connect(host: str, port: u16, move config: bquic.io.ClientConfig, h3: bquic.h3.Config) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
     fails { bquic.h3.BadConfig, bquic.io.Error } {
+    if h3.allow_webtransport { fail .WebTransportUnsupported }
     let session = bquic.h3.Session.client(h3, random_key()?)?
     let timeout = config.timeout
     config.alpn = [bquic.h3.ALPN]
@@ -36,6 +38,7 @@ pub fn Client.connect(host: str, port: u16, move config: bquic.io.ClientConfig, 
 pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: bquic.io.ClientConfig, h3: bquic.h3.Config) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
     fails { bquic.h3.BadConfig, bquic.io.Error } {
+    if h3.allow_webtransport { fail .WebTransportUnsupported }
     let session = bquic.h3.Session.client(h3, random_key()?)?
     let timeout = config.timeout
     config.alpn = [bquic.h3.ALPN]
@@ -60,7 +63,10 @@ pub fn Client.next(mut x: Client) -> Option<Event> needs { std.sys.Net, std.sys.
 priv fn next_by(mut x: Client, until: Option<u64>) -> Option<Event>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
     loop {
-        if x.session.event() is .Some(e) { return .Some(client_event(move e)) }
+        if x.session.event() is .Some(e) {
+            if client_event(move e) is .Some(event) { return .Some(event) }
+            continue
+        }
         if !pump(mut x, until)? { return .None }
     }
 }
@@ -126,15 +132,16 @@ pub fn Client.shutdown(mut x: Client) needs { std.sys.Net, std.sys.Poll, std.sys
     errdefer x.transport.disconnect(bquic.h3.H3_NO_ERROR, "")
     // QUIC can only wait for bytes it has accepted. Feed Writable back to HTTP/3
     // first, even when it finishes a HEADERS frame without a BodyWritable event.
-    while x.session.has_pending_writes() {
+    loop {
         while x.session.event() is .Some(e) {
             if e is .Closed { cause, .. } { fail .Closed(cause.clone()) }
             if e is .StreamStopped { code, .. } { fail .StreamStopped(code) }
         }
+        if !x.session.has_pending_writes() { break }
         if !pump(mut x, .Some(end))? { fail .Gone }
     }
     let left = end.saturating_sub(std.sys.Clock.now())
-    x.transport.shutdown(std.time.Duration { ns: left.to_i64() })?
+    x.transport.shutdown(std.time.Duration { ns: left.to_i64() }, bquic.h3.H3_NO_ERROR)?
 }
 
 pub fn Client.close(move x: Client, code: u64 = bquic.h3.H3_NO_ERROR, reason: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
