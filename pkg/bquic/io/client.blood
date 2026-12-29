@@ -64,14 +64,16 @@ pub linear struct Client {
 /// Lends the connection for application calls. Leave `receive`, `transmit`, `sent`, `expire` and `event`
 /// to the driver so it can keep track of datagrams and events.
 pub fn Client.with<T>(mut c: Client, f: (mut bquic.Connection) -> T fails E) -> T fails E {
+    let before = [c.driver.engine.open_refusals(.Bidi), c.driver.engine.open_refusals(.Uni)]
     // An open refused inside the callback also needs StreamsAvailable, even if the callback fails.
-    defer note_refusals(mut c)
+    defer note_refusals(mut c, before)
     f(mut c.driver.engine)?
 }
 
-priv fn note_refusals(mut c: Client) {
+priv fn note_refusals(mut c: Client, before: [u64; 2]) {
     for dir in [bquic.Dir.Bidi, .Uni] {
-        if c.driver.engine.open_blocked(dir) { c.refused[dir_index(dir)] = true }
+        let i = dir_index(dir)
+        if c.driver.engine.open_refusals(dir) != before[i] { c.refused[i] = true }
     }
 }
 

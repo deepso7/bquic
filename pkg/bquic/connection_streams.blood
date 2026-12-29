@@ -71,6 +71,7 @@ pub fn Connection.open_with(mut c: Connection, dir: Dir, prefix: [u8]) -> Stream
     let kind = kind_index(first)
     if c.streams.kinds[kind].opened >= c.streams.kinds[kind].limit {
         c.streams.kinds[kind].refused = true
+        c.streams.kinds[kind].refusals = c.streams.kinds[kind].refusals.saturating_add(1)
         fail StreamLimit {}
     }
     let i = open_next(mut c.streams, kind)
@@ -81,9 +82,9 @@ pub fn Connection.open_with(mut c: Connection, dir: Dir, prefix: [u8]) -> Stream
     c.streams.slots[i].stream
 }
 
-/// Whether a refused open is waiting for the peer to allow another stream (RFC 9000 section 4.6).
-pub fn Connection.open_blocked(c: Connection, dir: Dir) -> bool needs {} {
-    c.streams.kinds[kind_of(c.streams.role, dir)].refused
+/// How many `open` or `open_with` calls for `dir` have failed with `StreamLimit` (RFC 9000 section 4.6).
+pub fn Connection.open_refusals(c: Connection, dir: Dir) -> u64 needs {} {
+    c.streams.kinds[kind_of(c.streams.role, dir)].refusals
 }
 
 /// A write that fills the connection takes back the first waiting writer's event.

@@ -164,8 +164,17 @@ test "a refused open through a borrowed connection still gets StreamsAvailable" 
         let c = connected(bquic.RemotePlan { streams: 1 })?
         defer check_end(move c, [(0, "")])
         c.open(.Bidi)?
-        assert (c.with { mut engine => (try engine.open_with(.Bidi, b"x")).ok() }) is .None
+        // A timed-out `request` leaves the engine's refusal set, but a read-only `with` must not turn it into an event.
+        assert failure(try c.request_within(b"x", 9, std.time.millis(50))) == .Some(.Timeout)
+        let _ = c.with { mut engine => engine.stats() }
         Peer.after(10, .Server(.Allows(2)))
+        assert failure(try c.next_within(std.time.millis(100))) == .Some(.Timeout)
+
+        // If `with` itself hits `StreamLimit` while a private refusal is already set, `StreamsAvailable` still fires.
+        c.open(.Bidi)?
+        assert failure(try c.request_within(b"y", 9, std.time.millis(50))) == .Some(.Timeout)
+        assert (c.with { mut engine => (try engine.open_with(.Bidi, b"x")).ok() }) is .None
+        Peer.after(10, .Server(.Allows(3)))
         assert c.next()? == .Some(.StreamsAvailable(.Bidi))
     } }
 }
