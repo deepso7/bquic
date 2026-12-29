@@ -123,6 +123,8 @@ priv struct StreamKind {
     priv gone: u64 = 0
     /// Whether `open` failed, so `StreamsAvailable` is owed.
     pub refused: bool = false
+    /// How many `open` calls have failed with `StreamLimit`.
+    pub refusals: u64 = 0
     /// Whether `StreamsAvailable` is in the queue.
     pub is_announced: bool = false
     /// The limit named in the last STREAMS_BLOCKED.
