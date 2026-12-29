@@ -5,10 +5,10 @@
   </picture>
 </h1>
 
-QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/blood): a sans-I/O protocol engine paired with a small UDP driver and multi-core server runner.
+QUIC v1 (RFC 9000, 9001, 9002), HTTP/3 (RFC 9114), and WebTransport in pure [Blood](https://github.com/anomalyco/blood): sans-I/O protocol engines paired with small UDP drivers and a multi-core server runner.
 
 > [!WARNING]
-> **Experimental, unaudited, and not ready for production.** The client and server interoperate with [quinn, ngtcp2, and aioquic](interop/README.md) and have been tuned for performance, but neither `bquic` nor Blood's pre-alpha cryptography has been externally reviewed or audited.
+> **Experimental, unaudited, and not ready for production.** The QUIC v1 client and server interoperate with [quinn, ngtcp2, and aioquic](interop/README.md) and have been tuned for performance. HTTP/3 and WebTransport are only tested against themselves so far, in memory and over loopback UDP, not yet against other implementations or browsers. Neither `bquic` nor Blood's pre-alpha cryptography has been externally reviewed or audited.
 
 ## Overview
 
@@ -19,11 +19,16 @@ QUIC v1 (RFC 9000, 9001, 9002) in pure [Blood](https://github.com/anomalyco/bloo
 | `bquic` | [`pkg/bquic`](pkg/bquic) | Sans-I/O QUIC engine (`needs {}`: no sockets, clock, or randomness) and RFC 9000 section 16 helpers `varint_len`, `encode_varint`, `decode_varint` |
 | `bquic.io` | [`pkg/bquic/io`](pkg/bquic/io) | UDP `Client`, `Server`, and `Listener` |
 | `bquic.cores` | [`pkg/bquic/cores`](pkg/bquic/cores) | Multi-core server runner (one `Server` per CPU core on Linux) |
+| `bquic.h3` | [`pkg/bquic/h3`](pkg/bquic/h3) | Sans-I/O HTTP/3: `Session`, codecs, and message validation |
+| `bquic.h3.io` | [`pkg/bquic/h3/io`](pkg/bquic/h3/io) | HTTP/3 over UDP: a `Client`, and a `Server` that borrows a `bquic.io.Server` |
+| `bquic.wt` | [`pkg/bquic/wt`](pkg/bquic/wt) | Sans-I/O WebTransport over HTTP/3: `Transport` |
 
 ### Scope
 
-- **Implemented:** QUIC v1 client and server handshakes, session resumption, streams, unreliable messages (RFC 9221), flow control, CUBIC loss recovery, key updates, path validation, Retry & per-address handshake limits, PMTU probing, Linux UDP GSO/GRO batching, and multi-core serving. All v1 milestones are complete — see [PLAN.md](PLAN.md) for the full design.
-- **Not in v1:** 0-RTT, client certificates, active connection migration, HTTP/3, QUIC v2, and Windows. See [PLAN.md](PLAN.md#goals) and [Later](PLAN.md#later).
+- **QUIC v1:** Client and server handshakes, session resumption, streams, unreliable messages (RFC 9221), flow control, CUBIC loss recovery, key updates, path validation, Retry & per-address handshake limits, PMTU probing, Linux UDP GSO/GRO batching, and multi-core serving. All v1 milestones are complete — see [PLAN.md](PLAN.md) for the full design.
+- **HTTP/3:** RFC 9114 with static-only QPACK (RFC 9204), extensible priorities (RFC 9218), Extended CONNECT (RFC 9220), and HTTP/3 datagrams (RFC 9297). `bquic.h3.io` adds a pull-based client and a server that works on one or many cores and can share its port with other ALPNs.
+- **WebTransport over HTTP/3:** Drafts 02 and 07, one session at a time per connection, with capsules, datagrams, 32-bit application error codes, and streams handed over without an extra copy.
+- **Not implemented:** Dynamic QPACK, HTTP/3 server push, `RESET_STREAM_AT` (which WebTransport draft 13 and later need), 0-RTT, client certificates, active connection migration, QUIC v2, and Windows. See [Later](PLAN.md#later).
 
 ## Performance
 
@@ -73,7 +78,7 @@ See [interop/speed/README.md](interop/speed/README.md) for all benchmark cases a
 
 ## Installation
 
-The API may still change between releases, so depend on a tag (latest: `v0.3.0`) in your `package.blood`, then run `blood pkg lock`. Workspaces place `grants` in `workspace.blood`.
+The API may still change between releases, so depend on a tag (latest: `v0.4.0`) in your `package.blood`, then run `blood pkg lock`. Workspaces place `grants` in `workspace.blood`.
 
 ### Client (`bquic.io`)
 
@@ -82,7 +87,7 @@ caps: [.Clock, .Fs, .Net, .Random, .Stdio]
 deps: [
     Dep {
         name: "bquic.io"
-        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic/io" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.0", path: "pkg/bquic/io" }
         caps: [.Clock, .Fs, .Net, .Random]
         allow_ffi: true
     }
@@ -106,13 +111,13 @@ caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
 deps: [
     Dep {
         name: "bquic.cores"
-        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic/cores" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.0", path: "pkg/bquic/cores" }
         caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
         allow_ffi: true
     }
     Dep {
         name: "bquic.io"
-        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic/io" }
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.0", path: "pkg/bquic/io" }
         caps: [.Clock, .Fs, .Net, .Random]
         allow_ffi: true
     }
@@ -121,12 +126,39 @@ deps: [
 grants: [Grant { via: ["bquic.cores", "bquic"], caps: [.Fs] }]
 ```
 
+### HTTP/3 (`bquic.h3.io`)
+
+`bquic.h3`, `bquic.h3.io`, and `bquic.wt` are new in `v0.4.0`. Use the same tag for every bquic package:
+
+```blood
+caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+deps: [
+    Dep { name: "bquic.h3", source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.0", path: "pkg/bquic/h3" }, caps: [.Fs] }
+    Dep {
+        name: "bquic.h3.io"
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.0", path: "pkg/bquic/h3/io" }
+        caps: [.Clock, .Fs, .Net, .Random]
+        allow_ffi: true
+    }
+    Dep {
+        name: "bquic.io"
+        source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.0", path: "pkg/bquic/io" }
+        caps: [.Clock, .Fs, .Net, .Random]
+        allow_ffi: true
+    }
+]
+grants: [
+    Grant { via: ["bquic.h3", "bquic"], caps: [.Fs] }
+    Grant { via: ["bquic.io", "tls"], caps: [.Fs] }
+]
+```
+
 ### Engine only (`bquic`)
 
 The sans-I/O engine requires no network access and no `allow_ffi` (`.Fs` is declared only because `tls` requires it):
 
 ```blood
-deps: [Dep { name: "bquic", source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic" }, caps: [.Fs] }]
+deps: [Dep { name: "bquic", source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.0", path: "pkg/bquic" }, caps: [.Fs] }]
 grants: [Grant { via: ["bquic", "tls"], caps: [.Fs] }]
 ```
 
@@ -179,6 +211,44 @@ Here `chain` and `key` are PEM file contents, `address` is a `std.sys.SocketAddr
 - **Limits & lifecycle:** `ServerConfig` limits apply across all cores combined. If any handler returns or fails, all cores stop and `serve` returns the first failure. Share state across handlers with `std.sync.Atomic` or `std.sync.Mutex`.
 - **Single-core or custom control:** Use `bquic.io.listen` for a single-core `Server` without tasks or `.Scheduler`, or `bquic.io.Listener` ([listener.blood](pkg/bquic/io/listener.blood)) to start tasks yourself, inspect the bound port first, or stop from another task.
 - **References:** Complete echo server in [examples/server/main.blood](examples/server/main.blood); event handling in [server.blood](pkg/bquic/io/server.blood); shared state & custom errors in [serve.blood](pkg/bquic/cores/serve.blood).
+
+### HTTP/3
+
+```blood
+let c = bquic.h3.io.Client.connect("example.com", 443, .{ alpn: [] }, .{})?
+defer c.close()
+let response = c.request("GET", "/", [], [], 1_048_576)?   // extra headers, body, reply limit
+```
+
+`response` has `head.status`, `headers`, `body`, and `trailers`. The client always offers only `h3`, whatever `alpn` says. For streaming or concurrent requests, use `send_request`, `write_body`, `read_body`, and `next`.
+
+On a server, put `bquic.h3.ALPN` in `ServerConfig.alpn`, and make one `bquic.h3.io.Server` for each `bquic.io.Server`, so one per `work` with `bquic.cores`:
+
+```blood
+let h3 = bquic.h3.io.Server.new(.{})?
+while h3.next(mut server)? is .Some(e) {
+    if !h3.handle(mut server, e)? {
+        raw(mut server, e)   // a wake-up, or a connection with another ALPN
+        continue
+    }
+    while h3.event() is .Some(event) {
+        if event is .Request { stream, .. } {
+            h3.send_response(mut server, stream, [bquic.h3.Header.new(":status", "204")], true) ?? ()
+        }
+    }
+}
+```
+
+With `alpn: [bquic.h3.ALPN, "echo"]`, one port serves HTTP/3 and your own protocol. Handlers of `bquic.cores.serve` can only fail with `bquic.io.Error`, so handle HTTP/3's errors inside `work`.
+
+### WebTransport
+
+`bquic.wt.Transport` works on a `bquic.io` client or server directly, not through `bquic.h3.io`. Lend it the connection with `with`, give it every event with `handle`, then take all that `event` has. A client calls `start` once, right after `connect`. Streams are ordinary `bquic` streams, read and written on the connection.
+
+Both sides need `alpn: [bquic.h3.ALPN]` and a nonzero `limits.message_buffer`. A server should check the `origin` of each `SessionRequest`.
+
+- API: top of [session.blood](pkg/bquic/wt/session.blood)
+- Client and server that share a port with raw QUIC by ALPN, with a [certificate trusted by its hash](#trust-a-certificate-by-its-hash): [loopback_tests.blood](pkg/bquic/wt/io/loopback_tests.blood)
 
 ### Reconnecting faster
 
@@ -239,6 +309,12 @@ Then run the server and client in separate terminals (the client prints `hello`)
 ```sh
 blood run bquic_example_server.main -- 127.0.0.1:4433 cert.pem key.pem
 blood run bquic_example_client.main -- localhost:4433 "hello" cert.pem
+```
+
+[examples/h3](examples/h3/main.blood) fetches a path over HTTP/3 from port 443 of a public server. It trusts the system roots, prints the status to stderr, and the body to stdout:
+
+```sh
+blood run bquic_example_h3.main -- cloudflare-quic.com /
 ```
 
 ## Deployment and Tuning
