@@ -26,6 +26,7 @@ priv const EXT_EARLY_DATA: u16 = 42
 priv const EXT_SUPPORTED_VERSIONS: u16 = 43
 priv const EXT_COOKIE: u16 = 44
 priv const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45
+priv const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50
 priv const EXT_KEY_SHARE: u16 = 51
 priv const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x39
 
@@ -258,6 +259,17 @@ priv fn push_extensions(parts: HelloParts, group: tls.Group, share: [u8], cookie
     }
     close_len(mut out, schemes, 2)
     close_len(mut out, signatures, 2)
+    if parts.pinned {
+        // Without `signature_algorithms_cert`, a server also applies `signature_algorithms` to signatures on
+        // certificates (RFC 8446 sections 4.2.3, 4.4.2.2). Keep chain algorithms unrestricted so a pinned leaf signed
+        // by an RSA or P-384 issuer is still offered.
+        let cert_sigs = open_extension(mut out, EXT_SIGNATURE_ALGORITHMS_CERT)
+        let cert_schemes = open_len(mut out, 2)
+        for s in tls.SIG_SCHEMES { out.push_u16_be(s.code()) }
+        for code in tls.SIG_CERT_ONLY { out.push_u16_be(code) }
+        close_len(mut out, cert_schemes, 2)
+        close_len(mut out, cert_sigs, 2)
+    }
     // Also asks for tickets, which servers don't send without it.
     let modes = open_extension(mut out, EXT_PSK_KEY_EXCHANGE_MODES)
     out.push_bytes([1, PSK_WITH_EXCHANGE])
