@@ -1,4 +1,4 @@
-/// WebTransport over HTTP/3 on one connection (draft-ietf-webtrans-http3-13), without I/O.
+/// WebTransport over HTTP/3 on one connection (draft-ietf-webtrans-http3, drafts 02 and 07), without I/O.
 ///
 /// `Transport` borrows the `bquic.Connection` for each call. Give it every event of the connection with `handle`, and
 /// after each call to `handle` or anything else take all that `event` has:
@@ -20,9 +20,9 @@
 /// the application's code.
 ///
 /// **One session at a time.** Another request is refused with H3_REQUEST_REJECTED (section 3.4 of draft 02). Once a
-/// session has ended the connection can have another.
+/// session has ended the connection can have another: `can_connect` says when.
 ///
-/// Datagrams need `bquic.Limits.message_buffer` on both sides, and browsers insist on them.
+/// WebTransport needs datagrams, so without `bquic.Limits.message_buffer` on both sides no peer is `supported`.
 namespace bquic.wt
 
 /// Limits and options of a `Transport`.
@@ -52,6 +52,8 @@ pub enum Error {
     WrongRole
     /// The connection has a session already.
     SessionLimit
+    /// The server may not have heard yet that the session before is over: wait for `can_connect`.
+    Closing
     /// The session is over, or never was.
     UnknownSession
     /// The session has yet to be accepted, or was already.
@@ -78,7 +80,8 @@ pub enum Error {
 /// What happened. A session that this side ends has no `SessionClosed`.
 @derive(Eq, Show)
 pub enum Event {
-    /// The peer's SETTINGS came. If it is `supported`, a client can `connect`.
+    /// The peer's SETTINGS came. If it is `supported`, a client can `connect`. That takes a draft that both sides speak,
+    /// and QUIC's datagrams (draft-ietf-webtrans-http3-07 section 3.1).
     PeerReady { supported: bool }
     /// A client wants a session: `accept` or `reject` it. If there is an `origin`, a browser sent this, and the server
     /// has to check that it wants that site (draft-ietf-webtrans-http3-13 section 3.2).
@@ -97,8 +100,8 @@ pub enum Event {
     SessionRejected { session: SessionId, status: u16, headers: Vec<bquic.h3.Header> }
     /// The peer wants the session to end soon.
     SessionDraining { session: SessionId }
-    /// The peer ended the session, or it broke, maybe before it was ready. `code` is `.None` if it didn't say why. All its streams are gone. They can fail with
-    /// `WT_SESSION_GONE` a little before this.
+    /// The peer ended the session, or it broke, maybe before it was ready: then there is no `SessionReady`. `code` is
+    /// `.None` if it didn't say why. All its streams are gone. They can fail with `WT_SESSION_GONE` a little before this.
     SessionClosed { session: SessionId, code: Option<u32>, reason: str }
     /// The peer opened a stream.
     StreamOpened { session: SessionId, stream: bquic.Stream, dir: bquic.Dir }
@@ -135,6 +138,8 @@ priv enum Phase {
 @derive(Copy)
 priv struct StreamEntry {
     priv stream: bquic.Stream
+    /// Whether the application wants events about it, which ends with `release_stream`.
+    priv notify: bool = true
     /// Whether these events are in `Transport.events`, so that a peer can't fill it with them.
     priv readable_queued: bool = false
     priv writable_queued: bool = false
@@ -169,7 +174,8 @@ pub struct Transport {
     priv max_buffered_streams: u64
     priv max_capsule_tx: u64
     priv peer_ready: bool = false
-    priv peer_supported: bool = false
+    /// What to speak with the peer. `.None` if it doesn't support WebTransport, or we don't know yet.
+    priv draft: Option<Draft> = .None
 
     priv phase: Phase = .Idle
     /// The CONNECT stream, unless `phase` is `Idle`.
@@ -181,6 +187,8 @@ pub struct Transport {
     /// Capsules to be sent, of which `capsules_at` bytes are.
     priv capsules: std.bytes.Bytes = std.bytes.Bytes.new()
     priv capsules_at: u64 = 0
+    /// Whether the peer takes nothing more on the CONNECT stream. It may still say why it ends the session.
+    priv tx_stopped: bool = false
     priv drain_sent: bool = false
     priv drain_received: bool = false
     /// The highest ID a session of the peer's had. Streams for lower ones come too late.
@@ -190,6 +198,8 @@ pub struct Transport {
     priv closing: Option<ClosingStream> = .None
     priv closing_capsules: std.bytes.Bytes = std.bytes.Bytes.new()
     priv closing_at: u64 = 0
+    /// The CONNECT stream that this side reset last. The peer has heard of it once `bquic` has forgotten the stream.
+    priv cancelled: Option<bquic.Stream> = .None
 
     /// The session's streams. Those that are gone are removed when there are `prune_at`, so there are at most
     /// `MIN_PRUNE`, or twice as many as both sides' limits on open streams allow.
@@ -250,6 +260,28 @@ pub fn Transport.is_closed(t: Transport) -> bool needs {} { t.h3.is_closed() }
 /// The session, if it is established (draft-ietf-webtrans-http3-13 section 3.2).
 pub fn Transport.session(t: Transport) -> Option<SessionId> needs {} { if t.phase is .Active { session_of(t) } else { .None } }
 
+/// Whether a client can `connect` now: the peer is `supported`, there is no session, and the server has heard of the end
+/// of the one before. Otherwise a new request could overtake that end, and be refused with H3_REQUEST_REJECTED
+/// (draft-ietf-webtrans-http3-02 section 3.4).
+///
+/// There is no event for it. Ask again after events of the connection, and after a round trip at the latest.
+pub fn Transport.can_connect(t: Transport, c: bquic.Connection) -> bool needs {} {
+    t.h3.role() is .Client && !t.h3.is_closed() && t.h3.peer_goaway_id() is .None && t.draft is .Some(_) && t.phase is .Idle && !is_ending(t, c)
+}
+
+/// Whether the peer may not know yet that the session before is over.
+priv fn is_ending(t: Transport, c: bquic.Connection) -> bool needs {} {
+    t.closing is .Some(_) || (t.cancelled is .Some(stream) && c.has_stream(stream))
+}
+
+/// Whether capsules, such as the one from `close_session`, or anything else of HTTP/3's still wait here for room in
+/// `bquic`. `bquic.Connection.is_all_delivered` knows nothing of those. So before `bquic.io.Client.shutdown`, give
+/// events to `handle` until this is false, or the peer may not hear why the session ended.
+pub fn Transport.has_pending_writes(t: Transport) -> bool needs {} {
+    if t.h3.is_closed() { return false }
+    t.capsules_at < t.capsules.len() || (t.closing is .Some(closing) && !closing.sent_all) || t.h3.has_pending_writes()
+}
+
 /// Whether the stream belongs to the session. It can still say so for a while after the stream has ended.
 pub fn Transport.owns_stream(t: Transport, stream: bquic.Stream) -> bool needs {} { t.streams.contains(stream.id()) }
 
@@ -266,7 +298,7 @@ pub fn Transport.handle(mut t: Transport, mut c: bquic.Connection, ev: bquic.Eve
 priv fn say_readable(mut t: Transport, stream: bquic.Stream) needs {} {
     let .Some(entry) = t.streams.get_cloned(stream.id()) else { return }
     let .Some(session) = session_of(t) else { return }
-    if entry.readable_queued { return }
+    if entry.readable_queued || !entry.notify { return }
     t.streams.insert(stream.id(), StreamEntry { readable_queued: true, ..entry })
     t.events.push_back(.StreamReadable { session, stream })
 }
@@ -274,7 +306,7 @@ priv fn say_readable(mut t: Transport, stream: bquic.Stream) needs {} {
 priv fn say_writable(mut t: Transport, stream: bquic.Stream) needs {} {
     let .Some(entry) = t.streams.get_cloned(stream.id()) else { return }
     let .Some(session) = session_of(t) else { return }
-    if entry.writable_queued { return }
+    if entry.writable_queued || !entry.notify { return }
     t.streams.insert(stream.id(), StreamEntry { writable_queued: true, ..entry })
     t.events.push_back(.StreamWritable { session, stream })
 }
@@ -300,8 +332,8 @@ priv fn take_h3_events(mut t: Transport, mut c: bquic.Connection) needs {} {
                 // The capsules go on to the end of the stream (RFC 9297 section 3.2).
                 if t.connect == .Some(stream) { break_session(mut t, mut c, stream, bquic.h3.H3_MESSAGE_ERROR) }
             }
-            .StreamReset { stream, .. } => on_stream_ended(mut t, mut c, stream, true)
-            .StreamStopped { stream, .. } => on_stream_ended(mut t, mut c, stream, false)
+            .StreamReset { stream, .. } => on_stream_reset(mut t, mut c, stream)
+            .StreamStopped { stream, .. } => on_stream_stopped(mut t, mut c, stream)
             .WebTransportUni { stream, session_id } | .WebTransportBidi { stream, session_id } => on_wt_stream(mut t, mut c, stream, session_id)
             .DatagramsReadable => t.datagrams_readable = true
             .DatagramsWritable => t.events.push_back(.DatagramsWritable)
@@ -314,6 +346,7 @@ priv fn take_h3_events(mut t: Transport, mut c: bquic.Connection) needs {} {
                 t.pending.clear()
                 t.closing = .None
                 t.closing_capsules.clear()
+                t.cancelled = .None
                 t.events.push_back(.Closed { code, cause })
             }
         }
@@ -321,9 +354,11 @@ priv fn take_h3_events(mut t: Transport, mut c: bquic.Connection) needs {} {
 }
 
 priv fn on_settings(mut t: Transport, mut c: bquic.Connection, settings: bquic.h3.Settings) needs {} {
+    if !is_valid_enable_setting(settings) { return t.h3.close(mut c, bquic.h3.H3_SETTINGS_ERROR, "SETTINGS_ENABLE_WEBTRANSPORT is neither 0 nor 1") }
     t.peer_ready = true
-    t.peer_supported = peer_supports_webtransport(settings, if t.h3.role() is .Client { .Server } else { .Client })
-    t.events.push_back(.PeerReady { supported: t.peer_supported })
+    // HTTP/3's setting is of no use without max_datagram_frame_size (RFC 9221 section 3) from both sides.
+    if c.max_message() is .Some(_) { t.draft = negotiated_draft(settings, if t.h3.role() is .Client { .Server } else { .Client }) }
+    t.events.push_back(.PeerReady { supported: t.draft is .Some(_) })
     if t.phase is .AwaitingSettings { admit(mut t, mut c) }
 }
 
@@ -362,7 +397,7 @@ priv fn on_request(
 /// Goes on with a request once the client's SETTINGS are here.
 priv fn admit(mut t: Transport, mut c: bquic.Connection) needs {} {
     let .Some(stream) = t.connect else { return }
-    if !t.peer_supported {
+    if t.draft is .None {
         // It is malformed (draft-ietf-webtrans-http3-13 section 3.1).
         refuse(mut t, mut c, stream, 400)
         drop_pending(mut t, mut c, stream.id(), WT_BUFFERED_STREAM_REJECTED)
@@ -393,13 +428,15 @@ priv fn discard_body(mut t: Transport, mut c: bquic.Connection, stream: bquic.St
 priv fn on_response(mut t: Transport, mut c: bquic.Connection, stream: bquic.Stream, status: u16, headers: Vec<bquic.h3.Header>, fin: bool) needs {} {
     if t.connect != .Some(stream) || !(t.phase is .Connecting) { return }
     let session = SessionId { id: stream.id() }
-    if status < 200 || status > 299 || fin {
+    if status < 200 || status > 299 {
         drop_pending(mut t, mut c, session.id, WT_BUFFERED_STREAM_REJECTED)
         forget_session(mut t)
         t.h3.cancel(mut c, stream, bquic.h3.H3_REQUEST_CANCELLED)
         t.events.push_back(.SessionRejected { session, status, headers: headers.clone() })
         return
     }
+    // Accepted, and over already.
+    if fin { return end_by_peer(mut t, mut c, ClosingStream { stream, is_said: true, received_all: true }, .None, "") }
     let protocol = bquic.h3.selected_protocol(headers)
     if protocol is .Some(p) && !t.offered.contains(p) { protocol = .None }
     t.events.push_back(.SessionReady { session, protocol, headers: headers.clone() })
@@ -416,12 +453,13 @@ priv fn begin_session(mut t: Transport, mut c: bquic.Connection, session: Sessio
 }
 
 /// Gives the application a stream that the peer opened. `Readable` for what came with the start of the stream is used
-/// up by now, and so is the end if nothing else came.
+/// up by now, and so is the end if nothing else came, and `Writable` for a STOP_SENDING.
 priv fn hand_over(mut t: Transport, mut c: bquic.Connection, session: SessionId, stream: bquic.Stream) needs {} {
     own_stream(mut t, c, stream)
     t.events.push_back(.StreamOpened { session, stream, dir: stream.dir() })
     t.scratch.clear()
     if c.has_readable(stream) || is_at_end(mut c, stream, mut t.scratch) { say_readable(mut t, stream) }
+    if c.has_stopped(stream) { say_writable(mut t, stream) }
 }
 
 /// Whether a stream without anything to read has ended. Reading 0 bytes takes nothing.
@@ -500,26 +538,27 @@ priv fn read_capsules(mut t: Transport, mut c: bquic.Connection, stream: bquic.S
                 .Some(.DrainSession) => say_draining(mut t, stream)
                 .Some(.CloseSession { code, message }) => {
                     let has_more = at < t.scratch.len()
-                    t.events.push_back(.SessionClosed { session: SessionId { id: stream.id() }, code: .Some(code), reason: message })
-                    if has_more {
-                        t.h3.cancel(mut c, stream, bquic.h3.H3_MESSAGE_ERROR)
-                    } else {
-                        begin_closing(mut t, mut c, ClosingStream { stream, is_said: true, received_all: r.fin })
-                    }
+                    if !has_more { return end_by_peer(mut t, mut c, ClosingStream { stream, is_said: true, received_all: r.fin }, .Some(code), message) }
+                    t.h3.cancel(mut c, stream, bquic.h3.H3_MESSAGE_ERROR)
                     end_session(mut t, mut c)
-                    return flush_closing(mut t, mut c)
+                    return t.events.push_back(.SessionClosed { session: SessionId { id: stream.id() }, code: .Some(code), reason: message })
                 }
             }
         }
         if r.fin {
             if (try t.reader.finish()).is_err() { return break_session(mut t, mut c, stream, bquic.h3.H3_MESSAGE_ERROR) }
-            t.events.push_back(.SessionClosed { session: SessionId { id: stream.id() }, code: .None, reason: "" })
-            begin_closing(mut t, mut c, ClosingStream { stream, is_said: true, received_all: true })
-            end_session(mut t, mut c)
-            return flush_closing(mut t, mut c)
+            return end_by_peer(mut t, mut c, ClosingStream { stream, is_said: true, received_all: true }, .None, "")
         }
         if r.len == 0 { return }
     }
+}
+
+/// The peer ended the session in good order (draft-ietf-webtrans-http3-13 section 6).
+priv fn end_by_peer(mut t: Transport, mut c: bquic.Connection, closing: ClosingStream, code: Option<u32>, reason: str) needs {} {
+    begin_closing(mut t, mut c, closing)
+    end_session(mut t, mut c)
+    t.events.push_back(.SessionClosed { session: SessionId { id: closing.stream.id() }, code, reason: reason.clone() })
+    flush_closing(mut t, mut c)
 }
 
 priv fn say_draining(mut t: Transport, stream: bquic.Stream) needs {} {
@@ -528,15 +567,30 @@ priv fn say_draining(mut t: Transport, stream: bquic.Stream) needs {} {
     t.events.push_back(.SessionDraining { session: SessionId { id: stream.id() } })
 }
 
-/// The peer reset a request stream, or asked us to stop sending on it.
-priv fn on_stream_ended(mut t: Transport, mut c: bquic.Connection, stream: bquic.Stream, is_reset: bool) needs {} {
+/// The peer reset a request stream, or HTTP/3 gave it up.
+priv fn on_stream_reset(mut t: Transport, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
     if t.connect == .Some(stream) { return break_session(mut t, mut c, stream, bquic.h3.H3_REQUEST_CANCELLED) }
     if t.closing is .Some(closing) && closing.stream == stream {
-        t.closing = .Some(ClosingStream {
-            received_all: closing.received_all || is_reset,
-            sent_all: closing.sent_all || !is_reset,
-            ..closing
-        })
+        t.closing = .Some(ClosingStream { received_all: true, ..closing })
+        settle_closing(mut t)
+    }
+}
+
+/// The peer asked us to stop sending on a request stream. That says nothing of its own side, where the reason for the
+/// end of the session may be on its way (RFC 9000 section 3.5, draft-ietf-webtrans-http3-13 section 6).
+priv fn on_stream_stopped(mut t: Transport, mut c: bquic.Connection, stream: bquic.Stream) needs {} {
+    if t.connect == .Some(stream) {
+        // Without an answer there can be no session.
+        if t.phase is .AwaitingSettings | .Requested { return break_session(mut t, mut c, stream, bquic.h3.H3_REQUEST_CANCELLED) }
+        t.tx_stopped = true
+        t.capsules.clear()
+        t.capsules_at = 0
+        return
+    }
+    if t.closing is .Some(closing) && closing.stream == stream {
+        t.closing = .Some(ClosingStream { sent_all: true, ..closing })
+        t.closing_capsules.clear()
+        t.closing_at = 0
         settle_closing(mut t)
     }
 }
@@ -544,14 +598,15 @@ priv fn on_stream_ended(mut t: Transport, mut c: bquic.Connection, stream: bquic
 /// Ends the session because its CONNECT stream can't go on (draft-ietf-webtrans-http3-13 section 6).
 priv fn break_session(mut t: Transport, mut c: bquic.Connection, stream: bquic.Stream, code: u64) needs {} {
     // Without the SETTINGS the application hasn't heard of it.
-    if !(t.phase is .AwaitingSettings) {
-        t.events.push_back(.SessionClosed { session: SessionId { id: stream.id() }, code: .None, reason: "" })
-    }
+    let is_known = !(t.phase is .AwaitingSettings)
     t.h3.cancel(mut c, stream, code)
+    t.cancelled = .Some(stream)
     end_session(mut t, mut c)
+    if is_known { t.events.push_back(.SessionClosed { session: SessionId { id: stream.id() }, code: .None, reason: "" }) }
 }
 
-/// Gives up all streams of the session, and events about them (draft-ietf-webtrans-http3-13 section 6).
+/// Gives up all streams of the session, and the events that are no longer true (draft-ietf-webtrans-http3-13 section 6).
+/// `SessionClosed` has to come after this.
 priv fn end_session(mut t: Transport, mut c: bquic.Connection) needs {} {
     for entry in t.streams.values_view() { c.abandon(entry.stream, WT_SESSION_GONE) }
     t.streams.clear()
@@ -559,7 +614,8 @@ priv fn end_session(mut t: Transport, mut c: bquic.Connection) needs {} {
     if session_of(t) is .Some(session) { drop_pending(mut t, mut c, session.id, WT_SESSION_GONE) }
     for _ in 0..t.events.len() {
         if t.events.pop_front() is .Some(e) {
-            if !(e is .StreamOpened { .. } | .StreamReadable { .. } | .StreamWritable { .. }) { t.events.push_back(e) }
+            let is_stale = e is .SessionReady { .. } | .SessionDraining { .. } | .StreamOpened { .. } | .StreamReadable { .. } | .StreamWritable { .. }
+            if !is_stale { t.events.push_back(e) }
         }
     }
     forget_session(mut t)
@@ -573,6 +629,7 @@ priv fn forget_session(mut t: Transport) needs {} {
     t.reader = CapsuleReader {}
     t.capsules.clear()
     t.capsules_at = 0
+    t.tx_stopped = false
     t.drain_sent = false
     t.drain_received = false
     t.datagrams_readable = false
@@ -582,7 +639,7 @@ priv fn forget_session(mut t: Transport) needs {} {
 priv fn begin_closing(mut t: Transport, mut c: bquic.Connection, closing: ClosingStream) needs {} {
     // The peer has gone on to another session, so it is done with the one before.
     if t.closing is .Some(old) { t.h3.cancel(mut c, old.stream, bquic.h3.H3_NO_ERROR) }
-    t.closing = .Some(closing)
+    t.closing = .Some(ClosingStream { sent_all: closing.sent_all || t.tx_stopped, ..closing })
     t.closing_capsules = std.mem.replace(mut t.capsules, std.bytes.Bytes.new())
     t.closing_at = t.capsules_at
     t.capsules_at = 0
@@ -591,15 +648,16 @@ priv fn begin_closing(mut t: Transport, mut c: bquic.Connection, closing: Closin
 /// Sends what is left of the capsules, and then the end (draft-ietf-webtrans-http3-13 section 6).
 priv fn flush_closing(mut t: Transport, mut c: bquic.Connection) needs {} {
     let .Some(closing) = t.closing else { return }
-    if closing.sent_all { return }
-    let is_over = try {
+    if closing.sent_all { return settle_closing(mut t) }
+    let sent = try {
         if !write_capsules(mut t.h3, mut c, closing.stream, t.closing_capsules, mut t.closing_at)? { return }
         t.h3.finish(mut c, closing.stream)?
     }
     t.closing_capsules.clear()
     t.closing_at = 0
-    if is_over.is_err() {
-        // The peer doesn't want it, or gave up before a server answered.
+    // If the peer doesn't want it, that is all there is to send, but it may have more to say.
+    if sent.is_err() && !(sent.err() is .Some(.StreamStopped { .. })) {
+        // It gave up before a server answered.
         t.closing = .None
         return t.h3.cancel(mut c, closing.stream, bquic.h3.H3_REQUEST_CANCELLED)
     }
@@ -684,6 +742,7 @@ priv fn push_quoted(mut out: str, value: [u8]) needs {} fails { Error } {
 
 /// Asks the server for a session (draft-ietf-webtrans-http3-13 section 3.2). `SessionReady` or `SessionRejected`
 /// follows. It needs a `PeerReady` that is `supported`, and can't be called while there is another session.
+/// It fails with `Closing` as long as the server may not know that the one before is over: see `can_connect`.
 ///
 /// `protocols` are what this side can speak in the session, the one it likes best first (section 3.3).
 pub fn Transport.connect(mut t: Transport, mut c: bquic.Connection, authority: str, path: str, origin: Option<str>, protocols: Vec<str>) -> SessionId
@@ -691,8 +750,9 @@ pub fn Transport.connect(mut t: Transport, mut c: bquic.Connection, authority: s
     if !(t.h3.role() is .Client) { fail .WrongRole }
     if t.h3.is_closed() { fail .Closed }
     if !t.peer_ready { fail .NotReady }
-    if !t.peer_supported { fail .Unsupported }
+    let .Some(draft) = t.draft else { fail .Unsupported }
     if !(t.phase is .Idle) { fail .SessionLimit }
+    if is_ending(t, c) { fail .Closing }
     let headers: Vec<bquic.h3.Header> = [
         bquic.h3.Header.new(":method", "CONNECT"),
         bquic.h3.Header.new(":protocol", PROTOCOL),
@@ -700,6 +760,7 @@ pub fn Transport.connect(mut t: Transport, mut c: bquic.Connection, authority: s
         bquic.h3.Header.new(":authority", authority),
         bquic.h3.Header.new(":path", path),
     ]
+    if draft is .Draft02 { headers.push(bquic.h3.Header.new(DRAFT02_REQUEST_HEADER, "1")) }
     if origin is .Some(o) { headers.push(bquic.h3.Header.new("origin", o)) }
     if !protocols.is_empty() {
         let list = ""
@@ -727,6 +788,7 @@ pub fn Transport.accept(mut t: Transport, mut c: bquic.Connection, session: Sess
     needs {} fails { Error } {
     let stream = check_requested(t, session)?
     let headers: Vec<bquic.h3.Header> = [bquic.h3.Header.new(":status", "200")]
+    if t.draft is .Some(.Draft02) { headers.push(bquic.h3.Header.new(DRAFT02_RESPONSE_HEADER, "draft02")) }
     if protocol is .Some(p) {
         if !t.offered.contains(p) { fail .BadProtocol }
         let value = ""
@@ -784,15 +846,28 @@ pub fn Transport.stop_stream(mut t: Transport, mut c: bquic.Connection, stream: 
     c.stop(stream, app_error_to_http(code))
 }
 
-/// Forgets a stream, which then has no new events and outlives the session. There is no need to: streams that have
-/// ended are forgotten by themselves.
-pub fn Transport.release_stream(mut t: Transport, stream: bquic.Stream) needs {} { let _ = t.streams.remove(stream.id()) }
+/// Ends the events about a stream, also those that wait. It stays one of the session's, and goes when that ends, as it has
+/// to (draft-ietf-webtrans-http3-13 section 6). There is no need to call this: streams that have ended are forgotten by
+/// themselves.
+pub fn Transport.release_stream(mut t: Transport, c: bquic.Connection, stream: bquic.Stream) needs {} {
+    let .Some(entry) = t.streams.get_cloned(stream.id()) else { return }
+    if entry.readable_queued || entry.writable_queued {
+        for _ in 0..t.events.len() {
+            if t.events.pop_front() is .Some(e) {
+                let is_about_it = (e is .StreamReadable { stream: s, .. } && s == stream) || (e is .StreamWritable { stream: s, .. } && s == stream)
+                if !is_about_it { t.events.push_back(e) }
+            }
+        }
+    }
+    if c.has_stream(stream) { t.streams.insert(stream.id(), StreamEntry { stream, notify: false }) } else { let _ = t.streams.remove(stream.id()) }
+}
 
 /// Asks the peer to end the session soon (draft-ietf-webtrans-http3-13 section 4.6). Everything still works after it.
 /// Calling it again does nothing.
 pub fn Transport.drain_session(mut t: Transport, mut c: bquic.Connection, session: SessionId) needs {} fails { Error } {
     check_active(t, session)?
-    if t.drain_sent { return }
+    // If the peer takes nothing more, it is about to end the session anyway.
+    if t.drain_sent || t.tx_stopped { return }
     let capsule = std.bytes.Bytes.new()
     encode_drain_capsule(mut capsule)
     queue_capsule(mut t, capsule)?
@@ -806,8 +881,9 @@ pub fn Transport.drain_session(mut t: Transport, mut c: bquic.Connection, sessio
 ///
 /// A client can also call this before the server has answered, which then isn't told why. A server has `reject` for that.
 ///
-/// Before closing the connection, wait for the peer to do it, or until `bquic.Connection.is_all_delivered`. Otherwise it
-/// may not hear why.
+/// Before closing the connection, wait for the peer to do it, or go on with `handle` until `has_pending_writes` is false,
+/// and then wait for `bquic.Connection.is_all_delivered`, as `bquic.io.Client.shutdown` does. Otherwise the peer may not
+/// hear why.
 pub fn Transport.close_session(mut t: Transport, mut c: bquic.Connection, session: SessionId, code: u32, message: str) needs {} fails { Error } {
     if t.h3.is_closed() { fail .Closed }
     let .Some(stream) = t.connect else { fail .UnknownSession }
@@ -816,6 +892,7 @@ pub fn Transport.close_session(mut t: Transport, mut c: bquic.Connection, sessio
     encode_close_capsule(code, message, mut capsule) catch { _ => fail .MessageTooLong }
     if t.phase is .Connecting {
         t.h3.cancel(mut c, stream, bquic.h3.H3_REQUEST_CANCELLED)
+        t.cancelled = .Some(stream)
         end_session(mut t, mut c)
         return take_h3_events(mut t, mut c)
     }

@@ -95,6 +95,8 @@ pub const SETTING_MAX_FIELD_SECTION_SIZE: u64 = 0x06
 pub const SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07
 /// `Settings.enable_connect_protocol` (RFC 9220 section 3).
 pub const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08
+/// SETTINGS_ENABLE_WEBTRANSPORT (draft-ietf-webtrans-http3-02 section 3.1), one of `Settings.extra`.
+pub const SETTING_ENABLE_WEBTRANSPORT_DRAFT02: u64 = 0x2b603742
 /// `Settings.h3_datagram` (RFC 9297 section 2.1.1).
 pub const SETTING_H3_DATAGRAM: u64 = 0x33
 

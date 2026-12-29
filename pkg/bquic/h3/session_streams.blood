@@ -715,6 +715,16 @@ priv fn encode_headers_frame(headers: Vec<Header>, mut out: std.bytes.Bytes) nee
     encode_frame(FRAME_HEADERS, field_block.view_of(), mut out) catch { _ => fail .InvalidState }
 }
 
+/// Whether the server takes a `:protocol` in this request. SETTINGS_ENABLE_CONNECT_PROTOCOL says so for all of them (RFC
+/// 9220 section 3), and SETTINGS_ENABLE_WEBTRANSPORT for `webtransport` (draft-ietf-webtrans-http3-02 section 3.1).
+priv fn peer_allows_protocol(h: Session, headers: Vec<Header>) -> bool needs {} {
+    let .Some(ps) = h.peer_settings else { return false }
+    if ps.enable_connect_protocol { return true }
+    if !h.config.allow_webtransport || ps.get_extra(SETTING_ENABLE_WEBTRANSPORT_DRAFT02) != .Some(1) { return false }
+    for field in headers { if field.name == ":protocol" { return field.value == "webtransport" } }
+    false
+}
+
 /// Opens a client-initiated bidirectional stream and sends a request HEADERS frame (client only, RFC 9114 section 4.3.1).
 pub fn Session.send_request(mut h: Session, mut c: bquic.Connection, headers: Vec<Header>, fin: bool) -> bquic.Stream
     needs {} fails { SessionError } {
@@ -722,8 +732,7 @@ pub fn Session.send_request(mut h: Session, mut c: bquic.Connection, headers: Ve
     if h.closed { fail .Closed }
     // RFC 9114 section 5.2: upon receipt of GOAWAY, a client MUST NOT initiate new requests on the connection.
     if h.peer_goaway_id is .Some(_) { fail .Goaway }
-    let allow_ext = h.peer_settings is .Some(ps) && ps.enable_connect_protocol
-    let head = validate_request(headers, allow_ext) catch { error => fail .InvalidHeaders { error } }
+    let head = validate_request(headers, peer_allows_protocol(h, headers)) catch { error => fail .InvalidHeaders { error } }
     check_peer_field_section_size(h, headers)?
     let frame = std.bytes.Bytes.new()
     encode_headers_frame(headers, mut frame)?

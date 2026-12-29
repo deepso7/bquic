@@ -224,7 +224,8 @@ pub struct Datagram { pub at: u64, pub len: u64, pub peer: SocketAddr }
 
 - **Streams are `bquic`'s own.** Only the prefix is read, so nothing is copied or held. `Readable` for the packet with the prefix is used up by then, so `StreamReadable` comes with `StreamOpened` if `Connection.has_readable` says that there is more, or if the stream has ended.
 - **Early streams** wait unread in `bquic` for their session, up to `Config.max_buffered_streams`. A request that comes before the client's SETTINGS waits for them too.
-- **Drafts.** The settings of drafts 02, 07 and 13 are sent, and any of them accepted. Later drafts need RESET_STREAM_AT, which bquic doesn't have. Without it the peer may never hear of a stream that is reset right after it was opened.
+- **Drafts.** Drafts 02 and 07 are spoken, the later if the peer knows both. Draft 13 and later need RESET_STREAM_AT, which bquic doesn't have, so their setting isn't sent, nor accepted alone. Without it the peer may never hear of a stream that is reset right after it was opened.
+- **Ends.** STOP_SENDING on the CONNECT stream ends only our side of it, since the peer's reason may still be on its way. `connect` waits until the server knows of the end of the session before (`can_connect`), and `has_pending_writes` says when `bquic` has the reason for the end, so that the connection can be shut down.
 
 ## Several cores
 

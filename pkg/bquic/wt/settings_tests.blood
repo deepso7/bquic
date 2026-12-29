@@ -24,23 +24,38 @@ test "every code comes back, no two are the same, and none is one that HTTP/3 re
     }
 }
 
-test "a peer needs datagrams and any draft's setting, and a server Extended CONNECT too" {
+test "the latest draft that both sides know is spoken, if the peer has all it needs" {
     let ours = default_h3_config().settings
-    assert peer_supports_webtransport(ours, .Server) && peer_supports_webtransport(ours, .Client)
-    for id in SESSION_SETTINGS {
-        assert ours.get_extra(id) == .Some(1)
-        let s = bquic.h3.Settings { h3_datagram: true, enable_connect_protocol: true }
-        assert !peer_supports_webtransport(s, .Server)
-        s.set_extra(id, 0)
-        assert !peer_supports_webtransport(s, .Server)
-        s.set_extra(id, 3)
-        assert peer_supports_webtransport(s, .Server)
-        s.enable_connect_protocol = false
-        assert !peer_supports_webtransport(s, .Server) && peer_supports_webtransport(s, .Client)
+    assert negotiated_draft(ours, .Server) == .Some(.Draft07) && negotiated_draft(ours, .Client) == .Some(.Draft07)
+    // Draft 13 and later need RESET_STREAM_AT.
+    assert ours.get_extra(0x14e9cd29) is .None
+
+    // What the peer sends in SETTINGS_ENABLE_WEBTRANSPORT, SETTINGS_WEBTRANSPORT_MAX_SESSIONS and
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL, and what to speak if it is a server, or a client.
+    let cases: Vec<(Option<u64>, Option<u64>, bool, Option<Draft>, Option<Draft>)> = [
+        (.None, .None, true, .None, .None),
+        (.Some(0), .Some(0), true, .None, .None),
+        (.Some(1), .None, true, .Some(.Draft02), .Some(.Draft02)),
+        (.Some(1), .None, false, .Some(.Draft02), .Some(.Draft02)),
+        (.None, .Some(3), true, .Some(.Draft07), .Some(.Draft07)),
+        (.None, .Some(1), false, .None, .Some(.Draft07)),
+        (.Some(1), .Some(1), true, .Some(.Draft07), .Some(.Draft07)),
+        (.Some(1), .Some(1), false, .Some(.Draft02), .Some(.Draft07)),
+    ]
+    for (draft02, draft07, takes_connect, of_server, of_client) in cases {
+        let s = bquic.h3.Settings { h3_datagram: true, enable_connect_protocol: takes_connect }
+        // Alone it is of no use.
+        s.set_extra(0x14e9cd29, 1)
+        if draft02 is .Some(v) { s.set_extra(SETTING_ENABLE_WEBTRANSPORT_DRAFT02, v) }
+        if draft07 is .Some(v) { s.set_extra(SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07, v) }
+        assert negotiated_draft(s, .Server) == of_server && negotiated_draft(s, .Client) == of_client
+        assert peer_supports_webtransport(s, .Server) == (of_server is .Some(_))
         s.h3_datagram = false
-        assert !peer_supports_webtransport(s, .Client)
+        assert negotiated_draft(s, .Server) is .None && negotiated_draft(s, .Client) is .None
     }
-    // What the application set stays.
+}
+
+test "what the application set stays" {
     let config = h3_config(bquic.h3.Config { max_headers: 9, settings: bquic.h3.Settings { extra: [bquic.h3.Setting { id: 0x21, value: 5 }] } })
     assert config.max_headers == 9 && config.settings.get_extra(0x21) == .Some(5) && config.allow_webtransport
 }
