@@ -162,3 +162,46 @@ test "a server that has messages off, and a connection that is gone" {
         assert failure(try server.send_message(gone, b"x")) == .Some(.Gone)
     } }
 }
+
+test "drivers lend their connections and exchange prefixed streams and messages" {
+    provide { Real } { provide { CertificateClock } {
+        let server = messaging_server(100)?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let client = fork {
+                let c = messaging_client(at, 100)?
+                defer leave(move c)
+                let s = c.open_with(.Uni, b"ab")?
+                let queued = c.with { mut engine => engine.send_buffered(s.engine()) }
+                c.finish(Stream.for_client(s.engine()))
+                let sent = c.send_message_prefixed(b"c", b"d")?
+                let stream = std.bytes.Bytes.new()
+                let message = std.bytes.Bytes.new()
+                while (stream.len() < 2 || message.is_empty()) && c.next_within(std.time.seconds(5))? is .Some(e) {
+                    if e is .Readable(peer) { c.read(peer, mut stream, 10)? }
+                    if e is .MessagesReadable { c.read_message(mut message) }
+                }
+                queued == .Some(2) && s == Stream.for_client(s.engine()) && sent && stream.view_of().eq(b"ef") && message.view_of().eq(b"gh")
+            }
+            let id = connected_id(soon(mut server))
+            let stream = std.bytes.Bytes.new()
+            let message = std.bytes.Bytes.new()
+            while (stream.len() < 2 || message.is_empty()) && soon(mut server) is .Some(e) {
+                if e is .Readable(s) {
+                    assert Stream.for_server(id, s.engine()) == s
+                    let _ = server.read(s, mut stream, 10) ?? break
+                }
+                if e is .MessagesReadable(c) { server.read_message(c, mut message) }
+                if e is .Closed { .. } { break }
+            }
+            assert stream.view_of().eq(b"ab") && message.view_of().eq(b"cd")
+            let s = server.open_with(id, .Uni, b"ef") ?? Stream.for_client(bquic.remote_stream(3))
+            assert (server.with(id) { mut engine => engine.send_buffered(s.engine()) }) == .Some(.Some(2))
+            server.finish(Stream.for_server(id, s.engine()))
+            assert server.send_message_prefixed(id, b"g", b"h") ?? false
+            while soon(mut server) is .Some(e) { if e is .Closed { .. } { break } }
+            assert client.join().ok() == .Some(true)
+        }
+    } }
+}

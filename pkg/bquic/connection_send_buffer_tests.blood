@@ -149,3 +149,39 @@ test "a writer whose own buffer gets room goes behind those that wait for the co
     }
     assert !p.client.has_events() && p.client.writable(c)? == 1
 }
+
+test "an opening prefix crosses both limits and is delivered before later writes" {
+    let p = stream_pair(Limits { connection_send_buffer: 1, stream_send_buffer: 1, max_window: 0 }, 100, 100, 2)?
+    defer wipe_pair(move p)
+    let full = p.client.open(.Uni)?
+    assert p.client.write(full, flow_bytes(full, 0, 1))? == 1
+    let expected = remote_stream(6)
+    let s = p.client.open_with(.Uni, flow_bytes(expected, 0, MAX_OPEN_PREFIX))?
+    assert s == expected && p.client.stats().send_buffered == 17 && p.client.send_buffered(s) == .Some(16)
+    assert p.client.writable(s)? == 0 && p.client.write(s, b"x")? == 0
+    let w = Watch {}
+    check_streams(mut w, p.client, [(s, MAX_OPEN_PREFIX)])
+    assert w.faults == []
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert all_events(mut p.client) == [.Writable(s)] && p.client.stats().send_buffered == 0
+    assert p.client.write(s, flow_bytes(s, 16, 1))? == 1
+    p.client.finish(s)
+    pass_on(mut p.client, mut p.server, 1100)?
+    // The scripted peer checks each byte against flow_bytes at its stream offset.
+    assert p.server.faults == [] && p.server.streams.all.any({ one => one.id == s && one.got == 17 && one.final_size == .Some(17) })
+}
+
+test "an opening prefix takes back a queued writer event until reset" {
+    let p = stream_pair(Limits { connection_send_buffer: 1 }, 100, 100, 3)?
+    defer wipe_pair(move p)
+    let full = p.client.open_with(.Uni, b"a")?
+    let waiting = p.client.open(.Uni)?
+    assert p.client.writable(waiting)? == 0
+    p.client.reset(full, 0)
+    assert queued_events(p.client) == [.Writable(waiting)]
+    let header = p.client.open_with(.Uni, b"abc")?
+    assert !p.client.has_events() && p.client.stats().send_buffered == 3
+    p.client.reset(header, 0)
+    assert all_events(mut p.client) == [.Writable(waiting)] && p.client.stats().send_buffered == 0
+}

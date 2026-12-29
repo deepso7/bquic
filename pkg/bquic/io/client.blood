@@ -61,7 +61,19 @@ pub linear struct Client {
     priv refused: [bool; 2] = [false, false]
 }
 
-priv fn on_client(stream: bquic.Stream) -> Stream { Stream { connection: .None, stream } }
+/// Lends the connection for application calls. Leave `receive`, `transmit`, `sent`, `expire` and `event`
+/// to the driver so it can keep track of datagrams and events.
+pub fn Client.with<T>(mut c: Client, f: (mut bquic.Connection) -> T fails E) -> T fails E {
+    // An open refused inside the callback also needs StreamsAvailable, even if the callback fails.
+    defer note_refusals(mut c)
+    f(mut c.driver.engine)?
+}
+
+priv fn note_refusals(mut c: Client) {
+    for dir in [bquic.Dir.Bidi, .Uni] {
+        if c.driver.engine.open_blocked(dir) { c.refused[dir_index(dir)] = true }
+    }
+}
 
 priv fn dir_index(dir: bquic.Dir) -> u64 { if dir is .Bidi { 0 } else { 1 } }
 
@@ -100,9 +112,9 @@ priv fn passed_on(mut c: Client, move e: bquic.Event) -> Option<Event> {
     match e {
         // That is what `connect` returning means.
         .Connected => .None
-        .Opened(s) => .Some(.Opened(on_client(s)))
-        .Readable(s) => .Some(.Readable(on_client(s)))
-        .Writable(s) => .Some(.Writable(on_client(s)))
+        .Opened(s) => .Some(.Opened(Stream.for_client(s)))
+        .Readable(s) => .Some(.Readable(Stream.for_client(s)))
+        .Writable(s) => .Some(.Writable(Stream.for_client(s)))
         .StreamsAvailable(dir) => {
             let is_owed = c.refused[dir_index(dir)]
             c.refused[dir_index(dir)] = false
@@ -116,14 +128,20 @@ priv fn passed_on(mut c: Client, move e: bquic.Event) -> Option<Event> {
 
 /// Opens a stream. The peer learns of it with the first data, or its end.
 pub fn Client.open(mut c: Client, dir: bquic.Dir) -> Stream fails { Error } {
-    let s = c.driver.engine.open(dir) catch {
+    c.open_with(dir, [])?
+}
+
+/// Opens with a complete stream header even when the send buffers are full (RFC 9114 section 6.2).
+pub fn Client.open_with(mut c: Client, dir: bquic.Dir, prefix: [u8]) -> Stream fails { Error }
+    requires prefix.len() <= bquic.MAX_OPEN_PREFIX {
+    let s = c.driver.engine.open_with(dir, prefix) catch {
         bquic.StreamLimit {} => {
             c.refused[dir_index(dir)] = true
             fail .StreamLimit
         }
         bquic.Closed {} => fail closed_error(c.driver.engine)
     }
-    on_client(s)
+    Stream.for_client(s)
 }
 
 /// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the
@@ -185,7 +203,12 @@ pub fn Client.abandon(mut c: Client, s: Stream, code: u64) requires code <= bqui
 ///
 /// `bquic.Limits.message_buffer` has to turn messages on. It fails with `MessageTooLarge` if the message is longer than
 /// `max_message`.
-pub fn Client.send_message(mut c: Client, data: [u8]) -> bool fails { Error } { send_on(mut c.driver.engine, data)? }
+pub fn Client.send_message(mut c: Client, data: [u8]) -> bool fails { Error } { c.send_message_prefixed([], data)? }
+
+/// Sends both parts as one message (RFC 9297 section 2.1), with the same limits as `send_message`.
+pub fn Client.send_message_prefixed(mut c: Client, prefix: [u8], data: [u8]) -> bool fails { Error } {
+    send_on(mut c.driver.engine, prefix, data)?
+}
 
 /// Adds the oldest message that arrived to the end of `out`, and returns its length, which can be 0. `.None` means that
 /// there is none: `MessagesReadable` says when there is. If more arrive than `bquic.Limits.message_buffer` holds, or 1024,

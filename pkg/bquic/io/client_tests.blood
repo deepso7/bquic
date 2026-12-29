@@ -31,7 +31,7 @@ priv fn check_end(move c: Client, closes: Vec<(u64, str)>) needs { std.sys.Net, 
     assert Peer.seen().faults == [] && Peer.seen().closes == closes
 }
 
-priv fn theirs(id: u64) -> Stream { on_client(bquic.remote_stream(id)) }
+priv fn theirs(id: u64) -> Stream { Stream.for_client(bquic.remote_stream(id)) }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -156,6 +156,17 @@ test "a request waits for a stream, and leaves other events in order" {
         Peer.after(10, .Server(.Allows(4)))
         assert c.next()? == .Some(.StreamsAvailable(.Bidi)) && c.open(.Bidi)?.id() == 12
         assert failure(try c.request(b"x", 9)) == .Some(.Timeout)
+    } }
+}
+
+test "a refused open through a borrowed connection still gets StreamsAvailable" {
+    provide { Simulation } { provide { ClientSide } {
+        let c = connected(bquic.RemotePlan { streams: 1 })?
+        defer check_end(move c, [(0, "")])
+        c.open(.Bidi)?
+        assert (c.with { mut engine => (try engine.open_with(.Bidi, b"x")).ok() }) is .None
+        Peer.after(10, .Server(.Allows(2)))
+        assert c.next()? == .Some(.StreamsAvailable(.Bidi))
     } }
 }
 

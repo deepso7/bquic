@@ -56,6 +56,16 @@ priv struct StreamTail {
 
 /// Opens a stream (RFC 9000 section 2.1). The peer learns of it with the first data, or its end.
 pub fn Connection.open(mut c: Connection, dir: Dir) -> Stream fails { StreamLimit, Closed } {
+    c.open_with(dir, [])?
+}
+
+/// Two maximum-length variable-length integers (RFC 9000 section 16).
+pub const MAX_OPEN_PREFIX: u64 = 16
+
+/// Opens a stream and queues the whole prefix, such as an HTTP/3 stream type (RFC 9114 section 6.2).
+/// The prefix counts against both send buffers but may exceed them. Flow control still applies on the wire.
+pub fn Connection.open_with(mut c: Connection, dir: Dir, prefix: [u8]) -> Stream needs {} fails { StreamLimit, Closed }
+    requires prefix.len() <= MAX_OPEN_PREFIX {
     if !(c.phase is .Open) { fail Closed {} }
     let first = nth_stream(c.streams.role, dir, 0) ?? fail StreamLimit {}
     let kind = kind_index(first)
@@ -63,7 +73,23 @@ pub fn Connection.open(mut c: Connection, dir: Dir) -> Stream fails { StreamLimi
         c.streams.kinds[kind].refused = true
         fail StreamLimit {}
     }
-    open_next(mut c.streams, kind)
+    let i = open_next(mut c.streams, kind)
+    if !prefix.is_empty() {
+        queue_stream_data(mut c.streams, i, prefix)
+        after_write(mut c, i)
+    }
+    c.streams.slots[i].stream
+}
+
+/// Whether a refused open is waiting for the peer to allow another stream (RFC 9000 section 4.6).
+pub fn Connection.open_blocked(c: Connection, dir: Dir) -> bool needs {} {
+    c.streams.kinds[kind_of(c.streams.role, dir)].refused
+}
+
+/// A write that fills the connection takes back the first waiting writer's event.
+priv fn after_write(mut c: Connection, i: u64) needs {} {
+    settle_line(mut c.streams, i)
+    if c.streams.held >= c.streams.limits.connection_send_buffer { wake_writer(mut c.streams, mut c.events) }
 }
 
 /// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the
@@ -85,10 +111,7 @@ pub fn Connection.write(mut c: Connection, s: Stream, data: [u8]) -> u64 fails {
         queue_stream_data(mut c.streams, i, data[len..len + more])
         len += more
     }
-    if len > 0 {
-        settle_line(mut c.streams, i)
-        if c.streams.held == c.streams.limits.connection_send_buffer { wake_writer(mut c.streams, mut c.events) }
-    }
+    if len > 0 { after_write(mut c, i) }
     // A `Writable` that is still queued isn't true of a full buffer, but stays owed.
     let is_stale = (c.streams.slots[i].writable_at is .Some(_) || c.streams.slots[i].send.wants_room) && write_room(c.streams, i) == 0
     if len < data.len() || is_stale { await_room(mut c, i) }

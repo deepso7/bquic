@@ -177,9 +177,9 @@ priv fn reseed_server(mut e: bquic.Endpoint) needs { std.sys.Random } {
 priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {
     match e {
         .Connected => .Connected(connection)
-        .Opened(stream) => .Opened(Stream { connection: .Some(connection), stream })
-        .Readable(stream) => .Readable(Stream { connection: .Some(connection), stream })
-        .Writable(stream) => .Writable(Stream { connection: .Some(connection), stream })
+        .Opened(stream) => .Opened(Stream.for_server(connection, stream))
+        .Readable(stream) => .Readable(Stream.for_server(connection, stream))
+        .Writable(stream) => .Writable(Stream.for_server(connection, stream))
         .StreamsAvailable(dir) => .StreamsAvailable { connection, dir }
         .MessagesReadable => .MessagesReadable(connection)
         .MessagesWritable => .MessagesWritable(connection)
@@ -190,13 +190,25 @@ priv fn server_event(connection: bquic.ConnId, e: bquic.Event) -> ServerEvent {
 /// Opens a stream to a client. It learns of it with the first data, or its end. This and all that can fail below
 /// does so with `Gone` if the connection is gone, which it is soon after `Closed`.
 pub fn Server.open(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir) -> Stream fails { Error } {
-    let stream = v.driver.engine.with(connection) { mut c =>
-        c.open(dir) catch {
+    v.open_with(connection, dir, [])?
+}
+
+/// Lends the connection for application calls, or returns `.None` if gone. Leave `receive`, `transmit`,
+/// `sent`, `expire` and `event` to the driver so it can keep track of datagrams and events.
+pub fn Server.with<T>(mut v: Server, connection: bquic.ConnId, f: (mut bquic.Connection) -> T fails E) -> Option<T> fails E {
+    v.driver.engine.with(connection, f)?
+}
+
+/// Opens with a complete stream header even when the send buffers are full (RFC 9114 section 6.2).
+pub fn Server.open_with(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir, prefix: [u8]) -> Stream fails { Error }
+    requires prefix.len() <= bquic.MAX_OPEN_PREFIX {
+    let stream = v.with(connection) { mut c =>
+        c.open_with(dir, prefix) catch {
             bquic.StreamLimit {} => fail Error.StreamLimit
             bquic.Closed {} => fail closed_error(c)
         }
     }?
-    Stream { connection: .Some(connection), stream: stream ?? fail .Gone }
+    Stream.for_server(connection, stream ?? fail .Gone)
 }
 
 /// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the
@@ -282,7 +294,12 @@ pub fn Server.abandon(mut v: Server, s: Stream, code: u64) requires code <= bqui
 /// `bquic.Limits.message_buffer` has to turn messages on. It fails with `MessageTooLarge` if the message is longer than
 /// `max_message`.
 pub fn Server.send_message(mut v: Server, connection: bquic.ConnId, data: [u8]) -> bool fails { Error } {
-    let took = v.driver.engine.with(connection) { mut c => send_on(mut c, data)? }?
+    v.send_message_prefixed(connection, [], data)?
+}
+
+/// Sends both parts as one message (RFC 9297 section 2.1), with the same limits as `send_message`.
+pub fn Server.send_message_prefixed(mut v: Server, connection: bquic.ConnId, prefix: [u8], data: [u8]) -> bool fails { Error } {
+    let took = v.with(connection) { mut c => send_on(mut c, prefix, data)? }?
     took ?? fail .Gone
 }
 

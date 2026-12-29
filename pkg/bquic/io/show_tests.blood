@@ -56,7 +56,7 @@ test "an error says what is wrong with a config" {
 
 test "a stream says whose it is" {
     let stream = bquic.remote_stream(4)
-    assert "$stream" == "stream 4" && "${on_client(stream)}" == "stream 4"
+    assert "$stream" == "stream 4" && "${Stream.for_client(stream)}" == "stream 4"
     assert "${Stream { connection: .Some(bquic.no_connection()), stream }}" == "stream 4 of connection 0"
 }
 

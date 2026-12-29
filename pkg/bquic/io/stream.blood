@@ -20,6 +20,15 @@ impl std.Show for Stream {
 /// Which of a server's connections it is on. `.None` for a stream of a client's, which has only one.
 pub fn Stream.connection(s: Stream) -> Option<bquic.ConnId> { s.connection }
 
+/// The engine handle for this stream (RFC 9000 section 2.1).
+pub fn Stream.engine(s: Stream) -> bquic.Stream { s.stream }
+
+/// Names a stream from the client's own connection.
+pub fn Stream.for_client(stream: bquic.Stream) -> Stream { Stream { connection: .None, stream } }
+
+/// Names a stream from this server connection. The caller must pair it with its original connection.
+pub fn Stream.for_server(connection: bquic.ConnId, stream: bquic.Stream) -> Stream { Stream { connection: .Some(connection), stream } }
+
 /// The ID as it appears on the wire.
 pub fn Stream.id(s: Stream) -> u64 { s.stream.id() }
 
@@ -90,8 +99,8 @@ priv fn room_on(mut c: bquic.Connection, s: bquic.Stream) -> u64 fails { Error }
     }
 }
 
-priv fn send_on(mut c: bquic.Connection, data: [u8]) -> bool fails { Error } {
-    c.send_message(data) catch {
+priv fn send_on(mut c: bquic.Connection, prefix: [u8], data: [u8]) -> bool fails { Error } {
+    c.send_message_prefixed(prefix, data) catch {
         bquic.MessageTooLarge { max } => fail .MessageTooLarge(max)
         bquic.Closed {} => fail closed_error(c)
     }

@@ -223,7 +223,7 @@ priv fn connected_id(e: Option<ServerEvent>) -> bquic.ConnId { if e is .Some(.Co
 priv fn next_is_none(mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } { (try server.next()) is .Ok(.None) }
 
 /// A new stream, or one that is no good.
-priv fn opened(mut server: Server, id: bquic.ConnId) -> Stream { server.open(id, .Uni) ?? on_client(bquic.remote_stream(3)) }
+priv fn opened(mut server: Server, id: bquic.ConnId) -> Stream { server.open(id, .Uni) ?? Stream.for_client(bquic.remote_stream(3)) }
 
 test "what a server knows of a client, and how it closes a connection" {
     provide { Real } { provide { CertificateClock } {
@@ -248,7 +248,7 @@ test "what a server knows of a client, and how it closes a connection" {
             let s = opened(mut server, id)
             assert s.connection() == .Some(id) && s.initiator() is .Server && (server.write(s, b"news") ?? 0) == 4
             // The same stream, if a client had named it.
-            let foreign = on_client(s.stream)
+            let foreign = Stream.for_client(s.stream)
             let buf = std.bytes.Bytes.new()
             assert failure(try server.write(foreign, b"x")) == .Some(.Gone) && failure(try server.writable(foreign)) == .Some(.Gone)
             assert failure(try server.read(foreign, mut buf, 9)) == .Some(.Gone)
@@ -268,6 +268,7 @@ test "what a server knows of a client, and how it closes a connection" {
             let give_up = now_ms() + 10_000
             while server.connection_count() > 0 && now_ms() < give_up { let _ = server.next_within(std.time.millis(20)) ?? .None }
             assert server.connection_count() == 0
+            assert (server.with(id) { mut engine => engine.max_message() }) is .None
             assert failure(try server.open(id, .Uni)) == .Some(.Gone) && failure(try server.writable(s)) == .Some(.Gone)
             assert server.idle_timeout(id) is .None && server.send_buffered(s) is .None
             assert server.alpn(id) is .None && server.stats(id) is .None && server.peer(id) is .None && server.peer_address(id) is .None
@@ -320,7 +321,7 @@ test "both sides choose which of their streams goes first" {
             for s in [first, second] { assert (server.write(s, b"news") ?? 0) == 4 }
             server.set_priority(first, -1)
             // The same stream, if a client had named it, and one of nobody's.
-            server.set_priority(on_client(first.stream), 2)
+            server.set_priority(Stream.for_client(first.stream), 2)
             server.set_priority(Stream { connection: .Some(bquic.no_connection()), stream: first.stream }, 2)
             while soon(mut server) is .Some(e) { if e is .Closed { .. } { break } }
             assert client.join().ok() == .Some([7, 3])
