@@ -59,14 +59,15 @@ priv fn queue_stream_data(mut st: Streams, i: u64, data: [u8]) {
 }
 
 /// Gives up sending on stream `i`, with a RESET_STREAM (RFC 9000 section 3.1).
-priv fn reset_sending(mut st: Streams, i: u64, code: u64) {
+priv fn reset_sending(mut st: Streams, mut events: EventQueue, i: u64, code: u64) {
     st.slots[i].send.reset = .Some(code)
     st.slots[i].send.reset_due = true
     // Only what was sent counts, not what was written (RFC 9000 section 4.5).
     st.slots[i].send.final_size = st.slots[i].send.data.next
     st.held -= st.slots[i].send.data.ring.end - st.slots[i].send.data.ring.start
     st.slots[i].send.data = SendBuffer {}
-    st.slots[i].send.wants_room = false
+    drop_writable(mut st, mut events, i)
+    wake_writer(mut st, mut events)
     shrink_send_buffer(mut st, i)
 }
 

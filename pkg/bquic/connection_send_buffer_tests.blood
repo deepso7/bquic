@@ -1,0 +1,133 @@
+/// Shared send room, including data that remains after finish (RFC 9000 section 3.1).
+namespace bquic
+
+test "finished streams keep connection room until acknowledged" {
+    let p = stream_pair(Limits { connection_send_buffer: 3 }, 100, 100, 3)?
+    defer wipe_pair(move p)
+    let a = p.client.open(.Uni)?
+    let b = p.client.open(.Uni)?
+    assert p.client.writable(a)? == 3
+    assert p.client.write(a, flow_bytes(a, 0, 4))? == 3
+    p.client.finish(a)
+    pass_on(mut p.client, mut p.server, 1000)?
+    assert p.client.stats().send_buffered == 3 && p.client.write(b, b"x")? == 0
+    assert !p.client.has_events()
+    acknowledge_all(mut p)?
+    assert all_events(mut p.client) == [.Writable(b)] && p.client.writable(b)? == 3
+}
+
+test "only one writer wakes, and taking its event passes room on even without a write" {
+    let p = stream_pair(Limits { connection_send_buffer: 1 }, 100, 100, 5)?
+    defer wipe_pair(move p)
+    let full = p.client.open(.Uni)?
+    let a = p.client.open(.Uni)?
+    let b = p.client.open(.Uni)?
+    let c = p.client.open(.Uni)?
+    assert p.client.write(full, b"x")? == 1
+    p.client.finish(full)
+    for s in [b, c, a, b] { assert p.client.writable(s)? == 0 }
+    p.client.reset(full, 1)
+    for s in [b, c, a] {
+        assert queued_events(p.client) == [.Writable(s)]
+        assert p.client.event() == .Some(.Writable(s))
+    }
+    assert !p.client.has_events()
+}
+
+test "a writer that ends before taking its event passes room on" {
+    for action in 0..3 {
+        let p = stream_pair(Limits { connection_send_buffer: 1 }, 100, 100, 4)?
+        defer wipe_pair(move p)
+        let full = p.client.open(.Bidi)?
+        let a = p.client.open(.Bidi)?
+        let b = p.client.open(.Bidi)?
+        assert p.client.write(full, b"x")? == 1
+        for s in [a, b] { assert p.client.write(s, b"x")? == 0 }
+        p.client.reset(full, 1)
+        assert queued_events(p.client) == [.Writable(a)]
+        match action {
+            0 => p.client.finish(a)
+            1 => p.client.reset(a, 2)
+            _ => {
+                take_stop(mut p.client.streams, mut p.client.events, a, 3)?
+                assert queued_events(p.client).contains(.Writable(a))
+                assert room_failure(mut p.client, a) == .Some(.Stopped(3))
+            }
+        }
+        assert all_events(mut p.client) == [.Writable(b)]
+    }
+}
+
+test "refilling the connection preserves the first writer and never hides a stop" {
+    let p = stream_pair(Limits { connection_send_buffer: 1 }, 100, 100, 5)?
+    defer wipe_pair(move p)
+    let full = p.client.open(.Bidi)?
+    let a = p.client.open(.Bidi)?
+    let b = p.client.open(.Bidi)?
+    let stopped = p.client.open(.Bidi)?
+    let other = p.client.open(.Bidi)?
+    assert p.client.write(full, b"x")? == 1
+    for s in [a, stopped, b] { assert p.client.writable(s)? == 0 }
+    take_stop(mut p.client.streams, mut p.client.events, stopped, 4)?
+    assert queued_events(p.client) == [.Writable(stopped)]
+    take_stop(mut p.client.streams, mut p.client.events, full, 5)?
+    assert write_failure(mut p.client, full) == .Some(.Stopped(5))
+    assert queued_events(p.client) == [.Writable(stopped), .Writable(a)]
+    assert p.client.write(other, b"x")? == 1
+    assert all_events(mut p.client) == [.Writable(stopped)]
+    assert write_failure(mut p.client, stopped) == .Some(.Stopped(4))
+    p.client.reset(other, 6)
+    assert all_events(mut p.client) == [.Writable(a), .Writable(b)]
+}
+
+test "a per-stream wakeup waits if another stream has taken the connection room" {
+    let p = stream_pair(Limits { stream_send_buffer: 2, max_window: 0, connection_send_buffer: 2 }, 100, 100, 3)?
+    defer wipe_pair(move p)
+    let a = p.client.open(.Uni)?
+    let b = p.client.open(.Uni)?
+    assert p.client.write(a, flow_bytes(a, 0, 3))? == 2
+    pass_on(mut p.client, mut p.server, 1000)?
+    acknowledge_all(mut p)?
+    assert queued_events(p.client) == [.Writable(a)]
+    assert p.client.write(b, b"xx")? == 2 && p.client.event() is .None
+    p.client.reset(b, 0)
+    assert all_events(mut p.client) == [.Writable(a)]
+}
+
+test "growth spends only what the connection can hold" {
+    let p = stream_pair(Limits { stream_send_buffer: 2, connection_send_buffer: 5 }, 100, 100, 2)?
+    defer wipe_pair(move p)
+    let a = p.client.open(.Uni)?
+    p.client.streams.allowance = 100
+    assert p.client.write(a, b"123456")? == 5
+    assert p.client.streams.slots[0].send.size == 5 && p.client.streams.allowance == 97
+}
+
+test "a stream blocked by both buffers joins the writers when its own buffer grows" {
+    let p = stream_pair(Limits { stream_send_buffer: 2, connection_send_buffer: 4 }, 100, 100, 4)?
+    defer wipe_pair(move p)
+    p.client.streams.allowance = 0
+    let a = p.client.open(.Uni)?
+    let b = p.client.open(.Uni)?
+    let c = p.client.open(.Uni)?
+    assert p.client.write(a, b"aa")? == 2 && p.client.write(b, b"bb")? == 2
+    assert p.client.writable(a)? == 0 && p.client.writable(c)? == 0
+    p.client.streams.allowance = 2
+    assert p.client.writable(a)? == 0 && !p.client.has_events()
+    p.client.reset(b, 0)
+    assert queued_events(p.client) == [.Writable(c)]
+    assert all_events(mut p.client) == [.Writable(c), .Writable(a)]
+}
+
+test "taking a writer event while closing never queues another after Closed" {
+    let p = stream_pair(Limits { connection_send_buffer: 1 }, 100, 100, 3)?
+    defer wipe_pair(move p)
+    let full = p.client.open(.Uni)?
+    let a = p.client.open(.Uni)?
+    let b = p.client.open(.Uni)?
+    assert p.client.write(full, b"x")? == 1
+    for s in [a, b] { assert p.client.writable(s)? == 0 }
+    p.client.reset(full, 0)
+    p.client.disconnect(1, "done", at_ms(1000))
+    assert all_events(mut p.client) == [.Writable(a), .Closed(.Local)]
+}

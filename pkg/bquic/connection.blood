@@ -84,7 +84,7 @@ pub enum Event {
     Opened { stream: Stream }
     /// More can be read from a stream, or it ended, or the peer reset it, which `read` then says.
     Readable { stream: Stream }
-    /// `write` or `writable` found a stream full, and now there is room. Or the peer asked us to stop
+    /// `write` or `writable` found a buffer full, and now there is room. Or the peer asked us to stop
     /// sending on it, which they then say.
     Writable { stream: Stream }
     /// `open` failed, and now the peer allows another stream.
@@ -367,17 +367,28 @@ priv fn made_up_id(seed: [u8; 32], label: str, len: u64) -> bquic.tls.Connection
 /// Those that say that something can be read or written come once for each change, and not at all if they are no
 /// longer true.
 pub fn Connection.event(mut c: Connection) -> Option<Event> {
-    match take_event(mut c.events)? {
+    let next = loop {
+        let event = take_event(mut c.events)?
+        if event is .Writable(stream) && find_slot(c.streams, stream) is .Some(i) {
+            c.streams.slots[i].writable_at = .None
+            // Another stream may have filled the connection after a per-stream wakeup.
+            if c.streams.slots[i].send.stopped is .None && write_room(c.streams, i) == 0 {
+                await_room(mut c, i)
+                continue
+            }
+            c.streams.slots[i].send.wants_room = false
+            leave_writers(mut c.streams, mut c.events, i)
+        }
+        break event
+    }
+    match next {
         .Connected => .Some(.Connected)
         .Opened(stream) => .Some(.Opened(stream))
         .Readable(stream) => {
             if find_slot(c.streams, stream) is .Some(i) { c.streams.slots[i].readable_at = .None }
             .Some(.Readable(stream))
         }
-        .Writable(stream) => {
-            if find_slot(c.streams, stream) is .Some(i) { c.streams.slots[i].writable_at = .None }
-            .Some(.Writable(stream))
-        }
+        .Writable(stream) => .Some(.Writable(stream))
         .StreamsAvailable(dir) => {
             c.streams.kinds[kind_of(c.streams.role, dir)].is_announced = false
             .Some(.StreamsAvailable(dir))
@@ -394,7 +405,7 @@ pub fn Connection.event(mut c: Connection) -> Option<Event> {
     }
 }
 
-/// Whether `event` has something to return. That can also come of `transmit`, when it makes room for messages. So look
+/// Whether `event` may have something to return. That can also come of `transmit`, when it makes room for messages. So look
 /// before waiting for the socket.
 pub fn Connection.has_events(c: Connection) -> bool { event_count(c.events) > 0 }
 

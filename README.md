@@ -231,6 +231,7 @@ blood run bquic_example_client.main -- localhost:4433 "hello" cert.pem
 
 ### Public-internet limits and DoS protection
 
+- **Send buffers.** `Limits.connection_send_buffer` bounds the bytes held for sending across all streams on one connection. It defaults to 16 MiB and may be smaller than `Limits.stream_send_buffer`. Finished streams still count until acknowledged or reset. After a short write, wait for `Writable` before retrying.
 - **Handshake budget & Retry:** A server permits 1,000 concurrent handshakes by default. Once half are taken, new clients receive a Retry and must return its token to use the remaining slots, preventing spoofed-source floods from starving legitimate clients. Configure via `ServerConfig.retry` and monitor with `Server.wants_retry` and `Server.retry_count`.
 - **Per-address limits:** Each address (an IPv4 address or IPv6 `/64`) is limited to 64 concurrent handshakes (`ServerConfig.max_handshakes_per_address`). Most of those slots are reserved for address-validated clients so spoofing cannot lock out a victim. If you lower the global totals, lower this too.
 - **Public servers vs. proxies:** Completed handshakes stop counting against the handshake limit, so set `max_connections_per_address` on public servers. It is off by default because proxies and load balancers can funnel all clients through one address (in that setup, raise `max_handshakes_per_address` as well). Track rejections with `Server.turned_away_count`.

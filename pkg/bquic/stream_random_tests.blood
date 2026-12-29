@@ -371,7 +371,7 @@ priv fn odd_event(mut t: std.Tape, mut w: Watch, mut a: OddApp, mut c: Connectio
                 return .Some(e)
             }
             let send = c.streams.slots[i].send
-            if send.stopped is .None && (!a.streams[n].wants || send_room(send) == 0) { blame(mut w, "Writable for nothing") }
+            if send.stopped is .None && (!a.streams[n].wants || write_room(c.streams, i) == 0) { blame(mut w, "Writable for nothing") }
             a.streams[n].wants = false
         }
         .StreamsAvailable(dir) => {
@@ -480,7 +480,7 @@ priv fn check_events(mut w: Watch, a: OddApp, c: Connection) {
         let .Some(i) = find_slot(c.streams, one.id) else { continue }
         let state = c.streams.slots[i]
         if seen_now(c, one.id) is .Some(now) && now != one.seen && state.readable_at is .None { blame(mut w, "no Readable for a change") }
-        let has_room = is_writing(state.send) && send_room(state.send) > 0
+        let has_room = is_writing(state.send) && write_room(c.streams, i) > 0 && !waiting_writer(c.streams, i)
         let is_stopped = state.send.stopped is .Some(_) && !state.send.told
         if one.wants && (has_room || is_stopped) && state.writable_at is .None { blame(mut w, "no Writable for a change") }
     }
@@ -506,6 +506,7 @@ priv fn odd_run(mut t: std.Tape, steps: u64) -> Vec<str>
     if t.pick(5) == 4 { limits.stream_window = 1 }
     if t.pick(5) == 4 { limits.connection_window = 1 }
     if t.pick(5) == 4 { limits.stream_send_buffer = 1 }
+    if t.pick(3) == 0 { limits.connection_send_buffer = [1u64, 100, 5000][t.pick(3)] }
     let theirs = draw_limits(mut t)
     let p = stream_pair(limits, [theirs.stream_window, 0][t.pick(2)], [theirs.connection_window, 0][t.pick(2)], theirs.bidi_streams)?
     let Pair { client: c, server: s } = p

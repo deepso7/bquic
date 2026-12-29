@@ -142,7 +142,7 @@ priv fn what_is_told(mut w: Watch, c: Connection, e: Event) -> Option<Told> {
                 return .None
             }
             let p = c.streams.slots[i].send
-            if p.stopped is .None && (!is_writing(p) || send_room(p) == 0) { blame(mut w, "no room to write") }
+            if p.stopped is .None && (!is_writing(p) || write_room(c.streams, i) == 0) { blame(mut w, "no room to write") }
             .Some(Told { event_is_readable: false, stream: s, at: p.data.ring.start, size: p.size, ended: false, cut: p.stopped is .Some(_) })
         }
         _ => .None
@@ -179,7 +179,29 @@ priv fn check_streams(mut w: Watch, c: Connection) {
         if kind.open.len() > 0 && kind.open[kind.open.len() - 1].index >= kind.opened { blame(mut w, "a stream that was never opened") }
     }
     if open + st.free.len() != st.slots.len() { blame(mut w, "a slot is lost") }
-    for s in st.slots { held += s.send.data.ring.end - s.send.data.ring.start }
+    if st.held > st.limits.connection_send_buffer { blame(mut w, "connection send buffer over its limit") }
+    let writers: u64 = 0
+    for i in 0..st.slots.len() {
+        let s = st.slots[i]
+        held += s.send.data.ring.end - s.send.data.ring.start
+        let waits = s.send.wants_room && send_room(s.send) > 0
+        if waits != waiting_writer(st, i) || (!waits && s.writer_after is .Some(_)) { blame(mut w, "writer in the wrong line") }
+        if waits { writers += 1 }
+    }
+    let before: Option<u64> = .None
+    let writer = st.writers.first
+    while writer is .Some(i) {
+        if writers == 0 || i >= st.slots.len() { return blame(mut w, "broken writer line") }
+        let s = st.slots[i]
+        if !is_writing(s.send) || s.writer_before != before { blame(mut w, "broken writer link") }
+        let due = before is .None && st.held < st.limits.connection_send_buffer
+        if !c.events.ended && due != (s.writable_at is .Some(_)) { blame(mut w, "wrong writer awake") }
+        if s.writable_at is .Some(place) && c.events.nodes[place].event != .Writable(s.stream) { blame(mut w, "wrong writer event") }
+        writers -= 1
+        before = writer
+        writer = s.writer_after
+    }
+    if writers != 0 || before != st.writers.last { blame(mut w, "lost writer") }
     if st.held != held { blame(mut w, "a wrong count of what waits to be acknowledged") }
     for i in 0..st.slots.len() {
         if st.free.contains(i) { continue }

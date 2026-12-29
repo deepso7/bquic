@@ -77,9 +77,10 @@ priv fn review_send_buffer(mut st: Streams, i: u64, congestion_window: u64) {
     let start = st.slots[i].send.data.ring.start
     let credit = std.num.min<u64>(st.slots[i].send.data.limit - start, st.slots[i].send.data.next - start + send_credit(st))
     let flight = std.num.min<u64>(congestion_window, credit)
-    let wanted = std.num.min<u64>(flight.saturating_mul(2), most_window(st))
+    let most = std.num.min<u64>(most_window(st), st.limits.connection_send_buffer)
+    let wanted = std.num.min<u64>(flight.saturating_mul(2), most)
     // All streams together take no more than one alone could.
-    let left = most_window(st).saturating_sub(st.limits.stream_send_buffer + st.send_growth)
+    let left = most.saturating_sub(st.limits.stream_send_buffer + st.send_growth)
     let more = std.num.min<u64>(wanted.saturating_sub(size), std.num.min<u64>(left, st.allowance))
     st.slots[i].send.size += more
     st.send_growth += more

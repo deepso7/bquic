@@ -156,8 +156,8 @@ pub fn Server.open(mut v: Server, connection: bquic.ConnId, dir: bquic.Dir) -> S
     Stream { connection: .Some(connection), stream: stream ?? fail .Gone }
 }
 
-/// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the stream
-/// is full: `Writable` says when it has room again.
+/// Queues data to send. Returns how many bytes were taken. Fewer than asked, or 0, means that the
+/// stream or connection buffer is full: `Writable` says when it has room again.
 ///
 /// It takes nothing after `finish` or `reset`, or on a stream that is gone or only the client sends on.
 pub fn Server.write(mut v: Server, s: Stream, data: [u8]) -> u64 fails { Error } {

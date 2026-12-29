@@ -11,8 +11,9 @@ namespace bquic
 /// How much a connection takes in at once, and holds (RFC 9000 section 4).
 ///
 /// Whatever the peer does, what comes in takes at most about twice `connection_window`, or three times
-/// `max_window` if that is more, and 4 KiB for each open stream. What goes out takes up to twice `stream_send_buffer`,
-/// or 4 KiB, for each stream written to, and twice `max_window` for all of them. Another 2 MiB may be kept for
+/// `max_window` if that is more, and 4 KiB for each open stream. The send buffers hold at most
+/// `connection_send_buffer` bytes of data in all. Their rings can take up to four times that much plus
+/// 4 KiB for each stream written to. Another 2 MiB may be kept for
 /// what comes next. Messages take up to twice `message_buffer` each way, and 32 KiB for both.
 @derive(Copy, Eq, Show)
 pub struct Limits {
@@ -28,6 +29,9 @@ pub struct Limits {
     /// How many bytes a stream holds that were written and the peer hasn't acknowledged, at least 1. This
     /// grows with what the path can carry.
     pub stream_send_buffer: u64 = 1_048_576
+    /// How many bytes all streams may hold together for sending, at least 1. This includes finished
+    /// streams until the data is acknowledged or reset. It may be less than `stream_send_buffer`.
+    pub connection_send_buffer: u64 = 16_777_216
     /// How large `stream_window` and `stream_send_buffer` may grow, and `connection_window` half as large again. At
     /// 8 MiB and a round trip of 100 ms, a stream carries 80 MB/s. With 0 none of them grows.
     pub max_window: u64 = 8_388_608
@@ -57,6 +61,9 @@ priv struct StreamState {
     priv line: Option<u64> = .None
     priv ahead: Option<u64> = .None
     priv behind: Option<u64> = .None
+    /// Neighbours among writers waiting for connection room, independent of the sending lines.
+    priv writer_before: Option<u64> = .None
+    priv writer_after: Option<u64> = .None
     /// Where these events are in the queue, if they are.
     pub readable_at: Option<u64> = .None
     pub writable_at: Option<u64> = .None
@@ -129,6 +136,8 @@ priv struct Streams {
     /// How many bytes the send buffers hold together: the sum of `end - start` of their rings. `queue_stream_data`,
     /// `stream_frame_acked` and `reset_sending` keep it right, and no other may change how much is in one.
     pub held: u64 = 0
+    /// The first stays in line until its Writable is taken, even while the event is queued.
+    priv writers: Line = Line {}
 
     /// How much more the windows and send buffers may grow, and how much the send buffers have.
     pub allowance: u64 = std.u64.MAX
@@ -250,7 +259,7 @@ priv fn settle_stream(mut st: Streams, mut events: EventQueue, i: u64) {
     if !st.slots[i].send.over || !st.slots[i].receive.over { return settle_line(mut st, i) }
     let stream = st.slots[i].stream
     drop_readable(mut st.slots[i], mut events)
-    drop_writable(mut st.slots[i], mut events)
+    drop_writable(mut st, mut events, i)
     leave_line(mut st, i)
     close_index(mut st.kinds[kind_index(stream)], stream.id >> 2)
     // Frees its buffers.
@@ -274,7 +283,6 @@ priv fn queue_readable(mut s: StreamState, mut events: EventQueue) {
 }
 
 priv fn queue_writable(mut s: StreamState, mut events: EventQueue) {
-    s.send.wants_room = false
     if s.writable_at is .None { s.writable_at = .Some(push_event(mut events, .Writable(s.stream))) }
 }
 
@@ -284,9 +292,59 @@ priv fn drop_readable(mut s: StreamState, mut events: EventQueue) {
     s.readable_at = .None
 }
 
-priv fn drop_writable(mut s: StreamState, mut events: EventQueue) {
+priv fn write_room(st: Streams, i: u64) -> u64 {
+    std.num.min<u64>(send_room(st.slots[i].send), st.limits.connection_send_buffer.saturating_sub(st.held))
+}
+
+priv fn waiting_writer(st: Streams, i: u64) -> bool {
+    st.writers.first == .Some(i) || st.slots[i].writer_before is .Some(_)
+}
+
+/// Only the first writer gets an event. If another write takes the last byte, keep its place.
+priv fn wake_writer(mut st: Streams, mut events: EventQueue) {
+    if events.ended { return }
+    let .Some(i) = st.writers.first else { return }
+    if st.held < st.limits.connection_send_buffer {
+        queue_writable(mut st.slots[i], mut events)
+    } else {
+        revoke_writable(mut st.slots[i], mut events)
+    }
+}
+
+/// A stream waiting for its own buffer joins the line only once that buffer has room.
+priv fn offer_room(mut st: Streams, mut events: EventQueue, i: u64) {
+    if !st.slots[i].send.wants_room || waiting_writer(st, i) || send_room(st.slots[i].send) == 0 { return }
+    if write_room(st, i) > 0 {
+        st.slots[i].send.wants_room = false
+        return queue_writable(mut st.slots[i], mut events)
+    }
+    let last = st.writers.last
+    st.slots[i].writer_before = last
+    if last is .Some(l) { st.slots[l].writer_after = .Some(i) } else { st.writers.first = .Some(i) }
+    st.writers.last = .Some(i)
+}
+
+priv fn revoke_writable(mut s: StreamState, mut events: EventQueue) {
     if s.writable_at is .Some(place) { let _ = drop_event(mut events, place) }
     s.writable_at = .None
+}
+
+/// Called for delivery as well as cancellation. Endpoint needs the next event queued before we return.
+priv fn leave_writers(mut st: Streams, mut events: EventQueue, i: u64) {
+    if !waiting_writer(st, i) { return }
+    let before = st.slots[i].writer_before
+    let after = st.slots[i].writer_after
+    if before is .Some(b) { st.slots[b].writer_after = after } else { st.writers.first = after }
+    if after is .Some(a) { st.slots[a].writer_before = before } else { st.writers.last = before }
+    st.slots[i].writer_before = .None
+    st.slots[i].writer_after = .None
+    wake_writer(mut st, mut events)
+}
+
+priv fn drop_writable(mut st: Streams, mut events: EventQueue, i: u64) {
+    revoke_writable(mut st.slots[i], mut events)
+    st.slots[i].send.wants_room = false
+    leave_writers(mut st, mut events, i)
 }
 
 /// Queues `StreamsAvailable` where it is owed, unless it is queued already.
@@ -509,7 +567,7 @@ priv fn take_stream_reset(mut st: Streams, mut events: EventQueue, stream: Strea
 priv fn take_stop(mut st: Streams, mut events: EventQueue, stream: Stream, code: u64) fails { TransportError } {
     let .Some(i) = stream_for_frame(mut st, mut events, stream, true)? else { return }
     if st.slots[i].send.over || st.slots[i].send.reset is .Some(_) { return }
-    reset_sending(mut st, i, code)
+    reset_sending(mut st, mut events, i, code)
     settle_line(mut st, i)
     if st.slots[i].send.finished {
         // The application is done with it, and needn't hear.
@@ -543,7 +601,8 @@ priv fn stream_frame_acked(mut st: Streams, mut events: EventQueue, f: SentFrame
             if st.slots[i].send.data.ring.start > start {
                 st.held -= st.slots[i].send.data.ring.start - start
                 trim_stream(mut st, i, true)
-                if st.slots[i].send.wants_room { queue_writable(mut st.slots[i], mut events) }
+                wake_writer(mut st, mut events)
+                offer_room(mut st, mut events, i)
             }
             // The next write makes it grow again if there is a reason to.
             if st.slots[i].send.data.ring.start == st.slots[i].send.data.ring.end { shrink_send_buffer(mut st, i) }

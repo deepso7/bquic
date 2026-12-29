@@ -27,6 +27,8 @@ priv struct EventNode {
 }
 
 priv struct EventQueue {
+    /// Once Closed is queued, taking earlier events must not produce more events after it.
+    priv ended: bool = false
     priv nodes: Vec<EventNode> = []
     priv free: Vec<u64> = []
     priv first: Option<u64> = .None
