@@ -60,7 +60,7 @@ priv fn receive_before_close(at: std.sys.SocketAddr) -> bool
     let r = x.request("GET", "/", [], [], 0)?
     assert r.head.status == 200 && r.headers == ok()
     while x.next()? is .Some(e) {
-        if e is .Closed { .. } { return true }
+        if e is .Closed { code, .. } { return code == .Some(bquic.h3.H3_NO_ERROR) }
     }
     false
 }

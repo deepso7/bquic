@@ -190,18 +190,18 @@ test "PRIORITY_UPDATE followed by GOAWAY on the control stream and datagrams on 
     } }
 }
 
-priv fn both(at: std.sys.SocketAddr) -> bool
+priv fn raw_before_close(at: std.sys.SocketAddr) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
-    fails { bquic.io.Error, bquic.h3.BadConfig, bquic.h3.SessionError } {
-    let x = Client.connect_addr(at, "example.test", config()?, .{})?
-    defer x.close()
+    fails { bquic.io.Error } {
     let cfg = config()?
     cfg.alpn = ["moq-lite-04"]
     let raw = bquic.io.connect_addr(at, "example.test", move cfg)?
     defer raw.close()
     assert raw.request(b"raw", 3)?.view_of().eq(b"raw")
-    let r = x.request("GET", "/", [], [], 0)?
-    r.head.status == 200
+    while raw.next()? is .Some(e) {
+        if e is .Closed(cause) { return cause is .Application { code, .. } && code == 0 }
+    }
+    false
 }
 
 test "one socket serves h3 and passes moq-lite-04 through to the raw handler" {
@@ -213,14 +213,19 @@ test "one socket serves h3 and passes moq-lite-04 through to the raw handler" {
         let closed: u64 = 0
         let buf = std.bytes.Bytes.new()
         scope {
-            let t = fork { both(at) ?? false }
+            let replies: u64 = 0
+            let t = fork { receive_before_close(at) ?? false }
+            let raw = fork { raw_before_close(at) ?? false }
+            defer { assert raw.join_ok() }
             defer { assert t.join_ok() }
-            while closed < 2 {
-                let e = q.next_within(std.time.seconds(8))? ?? break
+            while v.next(mut q, .Some(std.time.seconds(8)))? is .Some(e) {
                 if v.handle(mut q, e)? {
                     while v.event() is .Some(h) {
                         match h {
-                            .Request { stream, .. } => v.send_response(mut q, stream, ok(), true)?
+                            .Request { stream, .. } => {
+                                v.send_response(mut q, stream, ok(), true)?
+                                replies += 1
+                            }
                             .Closed { .. } => closed += 1
                             _ => {}
                         }
@@ -229,16 +234,17 @@ test "one socket serves h3 and passes moq-lite-04 through to the raw handler" {
                     match e {
                         .Connected(id) => assert q.alpn(id) == .Some("moq-lite-04")
                         .Readable(s) => {
-                            assert v.session_count() == 1
                             if q.read(s, mut buf, 4)?.fin {
                                 assert q.write(s, buf)? == 3
                                 q.finish(s)
+                                replies += 1
                             }
                         }
                         .Closed { .. } => closed += 1
                         _ => {}
                     }
                 }
+                if replies == 2 { q.stop_after(std.time.seconds(5)) }
             }
         }
         assert closed == 2 && v.session_count() == 0
@@ -390,23 +396,52 @@ test "shutdown delivers HEADERS and trailers still buffered above QUIC" {
     } }
 }
 
-test "shutdown reports STOP_SENDING from the turn that discards buffered trailers" {
-    provide { Real } { provide { CertificateClock } {
-        let q = listen()?
-        defer q.close()
-        let at = q.local_address()
-        let v = Server.new(.{})?
-        scope {
-            let t = fork { send_then_shutdown(at, true) ?? false }
-            defer { assert t.join_ok() }
-            while q.next_within(std.time.seconds(8))? is .Some(ev) {
-                if ev is .Opened(s) && s.id() == 0 { q.stop(s, 42) }
-                assert v.handle(mut q, ev)?
-                while v.event() is .Some(_) {}
-                if v.session_count() == 0 { break }
-            }
+priv fn shutdown_upload(at: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { bquic.io.Error, bquic.h3.BadConfig, bquic.h3.SessionError } {
+    let cfg = config()?
+    cfg.limits.stream_send_buffer = 65536
+    cfg.limits.connection_send_buffer = 65536
+    let x = Client.connect_addr(at, "example.test", move cfg, .{})?
+    defer x.close()
+    let s = x.send_request(post("/upload"), false)?
+    // Fit in QUIC, but exceed the initial congestion window so the first ACK
+    // cannot cover the whole upload before the server stops it.
+    let data = Vec.filled(32768, 42u8)
+    assert x.write_body(s, data.view_of())? == data.len()
+    assert !x.session.has_pending_writes()
+    x.shutdown() catch {
+        bquic.io.Error.StreamStopped(code) => return code == 42
+        _ => ?
+    }
+    false
+}
+
+priv fn stop_during_shutdown(upload: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native, std.tasks.Tasks }
+    fails { bquic.io.Error, bquic.h3.BadConfig, bquic.h3.SessionError, bquic.tls.PlanFailed } {
+    let q = listen()?
+    defer q.close()
+    let at = q.local_address()
+    let v = Server.new(.{})?
+    scope {
+        let t = fork { if upload { shutdown_upload(at) ?? false } else { send_then_shutdown(at, true) ?? false } }
+        defer { assert t.join_ok() }
+        while q.next_within(std.time.seconds(8))? is .Some(ev) {
+            if ev is .Opened(s) && s.id() == 0 { q.stop(s, 42) }
+            assert v.handle(mut q, ev)?
+            while v.event() is .Some(_) {}
+            if v.session_count() == 0 { break }
         }
-    } }
+    }
+}
+
+test "shutdown reports STOP_SENDING from the turn that discards buffered trailers" {
+    provide { Real } { provide { CertificateClock } { stop_during_shutdown(false)? } }
+}
+
+test "shutdown reports STOP_SENDING while only QUIC has outstanding DATA" {
+    provide { Real } { provide { CertificateClock } { stop_during_shutdown(true)? } }
 }
 
 test "client rejects WebTransport before opening a socket" {

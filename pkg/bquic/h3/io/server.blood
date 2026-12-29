@@ -31,7 +31,7 @@ pub fn Server.session_count(v: Server) -> u64 { v.sessions.len() }
 /// Like q.next, preserving HTTP/3 writes during a graceful listener stop.
 pub fn Server.next(v: Server, mut q: bquic.io.Server, limit: Option<std.time.Duration> = .None) -> Option<bquic.io.ServerEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
-    q.next_draining(limit) { => v.has_pending_writes() }?
+    q.next_draining_with_code(limit, .Some((bquic.h3.ALPN, bquic.h3.H3_NO_ERROR))) { => v.has_pending_writes() }?
 }
 
 pub fn Server.has_pending_writes(v: Server) -> bool {

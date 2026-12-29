@@ -123,6 +123,13 @@ pub fn Server.stop_after(mut v: Server, limit: std.time.Duration) needs { std.sy
 /// has buffered writes, up to the stop deadline. The optional limit bounds this call.
 pub fn Server.next_draining(mut v: Server, limit: Option<std.time.Duration>, pending: () -> bool) -> Option<ServerEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
+    v.next_draining_with_code(limit, .None, pending)?
+}
+
+/// Select the application close code by negotiated ALPN at the end of a drain
+/// (RFC 9000 section 10.2.1).
+pub fn Server.next_draining_with_code(mut v: Server, limit: Option<std.time.Duration>, code: Option<(str, u64)>, pending: () -> bool) -> Option<ServerEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Native } fails { Error } {
     let until: Option<std.time.Instant> = if limit is .Some(d) { .Some(time_limit(d)) } else { .None }
     let had_turn = false
     loop {
@@ -135,7 +142,7 @@ pub fn Server.next_draining(mut v: Server, limit: Option<std.time.Duration>, pen
             if !v.is_stopping { begin_shutdown(mut v) }
             wait = .Some(std.num.min<std.time.Instant>(at, until ?? at))
             // Return Writable to the application before checking QUIC delivery.
-            if (instant() >= at || !pending()) && !is_stopped(mut v, at) {
+            if (instant() >= at || !pending()) && !is_stopped(mut v, at, code) {
                 if had_turn && until is .Some(end) && instant() >= end { fail .Timeout }
                 server_turn(mut v, wait)?
                 had_turn = true
@@ -453,14 +460,14 @@ priv fn is_all_out(mut v: Server) -> bool needs { std.sys.Net, std.sys.Clock } {
 
 /// For a server whose `Listener` says that it has to stop by `at`: the part of `shutdown` between two waits. Returns
 /// whether it is through.
-priv fn is_stopped(mut v: Server, at: std.time.Instant) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn is_stopped(mut v: Server, at: std.time.Instant, code: Option<(str, u64)> = .None) -> bool needs { std.sys.Net, std.sys.Clock } {
     if instant() < at {
         if !is_all_out(mut v) { return false }
         // The application may have written more between two calls of `next`.
         v.waiting = v.driver.engine.open_connections()
         if !is_all_out(mut v) { return false }
     }
-    close_connections(mut v)
+    close_connections(mut v, code)
     true
 }
 
@@ -473,11 +480,17 @@ priv fn is_delivered(v: Server, connection: bquic.ConnId) -> bool {
 }
 
 /// Closes every connection, and says so as far as the socket takes it.
-priv fn close_connections(mut v: Server) needs { std.sys.Net, std.sys.Clock } {
+priv fn close_connections(mut v: Server, code: Option<(str, u64)> = .None) needs { std.sys.Net, std.sys.Clock } {
     let now = instant()
     v.is_shut = true
     v.driver.engine.stop_accepting(now)
-    for id in v.driver.engine.open_connections() { let _ = v.driver.engine.with(id) { mut c => c.disconnect(0, "", now) } }
+    for id in v.driver.engine.open_connections() {
+        let value: u64 = 0
+        if code is .Some(pair) && v.peer(id) is .Some(p) && p.alpn == pair.0 {
+            value = std.num.min<u64>(pair.1, bquic.MAX_VARINT)
+        }
+        let _ = v.driver.engine.with(id) { mut c => c.disconnect(value, "", now) }
+    }
     send_waiting(mut v.driver) ?? ()
 }
 
