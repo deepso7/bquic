@@ -598,3 +598,22 @@ test "random frames about messages never trap" {
         true
     }
 }
+
+test "a datagram prefix shares the message size limit and queue with its payload" {
+    let n = message_net(Limits { message_buffer: 8 }, WITH_MESSAGES)?
+    defer wipe_net(move n)
+    let refused = n.guests[0].c.send_message_prefixed(b"ab", b"123456") catch {
+        MessageTooLarge { max } => max == .Some(7)
+        Closed {} => false
+    }
+    assert refused && n.guests[0].c.send_message_prefixed(b"ab", b"12345")?
+    assert !n.guests[0].c.send_message_prefixed(b"c", b"x")?
+    pass_time(mut n, 100)
+    assert n.guests[0].events.contains(.MessagesWritable)
+    let got = host_messages(mut n)
+    assert got.len() == 1 && got[0].view_of().eq(b"ab12345")
+    assert n.guests[0].c.send_message_prefixed(b"c", b"x")?
+    pass_time(mut n, 100)
+    let next = host_messages(mut n)
+    assert next.len() == 1 && next[0].view_of().eq(b"cx") && n.faults == []
+}

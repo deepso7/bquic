@@ -159,7 +159,7 @@ priv fn handle_events(mut w: Watch, mut c: Connection) {
 priv fn most_unread(l: Limits) -> u64 { std.num.max<u64>(l.connection_window, l.max_window + l.max_window / 2) }
 
 /// Checks everything a peer could make grow, and what must hold between the streams' numbers.
-priv fn check_streams(mut w: Watch, c: Connection) {
+priv fn check_streams(mut w: Watch, c: Connection, headers: [(Stream, u64)]) {
     let st = c.streams
     let ours = st.kinds[kind_of(st.role, .Bidi)].opened + st.kinds[kind_of(st.role, .Uni)].opened
     if st.slots.len() > ours + st.limits.bidi_streams + st.limits.uni_streams { blame(mut w, "too many streams") }
@@ -179,11 +179,19 @@ priv fn check_streams(mut w: Watch, c: Connection) {
         if kind.open.len() > 0 && kind.open[kind.open.len() - 1].index >= kind.opened { blame(mut w, "a stream that was never opened") }
     }
     if open + st.free.len() != st.slots.len() { blame(mut w, "a slot is lost") }
-    if st.held > st.limits.connection_send_buffer { blame(mut w, "connection send buffer over its limit") }
+    let prefixes: u64 = 0
     let writers: u64 = 0
     for i in 0..st.slots.len() {
         let s = st.slots[i]
-        held += s.send.data.ring.end - s.send.data.ring.start
+        let ring = s.send.data.ring
+        held += ring.end - ring.start
+        // Exempt only bytes of known opening prefixes still in the ring.
+        let prefix: u64 = 0
+        for (stream, len) in headers {
+            if stream == s.stream { prefix = std.num.min<u64>(ring.end, len).saturating_sub(ring.start) }
+        }
+        prefixes += prefix
+        if ring.end - ring.start - prefix > s.send.size { blame(mut w, "stream send buffer over its limit") }
         let waits = s.send.wants_room && send_room(s.send) > 0
         if waits != waiting_writer(st, i) || (!waits && s.writer_after is .Some(_)) { blame(mut w, "writer in the wrong line") }
         if waits { writers += 1 }
@@ -202,6 +210,7 @@ priv fn check_streams(mut w: Watch, c: Connection) {
         writer = s.writer_after
     }
     if writers != 0 || before != st.writers.last { blame(mut w, "lost writer") }
+    if held - prefixes > st.limits.connection_send_buffer { blame(mut w, "connection send buffer over its limit") }
     if st.held != held { blame(mut w, "a wrong count of what waits to be acknowledged") }
     for i in 0..st.slots.len() {
         if st.free.contains(i) { continue }
@@ -255,7 +264,7 @@ priv fn check_streams(mut w: Watch, c: Connection) {
 priv fn check_sizes(mut w: Watch, c: Connection) {
     if c.early.len() > MAX_EARLY_PACKETS || c.challenges.len() > MAX_CHALLENGES { blame(mut w, "too many early packets or challenges") }
     if c.peer_ids.active.len() > ACTIVE_ID_LIMIT + 1 || c.peer_ids.retiring.len() > MAX_RETIRING { blame(mut w, "too many connection IDs") }
-    check_streams(mut w, c)
+    check_streams(mut w, c, [])
     if c.recovery.unsent.len() > 100 { blame(mut w, "too many datagrams") }
     for s in 0..3 {
         if c.seen[s].ranges.len() > MAX_RECEIVED_RANGES { blame(mut w, "too many ranges to acknowledge") }

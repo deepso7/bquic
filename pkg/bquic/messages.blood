@@ -73,11 +73,13 @@ priv fn has_message_room(q: MessageQueue, limit: u64, len: u64) -> bool {
     queue_len(q.lens) < MAX_MESSAGES && len <= limit.saturating_sub(q.data.end - q.data.start)
 }
 
-priv fn push_message(mut q: MessageQueue, data: [u8]) {
+priv fn push_message(mut q: MessageQueue, prefix: [u8], data: [u8]) {
     let at = q.data.end
-    extend_ring(mut q.data, at + data.len())
-    write_ring(mut q.data, at, data)
-    q.lens.items.push(data.len())
+    let len = prefix.len() + data.len()
+    extend_ring(mut q.data, at + len)
+    write_ring(mut q.data, at, prefix)
+    write_ring(mut q.data, at + prefix.len(), data)
+    q.lens.items.push(len)
 }
 
 priv fn first_message_len(q: MessageQueue) -> Option<u64> { if queue_len(q.lens) == 0 { .None } else { .Some(q.lens.items[q.lens.head]) } }
@@ -104,22 +106,29 @@ priv fn drop_first_message(mut q: MessageQueue, len: u64) {
 /// If datagrams get smaller while it waits, so that it no longer fits, it is dropped: see `Stats.messages_dropped`. It
 /// fails if it is longer than `max_message`, or if the connection has ended.
 pub fn Connection.send_message(mut c: Connection, data: [u8]) -> bool fails { MessageTooLarge, Closed } {
+    c.send_message_prefixed([], data)?
+}
+
+/// Queues one DATAGRAM (RFC 9221 section 5), copying both parts directly into the queue.
+/// The prefix can carry the HTTP Quarter Stream ID (RFC 9297 section 2.1).
+pub fn Connection.send_message_prefixed(mut c: Connection, prefix: [u8], data: [u8]) -> bool needs {} fails { MessageTooLarge, Closed } {
     if !(c.phase is .Open) { fail Closed {} }
     let max = c.max_message()
     let most = max ?? fail MessageTooLarge { max }
+    let len = prefix.len().checked_add(data.len()) ?? fail MessageTooLarge { max }
     // Larger datagrams would be of use.
-    if data.len() >= most { c.sizes.is_busy = true }
+    if len >= most { c.sizes.is_busy = true }
     // Even if nothing else is sent, for then the application could never send this one.
-    if data.len() > message_room(c, c.recovery.window.datagram) && data.len() < std.num.min<u64>(c.messages[0].peer_limit, c.messages[0].limit) {
-        c.sizes.wanted = data.len() + c.recovery.window.datagram - message_room(c, c.recovery.window.datagram)
+    if len > message_room(c, c.recovery.window.datagram) && len < std.num.min<u64>(c.messages[0].peer_limit, c.messages[0].limit) {
+        c.sizes.wanted = len + c.recovery.window.datagram - message_room(c, c.recovery.window.datagram)
     }
-    if data.len() > most { fail MessageTooLarge { max } }
-    if !has_message_room(c.messages[0].leaving, c.messages[0].limit, data.len()) {
+    if len > most { fail MessageTooLarge { max } }
+    if !has_message_room(c.messages[0].leaving, c.messages[0].limit, len) {
         c.messages[0].wants_room = true
         take_back_writable(mut c)
         return false
     }
-    push_message(mut c.messages[0].leaving, data)
+    push_message(mut c.messages[0].leaving, prefix, data)
     // The event that is still queued has to wait for room again.
     if c.messages[0].writable_at is .Some(_) && !has_message_room(c.messages[0].leaving, c.messages[0].limit, 1) {
         c.messages[0].wants_room = true
@@ -188,7 +197,7 @@ priv fn take_message(mut c: Connection, data: [u8], size: u64) fails { Transport
         drop_first_message(mut c.messages[0].arrived, len)
         c.messages[0].dropped += 1
     }
-    push_message(mut c.messages[0].arrived, data)
+    push_message(mut c.messages[0].arrived, [], data)
     if c.messages[0].readable_at is .None { c.messages[0].readable_at = .Some(push_event(mut c.events, .MessagesReadable)) }
 }
 

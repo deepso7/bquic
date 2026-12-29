@@ -13,7 +13,8 @@ namespace bquic
 ///
 /// Whatever the peer does, what comes in takes at most about twice `connection_window`, or three times
 /// `max_window` if that is more, and 4 KiB for each open stream. The send buffers hold at most
-/// `connection_send_buffer` bytes of data in all. Their rings can take up to four times that much plus
+/// `connection_send_buffer` bytes plus a prefix of up to `MAX_OPEN_PREFIX` per locally opened stream.
+/// Their rings can take up to four times that much plus
 /// 4 KiB for each stream written to. Another 2 MiB may be kept for
 /// what comes next. Messages take up to twice `message_buffer` each way, and 32 KiB for both.
 @derive(Copy, Eq, Show)
@@ -232,8 +233,8 @@ priv fn find_slot(st: Streams, stream: Stream) -> Option<u64> {
     .None
 }
 
-/// Opens the next stream of a kind, whose limit the caller has checked.
-priv fn open_next(mut st: Streams, kind: u64) -> Stream {
+/// Opens the next stream of a kind and returns its slot. The caller checked the limit.
+priv fn open_next(mut st: Streams, kind: u64) -> u64 {
     let index = st.kinds[kind].opened
     let stream = Stream { id: (index << 2) | kind }
     let ours = is_ours(st, kind)
@@ -259,7 +260,7 @@ priv fn open_next(mut st: Streams, kind: u64) -> Stream {
     }
     st.kinds[kind].open.push(OpenStream { index, slot: .Some(slot) })
     st.kinds[kind].opened += 1
-    stream
+    slot
 }
 
 /// The slot that a frame is about, or `.None` if the stream is closed, and the frame late.
@@ -277,7 +278,10 @@ priv fn stream_for_frame(mut st: Streams, mut events: EventQueue, stream: Stream
     if ours && index >= st.kinds[kind].opened { fail .StreamStateError }
     if !ours {
         if index >= st.kinds[kind].limit { fail .StreamLimitError }
-        while st.kinds[kind].opened <= index { push_event(mut events, .Opened(open_next(mut st, kind))) }
+        while st.kinds[kind].opened <= index {
+            let i = open_next(mut st, kind)
+            push_event(mut events, .Opened(st.slots[i].stream))
+        }
     }
     find_slot(st, stream)
 }

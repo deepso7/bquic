@@ -126,8 +126,7 @@ test "what is thrown away unread doesn't make a window grow" {
 test "a stream's window grows within that of the connection without an allowance" {
     let st = new_streams(.Server, Limits { stream_window: 30_000, connection_window: 90_000 })
     st.allowance = 0
-    let s = open_next(mut st, kind_of(.Client, .Bidi))
-    let i = find_slot(st, s) ?? 0
+    let i = open_next(mut st, kind_of(.Client, .Bidi))
     for n in 1..=6 {
         st.slots[i].receive.data.ring.start = 60_000 * n
         review_stream_window(mut st, i, .Some(std.time.millis(40)), at_ms(n))

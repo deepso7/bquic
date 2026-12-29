@@ -5,7 +5,7 @@ namespace bquic
 priv struct SendPart {
     /// What was written and isn't acknowledged. New data goes out up to the peer's MAX_STREAM_DATA.
     pub data: SendBuffer = SendBuffer {}
-    /// How much of that there may be, at least `Limits.stream_send_buffer`.
+    /// The limit for ordinary writes, at least `Limits.stream_send_buffer`.
     pub size: u64 = 0
     /// Whether the application called `finish`.
     pub finished: bool = false
@@ -34,7 +34,7 @@ priv struct SendPart {
 priv fn is_writing(s: SendPart) -> bool { !s.over && !s.finished && s.reset is .None }
 
 /// How much more fits in the buffer.
-priv fn send_room(s: SendPart) -> u64 { s.size - (s.data.ring.end - s.data.ring.start) }
+priv fn send_room(s: SendPart) -> u64 { s.size.saturating_sub(s.data.ring.end - s.data.ring.start) }
 
 /// Whether there is new data that the stream's own limit lets out.
 priv fn has_new_data(s: SendPart) -> bool { s.data.next < std.num.min<u64>(s.data.ring.end, s.data.limit) }
@@ -52,7 +52,7 @@ priv fn is_blocked_unsaid(s: SendPart) -> bool {
     s.reset is .None && s.data.next == s.data.limit && s.data.next < s.data.ring.end && s.blocked_at != .Some(s.data.limit)
 }
 
-/// Adds data to the end of what stream `i` has to send. The caller has seen that there is room.
+/// Adds data to the end of what stream `i` has to send. Only the opening prefix may exceed the limits.
 priv fn queue_stream_data(mut st: Streams, i: u64, data: [u8]) {
     queue_data(mut st.slots[i].send.data, data)
     st.held += data.len()
