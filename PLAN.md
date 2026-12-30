@@ -2,7 +2,7 @@
 
 QUIC v1, HTTP/3 and WebTransport in pure Blood: sans-I/O engines, plus small UDP drivers so ordinary programs never see the engine's loop.
 
-Status: all [milestones](#milestones) are done. Blood 0.0.26 is pre-alpha and its crypto is unaudited, so bquic is experimental too.
+Status: all [milestones](#milestones) are done. Blood 0.0.28 is pre-alpha and its crypto is unaudited, so bquic is experimental too.
 
 ## Goals
 

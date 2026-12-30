@@ -4,5 +4,5 @@ Package {
     entry: "ngtcp2_speed.main"
     caps: [.Fs, .Net, .Clock, .Env, .Stdio]
     deps: [Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Net, .Clock, .Fs] }]
-    grants: [Grant { via: ["quic", "tls"], caps: [.Fs] }]
+    grants: [Grant { via: ["quic", "tls"], source: .Blood, caps: [.Fs] }]
 }
